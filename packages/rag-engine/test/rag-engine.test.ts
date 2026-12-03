@@ -380,6 +380,7 @@ describe('LocalHybridRagEngine', () => {
 
     expect(expDoc.collection).toBe('refactor_experiences');
     expect(apDoc.collection).toBe('anti_patterns');
+    await engine1.waitForVectorIdle();
 
     // Recreate a fresh engine instance from disk without calling record* again
     const engine2 = new LocalHybridRagEngine({ storeDir });
@@ -430,6 +431,7 @@ describe('LocalHybridRagEngine', () => {
       topK: 3,
     });
     expect(suppressed).toEqual([]);
+    await engine2.waitForVectorIdle();
   });
 
   it('aggregates anti-patterns when refactor_experiences has no match and supports hardwareValidity weighting', async () => {

@@ -1900,6 +1900,16 @@ describe('Wave 2 DRDebug triage, KernelBrain multi-fidelity, and K-Search parall
     expect(outcome.metricsSummary.medianLatencyUs).toBe(5);
     expect(outcome.metricsSummary.speedupVsBase).toBe(2);
     expect(outcome.metricsSummary.gainVsFirst).toBe(2);
+    const finalCandidateEvent = [...host.emittedEvents]
+      .reverse()
+      .find(
+        (event) =>
+          event.kind === 'candidate.committed' &&
+          event.metrics?.medianLatencyUs === 5,
+      );
+    expect(finalCandidateEvent?.metrics?.speedupVsBase).toBe(2);
+    expect(finalCandidateEvent?.metrics?.roofline?.speedup).toBe(2);
+    expect(finalCandidateEvent?.metrics?.roofline?.gainOpt).toBe(2);
   });
 });
 
@@ -1925,5 +1935,15 @@ describe('SingleHarnessBaselineStrategy fixed baseline', () => {
     expect(outcome.metricsSummary.medianLatencyUs).toBe(5);
     expect(outcome.metricsSummary.speedupVsBase).toBe(2);
     expect(outcome.metricsSummary.gainVsFirst).toBe(2);
+    const finalCandidateEvent = [...host.emittedEvents]
+      .reverse()
+      .find(
+        (event) =>
+          event.kind === 'candidate.committed' &&
+          event.metrics?.medianLatencyUs === 5,
+      );
+    expect(finalCandidateEvent?.metrics?.speedupVsBase).toBe(2);
+    expect(finalCandidateEvent?.metrics?.roofline?.speedup).toBe(2);
+    expect(finalCandidateEvent?.metrics?.roofline?.gainOpt).toBe(2);
   });
 });

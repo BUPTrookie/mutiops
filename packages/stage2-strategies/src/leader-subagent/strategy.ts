@@ -781,10 +781,21 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
           subagentOutcome.profileLatencyUs > 0
             ? (() => {
                 const fixedLatency = subagentOutcome.profileLatencyUs!;
+                const speedup = waveBaseline!.baselineLatencyUs / fixedLatency;
+                const gain = waveBaseline!.firstCandidateLatencyUs / fixedLatency;
                 const metrics = {
                   ...subagentOutcome.metrics,
-                  speedupVsBase: waveBaseline!.baselineLatencyUs / fixedLatency,
-                  gainVsFirst: waveBaseline!.firstCandidateLatencyUs / fixedLatency,
+                  speedupVsBase: speedup,
+                  gainVsFirst: gain,
+                  ...(subagentOutcome.metrics.roofline !== undefined
+                    ? {
+                        roofline: {
+                          ...subagentOutcome.metrics.roofline,
+                          speedup,
+                          gainOpt: gain,
+                        },
+                      }
+                    : {}),
                 };
                 return {
                   ...subagentOutcome,

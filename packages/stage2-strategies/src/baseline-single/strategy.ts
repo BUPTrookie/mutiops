@@ -373,6 +373,13 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
         metrics.speedupVsBase = baselineUs / profileRes.medianLatencyUs;
         metrics.gainVsFirst =
           (firstUs ?? baselineUs) / profileRes.medianLatencyUs;
+        if (metrics.roofline !== undefined) {
+          metrics.roofline = {
+            ...metrics.roofline,
+            speedup: metrics.speedupVsBase,
+            gainOpt: metrics.gainVsFirst,
+          };
+        }
         state.firstLatencyUs = firstUs ?? baselineUs;
       }
       const mustAcceptForRework = Boolean(ctx.reworkDiagnostic && !state.reworkResolvedInRevision);

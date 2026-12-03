@@ -8,6 +8,7 @@ import {
 } from '@multiops/ascend-toolchain';
 import type {
   AgentErrorCode,
+  CandidateMetrics,
   FrozenSpecContract,
   ProfilingBottleneckSummary,
   RagSnippet,
@@ -74,6 +75,15 @@ export interface CreateStage2HostContextDeps {
   ) => void | Promise<void>;
   onHumanAssistanceRequest?: (req: HumanAssistanceRequest) => Promise<HumanAssistanceResponse>;
   emitDomainEvent?: (event: Stage2DomainEvent) => Promise<void>;
+}
+
+function hasFinalCandidateRatios(metrics: CandidateMetrics | undefined): boolean {
+  return (
+    metrics?.speedupVsBase !== undefined &&
+    metrics.gainVsFirst !== undefined &&
+    metrics.roofline?.speedup !== undefined &&
+    metrics.roofline?.gainOpt !== undefined
+  );
 }
 
 function combineSignals(
