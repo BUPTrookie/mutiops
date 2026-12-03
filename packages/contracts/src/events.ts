@@ -163,6 +163,7 @@ export const WorkflowEventTypeSchema = z.enum([
   'spec.frozen',
   'stage2.domain',
   'stage2.outcome',
+  'stage2.snapshot_saved',
   'stage3.gate_result',
   'agent.event',
   'budget.updated',

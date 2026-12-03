@@ -133,28 +133,100 @@ function resolveDtypeToken(remainderText: string, fallbackDtype: Dtype): Dtype {
  * - "Q: [2, 8, 128, 64] bfloat16, K: [2, 8, 128, 64] bfloat16, V: [2, 8, 128, 64] bfloat16"
  * - "x:[128,4096],[33,4099]; weight:[4096],[4099]"
  */
-export function parseInitialInputsText(raw: string, fallbackDtype: Dtype): TensorSpec[] | undefined {
-  const parts = splitInputEntries(raw);
-  if (parts.length === 0) return undefined;
+export interface TensorParseError {
+  inputName?: string;
+  field: string;
+  message: string;
+}
 
+export interface TensorParseResult {
+  specs?: TensorSpec[];
+  errors: TensorParseError[];
+}
+
+const MAX_RANK = 8;
+
+/** Full validation used by the creation modal; empty input means "no explicit inputs". */
+export function parseInitialInputsTextResult(
+  raw: string,
+  fallbackDtype: Dtype,
+): TensorParseResult {
+  const errors: TensorParseError[] = [];
+  const parts = splitInputEntries(raw);
+  if (parts.length === 0) {
+    return { errors };
+  }
   const specs: TensorSpec[] = [];
+  const seenNames = new Set<string>();
   for (const part of parts) {
     const colonIdx = part.indexOf(':');
-    if (colonIdx <= 0) continue;
+    if (colonIdx <= 0) {
+      errors.push({ field: 'input', message: `输入项缺少 "name:" 前缀: ${part}` });
+      continue;
+    }
     const name = part.slice(0, colonIdx).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(name)) {
+      errors.push({ field: 'name', message: `非法张量名 "${name}"` });
+      continue;
+    }
+    if (seenNames.has(name)) {
+      errors.push({ inputName: name, field: 'name', message: `张量名重复: ${name}` });
+      continue;
+    }
+    seenNames.add(name);
     const rhs = part.slice(colonIdx + 1).trim();
-    const shapeMatches = Array.from(rhs.matchAll(/\[([0-9,\s]+)\]/g));
+    const shapeMatches = Array.from(rhs.matchAll(/\[([^\]]*)\]/g));
+    if (shapeMatches.length === 0) {
+      errors.push({ inputName: name, field: 'shape', message: `${name} 缺少 [dims] 形状` });
+      continue;
+    }
     const targetShapes: number[][] = [];
-    for (const m of shapeMatches) {
-      const dims = (m[1] ?? '')
-        .split(',')
-        .map((n) => Number(n.trim()))
-        .filter((n) => Number.isInteger(n) && n > 0);
-      if (dims.length > 0) {
-        targetShapes.push(dims);
+    for (const match of shapeMatches) {
+      const content = (match[1] ?? '').trim();
+      if (content.length === 0) {
+        errors.push({ inputName: name, field: 'shape', message: `${name} 存在空维度` });
+        continue;
+      }
+      const rawDims = content.split(',');
+      const dims: number[] = [];
+      let invalid = false;
+      for (const rawDim of rawDims) {
+        const token = rawDim.trim();
+        if (!/^[1-9][0-9]*$/.test(token)) {
+          errors.push({
+            inputName: name,
+            field: 'shape',
+            message: `${name} 维度必须是正整数，收到 "${token}"`,
+          });
+          invalid = true;
+          break;
+        }
+        dims.push(Number(token));
+      }
+      if (invalid) continue;
+      if (dims.length > MAX_RANK) {
+        errors.push({
+          inputName: name,
+          field: 'shape',
+          message: `${name} rank=${dims.length} 超过上限 ${MAX_RANK}`,
+        });
+        continue;
+      }
+      targetShapes.push(dims);
+    }
+    const withoutShapes = rhs.replace(/\[[^\]]*\]/g, ' ').replace(/[\s,;|/]+/g, ' ').trim();
+    if (withoutShapes.length > 0) {
+      const tokens = withoutShapes.split(' ').filter(Boolean);
+      const unknown = tokens.find((token) => DTYPE_ALIASES[token.toLowerCase()] === undefined);
+      if (unknown !== undefined) {
+        errors.push({
+          inputName: name,
+          field: 'dtype',
+          message: `${name} 含未知 dtype 或残留字符 "${unknown}"`,
+        });
       }
     }
-    if (name && targetShapes.length > 0) {
+    if (targetShapes.length > 0 && errors.every((e) => e.inputName !== name)) {
       specs.push({
         name,
         dtype: resolveDtypeToken(rhs, fallbackDtype),
@@ -163,5 +235,16 @@ export function parseInitialInputsText(raw: string, fallbackDtype: Dtype): Tenso
       });
     }
   }
-  return specs.length > 0 ? specs : undefined;
+  return {
+    ...(errors.length === 0 && specs.length > 0 ? { specs } : {}),
+    errors,
+  };
+}
+
+export function parseInitialInputsText(
+  raw: string,
+  fallbackDtype: Dtype,
+): TensorSpec[] | undefined {
+  const result = parseInitialInputsTextResult(raw, fallbackDtype);
+  return result.errors.length > 0 ? undefined : result.specs;
 }

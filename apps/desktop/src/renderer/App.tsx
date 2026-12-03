@@ -160,6 +160,8 @@ export function App() {
   selectedTaskIdRef.current = selectedTaskId;
   const loadedTranscriptsRef = useRef<Set<string>>(new Set());
   const stage2StateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stage2SnapshotSeqRef = useRef<number>(-1);
+  const stage2RequestTokenRef = useRef<number>(0);
 
   const scheduleStage2StateRefresh = useCallback((taskId: string) => {
     if (stage2StateTimerRef.current !== null) {
@@ -169,10 +171,19 @@ export function App() {
       stage2StateTimerRef.current = null;
       const client = clientRef.current;
       if (!client || selectedTaskIdRef.current !== taskId) return;
+      const requestToken = ++stage2RequestTokenRef.current;
       void client
         .getStage2State(taskId)
         .then((res) => {
-          if (selectedTaskIdRef.current === taskId) {
+          if (
+            selectedTaskIdRef.current === taskId &&
+            requestToken === stage2RequestTokenRef.current &&
+            (res.snapshotSeq === undefined ||
+              res.snapshotSeq >= stage2SnapshotSeqRef.current)
+          ) {
+            if (res.snapshotSeq !== undefined) {
+              stage2SnapshotSeqRef.current = res.snapshotSeq;
+            }
             setStage2State(res);
           }
         })
@@ -243,7 +254,16 @@ export function App() {
       return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
     });
     setBranches(brRes.branches);
-    setStage2State(stage2Res);
+    if (
+      stage2Res !== undefined &&
+      (stage2Res.snapshotSeq === undefined ||
+        stage2Res.snapshotSeq >= stage2SnapshotSeqRef.current)
+    ) {
+      if (stage2Res.snapshotSeq !== undefined) {
+        stage2SnapshotSeqRef.current = stage2Res.snapshotSeq;
+      }
+      setStage2State(stage2Res);
+    }
     setDelivery(delivRes);
     setSessions(sessRes.sessions);
     setBriefings(mergeBriefings([], briefRes.briefings));
@@ -421,6 +441,8 @@ export function App() {
     setStage2Role('stage2_subagent');
     setTranscriptsByDispatch({});
     setStage2State(undefined);
+    stage2SnapshotSeqRef.current = -1;
+    stage2RequestTokenRef.current += 1;
     setCodeTabs([]);
     setActiveCodeTabId(undefined);
     setCodeOverlayOpen(false);

@@ -279,23 +279,75 @@ export class TaskWorkspaceManager {
     return readJsonlFile(layout.outboxFile, OutboxEntrySchema, { allowMissing: true });
   }
 
-  /** Atomically persist Stage 2 strategy opaque state into `stage2/strategy_state.json`. */
-  async saveStage2State<T>(taskId: string, state: T): Promise<void> {
+  private readonly stage2SnapshotSeq = new Map<string, number>();
+
+  /** Atomically persist opaque strategy state together with its snapshot sequence. */
+  async saveStage2Snapshot<T>(
+    taskId: string,
+    state: T,
+    stageRevision: number,
+  ): Promise<{ snapshotSeq: number; stageRevision: number }> {
     const layout = this.getLayout(taskId);
-    await writeJsonAtomic(layout.stage2StateFile, state);
+    let previous = this.stage2SnapshotSeq.get(taskId);
+    if (previous === undefined) {
+      previous = (await this.loadStage2Snapshot<T>(taskId))?.snapshotSeq ?? 0;
+    }
+    const snapshotSeq = previous + 1;
+    await writeJsonAtomic(layout.stage2StateFile, {
+      schemaVersion: '1.0',
+      snapshotSeq,
+      stageRevision,
+      state,
+    });
+    this.stage2SnapshotSeq.set(taskId, snapshotSeq);
+    return { snapshotSeq, stageRevision };
   }
 
-  /** Load Stage 2 strategy opaque state from `stage2/strategy_state.json`, or `undefined` if absent. */
-  async loadStage2State<T = unknown>(taskId: string): Promise<T | undefined> {
+  /** Read snapshot metadata; legacy bare strategy JSON is treated as sequence 0. */
+  async loadStage2Snapshot<T = unknown>(
+    taskId: string,
+  ): Promise<{ state: T; snapshotSeq?: number; stageRevision?: number } | undefined> {
     const layout = this.getLayout(taskId);
     try {
-      return await readJsonFile<T>(layout.stage2StateFile);
+      const raw = await readJsonFile<unknown>(layout.stage2StateFile);
+      if (
+        typeof raw === 'object' &&
+        raw !== null &&
+        !Array.isArray(raw) &&
+        (raw as Record<string, unknown>)['schemaVersion'] === '1.0' &&
+        'state' in raw
+      ) {
+        const record = raw as {
+          state: T;
+          snapshotSeq?: number;
+          stageRevision?: number;
+        };
+        if (record.snapshotSeq !== undefined) {
+          this.stage2SnapshotSeq.set(taskId, record.snapshotSeq);
+        }
+        return {
+          state: record.state,
+          ...(record.snapshotSeq !== undefined ? { snapshotSeq: record.snapshotSeq } : {}),
+          ...(record.stageRevision !== undefined ? { stageRevision: record.stageRevision } : {}),
+        };
+      }
+      return { state: raw as T };
     } catch (err) {
       if (isErrnoException(err) && err.code === 'ENOENT') {
         return undefined;
       }
       throw err;
     }
+  }
+
+  /** Atomically persist Stage 2 strategy opaque state (legacy entry point). */
+  async saveStage2State<T>(taskId: string, state: T): Promise<void> {
+    await this.saveStage2Snapshot(taskId, state, 0);
+  }
+
+  /** Load Stage 2 strategy opaque state from `stage2/strategy_state.json`, or `undefined` if absent. */
+  async loadStage2State<T = unknown>(taskId: string): Promise<T | undefined> {
+    return (await this.loadStage2Snapshot<T>(taskId))?.state;
   }
 
   /**

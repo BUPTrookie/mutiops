@@ -75,6 +75,10 @@ export interface CreateStage2HostContextDeps {
   ) => void | Promise<void>;
   onHumanAssistanceRequest?: (req: HumanAssistanceRequest) => Promise<HumanAssistanceResponse>;
   emitDomainEvent?: (event: Stage2DomainEvent) => Promise<void>;
+  onSnapshotSaved?: (info: {
+    snapshotSeq: number;
+    stageRevision: number;
+  }) => void | Promise<void>;
 }
 
 function candidateMetricLevel(metrics: CandidateMetrics | undefined): 0 | 1 | 2 {
@@ -795,7 +799,14 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
     },
 
     state: {
-      saveStrategyCheckpoint: (opaqueState) => workspaceManager.saveStage2State(taskId, opaqueState),
+      saveStrategyCheckpoint: async (opaqueState) => {
+        const saved = await workspaceManager.saveStage2Snapshot(
+          taskId,
+          opaqueState,
+          stageRevision,
+        );
+        await deps.onSnapshotSaved?.(saved);
+      },
       loadStrategyCheckpoint: <T>() => workspaceManager.loadStage2State<T>(taskId),
       async emitEvent(event: Stage2DomainEvent): Promise<void> {
         if (event.kind === 'branch.created') {

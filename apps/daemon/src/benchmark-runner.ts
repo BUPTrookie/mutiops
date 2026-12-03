@@ -24,7 +24,7 @@ import {
 import { createEmbeddingProviderFromEnv, LocalHybridRagEngine } from '@multiops/rag-engine';
 import { Stage1ConfirmOverridesSchema } from '@multiops/stage1-design';
 import type { AgentHarnessRegistry } from '@multiops/stage2-spi';
-import { createDefaultStage2Registry } from '@multiops/stage2-strategies';
+import { createDefaultStage2Registry, resolveStage2Config } from '@multiops/stage2-strategies';
 import { DurableWorkflowEngine } from '@multiops/workflow-engine';
 import {
   TaskWorkspaceManager,
@@ -345,6 +345,17 @@ export async function runBenchmarkSuite(
       : `${runId}-${idx + 1}-${sanitizeSlug(spec.operatorName)}`;
     const startedMs = Date.now();
 
+    const taskBudget = spec.budgetLimit ?? budgetLimit;
+    const resolvedStage2 = resolveStage2Config(strategyRegistry, strategyId, {
+      strategyOptions: {
+        ...(opts.strategyOptions ?? {}),
+        ...(spec.strategyOptions ?? {}),
+      },
+      enableRag,
+      enableOuterLoop,
+      stagnationWindowW: spec.stagnationWindowW ?? stagnationWindowW,
+      maxBranchesK: taskBudget.maxBranchesK,
+    });
     const taskMeta: TaskMeta = TaskMetaSchema.parse({
       schemaVersion: '1.0',
       taskId,
@@ -356,19 +367,12 @@ export async function runBenchmarkSuite(
       config: {
         stage2StrategyId: strategyId,
         roleBindings: [...roleBindings],
-        budgetLimit: spec.budgetLimit ?? budgetLimit,
+        budgetLimit: taskBudget,
         deliveryMode: spec.deliveryMode ?? { kind: 'budget_optimal' },
         enableRag,
         enableOuterLoop,
         stagnationWindowW: spec.stagnationWindowW ?? stagnationWindowW,
-        ...(spec.strategyOptions || opts.strategyOptions
-          ? {
-              strategyOptions: {
-                ...(opts.strategyOptions ?? {}),
-                ...(spec.strategyOptions ?? {}),
-              },
-            }
-          : {}),
+        strategyOptions: resolvedStage2.effective as Record<string, unknown>,
       },
       environment,
       createdAt: new Date().toISOString(),

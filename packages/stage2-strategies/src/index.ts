@@ -113,7 +113,12 @@ export {
   type PendingPatchTransaction,
   type SubagentStructuredReport,
 } from './forge-ascend/types.js';
-export { createDefaultStage2Registry } from './registry.js';
+export {
+  createDefaultStage2Registry,
+  resolveStage2Config,
+  type ResolvedStage2Config,
+  type Stage2ConfigInput,
+} from './registry.js';
 export {
   buildCandidateMetrics,
   ensureBranchExists,

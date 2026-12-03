@@ -1947,3 +1947,36 @@ describe('SingleHarnessBaselineStrategy fixed baseline', () => {
     expect(finalCandidateEvent?.metrics?.roofline?.gainOpt).toBe(2);
   });
 });
+
+describe('resolveStage2Config', () => {
+  it('shares one resolver across defaults, explicit false and capability clamping', async () => {
+    const { resolveStage2Config, createDefaultStage2Registry } = await import('../src/index.js');
+    const registry = createDefaultStage2Registry();
+    const leader = resolveStage2Config(registry, 'leader-subagent-dual-loop', {
+      enableMultiFidelity: true,
+      parallelBranches: 3,
+    });
+    expect(leader.effective).toMatchObject({ enableMultiFidelity: true, parallelBranches: 3 });
+    expect(leader.adjustments).toEqual([]);
+
+    const explicitOff = resolveStage2Config(registry, 'leader-subagent-dual-loop', {
+      enableMultiFidelity: false,
+    });
+    expect(explicitOff.effective).toMatchObject({ enableMultiFidelity: false });
+
+    const baseline = resolveStage2Config(registry, 'baseline-single', {
+      parallelBranches: 4,
+      enableMultiFidelity: true,
+      unknownOption: 1,
+    });
+    expect(baseline.effective).not.toHaveProperty('parallelBranches');
+    expect(baseline.adjustments.join(';')).toContain('unsupported option');
+    expect(baseline.adjustments.join(';')).toContain('parallelBranches');
+
+    const forge = resolveStage2Config(registry, 'forge-ascend-loop', {
+      parallelBranches: 4,
+    });
+    expect(forge.effective).toMatchObject({ parallelBranches: 1 });
+    expect(forge.adjustments.join(';')).toContain('clamped');
+  });
+});

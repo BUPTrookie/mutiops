@@ -311,3 +311,23 @@ describe('@multiops/desktop MultiOpsRpcClient getStage2State', () => {
     expect(snapshot).toEqual(FULL_SNAPSHOT);
   });
 });
+
+describe('responsive workbench layout', () => {
+  it('declares narrow 1440px and 1100px layouts without fixed horizontal overflow', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const cssPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../src/renderer/styles.css',
+    );
+    const css = await fs.readFile(cssPath, 'utf8');
+    expect(css).toContain('@media (max-width: 1440px)');
+    expect(css).toContain('@media (max-width: 1100px)');
+    const narrow = css.slice(css.indexOf('@media (max-width: 1100px)'));
+    expect(narrow).toContain('grid-template-columns: minmax(0, 1fr)');
+    expect(narrow).toContain('.workspace-body.with-drawer > .live-drawer');
+    expect(narrow).toContain('overflow-x: hidden');
+    expect(narrow).toContain('flex-direction: column');
+  });
+});

@@ -1522,12 +1522,12 @@ describe('packages/workflow-engine', () => {
     expect(finalSnap.state).toBe('S7_DELIVERED');
 
     const layout = env.workspaceManager.getLayout(taskId);
-    const strategyState = await readJsonFile<{
+    const strategyState = (await env.workspaceManager.loadStage2State<{
       publicSnapshot?: {
         branches?: Array<{ branchId: string }>;
         rungStats?: Record<string, number>;
       };
-    }>(path.join(layout.stage2Dir, 'strategy_state.json'));
+    }>(taskId))!;
 
     expect(strategyState.publicSnapshot).toBeDefined();
     expect(strategyState.publicSnapshot?.branches?.length ?? 0).toBeGreaterThanOrEqual(2);

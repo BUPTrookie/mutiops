@@ -195,6 +195,14 @@ export const RegisteredStrategyInfoSchema = z.object({
   displayName: z.string().min(1),
   version: z.string().min(1),
   capabilities: Stage2StrategyCapabilitiesSchema,
+  execution: z
+    .object({
+      parallelBranches: z.boolean(),
+      multiFidelity: z.boolean(),
+      outerLoop: z.boolean(),
+      optionKeys: z.array(z.string().min(1)),
+    })
+    .optional(),
 });
 export type RegisteredStrategyInfo = z.infer<typeof RegisteredStrategyInfoSchema>;
 
@@ -640,9 +648,13 @@ export const TaskFsWriteFileResultSchema = z.object({
 // 17. task.stage2.state
 export const TaskStage2StateParamsSchema = z.object({
   taskId: z.string().min(1),
+  cursor: z.number().int().nonnegative().optional(),
+  limit: z.number().int().positive().max(2000).optional(),
 });
 export const TaskStage2StateResultSchema = z.object({
   taskId: z.string().min(1),
+  snapshotSeq: z.number().int().nonnegative().optional(),
+  stageRevision: z.number().int().nonnegative().optional(),
   strategyState: z.unknown().optional(),
   publicSnapshot: Stage2PublicSnapshotSchema.optional(),
   trajectoryEvents: z.array(WorkflowEventEnvelopeSchema),

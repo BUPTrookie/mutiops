@@ -169,6 +169,12 @@ export class LeaderSubagentDualLoopStrategy
   readonly displayName = 'Leader-Subagent Dual-Loop Strategy';
   readonly version = '0.2.0';
   readonly configSchema = LeaderSubagentConfigSchema;
+  readonly optionKeys = [
+    'enableOuterLoop','enableRag','enableMultiFidelity','enableFailureTriage',
+    'enableCrossBranchCrossover','parallelBranches','maxDebugRetries',
+    'stagnationWindowW','minGainThreshold','maxBranchesK',
+    'localEvalQuotaPerRound','maxTotalRounds','leaderTimeoutMs','subagentTimeoutMs',
+  ];
   readonly capabilities: Stage2StrategyCapabilities = {
     supportsReworkResume: true,
     supportsMultiBranch: true,
@@ -176,6 +182,7 @@ export class LeaderSubagentDualLoopStrategy
     supportsCheckpointResume: true,
     supportsRagToggle: true,
     supportsOuterLoopToggle: true,
+    supportsMultiFidelity: true,
   };
 
   private readonly pendingSteering: HumanSteeringMessage[] = [];

@@ -18,6 +18,7 @@ export const Stage2StrategyCapabilitiesSchema = z.object({
   supportsCheckpointResume: z.boolean(),
   supportsRagToggle: z.boolean(),
   supportsOuterLoopToggle: z.boolean(),
+  supportsMultiFidelity: z.boolean().optional(),
 });
 
 export type Stage2StrategyCapabilities = z.infer<typeof Stage2StrategyCapabilitiesSchema>;
@@ -139,6 +140,8 @@ export interface Stage2StrategyPlugin<TConfig = Record<string, unknown>> {
   readonly version: string;
   readonly capabilities: Stage2StrategyCapabilities;
   readonly configSchema?: ZodType<TConfig, ZodTypeDef, unknown>;
+  /** Option keys accepted by this strategy, used by the shared resolver. */
+  readonly optionKeys?: readonly string[];
   execute(ctx: Stage2HostContext, config: TConfig): Promise<Stage2Outcome>;
   /** Produce an isolated execution instance; defaults to the registered plugin itself. */
   createInstance?(): Stage2StrategyPlugin<TConfig>;

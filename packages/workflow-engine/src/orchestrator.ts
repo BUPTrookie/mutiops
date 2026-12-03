@@ -1194,6 +1194,15 @@ export class DurableWorkflowEngine {
       dispatchId,
       baselineLatencyUs: latencyState.baselineLatencyUs,
       firstCandidateLatencyUs: latencyState.firstCandidateLatencyUs,
+      onSnapshotSaved: async (info) => {
+        const snapshotEvent = await this.emitEvent(
+          taskId,
+          checkpoint.stageRevision,
+          'stage2.snapshot_saved',
+          info,
+        );
+        await this.syncCheckpointSeq(taskId, snapshotEvent.seq).catch(() => undefined);
+      },
       onLatencyUpdated: (baseUs, firstUs) => {
         void this.saveHostLatencyState(taskId, {
           baselineLatencyUs: baseUs,

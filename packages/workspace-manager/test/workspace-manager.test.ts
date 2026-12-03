@@ -32,6 +32,46 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+function taskMetaFor(taskId: string): TaskMeta {
+  return {
+    schemaVersion: '1.0',
+    taskId,
+    operatorName: 'RmsNorm',
+    requirementPrompt: 'snapshot test',
+    config: {
+      stage2StrategyId: 'leader-subagent-dual-loop',
+      roleBindings: [{ role: 'stage1_design', instanceId: 'a', presetId: 'claude-code' }],
+      budgetLimit: { maxEvals: 4, maxWallClockMs: 60_000, maxBranchesK: 2 },
+      deliveryMode: { kind: 'budget_optimal' },
+    },
+    environment: {
+      osPlatform: process.platform,
+      arch: process.arch,
+      nodeVersion: process.version,
+      cannVersion: '8.5.0',
+      npuDeviceName: 'Ascend910B',
+      pPeakOpsPerSec: 1,
+      bPeakBytesPerSec: 1,
+      isMockToolchain: true,
+    },
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+function checkpointFor(taskId: string): TaskCheckpoint {
+  return {
+    schemaVersion: '1.0',
+    taskId,
+    lastSeq: 0,
+    stageRevision: 0,
+    state: 'S1_SPEC_DESIGNING',
+    budgetUsage: { evalsUsed: 0, wallClockElapsedMs: 0, branchesCreated: 0 },
+    reworkAttempt: 0,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+
 const tempRoots: string[] = [];
 
 async function makeTempDir(prefix: string): Promise<string> {
@@ -642,4 +682,32 @@ describe('candidate commit recovery helpers', () => {
     expect(stdout).toContain('MultiOps-Operation-Id: task:branch:cand-trailer-1');
     expect(await gitWs.findCandidateCommit('arch-0', 'cand-trailer-1')).toBe(snap.commitSha);
   });
+
+describe('atomic Stage 2 snapshot sequence', () => {
+  it('increments snapshotSeq atomically and keeps legacy bare state readable', async () => {
+    const root = await makeTempDir('multiops-snapshot-seq-');
+    const manager = new TaskWorkspaceManager(root);
+    const taskId = 'task-snapshot-seq';
+    await manager.createTaskWorkspace(taskMetaFor(taskId), checkpointFor(taskId));
+    const first = await manager.saveStage2Snapshot(taskId, { round: 1 }, 2);
+    const second = await manager.saveStage2Snapshot(taskId, { round: 2 }, 3);
+    expect(first).toEqual({ snapshotSeq: 1, stageRevision: 2 });
+    expect(second).toEqual({ snapshotSeq: 2, stageRevision: 3 });
+    const snapshot = await manager.loadStage2Snapshot<{ round: number }>(taskId);
+    expect(snapshot).toMatchObject({ state: { round: 2 }, snapshotSeq: 2, stageRevision: 3 });
+    expect(await manager.loadStage2State(taskId)).toEqual({ round: 2 });
+
+    const legacyId = 'task-snapshot-legacy';
+    await manager.createTaskWorkspace(taskMetaFor(legacyId), checkpointFor(legacyId));
+    await fs.writeFile(
+      manager.getLayout(legacyId).stage2StateFile,
+      JSON.stringify({ legacy: true }),
+      'utf8',
+    );
+    const legacy = await manager.loadStage2Snapshot<{ legacy: boolean }>(legacyId);
+    expect(legacy?.state).toEqual({ legacy: true });
+    expect(legacy?.snapshotSeq).toBeUndefined();
+  });
+});
+
 });

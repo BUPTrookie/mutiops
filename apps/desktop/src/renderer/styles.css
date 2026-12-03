@@ -1863,9 +1863,48 @@ button {
   }
 }
 
-@media (max-width: 1100px) {
+@media (max-width: 1440px) {
   .workspace-body.with-drawer {
-    grid-template-columns: 200px minmax(0, 1fr) 260px;
+    grid-template-columns: 176px minmax(0, 1fr) 224px;
+  }
+  .main-split-container.split-active .main-split-left {
+    min-width: 220px;
+  }
+  .main-split-container.split-active .main-split-right {
+    min-width: 240px;
+  }
+}
+
+@media (max-width: 1100px) {
+  .workspace-body,
+  .workspace-body.with-drawer {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .workspace-body.with-drawer {
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  .workspace-body.with-drawer > .live-drawer {
+    width: 100%;
+    max-height: 42vh;
+    border-left: none;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .workspace-body > * {
+    min-width: 0;
+  }
+  .main-pane {
+    overflow-x: hidden;
+  }
+  .main-split-container,
+  .main-split-container.split-active {
+    display: flex;
+    flex-direction: column;
+  }
+  .main-split-container.split-active .main-split-left,
+  .main-split-container.split-active .main-split-right {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
   }
   .grid-2 {
     grid-template-columns: 1fr;

@@ -45,7 +45,7 @@ import {
   type HumanAssistanceRequest,
   type HumanAssistanceResponse,
 } from '@multiops/stage2-spi';
-import { createDefaultStage2Registry } from '@multiops/stage2-strategies';
+import { createDefaultStage2Registry, resolveStage2Config } from '@multiops/stage2-strategies';
 import {
   VERIFICATION_REPORT_FILENAME,
   VerificationReportSchema,
@@ -1125,6 +1125,12 @@ export class MultiOpsDaemonServer {
             displayName: s.displayName,
             version: s.version,
             capabilities: s.capabilities,
+            execution: {
+              parallelBranches: s.capabilities.supportsMultiBranch,
+              multiFidelity: s.capabilities.supportsMultiFidelity ?? false,
+              outerLoop: s.capabilities.supportsOuterLoopToggle,
+              optionKeys: [...(s.optionKeys ?? [])],
+            },
           })),
           harnessPresets,
           ragStats: this.ragEngine.getStats(),
@@ -1187,6 +1193,30 @@ export class MultiOpsDaemonServer {
           `task-${sanitizeTaskSlug(p.operatorName)}-${crypto.randomUUID().slice(0, 6)}`;
 
         const roleBindings = p.roleBindings ?? this.config.defaultRoleBindings;
+        const effectiveBudget = p.budgetLimit ?? this.config.defaultBudgetLimit;
+        const strategyId = p.stage2StrategyId ?? 'leader-subagent-dual-loop';
+        let resolvedStage2: ReturnType<typeof resolveStage2Config>;
+        try {
+          resolvedStage2 = resolveStage2Config(this.strategyRegistry, strategyId, {
+            strategyOptions: p.strategyOptions,
+            enableRag: p.enableRag,
+            enableOuterLoop: p.enableOuterLoop,
+            stagnationWindowW: p.stagnationWindowW,
+            parallelBranches: p.parallelBranches,
+            enableMultiFidelity: p.enableMultiFidelity,
+            enableFailureTriage: p.enableFailureTriage,
+            enableCrossBranchCrossover: p.enableCrossBranchCrossover,
+            maxDebugRetries: p.maxDebugRetries,
+            enableM0AuditOnGreen: p.enableM0AuditOnGreen,
+            enableCompanionPackageExemption: p.enableCompanionPackageExemption,
+            maxBranchesK: effectiveBudget.maxBranchesK,
+          });
+        } catch (err) {
+          throw new RpcError(
+            JSON_RPC_ERROR_CODES.INVALID_PARAMS,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
         if (this.dynamicHarnessRegistry) {
           this.dynamicHarnessRegistry.registerBindingsIfAbsent(roleBindings);
         }
@@ -1198,9 +1228,9 @@ export class MultiOpsDaemonServer {
           requirementPrompt: p.requirementPrompt,
           ...(p.initialInputs ? { initialInputs: p.initialInputs } : {}),
           config: {
-            stage2StrategyId: p.stage2StrategyId ?? 'leader-subagent-dual-loop',
+            stage2StrategyId: strategyId,
             roleBindings,
-            budgetLimit: p.budgetLimit ?? this.config.defaultBudgetLimit,
+            budgetLimit: effectiveBudget,
             deliveryMode: p.deliveryMode ?? { kind: 'budget_optimal' },
             enableRag: p.enableRag ?? true,
             enableOuterLoop: p.enableOuterLoop ?? true,
@@ -1224,7 +1254,7 @@ export class MultiOpsDaemonServer {
             ...(p.enableCompanionPackageExemption !== undefined
               ? { enableCompanionPackageExemption: p.enableCompanionPackageExemption }
               : {}),
-            ...(p.strategyOptions ? { strategyOptions: p.strategyOptions } : {}),
+            strategyOptions: resolvedStage2.effective as Record<string, unknown>,
             enableStageSkills: p.enableStageSkills ?? true,
             ...(p.stageSkills !== undefined ? { stageSkills: p.stageSkills } : {}),
             ...(p.skillLibraryDir !== undefined ? { skillLibraryDir: p.skillLibraryDir } : {}),
@@ -1650,10 +1680,11 @@ export class MultiOpsDaemonServer {
           (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_STAGE2_STATE]['params']['parse']
         >;
         await this.workspaceManager.loadTaskMeta(p.taskId);
-        const [strategyState, allEvents] = await Promise.all([
-          this.workspaceManager.loadStage2State(p.taskId),
+        const [snapshot, allEvents] = await Promise.all([
+          this.workspaceManager.loadStage2Snapshot(p.taskId),
           this.workspaceManager.readEvents(p.taskId),
         ]);
+        const strategyState = snapshot?.state;
         const trajectoryTypes = new Set([
           'state.transitioned',
           'stage2.domain',
@@ -1663,11 +1694,23 @@ export class MultiOpsDaemonServer {
           'human.steering',
         ]);
         const publicSnapshot = normalizeStage2PublicSnapshot(strategyState);
+        const trajectory = allEvents.filter(
+          (ev) =>
+            trajectoryTypes.has(ev.type) &&
+            (p.cursor === undefined || ev.seq >= p.cursor),
+        );
         return {
           taskId: p.taskId,
+          ...(snapshot?.snapshotSeq !== undefined
+            ? { snapshotSeq: snapshot.snapshotSeq }
+            : {}),
+          ...(snapshot?.stageRevision !== undefined
+            ? { stageRevision: snapshot.stageRevision }
+            : {}),
           ...(strategyState !== undefined ? { strategyState } : {}),
           ...(publicSnapshot !== undefined ? { publicSnapshot } : {}),
-          trajectoryEvents: allEvents.filter((ev) => trajectoryTypes.has(ev.type)),
+          trajectoryEvents:
+            p.limit !== undefined ? trajectory.slice(-p.limit) : trajectory,
         };
       }
 

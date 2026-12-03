@@ -12,6 +12,7 @@ import { budgetFromDefaults, mergeRoleDefaults } from '../lib/task-form-defaults
 import {
   OPERATOR_TEMPLATES,
   parseInitialInputsText,
+  parseInitialInputsTextResult,
   type OperatorTemplatePreset,
 } from '../lib/task-inputs';
 
@@ -196,6 +197,7 @@ export function CreateTaskModal({
     setRequirementPrompt(tpl.requirementPrompt);
   };
 
+  const inputValidation = parseInitialInputsTextResult(shapesText, dtype);
   const clampedParallelBranches = Math.min(6, Math.max(1, Math.round(parallelBranches || 1)));
   const clampedWindowW = Math.max(1, Math.round(stagnationWindowW || 2));
   const isForgeAscend = stage2StrategyId === 'forge-ascend-loop';
@@ -252,7 +254,7 @@ export function CreateTaskModal({
       await onCreate({
         operatorName: operatorName.trim(),
         requirementPrompt: requirementPrompt.trim(),
-        initialInputs: parseInitialInputsText(shapesText, dtype),
+        initialInputs: inputValidation.specs,
         stage2StrategyId,
         roleBindings,
         enableOuterLoop,
@@ -348,6 +350,15 @@ export function CreateTaskModal({
                   onChange={(e) => setShapesText(e.target.value)}
                   placeholder="x: [128, 4096] float16, w: [4096] float32"
                 />
+                {inputValidation.errors.length > 0 && (
+                  <div className="text-muted" style={{ color: '#b42318', fontSize: 11, marginTop: 4 }}>
+                    {inputValidation.errors.slice(0, 3).map((err) => (
+                      <div key={`${err.inputName ?? 'input'}:${err.field}:${err.message}`}>
+                        {err.message}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
             <div className="text-muted" style={{ fontSize: 11, marginTop: -10 }}>
@@ -622,7 +633,11 @@ export function CreateTaskModal({
             <button type="button" className="btn" onClick={onClose} disabled={submitting}>
               取消
             </button>
-            <button type="submit" className="btn btn-primary" disabled={submitting}>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={submitting || inputValidation.errors.length > 0}
+            >
               {submitting ? '创建中...' : '创建任务'}
             </button>
           </div>

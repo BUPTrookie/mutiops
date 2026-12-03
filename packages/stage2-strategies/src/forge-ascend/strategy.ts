@@ -410,6 +410,13 @@ export class ForgeAscendLoopStrategy implements Stage2StrategyPlugin<ForgeAscend
   readonly displayName = 'Forge-Ascend Dual-Layer DAG Optimization';
   readonly version = '0.1.0';
   readonly configSchema = ForgeAscendConfigSchema;
+  readonly optionKeys = [
+    'enableOuterLoop','enableRag','enableMultiFidelity','enableFailureTriage',
+    'plateauWindowW','stagnationWindowW','maxBranchesK','pPeakOpsPerSec',
+    'bPeakBytesPerSec','hardwarePeakOps','hardwarePeakBytes','maxFruitlessReopens',
+    'enableM0AuditOnGreen','enableCompanionPackageExemption','maxTotalRounds',
+    'maxDebugRetries','minGainPct',
+  ];
   readonly capabilities: Stage2StrategyCapabilities = {
     supportsReworkResume: true,
     supportsMultiBranch: true,
@@ -417,6 +424,7 @@ export class ForgeAscendLoopStrategy implements Stage2StrategyPlugin<ForgeAscend
     supportsCheckpointResume: true,
     supportsRagToggle: true,
     supportsOuterLoopToggle: true,
+    supportsMultiFidelity: true,
   };
 
   private readonly pendingSteering: HumanSteeringMessage[] = [];
