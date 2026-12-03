@@ -1111,3 +1111,46 @@ describe('verification evidence contract (G1)', () => {
     expect(rejection.verificationEvidence?.accuracy?.status).toBe('passed');
   });
 });
+
+describe('RAG lineage and effect labels (G4)', () => {
+  it('derives effect labels from trusted ratios with fixed thresholds', async () => {
+    const { deriveEffectLabel, EFFECT_CONFIDENCE } = await import('../src/rag.js');
+    expect(deriveEffectLabel({ gainOpt: 1.06 }).effectLabel).toBe('effective');
+    expect(deriveEffectLabel({ gainOpt: 1.05 }).effectLabel).toBe('partial');
+    expect(deriveEffectLabel({ gainOpt: 1.01 }).effectLabel).toBe('partial');
+    expect(deriveEffectLabel({ gainOpt: 1.005 }).effectLabel).toBe('ineffective');
+    expect(deriveEffectLabel({ gainOpt: 0.9 }).effectLabel).toBe('negative');
+    expect(deriveEffectLabel({ speedupVsBase: 1.2 }).confidence).toBe(EFFECT_CONFIDENCE.single);
+    expect(deriveEffectLabel({ gainOpt: 1.2, speedupVsBase: 1.3 })).toMatchObject({
+      effectLabel: 'effective',
+      confidence: EFFECT_CONFIDENCE.agreeing,
+      metric: 'gainOpt',
+    });
+    expect(deriveEffectLabel({ gainOpt: 1.2, speedupVsBase: 0.9 })).toMatchObject({
+      effectLabel: 'effective',
+      confidence: EFFECT_CONFIDENCE.conflicting,
+    });
+    expect(deriveEffectLabel({})).toEqual({});
+  });
+
+  it('accepts legacy documents without lineage and parses optional matchState', async () => {
+    const { RagDocumentSchema } = await import('../src/rag.js');
+    const { HardwareValiditySchema } = await import('../src/metrics.js');
+    const legacy = RagDocumentSchema.parse({
+      id: 'legacy-1',
+      collection: 'anti_patterns',
+      title: 'legacy',
+      content: 'legacy content',
+      tags: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    expect(legacy.taskId).toBeUndefined();
+    expect(
+      HardwareValiditySchema.parse({
+        validityScore: 0.45,
+        matchState: 'mismatch',
+        socMatched: false,
+      }).matchState,
+    ).toBe('mismatch');
+  });
+});

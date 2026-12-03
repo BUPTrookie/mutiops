@@ -882,7 +882,12 @@ describe('Stage 3 evidence & attribution regressions (recheck #2/#6/#8)', () => 
       environment: TEST_ENVIRONMENT,
     });
     expect(memoryResult.passed).toBe(false);
-    expect(recorded.length).toBeGreaterThanOrEqual(2);
+    // The runner returns pending drafts; persistence now belongs to the workflow layer.
+    expect(recorded).toHaveLength(0);
+    expect(numericResult.passed === false && numericResult.antiPatternDraft !== undefined).toBe(true);
+    expect(memoryResult.passed === false && memoryResult.antiPatternDraft !== undefined).toBe(true);
+    expect(numericResult.passed === false ? numericResult.antiPatternDraft?.rootCause : '').toBeTruthy();
+    expect(memoryResult.passed === false ? memoryResult.antiPatternDraft?.rootCause : '').toBeTruthy();
   }, 60_000);
 });
 
@@ -1121,7 +1126,8 @@ describe('tool-failure attribution across build/verify/profile (recheck #9)', ()
     const fx = await setupFixture({ buildFailureSource: 'candidate', ragPort: rag.port });
     const result = await run(fx);
     expect(result.passed).toBe(false);
-    expect(rag.recorded.length).toBeGreaterThanOrEqual(1);
+    expect(rag.recorded).toHaveLength(0);
+    expect(result.passed === false && result.antiPatternDraft !== undefined).toBe(true);
   }, 30_000);
 
   it('rejects invalid profile evidence without writing anti-patterns or a perf_target verdict', async () => {

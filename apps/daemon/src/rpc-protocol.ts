@@ -775,6 +775,8 @@ export const RagQueryParamsSchema = z.object({
   bottleneckType: PrimaryBottleneckSchema.optional(),
   topK: z.number().int().positive().max(50).default(5),
   includeAntiPatterns: z.boolean().default(true),
+  targetSoc: z.string().min(1).optional(),
+  cannVersion: z.string().min(1).optional(),
 });
 export const RagQueryResultSchema = z.object({
   kind: z.enum(['static_specs', 'refactor_cases', 'anti_patterns']),

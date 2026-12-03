@@ -483,17 +483,18 @@ describe('LocalHybridRagEngine', () => {
     });
     expect(hitsFor950).toHaveLength(2);
     expect(hitsFor950[0]?.id).toBe(exp950dt.id);
-    expect(hitsFor950[0]?.hardwareValidity).toEqual({
+    expect(hitsFor950[0]?.hardwareValidity).toMatchObject({
       targetSoc: 'Ascend 950DT',
       cannVersion: '9.3.0',
       socMatched: true,
       cannMatched: true,
       validityScore: 1.0,
+      matchState: 'exact',
     });
     const legacyHit = hitsFor950.find((h) => h.id === exp910b.id)!;
     expect(legacyHit.hardwareValidity?.socMatched).toBe(false);
     expect(legacyHit.hardwareValidity?.cannMatched).toBe(false);
-    expect(legacyHit.hardwareValidity?.validityScore).toBe(0.72);
+    expect(legacyHit.hardwareValidity?.validityScore).toBe(0.45);
     expect(hitsFor950[0]!.score!).toBeGreaterThan(legacyHit.score!);
 
     // 3. Record structured anti-patterns and verify queryAntiPatterns filtering/weighting by operatorName, failureClass, bottleneck, targetSoc, cannVersion
@@ -534,7 +535,7 @@ describe('LocalHybridRagEngine', () => {
       bottleneck: 'memory_gm_ub',
       targetSoc: 'Ascend950DT',
       cannVersion: '9.3.0',
-      topK: 5,
+      topK: 20,
     });
     expect(apHits.length).toBeGreaterThan(0);
     expect(apHits[0]?.id).toBe(ap950.id);
@@ -542,7 +543,7 @@ describe('LocalHybridRagEngine', () => {
     expect(apHits[0]?.hardwareValidity?.validityScore).toBe(1.0);
     const ap910Hit = apHits.find((h) => h.id === ap910.id)!;
     expect(ap910Hit.hardwareValidity?.socMatched).toBe(false);
-    expect(ap910Hit.hardwareValidity?.validityScore).toBe(0.72);
+    expect(ap910Hit.hardwareValidity?.validityScore).toBe(0.45);
   });
 
   it('returns empty arrays for all queries when enabled is false (ablation switch)', async () => {
@@ -649,5 +650,118 @@ describe('LocalHybridRagEngine', () => {
 
     expect(hits).toHaveLength(5);
     expect(elapsedMs).toBeLessThan(50);
+  });
+});
+
+describe('G4 retrieval exclusion and hardware states', () => {
+  async function recordDoc(
+    engine: LocalHybridRagEngine,
+    doc: Record<string, unknown>,
+  ): Promise<void> {
+    await engine.upsertDocument({
+      collection: 'anti_patterns',
+      title: 'doc',
+      content: 'content',
+      tags: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      ...doc,
+    } as never);
+  }
+
+  it('excludes only the requesting task Stage 3 rejections before topK', async () => {
+    const engine = new LocalHybridRagEngine({ storeDir: await createTempStoreDir() });
+    await engine.initialize({ seedDefaultSpecs: true });
+    for (let i = 0; i < 25; i += 1) {
+      await recordDoc(engine, {
+        id: `ap-a-${i}`,
+        taskId: 'task-A',
+        title: `FlashAttention UB overflow task A ${i}`,
+        content: 'FlashAttention UB overflow tail block memory_gm_ub',
+        tags: ['stage3_rejection', 'FlashAttention', 'memory_gm_ub'],
+        failureClass: 'memory_violation',
+        bottleneckType: 'memory_gm_ub',
+      });
+    }
+    await recordDoc(engine, {
+      id: 'ap-b-1',
+      taskId: 'task-B',
+      title: 'FlashAttention UB overflow task B',
+      content: 'FlashAttention UB overflow tail block memory_gm_ub',
+      tags: ['stage3_rejection', 'FlashAttention', 'memory_gm_ub'],
+      failureClass: 'memory_violation',
+      bottleneckType: 'memory_gm_ub',
+    });
+
+    const hits = await engine.queryAntiPatterns({
+      operatorName: 'FlashAttention',
+      bottleneck: 'memory_gm_ub',
+      failureClass: 'memory_violation',
+      topK: 5,
+      excludeStage3RejectionForTaskId: 'task-A',
+    });
+    expect(hits.some((hit) => hit.id.startsWith('ap-a-'))).toBe(false);
+    expect(hits.some((hit) => hit.id === 'ap-b-1')).toBe(true);
+
+    const otherTaskHits = await engine.queryAntiPatterns({
+      operatorName: 'FlashAttention',
+      bottleneck: 'memory_gm_ub',
+      failureClass: 'memory_violation',
+      topK: 5,
+      excludeStage3RejectionForTaskId: 'task-B',
+    });
+    expect(otherTaskHits.some((hit) => hit.id.startsWith('ap-a-'))).toBe(true);
+    await engine.waitForVectorIdle();
+  });
+
+  it('distinguishes exact, family, unknown and mismatch and only hard-filters verified platform scopes', async () => {
+    const engine = new LocalHybridRagEngine({ storeDir: await createTempStoreDir() });
+    await engine.initialize({ seedDefaultSpecs: false });
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ['exact', { targetSoc: 'dav-3510', cannVersion: '9.3.0' }],
+      ['family', { targetSoc: 'Ascend950PR', cannVersion: '9.3.0' }],
+      ['unknown', {}],
+      ['mismatch', { targetSoc: 'Ascend910B', cannVersion: '8.5.0' }],
+    ];
+    for (const [id, fields] of cases) {
+      await recordDoc(engine, {
+        id: `hw-${id}`,
+        collection: 'refactor_experiences',
+        title: `Hardware ${id} FlashAttention`,
+        content: 'FlashAttention memory_gm_ub refactor',
+        operatorCategory: 'attention',
+        bottleneckType: 'memory_gm_ub',
+        refactorAction: `Tune UB tiling ${id}`,
+        ...fields,
+      });
+    }
+    await recordDoc(engine, {
+      id: 'hw-filtered',
+      collection: 'refactor_experiences',
+      refactorAction: 'Filtered UB tiling',
+      title: 'Hardware filtered FlashAttention',
+      content: 'FlashAttention memory_gm_ub refactor',
+      operatorCategory: 'attention',
+      bottleneckType: 'memory_gm_ub',
+      targetSoc: 'Ascend910B',
+      cannVersion: '8.5.0',
+      platformSpecific: true,
+      validity: 'verified',
+    });
+
+    const hits = await engine.queryRefactorCases({
+      queryText: 'FlashAttention memory_gm_ub',
+      operatorCategory: 'attention',
+      bottleneckType: 'memory_gm_ub',
+      targetSoc: 'Ascend950DT',
+      cannVersion: '9.3.0',
+      topK: 10,
+    });
+    const stateById = new Map(hits.map((hit) => [hit.id, hit.hardwareValidity?.matchState]));
+    expect(stateById.get('hw-exact')).toBe('exact');
+    expect(stateById.get('hw-family')).toBe('family');
+    expect(stateById.get('hw-unknown')).toBe('unknown');
+    expect(stateById.get('hw-mismatch')).toBe('mismatch');
+    expect(stateById.has('hw-filtered')).toBe(false);
+    await engine.waitForVectorIdle();
   });
 });

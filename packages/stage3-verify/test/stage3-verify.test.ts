@@ -692,6 +692,8 @@ describe('Stage3VerificationRunner', () => {
       environment: TEST_ENVIRONMENT,
     });
     expect(auditRes.passed).toBe(false);
+    const returnedDrafts = [];
+    if (!auditRes.passed && auditRes.antiPatternDraft) returnedDrafts.push(auditRes.antiPatternDraft);
     expect(seenSpecQueries).toHaveLength(1);
     expect(seenAntiQueries).toHaveLength(1);
     const auditPrompt = fxAudit.auditHarness.recordedEnvelopes[0]!.perTurnPrompt;
@@ -704,7 +706,7 @@ describe('Stage3VerificationRunner', () => {
       ragPort,
       mutateKernel: (_p, content) => `// MOCK_SANITIZER_FAIL: out_of_bounds\n${content}`,
     });
-    await fxSanitizer.stage3Runner.verifyCandidate({
+    const fxSanitizerRes = await fxSanitizer.stage3Runner.verifyCandidate({
       candidateRef: fxSanitizer.snapshot.candidateRef,
       attempt: 2,
       frozenDir: fxSanitizer.frozenDir,
@@ -712,13 +714,14 @@ describe('Stage3VerificationRunner', () => {
       deliveryDir: fxSanitizer.deliveryDir,
       environment: TEST_ENVIRONMENT,
     });
+    if (!fxSanitizerRes.passed && fxSanitizerRes.antiPatternDraft) returnedDrafts.push(fxSanitizerRes.antiPatternDraft);
 
     // 3. double_golden rejection -> systematic_accuracy
     const fxGolden = await setupFixture({
       ragPort,
       mutateKernel: (_p, content) => `// MOCK_ACCURACY_FAIL: nan\n${content}`,
     });
-    await fxGolden.stage3Runner.verifyCandidate({
+    const fxGoldenRes = await fxGolden.stage3Runner.verifyCandidate({
       candidateRef: fxGolden.snapshot.candidateRef,
       attempt: 3,
       frozenDir: fxGolden.frozenDir,
@@ -727,12 +730,14 @@ describe('Stage3VerificationRunner', () => {
       environment: TEST_ENVIRONMENT,
     });
 
+    if (!fxGoldenRes.passed && fxGoldenRes.antiPatternDraft) returnedDrafts.push(fxGoldenRes.antiPatternDraft);
+
     // 4. clean_build rejection -> compile_error
     const fxBuild = await setupFixture({
       ragPort,
       mutateKernel: (_p, content) => `// MOCK_BUILD_ERROR: syntax error\n${content}`,
     });
-    await fxBuild.stage3Runner.verifyCandidate({
+    const fxBuildRes = await fxBuild.stage3Runner.verifyCandidate({
       candidateRef: fxBuild.snapshot.candidateRef,
       attempt: 4,
       frozenDir: fxBuild.frozenDir,
@@ -741,12 +746,13 @@ describe('Stage3VerificationRunner', () => {
       environment: TEST_ENVIRONMENT,
     });
 
+
     // 5. perf_target rejection -> perf_regression
     const fxPerf = await setupFixture({
       ragPort,
       deliveryMode: { kind: 'explicit_target', targetLatencyUs: 0.001 },
     });
-    await fxPerf.stage3Runner.verifyCandidate({
+    const fxPerfRes = await fxPerf.stage3Runner.verifyCandidate({
       candidateRef: fxPerf.snapshot.candidateRef,
       attempt: 5,
       frozenDir: fxPerf.frozenDir,
@@ -755,15 +761,17 @@ describe('Stage3VerificationRunner', () => {
       environment: TEST_ENVIRONMENT,
     });
 
-    expect(recordedAntiPatterns).toHaveLength(5);
-    expect(recordedAntiPatterns.map((a) => a.failureClass)).toEqual([
+    if (!fxBuildRes.passed && fxBuildRes.antiPatternDraft) returnedDrafts.push(fxBuildRes.antiPatternDraft);
+    if (!fxPerfRes.passed && fxPerfRes.antiPatternDraft) returnedDrafts.push(fxPerfRes.antiPatternDraft);
+    expect(recordedAntiPatterns).toHaveLength(0);
+    expect(returnedDrafts.map((a) => a.failureClass)).toEqual([
       'audit_rejected',
       'memory_violation',
       'systematic_accuracy',
       'compile_error',
       'perf_regression',
     ]);
-    for (const ap of recordedAntiPatterns) {
+    for (const ap of returnedDrafts) {
       expect(ap.targetSoc).toBe(TEST_ENVIRONMENT.npuDeviceName);
       expect(ap.cannVersion).toBe(TEST_ENVIRONMENT.cannVersion);
       expect(ap.remediation).toBeTruthy();
@@ -781,7 +789,7 @@ describe('Stage3VerificationRunner', () => {
       environment: TEST_ENVIRONMENT,
       enableRag: false,
     });
-    expect(recordedAntiPatterns).toHaveLength(5);
+    expect(recordedAntiPatterns).toHaveLength(0);
     expect(seenSpecQueries).toHaveLength(1);
     expect(fxAudit.auditHarness.recordedEnvelopes[1]!.perTurnPrompt).not.toContain(
       'Reference CANN Specifications & Known Anti-Patterns (RAG)',

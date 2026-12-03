@@ -660,6 +660,15 @@ export class MultiOpsDaemonServer {
     this.startedAtMs = Date.now();
     await this.ensureInitialized();
 
+    // Replay pending RAG writebacks from previous daemon sessions, including terminal tasks.
+    void this.listAllTasksSafe()
+      .then(async (tasks) => {
+        for (const task of tasks) {
+          await this.engine.replayRagWritebacks(task.taskId).catch(() => undefined);
+        }
+      })
+      .catch(() => undefined);
+
     if (!this.mcpRelayServer.getAddress()) {
       await this.mcpRelayServer.start({ host: '127.0.0.1', port: 0 });
     }
@@ -1986,7 +1995,7 @@ export class MultiOpsDaemonServer {
             dominantUnit: p.dominantUnit,
             bottleneckType: p.bottleneckType,
             topK: p.topK,
-            includeAntiPatterns: true,
+            includeAntiPatterns: p.includeAntiPatterns,
           });
           return { kind: p.kind, snippets };
         }

@@ -61,6 +61,8 @@ export interface Stage1RagPort {
     queryText: string;
     operatorCategory?: string;
     dtypes?: Dtype[];
+    targetSoc?: string;
+    cannVersion?: string;
     topK?: number;
   }): Promise<readonly RagSnippet[]>;
   queryAntiPatterns?(query: {
@@ -315,6 +317,8 @@ export class DesignStageRunner {
         .queryStaticSpecs({
           queryText: `${operatorName} ${targetSoc} ${cannVersion} UB 32B 对齐 尾块掩码 FP32 归约`,
           ...(dtypes.length > 0 ? { dtypes } : {}),
+          targetSoc,
+          cannVersion,
           topK: 4,
         })
         .catch(() => [] as readonly RagSnippet[]),

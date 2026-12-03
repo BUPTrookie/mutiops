@@ -8,6 +8,7 @@ import {
   RagDocumentSchema,
   RagSpecQuerySchema,
   RefactorExperienceDraftSchema,
+  deriveEffectLabel,
   type AntiPatternDraft,
   type Dtype,
   type FailureClass,
@@ -50,6 +51,8 @@ export interface RagAntiPatternQueryInput {
   cannVersion?: string;
   topK?: number;
   includeAntiPatterns?: boolean;
+  /** Internal task-scoped recall filter: exclude this task's own Stage 3 rejections. */
+  excludeStage3RejectionForTaskId?: string;
 }
 
 export interface RagSnippetHit extends RagKnowledgeSnippet {
@@ -86,6 +89,8 @@ export interface RagEngineStats {
   dimension: number;
   vectorCount: number;
   collections: Record<RagCollectionName, number>;
+  providerStatus?: 'ok' | 'degraded' | 'unknown';
+  pendingVectorCount?: number;
 }
 
 const COLLECTION_FILES: Record<RagCollectionName, string> = {
@@ -237,6 +242,110 @@ function matchesCannVersion(docCann: string, queryCann: string): boolean {
   return docCann.toLowerCase().includes(queryCann.toLowerCase());
 }
 
+type HardwareRelation = 'exact' | 'family' | 'unknown' | 'mismatch';
+
+const HARDWARE_WEIGHTS: Record<HardwareRelation, number> = {
+  exact: 1.0,
+  family: 0.85,
+  unknown: 0.7,
+  mismatch: 0.45,
+};
+
+const RELATION_SEVERITY: Record<HardwareRelation, number> = {
+  exact: 0,
+  family: 1,
+  unknown: 2,
+  mismatch: 3,
+};
+
+function compareSocRelation(docSoc?: string, querySoc?: string): HardwareRelation {
+  if (docSoc === undefined || querySoc === undefined) {
+    return 'unknown';
+  }
+  const docFamilies = extractSocFamilies(docSoc);
+  const queryFamilies = extractSocFamilies(querySoc);
+  const docCompact = docSoc.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const queryCompact = querySoc.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (docCompact === queryCompact) {
+    return 'exact';
+  }
+  if (
+    docFamilies.size === queryFamilies.size &&
+    [...docFamilies].every((fam) => queryFamilies.has(fam))
+  ) {
+    return 'exact';
+  }
+  if ([...docFamilies].some((fam) => queryFamilies.has(fam))) {
+    return 'family';
+  }
+  return 'mismatch';
+}
+
+function compareCannRelation(docCann?: string, queryCann?: string): HardwareRelation {
+  if (docCann === undefined || queryCann === undefined) {
+    return 'unknown';
+  }
+  const docParts = docCann.match(/(\d+)\.(\d+)(?:\.(\d+))?/);
+  const queryParts = queryCann.match(/(\d+)\.(\d+)(?:\.(\d+))?/);
+  if (!docParts || !queryParts) {
+    return docCann.trim().toLowerCase() === queryCann.trim().toLowerCase()
+      ? 'exact'
+      : 'unknown';
+  }
+  if (docParts[1] !== queryParts[1]) {
+    return 'mismatch';
+  }
+  if (docParts[2] !== queryParts[2]) {
+    return 'family';
+  }
+  if (docParts[3] !== undefined && queryParts[3] !== undefined && docParts[3] !== queryParts[3]) {
+    return 'family';
+  }
+  return 'exact';
+}
+
+function combineRelations(relations: readonly HardwareRelation[]): HardwareRelation {
+  return relations.reduce((worst, rel) =>
+    RELATION_SEVERITY[rel] > RELATION_SEVERITY[worst] ? rel : worst,
+  'exact');
+}
+
+function auxActualSoc(
+  docValue: string | undefined,
+  queryValue: string | undefined,
+  relation: HardwareRelation,
+): boolean | undefined {
+  if (queryValue === undefined || docValue === undefined) {
+    return undefined;
+  }
+  return relation !== 'mismatch';
+}
+
+function relationForDoc(doc: RagDocument, queryTargetSoc?: string, queryCannVersion?: string): HardwareRelation {
+  const docTargetSoc = getDocTargetSoc(doc);
+  const docCannVersion = getDocCannVersion(doc);
+  const relations: HardwareRelation[] = [];
+  if (queryTargetSoc !== undefined && docTargetSoc !== undefined) {
+    relations.push(compareSocRelation(docTargetSoc, queryTargetSoc));
+  } else if (queryTargetSoc !== undefined || docTargetSoc !== undefined) {
+    relations.push('unknown');
+  }
+  if (queryCannVersion !== undefined && docCannVersion !== undefined) {
+    relations.push(compareCannRelation(docCannVersion, queryCannVersion));
+  } else if (queryCannVersion !== undefined || docCannVersion !== undefined) {
+    relations.push('unknown');
+  }
+  return relations.length === 0 ? 'unknown' : combineRelations(relations);
+}
+
+function docTaskId(doc: RagDocument): string | undefined {
+  if (typeof doc.taskId === 'string' && doc.taskId.trim().length > 0) {
+    return doc.taskId.trim();
+  }
+  const meta = doc.metadata?.['taskId'];
+  return typeof meta === 'string' && meta.trim().length > 0 ? meta.trim() : undefined;
+}
+
 function evaluateHardwareValidity(
   doc: RagDocument,
   queryTargetSoc?: string,
@@ -254,26 +363,14 @@ function evaluateHardwareValidity(
     return undefined;
   }
 
+  const matchState = relationForDoc(doc, queryTargetSoc, queryCannVersion);
+  const socRelation = compareSocRelation(docTargetSoc, queryTargetSoc);
+  const cannRelation = compareCannRelation(docCannVersion, queryCannVersion);
   const socMatched =
-    queryTargetSoc !== undefined && docTargetSoc !== undefined
-      ? matchesTargetSoc(docTargetSoc, queryTargetSoc)
-      : queryTargetSoc !== undefined
-        ? true
-        : undefined;
-
+    auxActualSoc(docTargetSoc, queryTargetSoc, socRelation);
   const cannMatched =
-    queryCannVersion !== undefined && docCannVersion !== undefined
-      ? matchesCannVersion(docCannVersion, queryCannVersion)
-      : queryCannVersion !== undefined
-        ? true
-        : undefined;
-
-  let validityScore = 1.0;
-  if (socMatched === false && cannMatched === false) {
-    validityScore = 0.72;
-  } else if (socMatched === false || cannMatched === false) {
-    validityScore = 0.8;
-  }
+    auxActualSoc(docCannVersion, queryCannVersion, cannRelation);
+  const validityScore = HARDWARE_WEIGHTS[matchState];
 
   return {
     ...(docTargetSoc !== undefined
@@ -289,6 +386,8 @@ function evaluateHardwareValidity(
     ...(socMatched !== undefined ? { socMatched } : {}),
     ...(cannMatched !== undefined ? { cannMatched } : {}),
     validityScore,
+    matchState,
+    matchReason: `soc=${socRelation},cann=${cannRelation}`,
   };
 }
 
@@ -404,6 +503,9 @@ export class LocalHybridRagEngine {
   private _enabled: boolean;
   private initialized = false;
   private writeQueue: Promise<void> = Promise.resolve();
+  private vectorQueue: Promise<void> = Promise.resolve();
+  private pendingVectorCount = 0;
+  private providerStatus: 'ok' | 'degraded' | 'unknown' = 'unknown';
 
   private readonly collections = new Map<RagCollectionName, Map<string, RagDocument>>();
   private readonly bm25Indexes = new Map<RagCollectionName, Bm25Index>();
@@ -606,18 +708,25 @@ export class LocalHybridRagEngine {
     }
 
     if (pending.length > 0) {
-      const vectors = await this.embeddingProvider.embed(pending.map((item) => item.text));
-      if (vectors.length !== pending.length) {
-        throw new Error(
-          `Embedding provider returned ${vectors.length} vectors for ${pending.length} texts`,
-        );
+      try {
+        const vectors = await this.embeddingProvider.embed(pending.map((item) => item.text));
+        if (vectors.length !== pending.length) {
+          throw new Error(
+            `Embedding provider returned ${vectors.length} vectors for ${pending.length} texts`,
+          );
+        }
+        for (let i = 0; i < pending.length; i += 1) {
+          const item = pending[i]!;
+          const vec = vectors[i]!;
+          this.vectorIndex.upsert(item.key, vec, item.hash);
+        }
+        vectorsDirty = true;
+        this.providerStatus = 'ok';
+      } catch {
+        // Vectors are a rebuildable cache; BM25 remains fully usable.
+        this.providerStatus = 'degraded';
+        this.pendingVectorCount = pending.length;
       }
-      for (let i = 0; i < pending.length; i += 1) {
-        const item = pending[i]!;
-        const vec = vectors[i]!;
-        this.vectorIndex.upsert(item.key, vec, item.hash);
-      }
-      vectorsDirty = true;
     }
 
     if (vectorsDirty || (validKeys.size > 0 && cacheMeta === undefined)) {
@@ -643,7 +752,16 @@ export class LocalHybridRagEngine {
       dtypes: parsed.dtypes,
     };
 
-    const hits = await this.hybridSearch('cann_static_specs', parsed.queryText, parsed.topK, criteria);
+    const hits = await this.hybridSearch(
+      'cann_static_specs',
+      parsed.queryText,
+      parsed.topK,
+      criteria,
+      {
+        ...(parsed.targetSoc !== undefined ? { targetSoc: parsed.targetSoc } : {}),
+        ...(parsed.cannVersion !== undefined ? { cannVersion: parsed.cannVersion } : {}),
+      },
+    );
     return hits.map((hit) => this.toSnippetHit(hit));
   }
 
@@ -673,6 +791,10 @@ export class LocalHybridRagEngine {
       parsed.queryText,
       overFetchK,
       criteria,
+      {
+        ...(parsed.targetSoc !== undefined ? { targetSoc: parsed.targetSoc } : {}),
+        ...(parsed.cannVersion !== undefined ? { cannVersion: parsed.cannVersion } : {}),
+      },
     );
 
     const rerankedHits = rawHits
@@ -831,7 +953,19 @@ export class LocalHybridRagEngine {
     };
 
     const overFetchK = Math.max(parsed.topK * 3, 20);
-    const rawHits = await this.hybridSearch('anti_patterns', parsed.queryText, overFetchK, criteria);
+    const rawHits = await this.hybridSearch(
+      'anti_patterns',
+      parsed.queryText,
+      overFetchK,
+      criteria,
+      {
+        ...(parsed.targetSoc !== undefined ? { targetSoc: parsed.targetSoc } : {}),
+        ...(parsed.cannVersion !== undefined ? { cannVersion: parsed.cannVersion } : {}),
+        ...(raw.excludeStage3RejectionForTaskId !== undefined
+          ? { excludeStage3RejectionForTaskId: raw.excludeStage3RejectionForTaskId }
+          : {}),
+      },
+    );
 
     const reranked = rawHits
       .map((hit) => {
@@ -902,7 +1036,14 @@ export class LocalHybridRagEngine {
     draftInput: RefactorExperienceDraft | RefactorExperienceDraftInput,
   ): Promise<RagDocument> {
     const draft = RefactorExperienceDraftSchema.parse(draftInput);
-    const id = `exp_${sanitizeIdPart(draft.taskId)}_${crypto.randomBytes(4).toString('hex')}`;
+    const effect = deriveEffectLabel({
+      ...(draft.gainOpt !== undefined ? { gainOpt: draft.gainOpt } : {}),
+      ...(draft.speedupVsBase !== undefined ? { speedupVsBase: draft.speedupVsBase } : {}),
+    });
+    const id =
+      draft.operationId !== undefined
+        ? `exp_${sanitizeIdPart(draft.operationId)}`
+        : `exp_${sanitizeIdPart(draft.taskId)}_${crypto.randomBytes(4).toString('hex')}`;
 
     const metricParts: string[] = [];
     if (draft.etaHwBefore !== undefined && draft.etaHwAfter !== undefined) {
@@ -943,8 +1084,25 @@ export class LocalHybridRagEngine {
         ]),
       ),
       source: `stage3_delivery:${draft.taskId}`,
+      originStage: draft.originStage ?? 'stage2',
+      taskId: draft.taskId,
+      operatorName: draft.operatorName,
+      ...(draft.attempt !== undefined ? { attempt: draft.attempt } : {}),
+      ...(draft.candidateRef !== undefined ? { candidateRef: draft.candidateRef } : {}),
+      ...(draft.lineageId !== undefined ? { lineageId: draft.lineageId } : {}),
+      ...(draft.supersedesId !== undefined ? { supersedesId: draft.supersedesId } : {}),
+      ...(effect.effectLabel !== undefined ? { effectLabel: effect.effectLabel } : {}),
+      ...(effect.confidence !== undefined ? { confidence: effect.confidence } : {}),
+      validity: draft.validity ?? 'unknown',
+      ...(draft.platformSpecific !== undefined
+        ? { platformSpecific: draft.platformSpecific }
+        : {}),
+      ...(draft.operationId !== undefined ? { operationId: draft.operationId } : {}),
       createdAt: new Date().toISOString(),
       metadata: {
+        ...(effect.metric !== undefined
+          ? { effectMetric: effect.metric, effectRatio: effect.ratio }
+          : {}),
         taskId: draft.taskId,
         operatorName: draft.operatorName,
         inputShapeSummary: draft.inputShapeSummary,
@@ -975,7 +1133,10 @@ export class LocalHybridRagEngine {
         ? (draftInput as { operatorName: string }).operatorName.trim()
         : undefined;
     const draft = AntiPatternDraftSchema.parse(draftInput);
-    const id = `ap_${sanitizeIdPart(draft.taskId)}_${sanitizeIdPart(draft.branchId)}_${crypto.randomBytes(4).toString('hex')}`;
+    const id =
+      draft.operationId !== undefined
+        ? `ap_${sanitizeIdPart(draft.operationId)}`
+        : `ap_${sanitizeIdPart(draft.taskId)}_${sanitizeIdPart(draft.branchId)}_${crypto.randomBytes(4).toString('hex')}`;
 
     const contentLines = [
       `症状: ${draft.symptom}`,
@@ -1004,7 +1165,19 @@ export class LocalHybridRagEngine {
           ...(draft.failureClass ? [draft.failureClass] : []),
         ]),
       ),
-      source: `stage2_anti_pattern:${draft.taskId}:${draft.branchId}`,
+      source: `${draft.originStage ?? 'stage2'}_anti_pattern:${draft.taskId}:${draft.branchId}`,
+      originStage: draft.originStage ?? 'stage2',
+      taskId: draft.taskId,
+      ...(draft.operatorName !== undefined ? { operatorName: draft.operatorName } : {}),
+      ...(draft.attempt !== undefined ? { attempt: draft.attempt } : {}),
+      ...(draft.candidateRef !== undefined ? { candidateRef: draft.candidateRef } : {}),
+      ...(draft.lineageId !== undefined ? { lineageId: draft.lineageId } : {}),
+      ...(draft.supersedesId !== undefined ? { supersedesId: draft.supersedesId } : {}),
+      validity: draft.validity ?? 'unknown',
+      ...(draft.platformSpecific !== undefined
+        ? { platformSpecific: draft.platformSpecific }
+        : {}),
+      ...(draft.operationId !== undefined ? { operationId: draft.operationId } : {}),
       createdAt: new Date().toISOString(),
       metadata: {
         taskId: draft.taskId,
@@ -1031,29 +1204,52 @@ export class LocalHybridRagEngine {
     await this.ensureInitialized();
     const doc = RagDocumentSchema.parse(docInput);
 
-    return this.withWriteLock(async () => {
+    await this.withWriteLock(async () => {
       const docsMap = this.collections.get(doc.collection)!;
       const bm25 = this.bm25Indexes.get(doc.collection)!;
-      const indexText = buildDocumentIndexText(doc);
-      const hash = computeContentHash(indexText);
-
-      const [vector] = await this.embeddingProvider.embed([indexText]);
-      if (!vector) {
-        throw new Error('Embedding provider returned no vector for document');
-      }
-
       docsMap.set(doc.id, doc);
-      bm25.addDocument(doc.id, indexText);
-      this.vectorIndex.upsert(vectorKey(doc.collection, doc.id), vector, hash);
-
+      bm25.addDocument(doc.id, buildDocumentIndexText(doc));
+      // JSONL is the knowledge-base fact; publish it before any embedding work so a
+      // provider failure can never block the delivery checkpoint.
       await this.persistCollectionJsonl(doc.collection);
-      await this.vectorIndex.saveToFile(this.vectorsFilePath, {
-        providerId: this.embeddingProvider.id,
-        dimension: this.embeddingProvider.dimension,
-      });
-
-      return doc;
     });
+    this.queueVectorRefresh(doc);
+    return doc;
+  }
+
+  private queueVectorRefresh(doc: RagDocument): void {
+    this.pendingVectorCount += 1;
+    const collection = doc.collection;
+    const indexText = buildDocumentIndexText(doc);
+    const hash = computeContentHash(indexText);
+    this.vectorQueue = this.vectorQueue
+      .then(async () => {
+        const [vector] = await this.embeddingProvider.embed([indexText]);
+        if (!vector) {
+          throw new Error('Embedding provider returned no vector for document');
+        }
+        const current = this.collections.get(collection)?.get(doc.id);
+        if (current === undefined || computeContentHash(buildDocumentIndexText(current)) !== hash) {
+          return; // Document changed after this task was queued.
+        }
+        this.vectorIndex.upsert(vectorKey(collection, doc.id), vector, hash);
+        await this.vectorIndex.saveToFile(this.vectorsFilePath, {
+          providerId: this.embeddingProvider.id,
+          dimension: this.embeddingProvider.dimension,
+        });
+        this.providerStatus = 'ok';
+      })
+      .catch(() => {
+        this.providerStatus = 'degraded';
+      })
+      .finally(() => {
+        this.pendingVectorCount = Math.max(0, this.pendingVectorCount - 1);
+      });
+  }
+
+  /** Await the local vector refresh queue (tests, shutdown, or explicit maintenance). */
+  async waitForVectorIdle(): Promise<void> {
+    await this.vectorQueue;
   }
 
   getCollectionDocuments(collection: RagCollectionName): readonly RagDocument[] {
@@ -1066,6 +1262,8 @@ export class LocalHybridRagEngine {
       providerId: this.embeddingProvider.id,
       dimension: this.embeddingProvider.dimension,
       vectorCount: this.vectorIndex.size,
+      providerStatus: this.providerStatus,
+      pendingVectorCount: this.pendingVectorCount,
       collections: {
         cann_static_specs: this.collections.get('cann_static_specs')!.size,
         refactor_experiences: this.collections.get('refactor_experiences')!.size,
@@ -1079,6 +1277,11 @@ export class LocalHybridRagEngine {
     queryText: string,
     topK: number,
     criteria: FilterCriteria,
+    hardware?: {
+      targetSoc?: string;
+      cannVersion?: string;
+      excludeStage3RejectionForTaskId?: string;
+    },
   ): Promise<
     Array<{
       doc: RagDocument;
@@ -1100,11 +1303,29 @@ export class LocalHybridRagEngine {
     const candidateVectorKeys: string[] = [];
 
     for (const doc of docsMap.values()) {
-      if (matchesMetadataFilter(doc, criteria)) {
-        candidates.push(doc);
-        candidateIds.push(doc.id);
-        candidateVectorKeys.push(vectorKey(collection, doc.id));
+      if (!matchesMetadataFilter(doc, criteria)) {
+        continue;
       }
+      if (
+        hardware?.excludeStage3RejectionForTaskId !== undefined &&
+        collection === 'anti_patterns' &&
+        doc.tags.includes('stage3_rejection') &&
+        docTaskId(doc) === hardware.excludeStage3RejectionForTaskId
+      ) {
+        continue;
+      }
+      if (
+        doc.platformSpecific === true &&
+        doc.validity === 'verified' &&
+        hardware !== undefined &&
+        (hardware.targetSoc !== undefined || hardware.cannVersion !== undefined) &&
+        relationForDoc(doc, hardware.targetSoc, hardware.cannVersion) === 'mismatch'
+      ) {
+        continue;
+      }
+      candidates.push(doc);
+      candidateIds.push(doc.id);
+      candidateVectorKeys.push(vectorKey(collection, doc.id));
     }
 
     if (candidates.length === 0) {
@@ -1121,7 +1342,16 @@ export class LocalHybridRagEngine {
     }
 
     // 2. Semantic / dense vector cosine ranking
-    const [queryVec] = await this.embeddingProvider.embed([queryText]);
+    let queryVec: Float32Array | undefined;
+    try {
+      [queryVec] = await this.embeddingProvider.embed([queryText]);
+      if (queryVec !== undefined) {
+        this.providerStatus = 'ok';
+      }
+    } catch {
+      this.providerStatus = 'degraded';
+      queryVec = undefined;
+    }
     const vectorResults = queryVec
       ? this.vectorIndex.search(queryVec, { candidateIds: candidateVectorKeys, minScore: 0 })
       : [];
