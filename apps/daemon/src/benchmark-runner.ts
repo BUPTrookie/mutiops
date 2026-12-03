@@ -160,11 +160,11 @@ export interface BenchmarkReport {
   generatedAt: string;
   config: {
     strategyId: string;
-    enableOuterLoop: boolean;
-    enableRag: boolean;
+    enableOuterLoop: boolean | 'per-task';
+    enableRag: boolean | 'per-task';
     demoMode: boolean;
     toolchainMode: ToolchainMode;
-    stagnationWindowW: number;
+    stagnationWindowW: number | 'per-task';
     budgetLimit: BudgetLimit;
     concurrency: number;
   };
@@ -410,26 +410,39 @@ export async function runBenchmarkSuite(
       maxBranchesK: taskBudget.maxBranchesK,
     };
   };
-  const taskWantsRag = (spec: BenchmarkTaskSpec): boolean => {
+  const stage2Preflight = suite.tasks.map((spec) => {
     try {
-      const resolved = resolveStage2Config(
-        strategyRegistry,
-        strategyId,
-        stage2InputFor(spec),
-        'compat',
-      );
-      const effective = resolved.effective as Record<string, unknown>;
-      return (effective['enableRag'] ?? resolved.requested['enableRag']) !== false;
+      // Use the same strict resolution as per-task execution. Invalid tasks are excluded
+      // from shared-service initialization and are reported later as ERROR rows.
+      return resolveStage2Config(strategyRegistry, strategyId, stage2InputFor(spec), 'strict');
     } catch {
-      return true;
+      return undefined;
     }
+  });
+  const executableStage2 = stage2Preflight.filter(
+    (resolved): resolved is NonNullable<typeof resolved> => resolved !== undefined,
+  );
+  const preflightValue = (key: string): unknown => {
+    const values = executableStage2.map((resolved) => {
+      const effective = resolved.effective as Record<string, unknown>;
+      const requested = resolved.requested as Record<string, unknown>;
+      return effective[key] ?? requested[key];
+    });
+    if (values.length === 0 || values.some((value) => value === undefined)) {
+      return 'per-task';
+    }
+    return values.every((value) => value === values[0]) ? values[0] : 'per-task';
   };
+  const aggregateConfigValue = (key: string, explicit: unknown): unknown =>
+    explicit !== undefined ? explicit : preflightValue(key);
   const ragEngineEnabled =
-    globalEnableRag === true
-      ? true
-      : globalEnableRag === false
-        ? false
-        : suite.tasks.some(taskWantsRag);
+    globalEnableRag !== undefined
+      ? globalEnableRag
+      : executableStage2.some((resolved) => {
+          const effective = resolved.effective as Record<string, unknown>;
+          const requested = resolved.requested as Record<string, unknown>;
+          return (effective['enableRag'] ?? requested['enableRag']) !== false;
+        });
 
   const workspaceManager = new TaskWorkspaceManager(homeDir);
   const ragEngine = new LocalHybridRagEngine({
@@ -707,11 +720,19 @@ export async function runBenchmarkSuite(
     generatedAt: new Date().toISOString(),
     config: {
       strategyId,
-      enableOuterLoop: globalEnableOuterLoop ?? true,
-      enableRag: ragEngineEnabled,
+      enableOuterLoop: aggregateConfigValue(
+        'enableOuterLoop',
+        globalEnableOuterLoop,
+      ) as boolean | 'per-task',
+      enableRag: aggregateConfigValue('enableRag', globalEnableRag) as
+        | boolean
+        | 'per-task',
       demoMode,
       toolchainMode,
-      stagnationWindowW: globalStagnationWindowW ?? 2,
+      stagnationWindowW: aggregateConfigValue(
+        'stagnationWindowW',
+        globalStagnationWindowW,
+      ) as number | 'per-task',
       budgetLimit,
       concurrency,
     },

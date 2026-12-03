@@ -304,6 +304,105 @@ describe('benchmark report evidence', () => {
     expect(omitted).toEqual(explicit);
   }, 120_000);
 
+  it('excludes invalid tasks from RAG initialization and reports the effective ablation', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-bench-rag-preflight-'));
+    dirs.push(root);
+    const home = path.join(root, 'home');
+    const report = await runBenchmarkSuite({
+      suite: {
+        suiteName: 'rag-preflight',
+        tasks: [
+          {
+            taskId: 'bench-rag-valid',
+            operatorName: 'RmsNorm',
+            requirementPrompt: 'Implement RmsNorm.',
+            strategyOptions: { enableRag: false },
+          },
+          {
+            taskId: 'bench-rag-invalid',
+            operatorName: 'RmsNorm',
+            requirementPrompt: 'Invalid config probe.',
+            strategyOptions: { enableRag: false, maxTotalRounds: 0 },
+          },
+        ],
+      },
+      outPath: path.join(root, 'report.json'),
+      homeDir: home,
+      toolchainMode: 'mock',
+      demoMode: true,
+      concurrency: 1,
+      budgetLimit: { maxEvals: 6, maxWallClockMs: 60_000, maxBranchesK: 2 },
+    });
+    expect(report.results).toHaveLength(2);
+    expect(report.results[0]?.finalState).toBe('S7_DELIVERED');
+    expect(report.results[1]?.finalState).toBe('ERROR');
+    expect(report.results[1]?.errorMessage).toContain('maxTotalRounds');
+    expect(report.config.enableRag).toBe(false);
+    const ragFiles = await fs.readdir(path.join(home, 'rag_store')).catch(() => []);
+    expect(ragFiles).toEqual([]);
+    const json = JSON.parse(await fs.readFile(path.join(root, 'report.json'), 'utf8')) as {
+      config: { enableRag: boolean | string };
+    };
+    expect(json.config.enableRag).toBe(false);
+  }, 120_000);
+
+  it('renders aggregate JSON and Markdown headers from actual effective task config', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-bench-effective-header-'));
+    dirs.push(root);
+    const single = await runBenchmarkSuite({
+      suite: {
+        suiteName: 'effective-header-single',
+        tasks: [
+          {
+            taskId: 'bench-effective-single',
+            operatorName: 'RmsNorm',
+            requirementPrompt: 'Implement RmsNorm.',
+            strategyOptions: { enableRag: false, enableOuterLoop: false, stagnationWindowW: 9 },
+          },
+        ],
+      },
+      outPath: path.join(root, 'single.json'),
+      homeDir: path.join(root, 'single-home'),
+      toolchainMode: 'mock',
+      demoMode: true,
+      concurrency: 1,
+      budgetLimit: { maxEvals: 6, maxWallClockMs: 60_000, maxBranchesK: 2 },
+    });
+    expect(single.config.enableOuterLoop).toBe(false);
+    expect(single.config.stagnationWindowW).toBe(9);
+    expect(single.config.enableRag).toBe(false);
+    const singleMarkdown = await fs.readFile(single.markdownReportPath!, 'utf8');
+    expect(singleMarkdown).toContain('enableOuterLoop=false');
+    expect(singleMarkdown).toContain('enableRag=false');
+    expect(singleMarkdown).toContain('stagnationWindowW=9');
+
+    const suite = JSON.parse(
+      await fs.readFile(path.resolve('scripts/suites/a5-five-operators.json'), 'utf8'),
+    ) as { suiteName: string; tasks: Array<Record<string, unknown>> };
+    const five = await runBenchmarkSuite({
+      suite,
+      outPath: path.join(root, 'five.json'),
+      homeDir: path.join(root, 'five-home'),
+      toolchainMode: 'mock',
+      demoMode: true,
+      concurrency: 5,
+      budgetLimit: { maxEvals: 6, maxWallClockMs: 120_000, maxBranchesK: 2 },
+    });
+    const effectiveWindows = five.results.map(
+      (result) => (result.effectiveConfig as Record<string, unknown>)['stagnationWindowW'],
+    );
+    expect(effectiveWindows).toEqual([3, 3, 3, 3, 3]);
+    expect(five.config.stagnationWindowW).toBe(3);
+    expect(five.config.enableOuterLoop).toBe(true);
+    const fiveMarkdown = await fs.readFile(five.markdownReportPath!, 'utf8');
+    expect(fiveMarkdown).toContain('stagnationWindowW=3');
+    expect(fiveMarkdown).not.toContain('stagnationWindowW=2');
+    const fiveJson = JSON.parse(await fs.readFile(path.join(root, 'five.json'), 'utf8')) as {
+      config: { stagnationWindowW: number | string };
+    };
+    expect(fiveJson.config.stagnationWindowW).toBe(3);
+  }, 180_000);
+
   it('isolates an invalid task config as an ERROR row and keeps valid tasks running', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-bench-strict-'));
     dirs.push(root);
