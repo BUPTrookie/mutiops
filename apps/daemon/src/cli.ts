@@ -271,8 +271,10 @@ async function runBenchmarkCommand(args: string[]): Promise<void> {
     markdownOutPath: parsed.values['md-out'],
     homeDir: parsed.values.home ? expandHomePath(parsed.values.home) : undefined,
     strategyId: parsed.values.strategy ?? 'leader-subagent-dual-loop',
-    enableOuterLoop: !parsed.values['no-outer-loop'],
-    enableRag: !parsed.values['no-rag'],
+    // Only explicit CLI switches become global overrides; omitted flags stay undefined
+    // so each suite task's strategyOptions can supply the value.
+    ...(parsed.values['no-outer-loop'] ? { enableOuterLoop: false } : {}),
+    ...(parsed.values['no-rag'] ? { enableRag: false } : {}),
     demoMode: Boolean(parsed.values.demo),
     toolchainMode,
     ...(sshCannOptions ? { sshCannOptions } : {}),

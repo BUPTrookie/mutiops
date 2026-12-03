@@ -371,9 +371,10 @@ export async function runBenchmarkSuite(
     : path.join(os.tmpdir(), 'multiops-benchmarks', runId);
 
   const strategyId = opts.strategyId ?? 'leader-subagent-dual-loop';
-  const enableOuterLoop = opts.enableOuterLoop ?? true;
-  const enableRag = opts.enableRag ?? true;
-  const stagnationWindowW = opts.stagnationWindowW ?? 2;
+  // Keep omitted global flags undefined so per-task strategyOptions can supply them.
+  const globalEnableOuterLoop = opts.enableOuterLoop;
+  const globalEnableRag = opts.enableRag;
+  const globalStagnationWindowW = opts.stagnationWindowW;
   const budgetLimit = opts.budgetLimit ?? { ...DEFAULT_BUDGET_LIMIT };
   const concurrency = Math.max(1, opts.concurrency ?? 1);
   const toolchainMode = opts.toolchainMode ?? 'mock';
@@ -392,14 +393,52 @@ export async function runBenchmarkSuite(
     defaultRoleBindings: [...roleBindings],
   });
 
+  const strategyRegistry = createDefaultStage2Registry();
+  const stage2InputFor = (spec: BenchmarkTaskSpec) => {
+    const taskBudget = spec.budgetLimit ?? budgetLimit;
+    const stagnationWindowW = spec.stagnationWindowW ?? globalStagnationWindowW;
+    return {
+      strategyOptions: {
+        ...(opts.strategyOptions ?? {}),
+        ...(spec.strategyOptions ?? {}),
+      },
+      ...(globalEnableRag !== undefined ? { enableRag: globalEnableRag } : {}),
+      ...(globalEnableOuterLoop !== undefined
+        ? { enableOuterLoop: globalEnableOuterLoop }
+        : {}),
+      ...(stagnationWindowW !== undefined ? { stagnationWindowW } : {}),
+      maxBranchesK: taskBudget.maxBranchesK,
+    };
+  };
+  const taskWantsRag = (spec: BenchmarkTaskSpec): boolean => {
+    try {
+      const resolved = resolveStage2Config(
+        strategyRegistry,
+        strategyId,
+        stage2InputFor(spec),
+        'compat',
+      );
+      const effective = resolved.effective as Record<string, unknown>;
+      return (effective['enableRag'] ?? resolved.requested['enableRag']) !== false;
+    } catch {
+      return true;
+    }
+  };
+  const ragEngineEnabled =
+    globalEnableRag === true
+      ? true
+      : globalEnableRag === false
+        ? false
+        : suite.tasks.some(taskWantsRag);
+
   const workspaceManager = new TaskWorkspaceManager(homeDir);
   const ragEngine = new LocalHybridRagEngine({
     storeDir: path.join(homeDir, 'rag_store'),
-    enabled: enableRag,
+    enabled: ragEngineEnabled,
     // A disabled ablation must not construct a remote embedding provider or seed a store.
-    ...(enableRag ? { embeddingProvider: createEmbeddingProviderFromEnv() } : {}),
+    ...(ragEngineEnabled ? { embeddingProvider: createEmbeddingProviderFromEnv() } : {}),
   });
-  if (enableRag) {
+  if (ragEngineEnabled) {
     await ragEngine.initialize({ seedDefaultSpecs: true });
   }
 
@@ -410,7 +449,6 @@ export async function runBenchmarkSuite(
   );
 
   const leaseManager = new NpuDeviceLeaseManager({ deviceIds: npuDeviceIds });
-  const strategyRegistry = createDefaultStage2Registry();
   const sessionRegistry = new HarnessSessionRegistry();
 
   const harnessRegistry: AgentHarnessRegistry =
@@ -450,16 +488,12 @@ export async function runBenchmarkSuite(
     try {
       // Per-task resolution and TaskMeta construction are inside this task's error
       // boundary: an invalid task becomes an ERROR row while later tasks still run.
-      resolvedStage2 = resolveStage2Config(strategyRegistry, strategyId, {
-        strategyOptions: {
-          ...(opts.strategyOptions ?? {}),
-          ...(spec.strategyOptions ?? {}),
-        },
-        enableRag,
-        enableOuterLoop,
-        stagnationWindowW: spec.stagnationWindowW ?? stagnationWindowW,
-        maxBranchesK: taskBudget.maxBranchesK,
-      }, 'strict');
+      resolvedStage2 = resolveStage2Config(
+        strategyRegistry,
+        strategyId,
+        stage2InputFor(spec),
+        'strict',
+      );
       const resolvedEffective = resolvedStage2.effective as Record<string, unknown>;
       const resolvedMaterialized = {
         ...resolvedStage2.requested,
@@ -486,11 +520,11 @@ export async function runBenchmarkSuite(
           roleBindings: [...roleBindings],
           budgetLimit: taskBudget,
           deliveryMode: spec.deliveryMode ?? { kind: 'budget_optimal' },
-          enableRag: effectiveFlag('enableRag', enableRag),
-          enableOuterLoop: effectiveFlag('enableOuterLoop', enableOuterLoop),
+          enableRag: effectiveFlag('enableRag', globalEnableRag ?? true),
+          enableOuterLoop: effectiveFlag('enableOuterLoop', globalEnableOuterLoop ?? true),
           stagnationWindowW: effectiveNumber(
             'stagnationWindowW',
-            spec.stagnationWindowW ?? stagnationWindowW,
+            spec.stagnationWindowW ?? globalStagnationWindowW ?? 2,
           ),
           strategyOptions: resolvedEffective,
         },
@@ -673,11 +707,11 @@ export async function runBenchmarkSuite(
     generatedAt: new Date().toISOString(),
     config: {
       strategyId,
-      enableOuterLoop,
-      enableRag,
+      enableOuterLoop: globalEnableOuterLoop ?? true,
+      enableRag: ragEngineEnabled,
       demoMode,
       toolchainMode,
-      stagnationWindowW,
+      stagnationWindowW: globalStagnationWindowW ?? 2,
       budgetLimit,
       concurrency,
     },

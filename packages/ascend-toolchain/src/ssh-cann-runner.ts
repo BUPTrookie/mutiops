@@ -1265,10 +1265,14 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       generatorVersion: RUNNER_DRIVER_GENERATOR_VERSION,
       toolchainSignature,
     });
-    // The trusted driver cache is keyed by content and lives outside the candidate
-    // source snapshot, so a normal `build` that replaces the source tree can never
-    // delete the registered runner binaries used by a later R2.
-    const remoteRoot = `${this.remoteWorkRoot}/.trusted-drivers/${buildKey}`;
+    // The trusted driver cache is keyed by content and worktree, and lives outside the
+    // candidate source snapshot. A cold build for another worktree with the same source
+    // and manifest therefore cannot delete an active verifier's .so/frozen/prof output.
+    const worktreeKey = createHash('sha256')
+      .update(path.resolve(params.workDir))
+      .digest('hex')
+      .slice(0, 12);
+    const remoteRoot = `${this.remoteWorkRoot}/.trusted-drivers/${worktreeKey}/${buildKey}`;
     const existing = await readBuildMeta(params.workDir, buildKey);
     if (existing !== undefined) {
       const cacheLayout = runnerDriverLayout(params.workDir);

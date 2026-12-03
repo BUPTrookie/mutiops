@@ -86,6 +86,7 @@ async function main() {
   const runId = `run-${new Date().toISOString().replace(/[:.]/g, '-')}`;
   const runHome = path.join(REAL_A5_HOME, 'a5-e2e', runId);
   await fs.mkdir(runHome, { recursive: true });
+  const ragSetting = (process.env.MULTIOPS_A5_ENABLE_RAG ?? '').trim().toLowerCase();
 
   const report = await runBenchmarkSuite({
     suitePath: opts.suite,
@@ -93,7 +94,13 @@ async function main() {
     homeDir: runHome,
     toolchainMode: TOOLCHAIN_MODE,
     demoMode: TOOLCHAIN_MODE === 'mock',
-    enableRag: process.env.MULTIOPS_A5_ENABLE_RAG !== 'false',
+    // Only an explicit environment switch is a global override. Otherwise the suite
+    // task's own strategyOptions decide enableRag.
+    ...(ragSetting === 'false'
+      ? { enableRag: false }
+      : ragSetting === 'true'
+        ? { enableRag: true }
+        : {}),
     concurrency: 1,
     npuDeviceIds: [NPU_DEVICE_ID],
     ...(TOOLCHAIN_MODE === 'ssh-cann'

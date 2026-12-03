@@ -224,6 +224,86 @@ describe('benchmark report evidence', () => {
     expect(row).toContain(`| ${result.evalsUsed} |`);
   }, 120_000);
 
+  it('keeps per-task strategyOptions when global flags are omitted and explicit overrides agree', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-bench-optional-globals-'));
+    dirs.push(root);
+    const nestedOptions = {
+      enableRag: false,
+      enableOuterLoop: false,
+      stagnationWindowW: 9,
+    };
+    const run = async (
+      label: string,
+      globals: {
+        enableRag?: boolean;
+        enableOuterLoop?: boolean;
+        stagnationWindowW?: number;
+      },
+    ) => {
+      const home = path.join(root, `${label}-home`);
+      const report = await runBenchmarkSuite({
+        suite: {
+          suiteName: `optional-globals-${label}`,
+          tasks: [
+            {
+              taskId: `bench-optional-${label}`,
+              operatorName: 'RmsNorm',
+              requirementPrompt: 'Implement RmsNorm.',
+              strategyOptions: nestedOptions,
+            },
+          ],
+        },
+        outPath: path.join(root, `${label}.json`),
+        homeDir: home,
+        toolchainMode: 'mock',
+        demoMode: true,
+        concurrency: 1,
+        budgetLimit: { maxEvals: 6, maxWallClockMs: 60_000, maxBranchesK: 2 },
+        ...globals,
+      });
+      const result = report.results[0]!;
+      expect(result.finalState).toBe('S7_DELIVERED');
+      const taskJson = JSON.parse(
+        await fs.readFile(
+          path.join(home, 'tasks', result.taskId, 'task.json'),
+          'utf8',
+        ),
+      ) as {
+        config: {
+          enableRag: boolean;
+          enableOuterLoop: boolean;
+          stagnationWindowW: number;
+          strategyOptions?: Record<string, unknown>;
+        };
+      };
+      const pick = (value: Record<string, unknown> | undefined) => ({
+        enableRag: value?.['enableRag'],
+        enableOuterLoop: value?.['enableOuterLoop'],
+        stagnationWindowW: value?.['stagnationWindowW'],
+      });
+      return {
+        requested: pick(result.requestedConfig),
+        effective: pick(result.effectiveConfig),
+        config: {
+          enableRag: taskJson.config.enableRag,
+          enableOuterLoop: taskJson.config.enableOuterLoop,
+          stagnationWindowW: taskJson.config.stagnationWindowW,
+        },
+        strategyOptions: pick(taskJson.config.strategyOptions),
+      };
+    };
+
+    const omitted = await run('omitted', {});
+    const explicit = await run('explicit', { ...nestedOptions });
+    for (const observed of [omitted, explicit]) {
+      expect(observed.requested).toEqual(nestedOptions);
+      expect(observed.effective).toEqual(nestedOptions);
+      expect(observed.config).toEqual(nestedOptions);
+      expect(observed.strategyOptions).toEqual(nestedOptions);
+    }
+    expect(omitted).toEqual(explicit);
+  }, 120_000);
+
   it('isolates an invalid task config as an ERROR row and keeps valid tasks running', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-bench-strict-'));
     dirs.push(root);

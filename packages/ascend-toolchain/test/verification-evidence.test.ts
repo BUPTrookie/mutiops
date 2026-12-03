@@ -1247,6 +1247,44 @@ describe('trusted driver cache survives candidate source snapshots (recheck G5 #
     expect(candidateBuild).toBeDefined();
     expect(candidateBuild).not.toContain('.trusted-drivers');
   });
+
+  it('isolates two worktrees with the same build key during concurrent verify', async () => {
+    const fx = await setupFixture();
+    const secondWorkDir = await createTempDir('multiops-evidence-work-b-');
+    const contract = makeContract();
+    // Populate A's trusted cache and local registration first.
+    const warm = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract,
+      frozenDirPath: fx.frozenDir,
+      deviceEnv: { ASCEND_RT_VISIBLE_DEVICES: '0' },
+    });
+    expect(warm.ok).toBe(true);
+    fx.sshCommands.length = 0;
+
+    const [aAgain, bCold] = await Promise.all([
+      fx.runner.verifyAccuracyAndMemory({
+        workDir: fx.workDir,
+        contract,
+        frozenDirPath: fx.frozenDir,
+        deviceEnv: { ASCEND_RT_VISIBLE_DEVICES: '0' },
+      }),
+      fx.runner.verifyAccuracyAndMemory({
+        workDir: secondWorkDir,
+        contract,
+        frozenDirPath: fx.frozenDir,
+        deviceEnv: { ASCEND_RT_VISIBLE_DEVICES: '1' },
+      }),
+    ]);
+    expect(aAgain.ok).toBe(true);
+    expect(bCold.ok).toBe(true);
+    const trustedRoots = new Set(
+      fx.sshCommands
+        .map((cmd) => /\.trusted-drivers\/([0-9a-f]{12})\//.exec(cmd)?.[1])
+        .filter((value): value is string => value !== undefined),
+    );
+    expect(trustedRoots.size).toBe(2);
+  });
 });
 
 describe('immutable cache re-validation (recheck #2)', () => {
