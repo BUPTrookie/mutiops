@@ -207,6 +207,48 @@ describe('budget reservation and admission', () => {
     env.budget.dispose();
   });
 
+  it('atomically claims an explicit operation id so concurrent duplicates run once', async () => {
+    const env = await setupBudget(4, 2);
+    const claimed = new Set<string>();
+    const started: string[] = [];
+    const ledger = {
+      claimStarted: async (record: { operationId: string }) => {
+        if (claimed.has(record.operationId)) {
+          return false;
+        }
+        claimed.add(record.operationId);
+        started.push(record.operationId);
+        return true;
+      },
+      started: async () => undefined,
+      settled: async () => undefined,
+    };
+    const proxy = new SlowProxy(env.inner, 30);
+    const metered = new MeteredToolchainService({
+      port: proxy,
+      leaseManager: env.leaseManager,
+      budget: env.budget,
+      evalLedger: ledger,
+    });
+    const results = await Promise.allSettled([
+      metered.verifyAccuracyAndMemory({
+        workDir: env.workDir,
+        contract: env.contract,
+        operationId: 'explicit-shared-op',
+      }),
+      metered.verifyAccuracyAndMemory({
+        workDir: env.workDir,
+        contract: env.contract,
+        operationId: 'explicit-shared-op',
+      }),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(proxy.verifyCalls).toBe(1);
+    expect(env.budget.getSnapshot().usedEvals).toBe(1);
+    expect(started).toEqual(['explicit-shared-op']);
+    env.budget.dispose();
+  });
+
   it('admits only one MCP verify under local quota 1 and never charges non-eval tools', async () => {
     const env = await setupBudget(4, 1);
     const proxy = new SlowProxy(env.inner, 40);

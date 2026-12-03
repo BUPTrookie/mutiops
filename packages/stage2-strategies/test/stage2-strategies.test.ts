@@ -731,7 +731,7 @@ describe('SingleHarnessBaselineStrategy', () => {
         accuracyPassed: true,
         sanitizerZeroError: true,
         medianLatencyUs: 42,
-        speedupVsBase: 2.38,
+        speedupVsBase: 1,
       },
     });
     expect(host.specQueries).toHaveLength(1);
@@ -1829,5 +1829,30 @@ describe('Wave 2 DRDebug triage, KernelBrain multi-fidelity, and K-Search parall
     const pub = Stage2PublicSnapshotSchema.parse(cp?.publicSnapshot);
     expect(pub.branches).toHaveLength(2);
     expect(pub.deadEnds?.length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+
+describe('SingleHarnessBaselineStrategy fixed baseline', () => {
+  it('keeps the first valid sample as denominator for a later 5us candidate', async () => {
+    let profileCalls = 0;
+    const strategy = new SingleHarnessBaselineStrategy();
+    const host = createScriptedHost({
+      totalEvals: 10,
+      subagentHandler: async () => ({ outputText: 'optimized kernel' }),
+      profileHandler: async () => {
+        profileCalls += 1;
+        return makeProfileResult(profileCalls === 1 ? 10 : 5);
+      },
+    });
+    const config = strategy.configSchema.parse({ maxRounds: 2, localEvalQuotaPerRound: 3 });
+    const outcome = await strategy.execute(host.context, config);
+    expect(outcome.kind).toBe('candidate_ready');
+    if (outcome.kind !== 'candidate_ready') {
+      return;
+    }
+    expect(outcome.metricsSummary.medianLatencyUs).toBe(5);
+    expect(outcome.metricsSummary.speedupVsBase).toBe(2);
+    expect(outcome.metricsSummary.gainVsFirst).toBe(2);
   });
 });

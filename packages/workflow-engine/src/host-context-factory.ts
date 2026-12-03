@@ -180,6 +180,7 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
   let logSeq = 0;
   let baselineLatencyUs = deps.baselineLatencyUs;
   let firstCandidateLatencyUs = deps.firstCandidateLatencyUs;
+  const verifiedBranches = new Set<string>();
 
   const abortSignal = combineSignals(budgetTracker.signal, deps.abortSignal);
   let eventEmitQueue: Promise<void> = Promise.resolve();
@@ -466,6 +467,9 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           skipSanitizer: opts?.skipSanitizer,
           signal: abortSignal,
         });
+        if (res.ok && res.accuracy.passed && res.sanitizer.zeroError) {
+          verifiedBranches.add(branchId);
+        }
         const rawLogRef = await persistRawLog('verify', branchId, res.rawLog);
         return {
           ok: res.ok,
@@ -497,6 +501,9 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
             ...(opts?.operationId !== undefined ? { operationId: opts.operationId } : {}),
           },
         );
+        if (res.ok && res.full.accuracy.passed && res.full.sanitizer.zeroError) {
+          verifiedBranches.add(branchId);
+        }
         const toSpi = async (raw: typeof res.full): Promise<VerifyResult> => ({
           ok: raw.ok,
           accuracy: raw.accuracy,
@@ -536,6 +543,18 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           skipSanitizer: opts?.skipSanitizer,
           signal: abortSignal,
         });
+        const measuredLatencyUs = res.profiling.medianLatencyUs;
+        const validFirstSample =
+          verifiedBranches.has(branchId) &&
+          res.ok &&
+          res.toolFailure === undefined &&
+          Number.isFinite(measuredLatencyUs) &&
+          measuredLatencyUs > 0;
+        if (validFirstSample && firstCandidateLatencyUs === undefined) {
+          firstCandidateLatencyUs = measuredLatencyUs;
+          baselineLatencyUs = baselineLatencyUs ?? measuredLatencyUs;
+          deps.onLatencyUpdated?.(baselineLatencyUs, firstCandidateLatencyUs);
+        }
         const rawLogRef = await persistRawLog('profile', branchId, res.rawLog);
         await emitDomainEvent({
           kind: 'profiling.collected',

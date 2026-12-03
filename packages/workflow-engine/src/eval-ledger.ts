@@ -47,6 +47,39 @@ export class EvalOutboxLedger implements EvalOperationLedger {
     return next;
   }
 
+  async claimStarted(record: EvalOperationRecord): Promise<boolean> {
+    return this.serialize(async () => {
+      const entryId = this.entryId(record.operationId);
+      if (this.startedEntries.has(entryId)) {
+        return false;
+      }
+      const existing = projectLatestOutboxEntries(
+        await this.workspaceManager.readOutbox(this.taskId),
+      ).find((entry) => entry.entryId === entryId);
+      if (existing !== undefined) {
+        this.startedEntries.set(entryId, existing);
+        return false;
+      }
+      const entry = buildOutboxEntry({
+        entryId,
+        taskId: this.taskId,
+        stageRevision: this.stageRevision,
+        actionType: EVAL_EXECUTE_ACTION,
+        replayClass: 'PROCESS_BOUND',
+        status: 'in_flight',
+        payload: {
+          operationId: record.operationId,
+          kind: record.kind,
+          ownerTag: record.ownerTag,
+          startedAt: new Date().toISOString(),
+        } satisfies EvalPayload,
+      });
+      await this.workspaceManager.appendOutbox(this.taskId, entry);
+      this.startedEntries.set(entryId, entry);
+      return true;
+    });
+  }
+
   async hasStarted(operationId: string): Promise<boolean> {
     const entryId = this.entryId(operationId);
     if (this.startedEntries.has(entryId)) {

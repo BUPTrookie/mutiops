@@ -360,6 +360,11 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
       }
 
       const metrics = buildCandidateMetrics(verifyRes, profileRes, state.firstLatencyUs);
+      // The first accepted single-branch sample becomes the fixed baseline/first denominator.
+      if (state.firstLatencyUs !== undefined && state.firstLatencyUs > 0) {
+        metrics.speedupVsBase = state.firstLatencyUs / profileRes.medianLatencyUs;
+        metrics.gainVsFirst = state.firstLatencyUs / profileRes.medianLatencyUs;
+      }
       const mustAcceptForRework = Boolean(ctx.reworkDiagnostic && !state.reworkResolvedInRevision);
       const isBetter =
         !state.bestCandidate ||

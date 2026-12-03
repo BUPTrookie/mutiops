@@ -25,6 +25,20 @@ export interface EvalOperationLedger {
   ): Promise<void>;
   /** True when this exact operation already has a durable started row. */
   hasStarted?(operationId: string): Promise<boolean>;
+  /**
+   * Atomically claim this operation for this execution. Returns false when another
+   * concurrent request already claimed it; only the winner may charge and run.
+   */
+  claimStarted?(record: EvalOperationRecord): Promise<boolean>;
+}
+
+export class EvalOperationAlreadyStartedError extends Error {
+  readonly operationId: string;
+  constructor(operationId: string) {
+    super(`eval operation ${operationId} is already started`);
+    this.name = 'EvalOperationAlreadyStartedError';
+    this.operationId = operationId;
+  }
 }
 
 export interface ChargedOperationOptions<T> {
@@ -56,17 +70,29 @@ export async function runChargedOperation<T>(
   options: ChargedOperationOptions<T>,
 ): Promise<T> {
   const { operationId, kind, ownerTag, budget, leaseManager, evalLedger, signal, fn } = options;
-  if (evalLedger?.hasStarted !== undefined && (await evalLedger.hasStarted(operationId))) {
-    throw new Error(`eval operation ${operationId} already started; refusing to replay`);
-  }
   const reservation = budget.reserve(operationId, 1);
   let lease: Awaited<ReturnType<NpuDeviceLeaseManager['acquire']>> | undefined;
   let started = false;
+  let claimedOwnership = true;
   let status: 'completed' | 'failed' | 'cancelled' = 'failed';
   let failure: unknown;
   try {
     lease = await leaseManager.acquire(ownerTag, signal);
-    await evalLedger?.started({ operationId, kind, ownerTag });
+    if (evalLedger?.claimStarted !== undefined) {
+      claimedOwnership = await evalLedger.claimStarted({ operationId, kind, ownerTag });
+      if (!claimedOwnership) {
+        throw new EvalOperationAlreadyStartedError(operationId);
+      }
+    } else {
+      if (
+        evalLedger?.hasStarted !== undefined &&
+        (await evalLedger.hasStarted(operationId))
+      ) {
+        claimedOwnership = false;
+        throw new EvalOperationAlreadyStartedError(operationId);
+      }
+      await evalLedger?.started({ operationId, kind, ownerTag });
+    }
     reservation.start();
     started = true;
     options.onStarted?.();
@@ -83,12 +109,14 @@ export async function runChargedOperation<T>(
   } finally {
     reservation.settle();
     lease?.release();
-    await evalLedger
-      ?.settled(
-        { operationId, kind, ownerTag },
-        status,
-        failure instanceof Error ? failure.message : undefined,
-      )
-      .catch(() => undefined);
+    if (claimedOwnership) {
+      await evalLedger
+        ?.settled(
+          { operationId, kind, ownerTag },
+          status,
+          failure instanceof Error ? failure.message : undefined,
+        )
+        .catch(() => undefined);
+    }
   }
 }

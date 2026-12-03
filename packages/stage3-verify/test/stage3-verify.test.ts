@@ -327,6 +327,35 @@ describe('Stage3VerificationRunner', () => {
     };
   }
 
+  it('rejects a completed audit that returns after the merged deadline signal aborts', async () => {
+    const controller = new AbortController();
+    const fx = await setupFixture({
+      auditResponder: () => {
+        controller.abort('wall-clock deadline during audit');
+        return {
+          structuredOutput: {
+            verdict: 'pass',
+            violations: [],
+            summary: 'late pass',
+            checkedFiles: ['op_kernel/vector_add.cpp'],
+          },
+        };
+      },
+    });
+    await expect(
+      fx.stage3Runner.verifyCandidate({
+        candidateRef: fx.snapshot.candidateRef,
+        attempt: 1,
+        frozenDir: fx.frozenDir,
+        stage3Dir: fx.stage3Dir,
+        deliveryDir: fx.deliveryDir,
+        expectedManifestSha256: fx.freezeRes.manifestSha256,
+        environment: TEST_ENVIRONMENT,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow();
+  });
+
   it('applies the audit skill overlay immediately before Agent3 dispatch', async () => {
     const fx = await setupFixture();
     const result = await fx.stage3Runner.verifyCandidate({

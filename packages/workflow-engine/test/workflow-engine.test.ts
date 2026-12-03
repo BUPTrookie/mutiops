@@ -899,8 +899,10 @@ describe('packages/workflow-engine', () => {
 
     const finalSnap = await engine.runFromCurrentState(taskId);
     expect(finalSnap.state).toBe('S8_BUDGET_STOP');
-    expect(observedRemainingEvals).toEqual([4, 1]);
-    expect(finalSnap.checkpoint.budgetUsage.evalsUsed).toBe(4);
+    // Only one eval remains after the rejection; re-dispatching Stage 2 would repeat the
+    // same candidate. The workflow stops instead of consuming the Stage 3 reservation.
+    expect(observedRemainingEvals).toEqual([4]);
+    expect(finalSnap.checkpoint.budgetUsage.evalsUsed).toBe(3);
     expect(finalSnap.checkpoint.budgetUsage.branchesCreated).toBe(1);
 
     const layout = env.workspaceManager.getLayout(taskId);
@@ -908,7 +910,7 @@ describe('packages/workflow-engine', () => {
       path.join(layout.deliveryDir, 'budget_stop_summary.json'),
     );
     expect(summary.state).toBe('S8_BUDGET_STOP');
-    expect(summary.budgetUsage.evalsUsed).toBe(4);
+    expect(summary.budgetUsage.evalsUsed).toBe(3);
   });
 
   it('isolates task-level enableRag=false ablation without mutating global LocalHybridRagEngine', async () => {
@@ -1535,8 +1537,125 @@ describe('packages/workflow-engine', () => {
     expect(strategyState.publicSnapshot?.rungStats).toBeDefined();
     expect(strategyState.publicSnapshot?.rungStats?.rung3Passed ?? 0).toBeGreaterThan(0);
   });
+  it('recovers only full candidate results and ignores metric-less Git snapshots', async () => {
+    const env = await createHarnessEnv([new SingleHarnessBaselineStrategy()]);
+    const engine = env.buildEngine();
+    const taskId = 'task-hydrate-candidates';
+    await engine.createTask(buildTaskMeta(taskId, 'baseline-single'));
+    await env.workspaceManager.appendOutbox(
+      taskId,
+      buildOutboxEntry({
+        entryId: 'cand-intermediate',
+        taskId,
+        stageRevision: 0,
+        actionType: 'candidate.commit',
+        replayClass: 'PROCESS_BOUND',
+        status: 'completed',
+        payload: {
+          candidateId: 'intermediate',
+          branchId: 'arch-0',
+          candidateRef: 'refs/multiops/candidates/intermediate',
+        },
+      }),
+    );
+    const hydrate = (
+      engine as unknown as {
+        hydrateBestCandidateFromOutbox: (
+          taskId: string,
+          checkpoint: TaskCheckpoint,
+        ) => Promise<TaskCheckpoint>;
+      }
+    ).hydrateBestCandidateFromOutbox.bind(engine);
+    const checkpoint = await env.workspaceManager.loadCheckpoint(taskId);
+    const afterIntermediate = await hydrate(taskId, checkpoint);
+    expect(afterIntermediate.bestCandidate).toBeUndefined();
+
+    await env.workspaceManager.appendOutbox(
+      taskId,
+      buildOutboxEntry({
+        entryId: 'cand-full',
+        taskId,
+        stageRevision: 0,
+        actionType: 'candidate.commit',
+        replayClass: 'PROCESS_BOUND',
+        status: 'completed',
+        payload: {
+          candidateId: 'full',
+          branchId: 'arch-0',
+          candidateRef: 'refs/multiops/candidates/full',
+          metrics: {
+            accuracyPassed: true,
+            sanitizerZeroError: true,
+            medianLatencyUs: 10,
+            speedupVsBase: 1,
+            gainVsFirst: 1,
+          },
+        },
+      }),
+    );
+    const afterFull = await hydrate(
+      taskId,
+      await env.workspaceManager.loadCheckpoint(taskId),
+    );
+    expect(afterFull.bestCandidate).toMatchObject({
+      candidateId: 'full',
+      candidateRef: 'refs/multiops/candidates/full',
+      metrics: { medianLatencyUs: 10 },
+    });
+  }, 30_000);
+
+  it('does not re-dispatch Stage 2 when only the Stage 3 reservation remains after rejection', async () => {
+    const taskId = 'task-s5-budget-no-redispatch';
+    const env = await createHarnessEnv([new SingleHarnessBaselineStrategy()], {
+      stage3Responder: () => ({
+        status: 'completed',
+        outputText: JSON.stringify({
+          verdict: 'reject',
+          summary: 'Semantic rejection for budget probe.',
+          violations: [
+            {
+              rule: 'other',
+              file: 'op_kernel/vector_add.cpp',
+              explanation: 'Reject during budget probe.',
+            },
+          ],
+        }),
+        structuredOutput: {
+          verdict: 'reject',
+          summary: 'Semantic rejection for budget probe.',
+          violations: [
+            {
+              rule: 'other',
+              file: 'op_kernel/vector_add.cpp',
+              explanation: 'Reject during budget probe.',
+            },
+          ],
+        },
+      }),
+    });
+    env.trackFrozenDir(taskId);
+    const engine = env.buildEngine();
+    const meta = buildTaskMeta(taskId, 'baseline-single');
+    meta.config.budgetLimit = { ...meta.config.budgetLimit, maxEvals: 4 };
+    await engine.createTask(meta);
+    await engine.runStage1(taskId);
+    await engine.confirmAndFreezeSpec(taskId);
+    const finalSnap = await engine.runFromCurrentState(taskId);
+    expect(finalSnap.state).toBe('S8_BUDGET_STOP');
+    const events = await env.workspaceManager.readEvents(taskId);
+    const gateAttempts = events
+      .filter((event) => event.type === 'stage3.gate_result')
+      .map((event) => (event.payload as { attempt?: number }).attempt);
+    expect(gateAttempts).toEqual([1]);
+  }, 60_000);
+
   it('replays RAG writebacks only for committed verdicts and respects the task toggle', async () => {
-    const makePending = async (taskId: string, verdict: 'passed' | 'rejected') => {
+    const makePending = async (
+      taskId: string,
+      verdict: 'passed' | 'rejected',
+      attempt = 1,
+      candidateRef = 'refs/multiops/candidates/cand-x',
+    ) => {
       await env.workspaceManager.appendOutbox(
         taskId,
         buildOutboxEntry({
@@ -1549,8 +1668,8 @@ describe('packages/workflow-engine', () => {
           payload: {
             operationId: 'rag-test-op',
             kind: 'anti_pattern',
-            attempt: 1,
-            candidateRef: 'refs/multiops/candidates/cand-x',
+            attempt,
+            candidateRef,
             verdict,
             draft: {
               taskId,
@@ -1591,6 +1710,20 @@ describe('packages/workflow-engine', () => {
       type: 'stage3.gate_result',
       payload: { passed: true, attempt: 1, candidateRef: 'refs/multiops/candidates/cand-x' },
     });
+    const changedCp = await env.workspaceManager.loadCheckpoint(changedId);
+    await env.workspaceManager.saveCheckpoint(
+      changedId,
+      TaskCheckpointSchema.parse({
+        ...changedCp,
+        committedRagVerdicts: [
+          {
+            attempt: 1,
+            candidateRef: 'refs/multiops/candidates/cand-x',
+            verdict: 'passed',
+          },
+        ],
+      }),
+    );
     await makePending(changedId, 'rejected');
     const changedSpy = vi.spyOn(env.ragEngine, 'recordAntiPattern');
     await engine.replayRagWritebacks(changedId);
@@ -1612,7 +1745,18 @@ describe('packages/workflow-engine', () => {
     const cp = await env.workspaceManager.loadCheckpoint(retryId);
     await env.workspaceManager.saveCheckpoint(
       retryId,
-      TaskCheckpointSchema.parse({ ...cp, state: 'S5_REJECTED_REWORK', reworkAttempt: 1 }),
+      TaskCheckpointSchema.parse({
+        ...cp,
+        state: 'S5_REJECTED_REWORK',
+        reworkAttempt: 1,
+        committedRagVerdicts: [
+          {
+            attempt: 1,
+            candidateRef: 'refs/multiops/candidates/cand-x',
+            verdict: 'rejected',
+          },
+        ],
+      }),
     );
     await makePending(retryId, 'rejected');
     const retrySpy = vi
@@ -1626,6 +1770,39 @@ describe('packages/workflow-engine', () => {
     expect(completedEntry.status).toBe('completed');
     expect(retrySpy).toHaveBeenCalledTimes(2);
     retrySpy.mockRestore();
+
+    // 4. A second rejection whose S5 checkpoint never committed stays pending.
+    const uncommittedId = 'task-replay-uncommitted-attempt';
+    await engine.createTask(buildTaskMeta(uncommittedId, 'baseline-single'));
+    const cp2 = await env.workspaceManager.loadCheckpoint(uncommittedId);
+    await env.workspaceManager.saveCheckpoint(
+      uncommittedId,
+      TaskCheckpointSchema.parse({
+        ...cp2,
+        state: 'S6_VERIFYING',
+        reworkAttempt: 1,
+        committedRagVerdicts: [
+          {
+            attempt: 1,
+            candidateRef: 'refs/multiops/candidates/cand-x',
+            verdict: 'rejected',
+          },
+        ],
+      }),
+    );
+    await makePending(
+      uncommittedId,
+      'rejected',
+      2,
+      'refs/multiops/candidates/cand-y',
+    );
+    const uncommittedSpy = vi.spyOn(env.ragEngine, 'recordAntiPattern');
+    await engine.replayRagWritebacks(uncommittedId);
+    expect(uncommittedSpy).not.toHaveBeenCalled();
+    expect((await env.workspaceManager.readOutbox(uncommittedId)).at(-1)?.status).toBe(
+      'pending',
+    );
+    uncommittedSpy.mockRestore();
   }, 30_000);
 
 });

@@ -655,9 +655,18 @@ export class LocalHybridRagEngine {
   }
 
   private async persistCollectionJsonl(collection: RagCollectionName): Promise<void> {
-    const docsMap = this.collections.get(collection)!;
+    await this.persistCollectionSnapshot(
+      collection,
+      this.collections.get(collection)!.values(),
+    );
+  }
+
+  private async persistCollectionSnapshot(
+    collection: RagCollectionName,
+    docs: Iterable<RagDocument>,
+  ): Promise<void> {
     const lines: string[] = [];
-    for (const doc of docsMap.values()) {
+    for (const doc of docs) {
       lines.push(JSON.stringify(doc));
     }
     const content = lines.length > 0 ? `${lines.join('\n')}\n` : '';
@@ -1235,27 +1244,19 @@ export class LocalHybridRagEngine {
     await this.ensureInitialized();
     const doc = RagDocumentSchema.parse(docInput);
 
-    let previous: RagDocument | undefined;
     await this.withWriteLock(async () => {
       const docsMap = this.collections.get(doc.collection)!;
       const bm25 = this.bm25Indexes.get(doc.collection)!;
-      previous = docsMap.get(doc.id);
+      // Build the JSONL snapshot without touching live state; concurrent readers keep
+      // seeing the old version until the atomic file write has committed.
+      const snapshot = new Map(docsMap);
+      snapshot.set(doc.id, doc);
+      await this.persistCollectionSnapshot(doc.collection, snapshot.values());
+
       docsMap.set(doc.id, doc);
-      try {
-        // JSONL is the knowledge-base fact. Only publish in-memory docs/BM25 after the
-        // atomic file write succeeds; a failed write leaves the old index untouched.
-        await this.persistCollectionJsonl(doc.collection);
-      } catch (err) {
-        if (previous !== undefined) {
-          docsMap.set(doc.id, previous);
-        } else {
-          docsMap.delete(doc.id);
-        }
-        throw err;
-      }
       bm25.addDocument(doc.id, buildDocumentIndexText(doc));
-      // Drop any stale vector for the old content; the new vector is rebuilt
-      // asynchronously and never falls back to the previous document's embedding.
+      // Invalidate the old-content vector before its async replacement so stale
+      // embeddings never rank for the updated document.
       this.vectorIndex.remove(vectorKey(doc.collection, doc.id));
     });
     this.queueVectorRefresh(doc);

@@ -1249,7 +1249,12 @@ export class DurableWorkflowEngine {
           taskId,
           settleOutboxEntry(outboxEntry, 'completed'),
         );
-        const handoff = checkpoint.bestCandidate;
+        const rejectedRefs = await this.rejectedCandidateRefs(taskId);
+        const handoff =
+          checkpoint.bestCandidate !== undefined &&
+          !rejectedRefs.has(checkpoint.bestCandidate.candidateRef)
+            ? checkpoint.bestCandidate
+            : undefined;
         if (handoff !== undefined) {
           const pendingPayload: PendingStage2CheckpointPayload = {
             pendingCandidateId: handoff.candidateId,
@@ -1328,21 +1333,22 @@ export class DurableWorkflowEngine {
           typeof latency === 'number' && Number.isFinite(latency) && latency > 0;
         let metrics = outcome.metricsSummary;
         if (validLatency) {
+          const persistedLatency = await this.loadHostLatencyState(taskId);
           const outcomeSpeedup = outcome.metricsSummary.speedupVsBase;
           const outcomeGain = outcome.metricsSummary.gainVsFirst;
           const baselineUs =
-            latencyState.baselineLatencyUs ??
+            persistedLatency.baselineLatencyUs ??
             (Number.isFinite(outcomeSpeedup) && (outcomeSpeedup ?? 0) > 0
               ? outcomeSpeedup! * latency
               : latency);
           const firstUs =
-            latencyState.firstCandidateLatencyUs ??
+            persistedLatency.firstCandidateLatencyUs ??
             (Number.isFinite(outcomeGain) && (outcomeGain ?? 0) > 0
               ? outcomeGain! * latency
               : baselineUs);
           if (
-            latencyState.baselineLatencyUs === undefined ||
-            latencyState.firstCandidateLatencyUs === undefined
+            persistedLatency.baselineLatencyUs === undefined ||
+            persistedLatency.firstCandidateLatencyUs === undefined
           ) {
             await this.saveHostLatencyState(taskId, {
               baselineLatencyUs: baselineUs,
@@ -1388,12 +1394,15 @@ export class DurableWorkflowEngine {
           taskId,
           settleOutboxEntry(outboxEntry, 'completed'),
         );
+        const rejectedRefs = await this.rejectedCandidateRefs(taskId);
         const outcomeRef = outcome.bestCandidateRef;
         const checkpointMatch =
           checkpoint.bestCandidate !== undefined &&
           (outcomeRef === undefined || checkpoint.bestCandidate.candidateRef === outcomeRef);
         const handoff =
-          outcomeRef !== undefined && outcome.metrics !== undefined
+          outcomeRef !== undefined &&
+          outcome.metrics !== undefined &&
+          !rejectedRefs.has(outcomeRef)
             ? {
                 candidateId:
                   outcome.candidateId ??
@@ -1404,7 +1413,9 @@ export class DurableWorkflowEngine {
                 candidateRef: outcomeRef,
                 metrics: outcome.metrics,
               }
-            : checkpointMatch
+            : checkpointMatch &&
+                checkpoint.bestCandidate !== undefined &&
+                !rejectedRefs.has(checkpoint.bestCandidate.candidateRef)
               ? checkpoint.bestCandidate
               : undefined;
         if (handoff !== undefined && finalBudget.exhaustedReason !== 'wall_clock') {
@@ -1658,6 +1669,24 @@ export class DurableWorkflowEngine {
       finalBudget,
     );
 
+    if (active.interruptReason !== undefined || active.abortController.signal.aborted) {
+      return this.commitStateTransition(
+        { ...checkpoint, budgetUsage },
+        'S4_INTERRUPTED',
+        undefined,
+        { reason: active.interruptReason ?? 'Stage 3 interrupted after audit' },
+      );
+    }
+    if (budgetTracker.getSnapshot().exhaustedReason === 'wall_clock') {
+      return this.transitionToBudgetStop(
+        taskMeta,
+        { ...checkpoint, budgetUsage },
+        budgetTracker.getSnapshot(),
+        'Wall-clock deadline expired during Stage 3 audit/packaging',
+        candidateRef,
+      );
+    }
+
     if (verifyResult.passed) {
       const gateEvent = await this.emitEvent(
         taskId,
@@ -1710,6 +1739,12 @@ export class DurableWorkflowEngine {
             metrics: verifyResult.metrics,
           },
           reworkAttempt: attempt,
+          committedRagVerdicts: this.withCommittedRagVerdict(
+            checkpoint,
+            verifyResult.attempt,
+            verifyResult.candidateRef,
+            'passed',
+          ),
           clearLatestRejection: true,
           clearStage2OpaqueState: true,
         },
@@ -1763,6 +1798,12 @@ export class DurableWorkflowEngine {
       'S5_REJECTED_REWORK',
       {
         reworkAttempt: attempt,
+        committedRagVerdicts: this.withCommittedRagVerdict(
+          checkpoint,
+          verifyResult.attempt,
+          verifyResult.candidateRef,
+          'rejected',
+        ),
         latestRejection: verifyResult.rejectionDiagnostic,
         clearStage2OpaqueState: true,
       },
@@ -1794,7 +1835,8 @@ export class DurableWorkflowEngine {
 
     try {
       const budgetSnapshot = budgetTracker.getSnapshot();
-      if (budgetTracker.hasEvalBudget(1)) {
+      // A new Stage 2 round needs one eval plus the reserved Stage 3 clean-build.
+      if (budgetTracker.hasEvalBudget(2)) {
         return await this.commitStateTransition(checkpoint, 'S3_SELF_ITERATING', undefined, {
           reason: `Rework attempt ${checkpoint.reworkAttempt} scheduled with remaining budget`,
           remainingEvals: budgetSnapshot.remainingEvals,
@@ -1811,6 +1853,18 @@ export class DurableWorkflowEngine {
       cleanupTimer();
       budgetTracker.dispose();
     }
+  }
+
+  private withCommittedRagVerdict(
+    checkpoint: TaskCheckpoint,
+    attempt: number,
+    candidateRef: string,
+    verdict: 'passed' | 'rejected',
+  ): NonNullable<TaskCheckpoint['committedRagVerdicts']> {
+    const existing = (checkpoint.committedRagVerdicts ?? []).filter(
+      (entry) => !(entry.attempt === attempt && entry.candidateRef === candidateRef),
+    );
+    return [...existing, { attempt, candidateRef, verdict }];
   }
 
   private async queueRagWriteback(
@@ -1905,22 +1959,16 @@ export class DurableWorkflowEngine {
       };
       const attempted = payload.attempt ?? 0;
       const candidateRef = payload.candidateRef ?? '';
-      const events = await this.workspaceManager.readEvents(taskId);
-      const committedGate = [...events]
+      const committedVerdict = [...(checkpoint.committedRagVerdicts ?? [])]
         .reverse()
         .find(
-          (event) =>
-            event.type === 'stage3.gate_result' &&
-            (event.payload as { attempt?: number }).attempt === attempted &&
-            (event.payload as { candidateRef?: string }).candidateRef === candidateRef,
-        );
-      const committedVerdict =
-        committedGate !== undefined
-          ? (committedGate.payload as { passed?: boolean }).passed === true
-            ? 'passed'
-            : 'rejected'
-          : undefined;
-      if (committedVerdict === undefined || committedVerdict !== payload.verdict) {
+          (entry) => entry.attempt === attempted && entry.candidateRef === candidateRef,
+        )?.verdict;
+      if (committedVerdict === undefined) {
+        // The main checkpoint for this attempt has not committed yet; keep pending.
+        continue;
+      }
+      if (committedVerdict !== payload.verdict) {
         await this.workspaceManager.appendOutbox(
           taskId,
           settleOutboxEntry(
@@ -1929,20 +1977,6 @@ export class DurableWorkflowEngine {
             'skipped: committed verdict differs from pending writeback',
           ),
         );
-        continue;
-      }
-      if (
-        payload.verdict === 'passed' &&
-        (checkpoint.state !== 'S7_DELIVERED' ||
-          checkpoint.bestCandidate?.candidateRef !== candidateRef)
-      ) {
-        continue;
-      }
-      if (
-        payload.verdict === 'rejected' &&
-        checkpoint.latestRejection === undefined &&
-        checkpoint.state !== 'S5_REJECTED_REWORK'
-      ) {
         continue;
       }
       await this.consumeRagWriteback(entry);
@@ -1976,20 +2010,44 @@ export class DurableWorkflowEngine {
   }
 
   /** Rebuild the hard eval ledger from durable outbox rows before direct S3/S6 starts. */
+  /** Candidate refs already rejected by a committed Stage 3 gate. */
+  private async rejectedCandidateRefs(taskId: string): Promise<Set<string>> {
+    const events = await this.workspaceManager.readEvents(taskId);
+    const refs = new Set<string>();
+    for (const event of events) {
+      if (event.type !== 'stage3.gate_result') {
+        continue;
+      }
+      const payload = event.payload as { passed?: boolean; candidateRef?: string };
+      if (payload.passed === false && typeof payload.candidateRef === 'string') {
+        refs.add(payload.candidateRef);
+      }
+    }
+    return refs;
+  }
+
   /** Recover a committed candidate pointer from completed candidate.commit outbox rows. */
   private async hydrateBestCandidateFromOutbox(
     taskId: string,
     checkpoint: TaskCheckpoint,
   ): Promise<TaskCheckpoint> {
-    if (checkpoint.bestCandidate !== undefined) {
-      return checkpoint;
-    }
     const entries = projectLatestOutboxEntries(
       await this.workspaceManager.readOutbox(taskId),
     ).filter(
-      (entry) => entry.actionType === 'candidate.commit' && entry.status === 'completed',
+      (entry) =>
+        entry.actionType === 'candidate.commit' &&
+        entry.status === 'completed',
     );
-    const latest = entries.at(-1);
+    // Only full evaluation results reach the submission pointer; intermediate Git
+    // snapshots without metrics are useful for branch recovery but must not satisfy
+    // BestCandidatePointerSchema.
+    const latest = entries
+      .slice()
+      .reverse()
+      .find((entry) => {
+        const payload = entry.payload as { metrics?: unknown };
+        return payload.metrics !== undefined;
+      });
     if (latest === undefined) {
       return checkpoint;
     }
@@ -1997,23 +2055,28 @@ export class DurableWorkflowEngine {
       candidateId?: string;
       branchId?: string;
       candidateRef?: string;
-      metrics?: TaskCheckpoint['bestCandidate'] extends infer T ? unknown : never;
+      metrics?: NonNullable<TaskCheckpoint['bestCandidate']>['metrics'];
     };
     if (
       payload.candidateId === undefined ||
       payload.branchId === undefined ||
-      payload.candidateRef === undefined
+      payload.candidateRef === undefined ||
+      payload.metrics === undefined
     ) {
       return checkpoint;
     }
-    const bestCandidate = {
+    if (
+      checkpoint.bestCandidate?.candidateRef === payload.candidateRef &&
+      checkpoint.bestCandidate.metrics !== undefined
+    ) {
+      return checkpoint;
+    }
+    const bestCandidate: NonNullable<TaskCheckpoint['bestCandidate']> = {
       candidateId: payload.candidateId,
       branchId: payload.branchId,
       candidateRef: payload.candidateRef,
-      ...(payload.metrics !== undefined
-        ? { metrics: payload.metrics as NonNullable<TaskCheckpoint['bestCandidate']>['metrics'] }
-        : {}),
-    } as NonNullable<TaskCheckpoint['bestCandidate']>;
+      metrics: payload.metrics,
+    };
     const updated = TaskCheckpointSchema.parse({ ...checkpoint, bestCandidate });
     await this.workspaceManager.saveCheckpoint(taskId, updated);
     return updated;

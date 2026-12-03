@@ -246,6 +246,16 @@ export const TaskCheckpointSchema = z.object({
   budgetUsage: BudgetUsageSchema,
   /** Frozen pre-ledger baseline; new work counts base + distinct started operations. */
   evalLedgerBaseUsed: z.number().int().nonnegative().optional(),
+  /** Committed Stage 3 verdicts used to authorize RAG writeback replay. */
+  committedRagVerdicts: z
+    .array(
+      z.object({
+        attempt: z.number().int().positive(),
+        candidateRef: z.string().min(1),
+        verdict: z.enum(['passed', 'rejected']),
+      }),
+    )
+    .optional(),
   reworkAttempt: z.number().int().nonnegative(),
   latestRejection: RejectionDiagnosticSchema.optional(),
   stage2OpaqueState: z.unknown().optional(),

@@ -43,6 +43,7 @@ export interface CheckpointTransitionPatch {
   bestCandidate?: BestCandidatePointer;
   budgetUsage?: BudgetUsage;
   evalLedgerBaseUsed?: number;
+  committedRagVerdicts?: TaskCheckpoint['committedRagVerdicts'];
   reworkAttempt?: number;
   latestRejection?: RejectionDiagnostic;
   clearLatestRejection?: boolean;
@@ -110,6 +111,9 @@ export function transitionState(
     budgetUsage: patch.budgetUsage ?? checkpoint.budgetUsage,
     ...(patch.evalLedgerBaseUsed !== undefined || checkpoint.evalLedgerBaseUsed !== undefined
       ? { evalLedgerBaseUsed: patch.evalLedgerBaseUsed ?? checkpoint.evalLedgerBaseUsed }
+      : {}),
+    ...(patch.committedRagVerdicts !== undefined || checkpoint.committedRagVerdicts !== undefined
+      ? { committedRagVerdicts: patch.committedRagVerdicts ?? checkpoint.committedRagVerdicts }
       : {}),
     reworkAttempt: patch.reworkAttempt ?? checkpoint.reworkAttempt,
     ...(nextLatestRejection !== undefined ? { latestRejection: nextLatestRejection } : {}),

@@ -1237,6 +1237,8 @@ export class Stage3VerificationRunner {
             : envelope;
         const session = await auditHarness.execute<SemanticAuditVerdict>(preparedEnvelope);
         const execResult = await session.result;
+        // A completed audit that finishes after the merged deadline must not be accepted.
+        throwIfAborted(input.signal);
         semanticAuditRawText = execResult.outputText;
 
         if (execResult.status !== 'completed') {
