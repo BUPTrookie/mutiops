@@ -694,6 +694,11 @@ export class LocalHybridRagEngine {
           !this.vectorIndex.has(key) ||
           this.vectorIndex.getContentHash(key) !== hash
         ) {
+          if (this.vectorIndex.has(key)) {
+            // Never let a stale vector for older document content participate in ranking.
+            this.vectorIndex.remove(key);
+            vectorsDirty = true;
+          }
           pending.push({ key, text, hash });
         }
       }
@@ -892,6 +897,18 @@ export class LocalHybridRagEngine {
           ...(docTargetSoc !== undefined ? { targetSoc: docTargetSoc } : {}),
           ...(docCannVersion !== undefined ? { cannVersion: docCannVersion } : {}),
           ...(hardwareValidity !== undefined ? { hardwareValidity } : {}),
+          ...(doc.originStage !== undefined ? { originStage: doc.originStage } : {}),
+          ...(doc.taskId !== undefined ? { taskId: doc.taskId } : {}),
+          ...(doc.operatorName !== undefined ? { operatorName: doc.operatorName } : {}),
+          ...(doc.attempt !== undefined ? { attempt: doc.attempt } : {}),
+          ...(doc.candidateRef !== undefined ? { candidateRef: doc.candidateRef } : {}),
+          ...(doc.lineageId !== undefined ? { lineageId: doc.lineageId } : {}),
+          ...(doc.supersedesId !== undefined ? { supersedesId: doc.supersedesId } : {}),
+          ...(doc.effectLabel !== undefined ? { effectLabel: doc.effectLabel } : {}),
+          ...(doc.confidence !== undefined ? { confidence: doc.confidence } : {}),
+          ...(doc.validity !== undefined ? { validity: doc.validity } : {}),
+          ...(doc.platformSpecific !== undefined ? { platformSpecific: doc.platformSpecific } : {}),
+          ...(doc.operationId !== undefined ? { operationId: doc.operationId } : {}),
           ...(parsed.includeAntiPatterns ? { antiPatterns: antiPatternHits } : {}),
           matchReasons,
           bm25Score,
@@ -1040,10 +1057,17 @@ export class LocalHybridRagEngine {
       ...(draft.gainOpt !== undefined ? { gainOpt: draft.gainOpt } : {}),
       ...(draft.speedupVsBase !== undefined ? { speedupVsBase: draft.speedupVsBase } : {}),
     });
+    const existingById = [...this.collections.get('refactor_experiences')!.values()].find(
+      (doc) => draft.operationId !== undefined && doc.operationId === draft.operationId,
+    );
     const id =
-      draft.operationId !== undefined
-        ? `exp_${sanitizeIdPart(draft.operationId)}`
-        : `exp_${sanitizeIdPart(draft.taskId)}_${crypto.randomBytes(4).toString('hex')}`;
+      existingById?.id ??
+      (draft.operationId !== undefined
+        ? `exp_${crypto
+            .createHash('sha256')
+            .update(`refactor_experiences|${draft.operationId}`)
+            .digest('hex')}`
+        : `exp_${sanitizeIdPart(draft.taskId)}_${crypto.randomBytes(4).toString('hex')}`);
 
     const metricParts: string[] = [];
     if (draft.etaHwBefore !== undefined && draft.etaHwAfter !== undefined) {
@@ -1133,10 +1157,17 @@ export class LocalHybridRagEngine {
         ? (draftInput as { operatorName: string }).operatorName.trim()
         : undefined;
     const draft = AntiPatternDraftSchema.parse(draftInput);
+    const existingById = [...this.collections.get('anti_patterns')!.values()].find(
+      (doc) => draft.operationId !== undefined && doc.operationId === draft.operationId,
+    );
     const id =
-      draft.operationId !== undefined
-        ? `ap_${sanitizeIdPart(draft.operationId)}`
-        : `ap_${sanitizeIdPart(draft.taskId)}_${sanitizeIdPart(draft.branchId)}_${crypto.randomBytes(4).toString('hex')}`;
+      existingById?.id ??
+      (draft.operationId !== undefined
+        ? `ap_${crypto
+            .createHash('sha256')
+            .update(`anti_patterns|${draft.operationId}`)
+            .digest('hex')}`
+        : `ap_${sanitizeIdPart(draft.taskId)}_${sanitizeIdPart(draft.branchId)}_${crypto.randomBytes(4).toString('hex')}`);
 
     const contentLines = [
       `症状: ${draft.symptom}`,
@@ -1204,14 +1235,28 @@ export class LocalHybridRagEngine {
     await this.ensureInitialized();
     const doc = RagDocumentSchema.parse(docInput);
 
+    let previous: RagDocument | undefined;
     await this.withWriteLock(async () => {
       const docsMap = this.collections.get(doc.collection)!;
       const bm25 = this.bm25Indexes.get(doc.collection)!;
+      previous = docsMap.get(doc.id);
       docsMap.set(doc.id, doc);
+      try {
+        // JSONL is the knowledge-base fact. Only publish in-memory docs/BM25 after the
+        // atomic file write succeeds; a failed write leaves the old index untouched.
+        await this.persistCollectionJsonl(doc.collection);
+      } catch (err) {
+        if (previous !== undefined) {
+          docsMap.set(doc.id, previous);
+        } else {
+          docsMap.delete(doc.id);
+        }
+        throw err;
+      }
       bm25.addDocument(doc.id, buildDocumentIndexText(doc));
-      // JSONL is the knowledge-base fact; publish it before any embedding work so a
-      // provider failure can never block the delivery checkpoint.
-      await this.persistCollectionJsonl(doc.collection);
+      // Drop any stale vector for the old content; the new vector is rebuilt
+      // asynchronously and never falls back to the previous document's embedding.
+      this.vectorIndex.remove(vectorKey(doc.collection, doc.id));
     });
     this.queueVectorRefresh(doc);
     return doc;
@@ -1448,6 +1493,20 @@ export class LocalHybridRagEngine {
       ...(failureClass !== undefined ? { failureClass } : {}),
       ...(targetSoc !== undefined ? { targetSoc } : {}),
       ...(cannVersion !== undefined ? { cannVersion } : {}),
+      ...(hit.doc.originStage !== undefined ? { originStage: hit.doc.originStage } : {}),
+      ...(hit.doc.taskId !== undefined ? { taskId: hit.doc.taskId } : {}),
+      ...(hit.doc.operatorName !== undefined ? { operatorName: hit.doc.operatorName } : {}),
+      ...(hit.doc.attempt !== undefined ? { attempt: hit.doc.attempt } : {}),
+      ...(hit.doc.candidateRef !== undefined ? { candidateRef: hit.doc.candidateRef } : {}),
+      ...(hit.doc.lineageId !== undefined ? { lineageId: hit.doc.lineageId } : {}),
+      ...(hit.doc.supersedesId !== undefined ? { supersedesId: hit.doc.supersedesId } : {}),
+      ...(hit.doc.effectLabel !== undefined ? { effectLabel: hit.doc.effectLabel } : {}),
+      ...(hit.doc.confidence !== undefined ? { confidence: hit.doc.confidence } : {}),
+      ...(hit.doc.validity !== undefined ? { validity: hit.doc.validity } : {}),
+      ...(hit.doc.platformSpecific !== undefined
+        ? { platformSpecific: hit.doc.platformSpecific }
+        : {}),
+      ...(hit.doc.operationId !== undefined ? { operationId: hit.doc.operationId } : {}),
       matchReasons: hit.matchReasons,
       bm25Score: hit.bm25Score,
       vectorScore: hit.vectorScore,

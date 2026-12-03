@@ -68,6 +68,8 @@ export interface Stage3RagPort {
     queryText: string;
     operatorCategory?: string;
     dtypes?: Dtype[];
+    targetSoc?: string;
+    cannVersion?: string;
     topK?: number;
   }): Promise<readonly RagSnippet[]>;
   queryAntiPatterns?(query: {
@@ -78,6 +80,7 @@ export interface Stage3RagPort {
     cannVersion?: string;
     topK?: number;
     includeAntiPatterns?: boolean;
+    excludeStage3RejectionForTaskId?: string;
   }): Promise<readonly RagSnippet[]>;
   recordAntiPattern?(draft: AntiPatternDraft): Promise<unknown>;
 }

@@ -18,6 +18,7 @@ import {
   type VerificationEvidence,
 } from '@multiops/contracts';
 import { buildCaseManifest, type ManifestCase } from './case-manifest.js';
+import { computeSourceSetSha256 } from './runner-driver.js';
 import type {
   AscendToolchainPort,
   BuildDiagnostic,
@@ -829,6 +830,7 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
     const ok = accuracy.passed && sanitizerOk;
 
     const expectedCaseIds = manifestCases?.map((c) => c.caseId) ?? executedCaseIds;
+    const sourceSha256 = await computeSourceSetSha256(req.workDir);
     const verificationEvidence: VerificationEvidence = {
       schemaVersion: '1.0',
       accuracy: {
@@ -839,6 +841,7 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
         device: 'mock',
         abiVersion: 2,
         ...(artifactSha256 !== undefined ? { artifactSha256 } : {}),
+        ...(sourceSha256 !== undefined ? { sourceSha256 } : {}),
         manifestSha256: req.contract.frozenFiles.manifestSha256,
         toolFailure: false,
       },

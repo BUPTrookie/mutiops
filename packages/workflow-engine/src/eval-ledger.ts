@@ -47,6 +47,19 @@ export class EvalOutboxLedger implements EvalOperationLedger {
     return next;
   }
 
+  async hasStarted(operationId: string): Promise<boolean> {
+    const entryId = this.entryId(operationId);
+    if (this.startedEntries.has(entryId)) {
+      return true;
+    }
+    const entries = projectLatestOutboxEntries(await this.workspaceManager.readOutbox(this.taskId));
+    return entries.some(
+      (entry) =>
+        entry.entryId === entryId &&
+        typeof (entry.payload as Partial<EvalPayload>).startedAt === 'string',
+    );
+  }
+
   started(record: EvalOperationRecord): Promise<void> {
     return this.serialize(async () => {
       const entryId = this.entryId(record.operationId);

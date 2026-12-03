@@ -140,6 +140,7 @@ export interface VerifyWithFidelityResult {
 export interface ProfileResult {
   ok: boolean;
   medianLatencyUs: number;
+  toolFailure?: { reason: string };
   speedupVsBase?: number;
   gainVsFirst?: number;
   roofline?: RooflineMetrics;

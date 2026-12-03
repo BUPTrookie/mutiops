@@ -178,6 +178,88 @@ describe('budget reservation and admission', () => {
   });
 });
 
+  it('uses globally unique operation ids across service generations', async () => {
+    const env = await setupBudget(4, 1);
+    const startedIds: string[] = [];
+    const ledger = {
+      started: async (record: { operationId: string }) => {
+        startedIds.push(record.operationId);
+      },
+      settled: async () => undefined,
+    };
+    const serviceA = new MeteredToolchainService({
+      port: env.inner,
+      leaseManager: env.leaseManager,
+      budget: env.budget,
+      evalLedger: ledger,
+    });
+    const serviceB = new MeteredToolchainService({
+      port: env.inner,
+      leaseManager: env.leaseManager,
+      budget: env.budget,
+      evalLedger: ledger,
+    });
+    await serviceA.verifyAccuracyAndMemory({ workDir: env.workDir, contract: env.contract });
+    await serviceB.verifyAccuracyAndMemory({ workDir: env.workDir, contract: env.contract });
+    expect(startedIds).toHaveLength(2);
+    expect(new Set(startedIds).size).toBe(2);
+    expect(env.budget.getSnapshot().usedEvals).toBe(2);
+    env.budget.dispose();
+  });
+
+  it('admits only one MCP verify under local quota 1 and never charges non-eval tools', async () => {
+    const env = await setupBudget(4, 1);
+    const proxy = new SlowProxy(env.inner, 40);
+    const dispatcher = new (await import('../src/index.js')).ScopedMcpToolDispatcher({
+      taskId: env.contract.taskId,
+      branchId: 'arch-0',
+      worktreePath: env.workDir,
+      contract: env.contract,
+      maxEvalQuota: 1,
+      allowRag: false,
+      port: proxy,
+      leaseManager: env.leaseManager,
+      budget: env.budget,
+    });
+    const results = await Promise.allSettled([
+      dispatcher.invoke('ascend_verify', {}),
+      dispatcher.invoke('ascend_verify', {}),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const rejected = results.find((r) => r.status === 'rejected');
+    expect(rejected?.status === 'rejected' && String(rejected.reason)).toContain('Local dispatch eval quota');
+    expect(env.budget.getSnapshot().usedEvals).toBe(1);
+
+    const before = dispatcher.getEvalBudgetConsumed();
+    const build = await dispatcher.invoke('ascend_build', {});
+    await dispatcher.invoke('ascend_rag_query', { queryText: 'UB alignment' }).catch(() => undefined);
+    expect(build).toBeDefined();
+    expect(dispatcher.getEvalBudgetConsumed()).toBe(before);
+    expect(
+      dispatcher.getAuditLog().find((entry) => entry.toolName === 'ascend_build')?.budgetConsumed,
+    ).toBe(0);
+    env.budget.dispose();
+  });
+
+class IdentitySwapProxy extends SlowProxy {
+  private identityCalls = 0;
+  override async verifyAccuracyAndMemory(req: VerifyRequest) {
+    this.identityCalls += 1;
+    const res = await super.verifyAccuracyAndMemory(req);
+    const accuracy = res.verificationEvidence?.accuracy;
+    if (res.verificationEvidence === undefined || accuracy === undefined) {
+      return res;
+    }
+    return {
+      ...res,
+      verificationEvidence: {
+        ...res.verificationEvidence,
+        accuracy: { ...accuracy, artifactSha256: this.identityCalls === 1 ? 'aaa' : 'bbb' },
+      },
+    };
+  }
+}
+
 describe('multi-fidelity verification admission', () => {
   it('runs R1 + R2 under one charge and lets the final R2 complete', async () => {
     const env = await setupBudget(1, 1);
@@ -223,4 +305,21 @@ describe('multi-fidelity verification admission', () => {
     expect(env.budget.getSnapshot().usedEvals).toBe(1);
     env.budget.dispose();
   });
+  it('rejects a fidelity chain whose R2 artifact identity differs from R1', async () => {
+    const env = await setupBudget(2, 1);
+    const metered = new MeteredToolchainService({
+      port: new IdentitySwapProxy(env.inner, 1),
+      leaseManager: env.leaseManager,
+      budget: env.budget,
+    });
+    const result = await metered.verifyWithFidelity(
+      { workDir: env.workDir, contract: env.contract },
+      { enableMultiFidelity: true },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.evalsConsumed).toBe(1);
+    expect(env.budget.getSnapshot().usedEvals).toBe(1);
+    env.budget.dispose();
+  });
+
 });

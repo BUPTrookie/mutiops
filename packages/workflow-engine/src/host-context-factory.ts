@@ -546,6 +546,7 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
         return {
           ok: res.ok,
           medianLatencyUs: res.profiling.medianLatencyUs,
+          ...(res.toolFailure !== undefined ? { toolFailure: res.toolFailure } : {}),
           speedupVsBase: res.roofline.speedup,
           gainVsFirst: res.roofline.gainOpt,
           roofline: res.roofline,
@@ -633,6 +634,9 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           allowedTools: descriptor.allowedTools,
           maxEvalQuota: descriptor.maxEvalQuota,
           allowRag: descriptor.allowRag,
+          get evalsConsumed(): number {
+            return dispatcher.getEvalBudgetConsumed();
+          },
           async invokeTool(call: ScopedMcpToolCall): Promise<ScopedMcpToolResult> {
             const startedMs = Date.now();
             try {

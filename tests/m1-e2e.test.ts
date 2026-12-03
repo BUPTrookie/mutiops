@@ -644,7 +644,7 @@ describe('M1 end-to-end integration across all 10 packages', () => {
     expect(reloadedCases.length).toBeGreaterThan(0);
     expect(
       reloadedCases.some(
-        (c) => c.id.startsWith(`exp_${taskId}_`) && c.refactorAction.includes('arch-1'),
+        (c) => c.taskId === taskId && c.refactorAction.includes('arch-1'),
       ),
     ).toBe(true);
     expect(

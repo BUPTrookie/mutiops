@@ -37,7 +37,7 @@ import {
   readJsonFile,
   TaskWorkspaceManager,
 } from '@multiops/workspace-manager';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildOutboxEntry,
   DurableWorkflowEngine,
@@ -424,6 +424,33 @@ describe('packages/workflow-engine', () => {
       buildEngine,
     };
   }
+
+  it('hands a completed baseline candidate to the reserved Stage 3 eval at maxEvals=3', async () => {
+    const taskId = 'task-baseline-stage3-001';
+    const env = await createHarnessEnv([new SingleHarnessBaselineStrategy()]);
+    env.trackFrozenDir(taskId);
+    const engine = env.buildEngine();
+    const meta = buildTaskMeta(taskId, 'baseline-single');
+    meta.config.roleBindings = meta.config.roleBindings.filter(
+      (binding) => binding.role !== 'stage2_leader',
+    );
+    meta.config.budgetLimit = { ...meta.config.budgetLimit, maxEvals: 3 };
+    await engine.createTask(meta);
+    await engine.runStage1(taskId);
+    await engine.confirmAndFreezeSpec(taskId);
+    const finalSnap = await engine.runFromCurrentState(taskId);
+    expect(finalSnap.state).toBe('S7_DELIVERED');
+    expect(finalSnap.checkpoint.bestCandidate).toBeDefined();
+    const events = await env.workspaceManager.readEvents(taskId);
+    expect(
+      events.some(
+        (event) =>
+          event.type === 'stage3.gate_result' &&
+          (event.payload as { passed?: boolean }).passed === true,
+      ),
+    ).toBe(true);
+    expect(finalSnap.checkpoint.budgetUsage.evalsUsed).toBeLessThanOrEqual(3);
+  }, 60_000);
 
   it('runs baseline-single without a stage2_leader binding, with skills on and off', async () => {
     for (const enabled of [true, false]) {
@@ -1508,4 +1535,97 @@ describe('packages/workflow-engine', () => {
     expect(strategyState.publicSnapshot?.rungStats).toBeDefined();
     expect(strategyState.publicSnapshot?.rungStats?.rung3Passed ?? 0).toBeGreaterThan(0);
   });
+  it('replays RAG writebacks only for committed verdicts and respects the task toggle', async () => {
+    const makePending = async (taskId: string, verdict: 'passed' | 'rejected') => {
+      await env.workspaceManager.appendOutbox(
+        taskId,
+        buildOutboxEntry({
+          entryId: 'rag-test-op',
+          taskId,
+          stageRevision: 0,
+          actionType: 'rag.writeback',
+          replayClass: 'REPLAY_SAFE',
+          status: 'pending',
+          payload: {
+            operationId: 'rag-test-op',
+            kind: 'anti_pattern',
+            attempt: 1,
+            candidateRef: 'refs/multiops/candidates/cand-x',
+            verdict,
+            draft: {
+              taskId,
+              branchId: 'arch-0',
+              operatorCategory: 'elementwise',
+              symptom: 'test symptom',
+              attemptedChange: 'test change',
+              rootCause: 'test cause',
+              tags: [],
+            },
+          },
+        }),
+      );
+    };
+    const env = await createHarnessEnv([new SingleHarnessBaselineStrategy()]);
+    const engine = env.buildEngine();
+
+    // 1. Disabled RAG must never learn from a pending row.
+    const disabledId = 'task-replay-disabled';
+    const disabledMeta = buildTaskMeta(disabledId, 'baseline-single');
+    disabledMeta.config.enableRag = false;
+    await engine.createTask(disabledMeta);
+    await makePending(disabledId, 'rejected');
+    const disabledSpy = vi.spyOn(env.ragEngine, 'recordAntiPattern');
+    await engine.replayRagWritebacks(disabledId);
+    expect(disabledSpy).not.toHaveBeenCalled();
+    expect(
+      (await env.workspaceManager.readOutbox(disabledId)).at(-1)?.status,
+    ).toBe('failed');
+    disabledSpy.mockRestore();
+
+    // 2. Same attempt later committed a pass: the stale rejected row is discarded.
+    const changedId = 'task-replay-changed';
+    await engine.createTask(buildTaskMeta(changedId, 'baseline-single'));
+    await env.workspaceManager.appendEvent(changedId, {
+      taskId: changedId,
+      stageRevision: 0,
+      type: 'stage3.gate_result',
+      payload: { passed: true, attempt: 1, candidateRef: 'refs/multiops/candidates/cand-x' },
+    });
+    await makePending(changedId, 'rejected');
+    const changedSpy = vi.spyOn(env.ragEngine, 'recordAntiPattern');
+    await engine.replayRagWritebacks(changedId);
+    expect(changedSpy).not.toHaveBeenCalled();
+    expect((await env.workspaceManager.readOutbox(changedId)).at(-1)?.errorMessage).toContain(
+      'committed verdict differs',
+    );
+    changedSpy.mockRestore();
+
+    // 3. A transient write failure is retryable under the same operation id.
+    const retryId = 'task-replay-retry';
+    await engine.createTask(buildTaskMeta(retryId, 'baseline-single'));
+    await env.workspaceManager.appendEvent(retryId, {
+      taskId: retryId,
+      stageRevision: 0,
+      type: 'stage3.gate_result',
+      payload: { passed: false, attempt: 1, candidateRef: 'refs/multiops/candidates/cand-x' },
+    });
+    const cp = await env.workspaceManager.loadCheckpoint(retryId);
+    await env.workspaceManager.saveCheckpoint(
+      retryId,
+      TaskCheckpointSchema.parse({ ...cp, state: 'S5_REJECTED_REWORK', reworkAttempt: 1 }),
+    );
+    await makePending(retryId, 'rejected');
+    const retrySpy = vi
+      .spyOn(env.ragEngine, 'recordAntiPattern')
+      .mockRejectedValueOnce(new Error('temporary IO failure'));
+    await engine.replayRagWritebacks(retryId);
+    const failedEntry = (await env.workspaceManager.readOutbox(retryId)).at(-1)!;
+    expect(failedEntry.errorMessage).toContain('retryable:');
+    await engine.replayRagWritebacks(retryId);
+    const completedEntry = (await env.workspaceManager.readOutbox(retryId)).at(-1)!;
+    expect(completedEntry.status).toBe('completed');
+    expect(retrySpy).toHaveBeenCalledTimes(2);
+    retrySpy.mockRestore();
+  }, 30_000);
+
 });

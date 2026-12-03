@@ -7,6 +7,7 @@ import {
 } from './mcp-relay.js';
 import type { NpuDeviceLeaseManager } from './npu-lease.js';
 import type {
+  ArtifactIdentity,
   AscendToolchainPort,
   BuildRequest,
   BuildResult,
@@ -32,18 +33,17 @@ export interface MeteredToolchainServiceConfig {
   evalLedger?: EvalOperationLedger;
 }
 
-export type EvalOperationKind = 'verify' | 'profile' | 'clean_build' | 'verify_fidelity';
-
-export interface EvalOperationRecord {
-  operationId: string;
-  kind: EvalOperationKind;
-  ownerTag: string;
-}
-
-export interface EvalOperationLedger {
-  started(record: EvalOperationRecord): Promise<void>;
-  settled(record: EvalOperationRecord, status: 'completed' | 'failed' | 'cancelled', reason?: string): Promise<void>;
-}
+export type {
+  EvalOperationKind,
+  EvalOperationLedger,
+  EvalOperationRecord,
+} from './eval-operation.js';
+import {
+  newEvalOperationId,
+  runChargedOperation,
+  type EvalOperationKind,
+  type EvalOperationLedger,
+} from './eval-operation.js';
 
 export interface VerifyWithFidelityOptions {
   smokeOnly?: boolean;
@@ -76,6 +76,36 @@ export interface IssueBranchMcpRelayOptions {
   bPeakBytesPerSec?: number;
 }
 
+function artifactIdentityOf(result: VerifyResult): ArtifactIdentity | undefined {
+  const accuracy = result.verificationEvidence?.accuracy;
+  if (accuracy === undefined) {
+    return undefined;
+  }
+  return {
+    ...(accuracy.artifactSha256 !== undefined ? { artifactSha256: accuracy.artifactSha256 } : {}),
+    ...(accuracy.sourceSha256 !== undefined ? { sourceSha256: accuracy.sourceSha256 } : {}),
+    ...(accuracy.manifestSha256 !== undefined ? { manifestSha256: accuracy.manifestSha256 } : {}),
+    ...(accuracy.abiVersion !== undefined ? { abiVersion: accuracy.abiVersion } : {}),
+  };
+}
+
+function identityMismatch(
+  expected: ArtifactIdentity,
+  actual: ArtifactIdentity | undefined,
+): boolean {
+  if (actual === undefined) {
+    return true;
+  }
+  return (
+    (expected.artifactSha256 !== undefined &&
+      expected.artifactSha256 !== actual.artifactSha256) ||
+    (expected.sourceSha256 !== undefined && expected.sourceSha256 !== actual.sourceSha256) ||
+    (expected.manifestSha256 !== undefined &&
+      expected.manifestSha256 !== actual.manifestSha256) ||
+    (expected.abiVersion !== undefined && expected.abiVersion !== actual.abiVersion)
+  );
+}
+
 function combineSignals(
   ...signals: Array<AbortSignal | undefined>
 ): AbortSignal | undefined {
@@ -104,7 +134,6 @@ export class MeteredToolchainService {
   private readonly defaultPPeakOpsPerSec?: number;
   private readonly defaultBPeakBytesPerSec?: number;
   private readonly evalLedger?: EvalOperationLedger;
-  private operationSeq = 0;
   private readonly issuedRelays = new Set<ScopedMcpToolDispatcher>();
 
   constructor(config: MeteredToolchainServiceConfig) {
@@ -122,49 +151,26 @@ export class MeteredToolchainService {
     if (explicit !== undefined && explicit.length > 0) {
       return explicit;
     }
-    this.operationSeq += 1;
-    return `${kind}:${ownerTag}:${this.operationSeq}`;
+    return newEvalOperationId(kind, ownerTag);
   }
 
-  /**
-   * Reserve → acquire lease → persist `started` → charge → run, releasing reservation and
-   * lease in `finally`. Cancellation while queued releases the reservation with zero charge.
-   */
-  private async withChargedOperation<T>(
+  private withChargedOperation<T>(
     operationId: string,
     kind: EvalOperationKind,
     ownerTag: string,
     signal: AbortSignal | undefined,
     fn: (lease: { env: Readonly<Record<string, string>> }) => Promise<T>,
   ): Promise<T> {
-    const reservation = this.budget.reserve(operationId, 1);
-    let lease: Awaited<ReturnType<NpuDeviceLeaseManager['acquire']>> | undefined;
-    let started = false;
-    let status: 'completed' | 'failed' | 'cancelled' = 'failed';
-    let failure: unknown;
-    try {
-      lease = await this.leaseManager.acquire(ownerTag, signal);
-      await this.evalLedger?.started({ operationId, kind, ownerTag });
-      reservation.start();
-      started = true;
-      const result = await fn(lease as { env: Readonly<Record<string, string>> });
-      status = 'completed';
-      return result;
-    } catch (err) {
-      failure = err;
-      status = started ? 'failed' : 'cancelled';
-      throw err;
-    } finally {
-      reservation.settle();
-      lease?.release();
-      await this.evalLedger
-        ?.settled(
-          { operationId, kind, ownerTag },
-          status,
-          failure instanceof Error ? failure.message : undefined,
-        )
-        .catch(() => undefined);
-    }
+    return runChargedOperation({
+      operationId,
+      kind,
+      ownerTag,
+      budget: this.budget,
+      leaseManager: this.leaseManager,
+      ...(this.evalLedger !== undefined ? { evalLedger: this.evalLedger } : {}),
+      ...(signal !== undefined ? { signal } : {}),
+      fn,
+    });
   }
 
   initOperatorProject(req: InitProjectRequest): Promise<InitProjectResult> {
@@ -231,18 +237,38 @@ export class MeteredToolchainService {
           evalsConsumed: 1,
         };
       }
-      if (multiFidelity) {
-        // Aggregate rung pass counters are handled by the strategy helper.
+      let expectedIdentity: ArtifactIdentity | undefined;
+      if (smoke !== undefined) {
+        expectedIdentity = artifactIdentityOf(smoke);
+        if (
+          expectedIdentity === undefined ||
+          expectedIdentity.sourceSha256 === undefined ||
+          expectedIdentity.manifestSha256 === undefined
+        ) {
+          return {
+            ok: false,
+            smoke,
+            full: smoke,
+            achievedRung: 'rung1_smoke' as const,
+            evalsConsumed: 1,
+          };
+        }
       }
       const full = await this.port.verifyAccuracyAndMemory({
         ...req,
         smokeOnly: false,
         maxRung: 'rung2_full_verify',
+        ...(expectedIdentity !== undefined
+          ? { expectedArtifactIdentity: expectedIdentity }
+          : {}),
         deviceEnv: { ...req.deviceEnv, ...lease.env },
         signal,
       });
+      const identityOk =
+        expectedIdentity === undefined ||
+        !identityMismatch(expectedIdentity, artifactIdentityOf(full));
       return {
-        ok: full.ok && full.accuracy.passed && full.sanitizer.zeroError,
+        ok: full.ok && full.accuracy.passed && full.sanitizer.zeroError && identityOk,
         ...(smoke !== undefined ? { smoke } : {}),
         full,
         achievedRung: 'rung2_full_verify' as const,
@@ -304,6 +330,7 @@ export class MeteredToolchainService {
       budget: this.budget,
       ragQuery: this.ragQuery,
       ragPort: options.ragPort ?? this.ragPort,
+      ...(this.evalLedger !== undefined ? { evalLedger: this.evalLedger } : {}),
       frozenDirPath: options.frozenDirPath,
       baselineLatencyUs: options.baselineLatencyUs,
       firstCandidateLatencyUs: options.firstCandidateLatencyUs,

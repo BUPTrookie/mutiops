@@ -198,7 +198,9 @@ export async function runSubagentBrief(
     await mcpRelay.revoke();
   }
 
-  const { execResult, events, mcpToolCallsCount } = turnResult;
+  const { execResult, events } = turnResult;
+  // Only charged verify/profile operations count as evals; build/rag/log tools do not.
+  const mcpEvalsConsumed = mcpRelay.evalsConsumed ?? 0;
   const sessionStartedId = events.find((e) => e.type === 'session.started')?.providerSessionId;
   const rawSessionId = execResult.providerSessionId ?? sessionStartedId;
   const activeSessionId = execResult.resumeRejected ? undefined : rawSessionId;
@@ -217,7 +219,7 @@ export async function runSubagentBrief(
       branchId: brief.branchId,
       outcome: 'budget_reached',
       changeSummary: `Interrupted during round ${options.round}: ${changeSummary}`,
-      evalsConsumed: mcpToolCallsCount,
+      evalsConsumed: mcpEvalsConsumed,
       rawLogRef: `stage2/dispatches/${dispatchId}.log`,
     });
     return {
@@ -237,7 +239,7 @@ export async function runSubagentBrief(
           branchId: brief.branchId,
           outcome: 'build_failed',
           changeSummary: execResult.errorMessage ?? 'Subagent fatal failure',
-          evalsConsumed: mcpToolCallsCount,
+          evalsConsumed: mcpEvalsConsumed,
           rawLogRef: `stage2/dispatches/${dispatchId}.log`,
         }),
         interrupted: false,
@@ -301,7 +303,7 @@ export async function runSubagentBrief(
       changeSummary: `Subagent ${execResult.status}: ${execResult.errorMessage ?? changeSummary}`,
       failureClass,
       triageAction,
-      evalsConsumed: mcpToolCallsCount,
+      evalsConsumed: mcpEvalsConsumed,
       rawLogRef: `stage2/dispatches/${dispatchId}.log`,
     });
     await ctx.state.emitEvent({
@@ -324,7 +326,7 @@ export async function runSubagentBrief(
     enableMultiFidelity: config.enableMultiFidelity !== false,
     rungStats,
   });
-  let totalEvalsConsumed = mcpToolCallsCount + evalResult.evalsConsumed;
+  let totalEvalsConsumed = mcpEvalsConsumed + evalResult.evalsConsumed;
 
   if (evalResult.stage === 'build_failed') {
     const buildRes = evalResult.buildRes;

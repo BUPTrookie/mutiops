@@ -56,10 +56,19 @@ export interface BuildResult {
   failureSource?: 'candidate' | 'tool';
 }
 
+export interface ArtifactIdentity {
+  artifactSha256?: string;
+  sourceSha256?: string;
+  manifestSha256?: string;
+  abiVersion?: number;
+}
+
 export interface VerifyRequest {
   workDir: string;
   /** Stable id for budget/outbox ledger accounting (host-generated). */
   operationId?: string;
+  /** R2 must execute on exactly the R1 artifact/source/frozen identity. */
+  expectedArtifactIdentity?: ArtifactIdentity;
   contract: FrozenSpecContract;
   frozenDirPath?: string;
   timeoutMs?: number;

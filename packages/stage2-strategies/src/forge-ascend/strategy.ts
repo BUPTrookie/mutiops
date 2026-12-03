@@ -601,6 +601,9 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         return {
           kind: 'budget_exhausted',
           bestCandidateRef: state.globalBest?.candidateRef,
+          candidateId: state.globalBest?.candidateId,
+          branchId: state.globalBest?.branchId,
+          metrics: state.globalBest?.metrics,
           summary: `Evaluation budget exhausted after ${state.currentRound} round(s) (remainingEvals=${budgetSnap.remainingEvals}).`,
         };
       }
@@ -732,6 +735,9 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         return {
           kind: 'budget_exhausted',
           bestCandidateRef: state.globalBest?.candidateRef,
+          candidateId: state.globalBest?.candidateId,
+          branchId: state.globalBest?.branchId,
+          metrics: state.globalBest?.metrics,
           summary: innerResult.budgetReason ?? 'Evaluation budget exhausted during inner batch.',
         };
       }
@@ -1737,7 +1743,8 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       await mcpRelay.revoke();
     }
 
-    const { execResult, events, mcpToolCallsCount } = turnResult;
+    const { execResult, events } = turnResult;
+    const mcpEvalsConsumed = mcpRelay.evalsConsumed ?? 0;
     const sessionStartedId = events.find((e) => e.type === 'session.started')?.providerSessionId;
     const rawSessionId = execResult.providerSessionId ?? sessionStartedId;
     const activeSessionId = execResult.resumeRejected ? undefined : rawSessionId;
@@ -1835,7 +1842,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         changeSummary: report.changeSummary,
         failureClass,
         triageAction: 'revert_and_replan',
-        evalsConsumed: mcpToolCallsCount,
+        evalsConsumed: mcpEvalsConsumed,
         rawLogRef: `stage2/dispatches/${dispatchId}.log`,
       });
       state.lastFeedback = `Round ${round} subagent ${execResult.status}: ${report.changeSummary}`;
@@ -1885,7 +1892,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
               outcome: 'reverted_accuracy_fail',
               changeSummary: `_placeholder_bounce: ${unresolved.join('; ')}`,
               achievedRung: 'rung0_compile',
-              evalsConsumed: mcpToolCallsCount,
+              evalsConsumed: mcpEvalsConsumed,
               rawLogRef: buildRes.rawLogRef,
             });
             state.lastFeedback = `M0-gate bounced (_placeholder_bounce): ${unresolved.join('; ')}`;
@@ -1914,7 +1921,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
               outcome: 'promoted',
               changeSummary: `[scaffold/NEUTRAL] ${report.changeSummary}`,
               achievedRung: 'rung0_compile',
-              evalsConsumed: mcpToolCallsCount,
+              evalsConsumed: mcpEvalsConsumed,
               rawLogRef: buildRes.rawLogRef,
             });
             state.lastFeedback = `Round ${round} pre-green scaffold preserved (NEUTRAL): ${report.changeSummary}`;
@@ -1930,7 +1937,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       return { interrupted: false, justTurnedGreen: false };
     }
 
-    let totalEvalsConsumed = mcpToolCallsCount + evalResult.evalsConsumed;
+    let totalEvalsConsumed = mcpEvalsConsumed + evalResult.evalsConsumed;
     const consecutiveRetries = state.branchDebugRetries[branch.branchId] ?? 0;
     const maxDebugRetries = config.maxDebugRetries ?? 2;
 

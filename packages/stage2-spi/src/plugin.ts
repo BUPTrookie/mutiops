@@ -37,6 +37,9 @@ export const Stage2OutcomeSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('budget_exhausted'),
     bestCandidateRef: z.string().min(1).optional(),
+    candidateId: z.string().min(1).optional(),
+    branchId: z.string().min(1).optional(),
+    metrics: CandidateMetricsSchema.optional(),
     summary: z.string().min(1),
   }),
   z.object({

@@ -366,6 +366,9 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
         return {
           kind: 'budget_exhausted',
           bestCandidateRef: state.globalBest?.candidateRef,
+          candidateId: state.globalBest?.candidateId,
+          branchId: state.globalBest?.branchId,
+          metrics: state.globalBest?.metrics,
           summary: `Evaluation budget exhausted after ${state.currentRound} round(s) (remainingEvals=${budgetSnap.remainingEvals}).`,
         };
       }
@@ -708,9 +711,19 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
         const settled = settledResults[idx]!;
 
         if (settled.status === 'rejected') {
+          const rejectedReason = settled.reason;
+          const budgetRejected =
+            rejectedReason instanceof Error &&
+            (rejectedReason.name === 'BudgetExhaustedError' ||
+              rejectedReason.message.includes('Budget exhausted'));
           state.currentRound = Math.max(state.currentRound, item.roundNum);
           state.roundsInRevision += 1;
           item.branch.attempts += 1;
+          if (budgetRejected) {
+            // A single branch losing its admission must not become a timeout/DRDebug
+            // failure or pollute anti-patterns; sibling branches keep their outcomes.
+            continue;
+          }
           item.branch.stagnationCount += 1;
           state.triageHistory.push({
             round: item.roundNum,
@@ -801,6 +814,9 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
     return {
       kind: 'budget_exhausted',
       bestCandidateRef: state.globalBest?.candidateRef,
+          candidateId: state.globalBest?.candidateId,
+          branchId: state.globalBest?.branchId,
+          metrics: state.globalBest?.metrics,
       summary: `Reached maxTotalRounds=${config.maxTotalRounds} without satisfying convergence criteria.`,
     };
   }

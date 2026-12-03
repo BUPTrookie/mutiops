@@ -169,6 +169,9 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
         return {
           kind: 'budget_exhausted',
           bestCandidateRef: state.bestCandidate?.candidateRef,
+          candidateId: state.bestCandidate?.candidateId,
+          branchId: state.bestCandidate?.branchId,
+          metrics: state.bestCandidate?.metrics,
           summary: `Evaluation budget exhausted at round ${state.completedRounds} (remainingEvals=${budgetSnap.remainingEvals}).`,
         };
       }
@@ -269,6 +272,9 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
         return {
           kind: 'budget_exhausted',
           bestCandidateRef: state.bestCandidate?.candidateRef,
+          candidateId: state.bestCandidate?.candidateId,
+          branchId: state.bestCandidate?.branchId,
+          metrics: state.bestCandidate?.metrics,
           summary: `Evaluation budget exhausted before accuracy verification in round ${nextRound}.`,
         };
       }
@@ -322,11 +328,26 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
         return {
           kind: 'budget_exhausted',
           bestCandidateRef: state.bestCandidate?.candidateRef,
+          candidateId: state.bestCandidate?.candidateId,
+          branchId: state.bestCandidate?.branchId,
+          metrics: state.bestCandidate?.metrics,
           summary: `Evaluation budget exhausted before profiling in round ${nextRound}.`,
         };
       }
 
       const profileRes = await ctx.toolchain.benchmarkAndProfile(state.branchId);
+      const profileValid =
+        profileRes.ok &&
+        profileRes.toolFailure === undefined &&
+        Number.isFinite(profileRes.medianLatencyUs) &&
+        profileRes.medianLatencyUs > 0;
+      if (!profileValid) {
+        state.lastFeedback = `Profiling unavailable or invalid (ok=${profileRes.ok}, median=${String(profileRes.medianLatencyUs)}); candidate not admitted.`;
+        state.completedRounds = nextRound;
+        state.roundsInRevision += 1;
+        await ctx.state.saveStrategyCheckpoint(state);
+        continue;
+      }
       await ctx.state.emitEvent({
         kind: 'profiling.collected',
         branchId: state.branchId,

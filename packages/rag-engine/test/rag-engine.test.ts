@@ -28,7 +28,7 @@ async function createTempStoreDir(): Promise<string> {
 afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -762,6 +762,76 @@ describe('G4 retrieval exclusion and hardware states', () => {
     expect(stateById.get('hw-unknown')).toBe('unknown');
     expect(stateById.get('hw-mismatch')).toBe('mismatch');
     expect(stateById.has('hw-filtered')).toBe(false);
+    await engine.waitForVectorIdle();
+  });
+});
+
+describe('G4 stable operation ids', () => {
+  it('hashes the full operation id so long shared prefixes do not collide', async () => {
+    const engine = new LocalHybridRagEngine({ storeDir: await createTempStoreDir() });
+    await engine.initialize({ seedDefaultSpecs: false });
+    const prefix = 'task-with-a-very-long-identifier-that-exceeds-the-old-32-char-limit';
+    const first = await engine.recordAntiPattern({
+      taskId: prefix,
+      branchId: 'arch-0',
+      operationId: `${prefix}:attempt-1:candidate-alpha`,
+      symptom: 'first symptom',
+      attemptedChange: 'first change',
+      rootCause: 'first cause',
+      tags: [],
+    });
+    const second = await engine.recordAntiPattern({
+      taskId: prefix,
+      branchId: 'arch-0',
+      operationId: `${prefix}:attempt-2:candidate-beta`,
+      symptom: 'second symptom',
+      attemptedChange: 'second change',
+      rootCause: 'second cause',
+      tags: [],
+    });
+    expect(first.id).not.toBe(second.id);
+    expect(engine.getCollectionDocuments('anti_patterns').filter((d) => d.taskId === prefix)).toHaveLength(2);
+
+    const replay = await engine.recordAntiPattern({
+      taskId: prefix,
+      branchId: 'arch-0',
+      operationId: `${prefix}:attempt-1:candidate-alpha`,
+      symptom: 'first symptom updated',
+      attemptedChange: 'first change',
+      rootCause: 'first cause',
+      tags: [],
+    });
+    expect(replay.id).toBe(first.id);
+    expect(engine.getCollectionDocuments('anti_patterns').filter((d) => d.operationId === `${prefix}:attempt-1:candidate-alpha`)).toHaveLength(1);
+    await engine.waitForVectorIdle();
+  });
+});
+
+describe('G4 JSONL-first publication', () => {
+  it('does not publish a document whose JSONL atomic write fails', async () => {
+    const storeDir = await createTempStoreDir();
+    const engine = new LocalHybridRagEngine({ storeDir });
+    await engine.initialize({ seedDefaultSpecs: true });
+    const beforeCount = engine.getCollectionDocuments('anti_patterns').length;
+    // Make the target JSONL path unwritable by replacing it with a directory.
+    const jsonlPath = path.join(storeDir, 'anti_patterns.jsonl');
+    await fs.rm(jsonlPath, { force: true });
+    await fs.mkdir(jsonlPath);
+
+    await expect(
+      engine.upsertDocument({
+        id: 'ap-unpersisted',
+        collection: 'anti_patterns',
+        title: 'Ghost anti pattern',
+        content: 'ghost content EPERM_PROBE',
+        tags: ['ghost'],
+        createdAt: '2026-01-01T00:00:00.000Z',
+      } as never),
+    ).rejects.toBeTruthy();
+
+    const hits = await engine.queryAntiPatterns({ queryText: 'EPERM_PROBE ghost', topK: 10 });
+    expect(hits.some((hit) => hit.id === 'ap-unpersisted')).toBe(false);
+    expect(engine.getCollectionDocuments('anti_patterns').length).toBe(beforeCount);
     await engine.waitForVectorIdle();
   });
 });

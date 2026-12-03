@@ -14,6 +14,12 @@ import {
 } from '@multiops/contracts';
 import { z } from 'zod';
 import { BudgetExhaustedError, type BudgetReservation, type BudgetTracker } from './budget.js';
+import {
+  newEvalOperationId,
+  runChargedOperation,
+  type EvalOperationKind,
+  type EvalOperationLedger,
+} from './eval-operation.js';
 import type { NpuDeviceLeaseManager } from './npu-lease.js';
 import type {
   AscendToolchainPort,
@@ -160,6 +166,7 @@ export interface ScopedMcpDispatcherConfig {
   budget: BudgetTracker;
   ragQuery?: McpRagQueryHandler;
   ragPort?: McpRagPort;
+  evalLedger?: EvalOperationLedger;
   frozenDirPath?: string;
   baselineLatencyUs?: number;
   firstCandidateLatencyUs?: number;
@@ -208,6 +215,7 @@ export class ScopedMcpToolDispatcher {
   private readonly budget: BudgetTracker;
   private readonly ragQuery?: McpRagQueryHandler;
   private readonly ragPort?: McpRagPort;
+  private readonly evalLedger?: EvalOperationLedger;
   private readonly frozenDirPath?: string;
   private readonly baselineLatencyUs?: number;
   private readonly firstCandidateLatencyUs?: number;
@@ -218,7 +226,8 @@ export class ScopedMcpToolDispatcher {
   private readonly auditLog: McpToolAuditEntry[] = [];
 
   private localEvalsUsed = 0;
-  private operationSeq = 0;
+  private localReserved = 0;
+  private lastEvalDeviceId: number | undefined;
   private revoked = false;
   private revokeReason?: string;
 
@@ -241,6 +250,7 @@ export class ScopedMcpToolDispatcher {
     this.budget = config.budget;
     this.ragQuery = config.ragQuery;
     this.ragPort = config.ragPort;
+    this.evalLedger = config.evalLedger;
     this.frozenDirPath = config.frozenDirPath;
     this.baselineLatencyUs = config.baselineLatencyUs;
     this.firstCandidateLatencyUs = config.firstCandidateLatencyUs;
@@ -292,6 +302,11 @@ export class ScopedMcpToolDispatcher {
       remainingLocalQuota: Math.max(0, this.maxEvalQuota - this.localEvalsUsed),
       revoked: this.revoked,
     };
+  }
+
+  /** Sum of chargeable MCP verify/profile operations already started. */
+  getEvalBudgetConsumed(): number {
+    return this.auditLog.reduce((sum, entry) => sum + entry.budgetConsumed, 0);
   }
 
   getAuditLog(): readonly McpToolAuditEntry[] {
@@ -370,6 +385,71 @@ export class ScopedMcpToolDispatcher {
     return result;
   }
 
+  private async runEvalTool<T>(
+    toolName: 'ascend_verify' | 'ascend_profile',
+    kind: EvalOperationKind,
+    startedMs: number,
+    fn: (
+      lease: { env: Readonly<Record<string, string>>; deviceId: number },
+      signal: AbortSignal | undefined,
+    ) => Promise<T>,
+  ): Promise<T> {
+    if (this.localEvalsUsed + this.localReserved + 1 > this.maxEvalQuota) {
+      const err = new McpRelayError(
+        'LOCAL_QUOTA_EXCEEDED',
+        `Local dispatch eval quota exceeded for branch '${this.branchId}': ${this.localEvalsUsed}/${this.maxEvalQuota}`,
+      );
+      this.recordAudit(toolName, false, startedMs, 0, undefined, err.code, err.message);
+      throw err;
+    }
+    this.localReserved += 1;
+    let started = false;
+    let localReleased = false;
+    const releaseLocal = (): void => {
+      if (!localReleased) {
+        localReleased = true;
+        this.localReserved = Math.max(0, this.localReserved - 1);
+      }
+    };
+    const signal = combineSignals(this.revokeController.signal, this.budget.wallClockSignal);
+    let deviceId: number | undefined;
+    try {
+      return await runChargedOperation({
+        operationId: newEvalOperationId(kind, `${this.taskId}:${this.branchId}`),
+        kind,
+        ownerTag: `${this.taskId}:${this.branchId}:${kind}`,
+        budget: this.budget,
+        leaseManager: this.leaseManager,
+        ...(this.evalLedger !== undefined ? { evalLedger: this.evalLedger } : {}),
+        ...(signal !== undefined ? { signal } : {}),
+        onStarted: () => {
+          started = true;
+          releaseLocal();
+          this.localEvalsUsed += 1;
+        },
+        onCancelled: releaseLocal,
+        fn: (lease) => {
+          deviceId = lease.deviceId;
+          this.lastEvalDeviceId = lease.deviceId;
+          return fn(lease, signal);
+        },
+      });
+    } catch (err) {
+      releaseLocal();
+      const message = err instanceof Error ? err.message : String(err);
+      this.recordAudit(
+        toolName,
+        false,
+        startedMs,
+        started ? 1 : 0,
+        deviceId,
+        err instanceof BudgetExhaustedError ? 'GLOBAL_BUDGET_EXHAUSTED' : 'EXECUTION_ERROR',
+        message,
+      );
+      throw err;
+    }
+  }
+
   private async handleVerify(args: unknown, startedMs: number): Promise<VerifyResult> {
     const parsed = AscendVerifyToolArgsSchema.safeParse(args);
     if (!parsed.success) {
@@ -378,56 +458,29 @@ export class ScopedMcpToolDispatcher {
       throw err;
     }
 
-    const reservation = this.reserveEvalQuota('ascend_verify', startedMs);
-
-    const signal = combineSignals(this.revokeController.signal, this.budget.wallClockSignal);
-    let deviceId: number | undefined;
-
-    try {
-      const result = await this.leaseManager.withLease(
-        `${this.taskId}:${this.branchId}:verify`,
-        async (lease) => {
-          deviceId = lease.deviceId;
-          reservation.start();
-          if (reservation.started) {
-            this.localEvalsUsed += 1;
-          }
-          return this.port.verifyAccuracyAndMemory({
-            workDir: this.worktreePath,
-            contract: this.contract,
-            frozenDirPath: parsed.data.frozenDirPath ?? this.frozenDirPath,
-            runSanitizer: parsed.data.runSanitizer,
-            smokeOnly: parsed.data.smokeOnly,
-            maxRung: parsed.data.maxRung,
-            skipSanitizer: parsed.data.skipSanitizer,
-            timeoutMs: parsed.data.timeoutMs,
-            deviceEnv: lease.env,
-            signal,
-          });
-        },
-        signal,
-      );
-
-      const summary = result.ok
-        ? `Verify passed (maxRelErr=${result.accuracy.worstMaxRelError.toExponential(2)}, sanitizerZeroError=${result.sanitizer.zeroError})`
-        : `Verify failed (accuracyPassed=${result.accuracy.passed}, sanitizerZeroError=${result.sanitizer.zeroError})`;
-      this.recordAudit('ascend_verify', result.ok, startedMs, reservation.started ? 1 : 0, deviceId, undefined, summary);
-      return result;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.recordAudit(
-        'ascend_verify',
-        false,
-        startedMs,
-        reservation.started ? 1 : 0,
-        deviceId,
-        'EXECUTION_ERROR',
-        message,
-      );
-      throw err;
-    } finally {
-      reservation.settle();
-    }
+    const result = await this.runEvalTool(
+      'ascend_verify',
+      'mcp_verify',
+      startedMs,
+      (lease, signal) =>
+        this.port.verifyAccuracyAndMemory({
+          workDir: this.worktreePath,
+          contract: this.contract,
+          frozenDirPath: parsed.data.frozenDirPath ?? this.frozenDirPath,
+          runSanitizer: parsed.data.runSanitizer,
+          smokeOnly: parsed.data.smokeOnly,
+          maxRung: parsed.data.maxRung,
+          skipSanitizer: parsed.data.skipSanitizer,
+          timeoutMs: parsed.data.timeoutMs,
+          deviceEnv: lease.env,
+          signal,
+        }),
+    );
+    const summary = result.ok
+      ? `Verify passed (maxRelErr=${result.accuracy.worstMaxRelError.toExponential(2)}, sanitizerZeroError=${result.sanitizer.zeroError})`
+      : `Verify failed (accuracyPassed=${result.accuracy.passed}, sanitizerZeroError=${result.sanitizer.zeroError})`;
+    this.recordAudit('ascend_verify', result.ok, startedMs, 1, this.lastEvalDeviceId, undefined, summary);
+    return result;
   }
 
   private async handleProfile(args: unknown, startedMs: number): Promise<ProfileResult> {
@@ -438,63 +491,36 @@ export class ScopedMcpToolDispatcher {
       throw err;
     }
 
-    const reservation = this.reserveEvalQuota('ascend_profile', startedMs);
-
-    const signal = combineSignals(this.revokeController.signal, this.budget.wallClockSignal);
-    let deviceId: number | undefined;
-
-    try {
-      const result = await this.leaseManager.withLease(
-        `${this.taskId}:${this.branchId}:profile`,
-        async (lease) => {
-          deviceId = lease.deviceId;
-          reservation.start();
-          if (reservation.started) {
-            this.localEvalsUsed += 1;
-          }
-          return this.port.benchmarkAndProfile({
-            workDir: this.worktreePath,
-            contract: this.contract,
-            ...(this.frozenDirPath !== undefined ? { frozenDirPath: this.frozenDirPath } : {}),
-            baselineLatencyUs: parsed.data.baselineLatencyUs ?? this.baselineLatencyUs,
-            firstCandidateLatencyUs:
-              parsed.data.firstCandidateLatencyUs ?? this.firstCandidateLatencyUs,
-            pPeakOpsPerSec: this.pPeakOpsPerSec,
-            bPeakBytesPerSec: this.bPeakBytesPerSec,
-            warmupRuns: parsed.data.warmupRuns,
-            repeatRuns: parsed.data.repeatRuns,
-            smokeOnly: parsed.data.smokeOnly,
-            maxRung: parsed.data.maxRung,
-            skipSanitizer: parsed.data.skipSanitizer,
-            timeoutMs: parsed.data.timeoutMs,
-            deviceEnv: lease.env,
-            signal,
-          });
-        },
-        signal,
-      );
-
-      const summary =
-        `Profile median=${result.profiling.medianLatencyUs.toFixed(2)}us, ` +
-        `speedup=${result.roofline.speedup.toFixed(2)}x, etaHw=${result.roofline.etaHw.toFixed(3)}, ` +
-        `bottleneck=${result.profiling.primaryBottleneck}`;
-      this.recordAudit('ascend_profile', result.ok, startedMs, reservation.started ? 1 : 0, deviceId, undefined, summary);
-      return result;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.recordAudit(
-        'ascend_profile',
-        false,
-        startedMs,
-        reservation.started ? 1 : 0,
-        deviceId,
-        'EXECUTION_ERROR',
-        message,
-      );
-      throw err;
-    } finally {
-      reservation.settle();
-    }
+    const result = await this.runEvalTool(
+      'ascend_profile',
+      'mcp_profile',
+      startedMs,
+      (lease, signal) =>
+        this.port.benchmarkAndProfile({
+          workDir: this.worktreePath,
+          contract: this.contract,
+          ...(this.frozenDirPath !== undefined ? { frozenDirPath: this.frozenDirPath } : {}),
+          baselineLatencyUs: parsed.data.baselineLatencyUs ?? this.baselineLatencyUs,
+          firstCandidateLatencyUs:
+            parsed.data.firstCandidateLatencyUs ?? this.firstCandidateLatencyUs,
+          pPeakOpsPerSec: this.pPeakOpsPerSec,
+          bPeakBytesPerSec: this.bPeakBytesPerSec,
+          warmupRuns: parsed.data.warmupRuns,
+          repeatRuns: parsed.data.repeatRuns,
+          smokeOnly: parsed.data.smokeOnly,
+          maxRung: parsed.data.maxRung,
+          skipSanitizer: parsed.data.skipSanitizer,
+          timeoutMs: parsed.data.timeoutMs,
+          deviceEnv: lease.env,
+          signal,
+        }),
+    );
+    const summary =
+      `Profile median=${result.profiling.medianLatencyUs.toFixed(2)}us, ` +
+      `speedup=${result.roofline.speedup.toFixed(2)}x, etaHw=${result.roofline.etaHw.toFixed(3)}, ` +
+      `bottleneck=${result.profiling.primaryBottleneck}`;
+    this.recordAudit('ascend_profile', result.ok, startedMs, 1, this.lastEvalDeviceId, undefined, summary);
+    return result;
   }
 
   private async handleRagQuery(args: unknown, startedMs: number): Promise<unknown> {
@@ -634,37 +660,6 @@ export class ScopedMcpToolDispatcher {
       `RAG query(${parsed.data.collection}) executed for "${parsed.data.queryText}"`,
     );
     return result;
-  }
-
-  private reserveEvalQuota(toolName: McpToolName, startedMs: number): BudgetReservation {
-    if (this.localEvalsUsed + 1 > this.maxEvalQuota) {
-      const err = new McpRelayError(
-        'LOCAL_QUOTA_EXCEEDED',
-        `Local dispatch eval quota exceeded for branch '${this.branchId}': ${this.localEvalsUsed}/${this.maxEvalQuota}`,
-      );
-      this.recordAudit(toolName, false, startedMs, 0, undefined, err.code, err.message);
-      throw err;
-    }
-
-    try {
-      this.operationSeq += 1;
-      return this.budget.reserve(
-        `${this.taskId}:${this.branchId}:${toolName}:${this.operationSeq}`,
-        1,
-      );
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.recordAudit(
-        toolName,
-        false,
-        startedMs,
-        0,
-        undefined,
-        'GLOBAL_BUDGET_EXHAUSTED',
-        message,
-      );
-      throw err;
-    }
   }
 
   private recordAudit(

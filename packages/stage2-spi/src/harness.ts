@@ -59,6 +59,8 @@ export interface ScopedMcpEndpoint {
   readonly allowedTools: readonly string[];
   readonly maxEvalQuota: number;
   readonly allowRag: boolean;
+  /** Charged verify/profile operations on this embedded MCP endpoint. */
+  readonly evalsConsumed?: number;
   readonly expiresAt?: string;
   invokeTool(call: ScopedMcpToolCall): Promise<ScopedMcpToolResult>;
   revoke(): Promise<void>;

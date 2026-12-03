@@ -497,7 +497,7 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
 
       // 6. Verify RAG query hits written-back refactor experience and anti-pattern
       const ragRefactorRes = await client.call<{
-        refactorCases: Array<{ id: string; operatorCategory: string; refactorAction: string }>;
+        refactorCases: Array<{ id: string; operatorCategory: string; refactorAction: string; taskId?: string }>;
       }>(RPC_METHODS.RAG_QUERY, {
         kind: 'refactor_cases',
         queryText: 'RmsNorm outer-loop arch-1 refactor',
@@ -506,7 +506,7 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       });
       expect(ragRefactorRes.refactorCases.length).toBeGreaterThan(0);
       expect(
-        ragRefactorRes.refactorCases.some((c) => c.id.startsWith('exp_task-ws-rmsnorm_')),
+        ragRefactorRes.refactorCases.some((c) => c.taskId === 'task-ws-rmsnorm'),
       ).toBe(true);
 
       const ragAntiRes = await client.call<{
