@@ -1,0 +1,57 @@
+{
+  "suiteName": "MultiOps A5 Five Operators",
+  "description": "Local mock/demo verification suite for the five supported Ascend operators. Real A5 execution requires an explicit MULTIOPS_SSH_TARGET and user approval.",
+  "tasks": [
+    {
+      "taskId": "a5-rmsnorm",
+      "operatorName": "RmsNorm",
+      "requirementPrompt": "Implement FP16 RmsNorm with FP32 reduction, 32B tail handling and non-divisible columns.",
+      "initialInputs": [
+        { "name": "x", "dtype": "FP16", "format": "ND", "targetShapes": [[128, 4096], [33, 4099], [1, 32]] },
+        { "name": "weight", "dtype": "FP32", "format": "ND", "targetShapes": [[4096], [4099], [32]] }
+      ],
+      "budgetLimit": { "maxEvals": 16, "maxWallClockMs": 3600000, "maxBranchesK": 2 }
+    },
+    {
+      "taskId": "a5-matmul",
+      "operatorName": "MatMul",
+      "requirementPrompt": "Implement FP16 MatMul with FP32 L0C accumulation and non-divisible M/N/K tiling.",
+      "initialInputs": [
+        { "name": "a", "dtype": "FP16", "format": "ND", "targetShapes": [[128, 256], [33, 131]] },
+        { "name": "b", "dtype": "FP16", "format": "ND", "targetShapes": [[256, 128], [131, 67]] }
+      ],
+      "budgetLimit": { "maxEvals": 16, "maxWallClockMs": 3600000, "maxBranchesK": 2 }
+    },
+    {
+      "taskId": "a5-layernorm",
+      "operatorName": "LayerNorm",
+      "requirementPrompt": "Implement mixed-precision LayerNorm with FP32 affine and non-divisible tail columns.",
+      "initialInputs": [
+        { "name": "x", "dtype": "FP16", "format": "ND", "targetShapes": [[128, 1024], [33, 1027]] },
+        { "name": "gamma", "dtype": "FP32", "format": "ND", "targetShapes": [[1024], [1027]] },
+        { "name": "beta", "dtype": "FP32", "format": "ND", "targetShapes": [[1024], [1027]] }
+      ],
+      "budgetLimit": { "maxEvals": 16, "maxWallClockMs": 3600000, "maxBranchesK": 2 }
+    },
+    {
+      "taskId": "a5-softmax",
+      "operatorName": "Softmax",
+      "requirementPrompt": "Implement numerically stable Softmax over axis=-1 with tail masking.",
+      "initialInputs": [
+        { "name": "x", "dtype": "FP16", "format": "ND", "targetShapes": [[128, 4096], [33, 4099], [1, 32]] }
+      ],
+      "budgetLimit": { "maxEvals": 16, "maxWallClockMs": 3600000, "maxBranchesK": 2 }
+    },
+    {
+      "taskId": "a5-flash-attention",
+      "operatorName": "FlashAttention",
+      "requirementPrompt": "Implement BF16 FlashAttention with online softmax, causal=false coverage and different Q/KV sequence lengths.",
+      "initialInputs": [
+        { "name": "q", "dtype": "BF16", "format": "ND", "targetShapes": [[2, 8, 128, 64], [2, 8, 33, 64]] },
+        { "name": "k", "dtype": "BF16", "format": "ND", "targetShapes": [[2, 8, 128, 64], [2, 8, 129, 64]] },
+        { "name": "v", "dtype": "BF16", "format": "ND", "targetShapes": [[2, 8, 128, 64], [2, 8, 129, 64]] }
+      ],
+      "budgetLimit": { "maxEvals": 16, "maxWallClockMs": 3600000, "maxBranchesK": 2 }
+    }
+  ]
+}

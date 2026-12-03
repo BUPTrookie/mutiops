@@ -13,7 +13,7 @@ const REAL_A5_HOME =
   process.env.MULTIOPS_HOME ??
   '~/.multiops';
 
-const SSH_TARGET = process.env.MULTIOPS_SSH_TARGET ?? 'user@ascend-host.example';
+const SSH_TARGET = process.env.MULTIOPS_SSH_TARGET ?? '';
 const NPU_DEVICE_ID = Number(process.env.MULTIOPS_NPU_DEVICE_ID ?? '0');
 const ROLE_PRESET_MODE = (process.env.MULTIOPS_ROLE_PRESET ?? 'codex-exec').trim().toLowerCase();
 const USE_CLAUDE_LEAD =
@@ -161,7 +161,82 @@ function logEvent(envelope) {
   process.stdout.write(`[${ts}] #${envelope.seq} ${envelope.type}\n`);
 }
 
+function parseCliArgs(argv) {
+  const options = { suite: undefined, out: undefined, dryRun: false, help: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === '--dry-run') options.dryRun = true;
+    else if (token === '--help' || token === '-h') options.help = true;
+    else if (token === '--suite') options.suite = argv[++i];
+    else if (token.startsWith('--suite=')) options.suite = token.slice('--suite='.length);
+    else if (token === '--out') options.out = argv[++i];
+    else if (token.startsWith('--out=')) options.out = token.slice('--out='.length);
+    else throw new Error(`Unknown argument: ${token}`);
+  }
+  return options;
+}
+
+async function loadSuiteFile(suitePath) {
+  const raw = JSON.parse(await fs.readFile(path.resolve(suitePath), 'utf8'));
+  const tasks = Array.isArray(raw) ? raw : raw?.tasks;
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    throw new Error('Suite must contain a non-empty tasks array');
+  }
+  for (const task of tasks) {
+    if (typeof task?.operatorName !== 'string' || task.operatorName.trim().length === 0) {
+      throw new Error('Every suite task requires operatorName');
+    }
+  }
+  return {
+    suiteName: typeof raw?.suiteName === 'string' ? raw.suiteName : 'MultiOps-A5-Suite',
+    description: typeof raw?.description === 'string' ? raw.description : undefined,
+    tasks,
+    sourcePath: path.resolve(suitePath),
+  };
+}
+
 async function main() {
+  const opts = parseCliArgs(process.argv.slice(2));
+  if (opts.help) {
+    process.stdout.write(
+      'Usage: node scripts/run-a5-real-e2e.mjs --suite <path> --out <path> [--dry-run]\n',
+    );
+    return;
+  }
+  if (opts.suite === undefined || opts.out === undefined) {
+    throw new Error('Both --suite and --out are required (use --dry-run for local planning)');
+  }
+  const suite = await loadSuiteFile(opts.suite);
+  if (opts.dryRun) {
+    const plan = {
+      schemaVersion: '1.0',
+      mode: 'dry-run',
+      suiteName: suite.suiteName,
+      sourcePath: suite.sourcePath,
+      taskCount: suite.tasks.length,
+      tasks: suite.tasks.map((task) => ({
+        taskId: task.taskId,
+        operatorName: task.operatorName,
+        initialInputs: task.initialInputs,
+        budgetLimit: task.budgetLimit,
+      })),
+      sshTargetProvided: SSH_TARGET.length > 0,
+      externalConnections: 0,
+      generatedAt: new Date().toISOString(),
+    };
+    const outPath = path.resolve(opts.out);
+    await fs.mkdir(path.dirname(outPath), { recursive: true });
+    await fs.writeFile(outPath, `${JSON.stringify(plan, null, 2)}
+`, 'utf8');
+    process.stdout.write(
+      `[dry-run] ${suite.tasks.length} operators planned -> ${outPath}
+`,
+    );
+    return;
+  }
+  if (SSH_TARGET.length === 0) {
+    throw new Error('MULTIOPS_SSH_TARGET is required for real A5 execution');
+  }
   const startedAt = Date.now();
   logSection('0. Preparing Clean Real A5 Workspace');
   await fs.rm(REAL_A5_HOME, { recursive: true, force: true });
@@ -383,7 +458,8 @@ async function main() {
       eventCount: eventsRes.events.length,
     };
 
-    const summaryOutPath = path.join(REAL_A5_HOME, 'e2e_summary.json');
+    const summaryOutPath = path.resolve(opts.out);
+    await fs.mkdir(path.dirname(summaryOutPath), { recursive: true });
     await fs.writeFile(summaryOutPath, JSON.stringify(summary, null, 2), 'utf8');
 
     logSection('7. Real A5 E2E Summary');

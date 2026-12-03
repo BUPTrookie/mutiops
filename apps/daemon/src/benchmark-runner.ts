@@ -8,6 +8,7 @@ import {
 } from '@multiops/agent-harness';
 import {
   NpuDeviceLeaseManager,
+  computeSourceSetSha256,
   type AscendToolchainPort,
 } from '@multiops/ascend-toolchain';
 import {
@@ -20,6 +21,7 @@ import {
   type RoleHarnessBinding,
   type TaskLifecycleState,
   type TaskMeta,
+  type TimingEvidence,
 } from '@multiops/contracts';
 import { createEmbeddingProviderFromEnv, LocalHybridRagEngine } from '@multiops/rag-engine';
 import { Stage1ConfirmOverridesSchema } from '@multiops/stage1-design';
@@ -98,6 +100,22 @@ export interface BenchmarkTaskResult {
   taskId: string;
   operatorName: string;
   finalState: TaskLifecycleState | 'ERROR';
+  requestedConfig?: Record<string, unknown>;
+  effectiveConfig?: Record<string, unknown>;
+  durationMs?: number;
+  rungStats?: {
+    rung0Attempted: number;
+    rung0Passed: number;
+    rung1Passed: number;
+    rung2Passed: number;
+    rung3Passed: number;
+    earlyPrunedCount: number;
+  };
+  manifestSha256?: string;
+  sourceSha256?: string;
+  artifactSha256?: string;
+  timing?: TimingEvidence;
+  device?: string;
   deliveredCorrectly: boolean;
   accuracyPassed: boolean;
   sanitizerZeroError: boolean;
@@ -234,6 +252,23 @@ export function formatBenchmarkMarkdownReport(report: BenchmarkReport): string {
   for (const r of report.results) {
     lines.push(
       `| ${r.taskId} | ${r.operatorName} | ${r.finalState} | ${r.deliveredCorrectly ? 'PASS' : 'FAIL'} | ${formatNum(r.medianLatencyUs, 3)} | ${formatNum(r.speedupVsBase, 3)} | ${formatNum(r.gainVsFirst, 3)} | ${formatNum(r.etaHw, 4)} | ${r.primaryBottleneck ?? 'n/a'} | ${r.evalsUsed} | ${r.branchesCreated} |`,
+    );
+  }
+
+  lines.push(
+    '',
+    '## Per-Task Evidence',
+    '',
+    '| Task ID | Requested | Effective | Duration (ms) | R0/R1/R2/R3 | manifest SHA | source SHA | artifact SHA | timing | device |',
+    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
+  );
+  for (const r of report.results) {
+    const rungs =
+      r.rungStats !== undefined
+        ? `${r.rungStats.rung0Passed}/${r.rungStats.rung1Passed}/${r.rungStats.rung2Passed}/${r.rungStats.rung3Passed}`
+        : 'n/a';
+    lines.push(
+      `| ${r.taskId} | ${r.requestedConfig ? JSON.stringify(r.requestedConfig) : 'n/a'} | ${r.effectiveConfig ? JSON.stringify(r.effectiveConfig) : 'n/a'} | ${formatNum(r.durationMs, 0)} | ${rungs} | ${r.manifestSha256 ?? 'n/a'} | ${r.sourceSha256 ?? 'n/a'} | ${r.artifactSha256 ?? 'n/a'} | ${r.timing ? `${r.timing.method}@${r.timing.protocolVersion}` : 'n/a'} | ${r.device ?? 'n/a'} |`,
     );
   }
 
@@ -391,10 +426,50 @@ export async function runBenchmarkSuite(
         Boolean(bestMetrics?.accuracyPassed) &&
         Boolean(bestMetrics?.sanitizerZeroError);
 
+      const layout = workspaceManager.getLayout(taskId);
+      let reportEvidence:
+        | {
+            verificationEvidence?: {
+              accuracy?: { sourceSha256?: string; artifactSha256?: string };
+            };
+            timing?: TimingEvidence;
+          }
+        | undefined;
+      try {
+        reportEvidence = JSON.parse(
+          await fs.readFile(
+            path.join(layout.deliveryDir, 'verification_report.json'),
+            'utf8',
+          ),
+        ) as typeof reportEvidence;
+      } catch {
+        reportEvidence = undefined;
+      }
+      const strategyState = await workspaceManager
+        .loadStage2State<{ publicSnapshot?: { rungStats?: NonNullable<BenchmarkTaskResult['rungStats']> } }>(taskId)
+        .catch(() => undefined);
+      const sourceSha256 = await computeSourceSetSha256(
+        path.join(layout.deliveryDir, 'source'),
+      ).catch(() => undefined);
       return {
         taskId,
         operatorName: spec.operatorName,
         finalState: snap.state,
+        requestedConfig: resolvedStage2.requested,
+        effectiveConfig: resolvedStage2.effective as Record<string, unknown>,
+        durationMs: wallClockMs,
+        ...(strategyState?.publicSnapshot?.rungStats !== undefined
+          ? { rungStats: strategyState.publicSnapshot.rungStats }
+          : {}),
+        ...(snap.checkpoint.frozenManifestSha256 !== undefined
+          ? { manifestSha256: snap.checkpoint.frozenManifestSha256 }
+          : {}),
+        ...(sourceSha256 !== undefined ? { sourceSha256 } : {}),
+        ...(reportEvidence?.verificationEvidence?.accuracy?.artifactSha256 !== undefined
+          ? { artifactSha256: reportEvidence.verificationEvidence.accuracy.artifactSha256 }
+          : {}),
+        ...(reportEvidence?.timing !== undefined ? { timing: reportEvidence.timing } : {}),
+        device: environment.npuDeviceName,
         deliveredCorrectly,
         accuracyPassed: Boolean(bestMetrics?.accuracyPassed),
         sanitizerZeroError: Boolean(bestMetrics?.sanitizerZeroError),
