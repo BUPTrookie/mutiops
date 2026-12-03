@@ -1636,6 +1636,20 @@ export class RealCANNToolchainRunner implements AscendToolchainPort {
           benchFailureReason = 'benchmark reported a different ABI version than the runner probed';
         } else if (benchParsed.device === 'cpu') {
           benchFailureReason = 'benchmark fell back to CPU; real-device profiling requires NPU';
+        } else if (benchParsed.timing?.protocolVersion !== '2') {
+          benchFailureReason = 'benchmark timing protocol is not version 2';
+        } else if (benchParsed.timing?.method !== 'npu_event') {
+          benchFailureReason = 'benchmark timing method is not an NPU device event';
+        } else if (benchParsed.timing?.primaryCaseId !== manifest.primaryCaseId) {
+          benchFailureReason = `benchmark primary case ${benchParsed.timing?.primaryCaseId ?? 'missing'} does not match manifest primary ${manifest.primaryCaseId}`;
+        } else if (
+          !Array.isArray(benchParsed.timing?.samplesUs) ||
+          benchParsed.timing.samplesUs.length === 0 ||
+          benchParsed.timing.samplesUs.some(
+            (sample) => !Number.isFinite(sample) || sample <= 0,
+          )
+        ) {
+          benchFailureReason = 'benchmark has no valid device-event samples for the manifest primary case';
         }
       } catch (err) {
         benchFailureReason = `Stream-sync benchmark emitted no valid JSON: ${
@@ -1749,7 +1763,12 @@ export class RealCANNToolchainRunner implements AscendToolchainPort {
       devicePrimaryUs !== undefined &&
       Number.isFinite(devicePrimaryUs) &&
       devicePrimaryUs > 0 &&
-      benchParsed?.validMeasurements !== false;
+      benchParsed?.validMeasurements !== false &&
+      benchParsed?.timing?.protocolVersion === '2' &&
+      benchParsed?.timing?.method === 'npu_event' &&
+      benchParsed?.timing?.primaryCaseId === manifest.primaryCaseId &&
+      Array.isArray(benchParsed?.timing?.samplesUs) &&
+      benchParsed.timing.samplesUs.length > 0;
     if (!deviceTimingValid && benchFailureReason === undefined) {
       benchFailureReason = 'no valid device-event primary measurement';
     }

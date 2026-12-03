@@ -570,6 +570,11 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
   private readonly now: () => number;
   /** Devices whose previous remote job has not yet been confirmed terminated. */
   private readonly quarantinedDevices = new Map<string, string>();
+  /** Remote candidate directories whose previous job may still be running. */
+  private readonly quarantinedRemoteDirs = new Map<
+    string,
+    { markerPath: string; lockPath: string }
+  >();
   private deviceJobSeq = 0;
 
   constructor(options: SshRemoteCannRunnerOptions) {
@@ -673,6 +678,29 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     }
   }
 
+  private async ensureRemoteDirectoryUsable(
+    remoteDir: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const pending = this.quarantinedRemoteDirs.get(remoteDir);
+    if (pending === undefined) {
+      return { ok: true };
+    }
+    if (
+      await this.confirmRemoteDeviceIdle(
+        undefined,
+        pending.markerPath,
+        pending.lockPath,
+      )
+    ) {
+      this.quarantinedRemoteDirs.delete(remoteDir);
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      reason: `remote work directory ${remoteDir} is quarantined: the previous job has not been confirmed terminated`,
+    };
+  }
+
   /**
    * Run one device-bound command with a hard remote deadline, a locatable job marker and
    * a bounded cancel/termination confirmation. If the local SSH process is aborted and
@@ -687,13 +715,14 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       timeoutMs?: number;
       signal?: AbortSignal;
       isolate?: boolean;
+      remoteDir?: string;
     },
   ): Promise<SshExecResult> {
     const physical = (deviceId ?? this.defaultDeviceId).replace(/[^a-zA-Z0-9_.-]/g, '_');
     const key = this.deviceKey(deviceId);
     const previousMarker = this.quarantinedDevices.get(key);
+    const lockPath = `/tmp/multiops-a5-npu-${physical}.lock`;
     if (previousMarker !== undefined) {
-      const lockPath = `/tmp/multiops-a5-npu-${physical}.lock`;
       if (await this.confirmRemoteDeviceIdle(deviceId, previousMarker, lockPath)) {
         this.quarantinedDevices.delete(key);
       } else {
@@ -705,6 +734,12 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         };
       }
     }
+    if (opts.remoteDir !== undefined) {
+      const dirState = await this.ensureRemoteDirectoryUsable(opts.remoteDir);
+      if (!dirState.ok) {
+        return { exitCode: 125, stdout: '', stderr: dirState.reason, durationMs: 1 };
+      }
+    }
 
     this.deviceJobSeq += 1;
     const jobId = createHash('sha256')
@@ -712,7 +747,6 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       .digest('hex')
       .slice(0, 16);
     const markerPath = `/tmp/multiops-a5-job-${jobId}.pid`;
-    const lockPath = `/tmp/multiops-a5-npu-${physical}.lock`;
     const timeoutSeconds = Math.max(1, Math.ceil((opts.timeoutMs ?? 300_000) / 1000));
     const lockSeconds = timeoutSeconds + 5;
     const wrapper =
@@ -721,17 +755,34 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       `wait "$pid"; rc=$?; rm -f ${shellQuote(markerPath)}; exit $rc`;
     const cmd = `flock -w ${lockSeconds} ${shellQuote(lockPath)} -c ${shellQuote(wrapper)}`;
     try {
-      return await this.runRemoteBash(cmd, {
+      const result = await this.runRemoteBash(cmd, {
         cwd: opts.cwd,
         timeoutMs: (opts.timeoutMs ?? 300_000) + 10_000,
         signal: opts.signal,
         isolate: opts.isolate,
       });
+      // A transport timeout or an SSH disconnect (255) means the local process ended
+      // before any remote exit record existed. Confirm the marker/lock is gone before
+      // allowing this device or work directory to be reused. Ordinary non-zero exits
+      // carry a definitive remote process record and are returned directly.
+      if (result.timedOut === true || result.exitCode === 255) {
+        const confirmed = await this.confirmRemoteDeviceIdle(deviceId, markerPath, lockPath);
+        if (!confirmed) {
+          this.quarantinedDevices.set(key, markerPath);
+          if (opts.remoteDir !== undefined) {
+            this.quarantinedRemoteDirs.set(opts.remoteDir, { markerPath, lockPath });
+          }
+        }
+      }
+      return result;
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
         const confirmed = await this.confirmRemoteDeviceIdle(deviceId, markerPath, lockPath);
         if (!confirmed) {
           this.quarantinedDevices.set(key, markerPath);
+          if (opts.remoteDir !== undefined) {
+            this.quarantinedRemoteDirs.set(opts.remoteDir, { markerPath, lockPath });
+          }
         }
         throw err;
       }
@@ -941,6 +992,24 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
   private async buildUnlocked(req: BuildRequest): Promise<BuildResult> {
     const startedMs = this.now();
     const remoteDir = this.getRemoteWorkDir(req.workDir);
+    const dirGuard = await this.ensureRemoteDirectoryUsable(remoteDir);
+    if (!dirGuard.ok) {
+      return {
+        ok: false,
+        exitCode: 125,
+        durationMs: Math.max(1, this.now() - startedMs),
+        ccacheHitRate: 0,
+        diagnostics: [
+          {
+            severity: 'error',
+            file: 'remote-workdir',
+            code: 'REMOTE_JOB_QUARANTINED',
+            message: dirGuard.reason,
+          },
+        ],
+        rawLog: `[remote-quarantine] ${dirGuard.reason}`,
+      };
+    }
 
     // Every build publishes a fresh source snapshot. A plain tar overlay would leave
     // files that were deleted locally (for example `old.cpp`) visible to the toolchain.
@@ -1118,6 +1187,45 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     }
   }
 
+  /**
+   * A local `.build-meta.json` is not enough: verify that the registered binaries still
+   * exist in the trusted remote cache with the exact bytes that were registered. Missing
+   * or changed files force a rebuild against the same immutable build key.
+   */
+  private async remoteDriverCacheIsIntact(
+    remoteRoot: string,
+    layout: RunnerDriverLayout,
+    meta: { soSha256: string; sanitizerSoSha256: string },
+    params: { workDir: string; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<boolean> {
+    const checkSha = async (rel: string): Promise<string | undefined> => {
+      const res = await this.runRemoteBashSafe(
+        `sha256sum ${shellQuote(`${remoteRoot}/${rel}`)} 2>/dev/null | awk '{print $1}'`,
+        { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal },
+      );
+      const sha = res.stdout.trim();
+      return res.exitCode === 0 && /^[a-f0-9]{64}$/i.test(sha) ? sha : undefined;
+    };
+    if ((await checkSha(layout.soRel)) !== meta.soSha256) {
+      return false;
+    }
+    if ((await checkSha(layout.sanSoRel)) !== meta.sanitizerSoSha256) {
+      return false;
+    }
+    const files = await this.runRemoteBashSafe(
+      [
+        `find ${shellQuote(remoteRoot)} -maxdepth 3 -name 'verify_double_golden.*' -print -quit | grep -q .`,
+        `find ${shellQuote(remoteRoot)} -maxdepth 3 -name 'verify_worker.*' -print -quit | grep -q .`,
+        `find ${shellQuote(remoteRoot)} -maxdepth 4 -name '*stream*sync*.py' -print -quit | grep -q .`,
+        `test -x ${shellQuote(`${remoteRoot}/${layout.benchRel}`)}`,
+        `test -x ${shellQuote(`${remoteRoot}/${layout.sanBenchRel}`)}`,
+        'echo CACHE_READY',
+      ].join(' && '),
+      { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal },
+    );
+    return files.exitCode === 0;
+  }
+
   private async buildRunnerDriver(params: {
     workDir: string;
     sourceDir: string;
@@ -1129,10 +1237,16 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     repeatRuns: number;
     manifestSha256?: string;
   }): Promise<
-    | { ok: true; layout: RunnerDriverLayout; abiVersion: 1 | 2 }
+    | { ok: true; layout: RunnerDriverLayout; abiVersion: 1 | 2; remoteRoot: string }
     | { ok: false; reason: string; layout: RunnerDriverLayout; source: 'candidate' | 'tool' }
   > {
-    const remoteDir = this.getRemoteWorkDir(params.workDir);
+    const guardLayout = runnerDriverLayout(params.workDir);
+    const dirGuard = await this.ensureRemoteDirectoryUsable(
+      this.getRemoteWorkDir(params.workDir),
+    );
+    if (!dirGuard.ok) {
+      return { ok: false, layout: guardLayout, source: 'tool', reason: dirGuard.reason };
+    }
     const sourceSha256 = await computeSourceSetSha256(params.sourceDir);
     const manifestSha256 =
       params.manifestSha256 ??
@@ -1151,6 +1265,10 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       generatorVersion: RUNNER_DRIVER_GENERATOR_VERSION,
       toolchainSignature,
     });
+    // The trusted driver cache is keyed by content and lives outside the candidate
+    // source snapshot, so a normal `build` that replaces the source tree can never
+    // delete the registered runner binaries used by a later R2.
+    const remoteRoot = `${this.remoteWorkRoot}/.trusted-drivers/${buildKey}`;
     const existing = await readBuildMeta(params.workDir, buildKey);
     if (existing !== undefined) {
       const cacheLayout = runnerDriverLayout(params.workDir);
@@ -1159,8 +1277,11 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         repeatRuns: params.repeatRuns,
       });
       const currentHarness = await computeDriverHarnessSha256(cacheLayout);
-      if (currentHarness === existing.harnessSha256) {
-        return { ok: true, layout: cacheLayout, abiVersion: existing.abiVersion };
+      if (
+        currentHarness === existing.harnessSha256 &&
+        (await this.remoteDriverCacheIsIntact(remoteRoot, cacheLayout, existing, params))
+      ) {
+        return { ok: true, layout: cacheLayout, abiVersion: existing.abiVersion, remoteRoot };
       }
     }
     const layout = await assembleRunnerDriver({
@@ -1170,7 +1291,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       manifest: params.manifest,
       npuArch: this.npuArch,
     });
-    const remoteDriver = `${remoteDir}/${layout.relRoot}`;
+    const remoteDriver = `${remoteRoot}/${layout.relRoot}`;
     const sync = async (): Promise<void> => {
       await this.syncDirectoryToRemote(layout.absRoot, remoteDriver, {
         cleanRemote: true,
@@ -1188,7 +1309,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       const configure = await this.runRemoteBashSafe(
         [
           this.buildCannEnvPrefix(),
-          `cd ${shellQuote(remoteDir)}`,
+          `cd ${shellQuote(remoteRoot)}`,
           `cmake -S ${shellQuote(layout.relRoot)} -B ${shellQuote(buildDir)} -DSOC_VERSION=${shellQuote(this.socVersion)}${sanitizer ? ' -DENABLE_SANITIZER=ON' : ''}`,
         ].join(' && '),
         { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal, isolate: true },
@@ -1199,7 +1320,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       const build = await this.runRemoteBashSafe(
         [
           this.buildCannEnvPrefix(),
-          `cd ${shellQuote(remoteDir)}`,
+          `cd ${shellQuote(remoteRoot)}`,
           `cmake --build ${shellQuote(buildDir)} -j${target !== undefined ? ` --target ${target}` : ''}`,
         ].join(' && '),
         { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal, isolate: true },
@@ -1255,7 +1376,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     }
 
     const probe = await this.probeRemoteAbi(`${remoteDriver}/build/libmultiops_op.so`, {
-      remoteCwd: remoteDir,
+      remoteCwd: remoteRoot,
       localCwd: params.workDir,
       timeoutMs: params.timeoutMs,
       signal: params.signal,
@@ -1375,7 +1496,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       sanitizerSoSha256: sanSoSha,
       builtAt: new Date().toISOString(),
     });
-    return { ok: true, layout, abiVersion: probe.abiVersion };
+    return { ok: true, layout, abiVersion: probe.abiVersion, remoteRoot };
   }
 
   private async loadFrozenManifest(
@@ -1401,6 +1522,28 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
 
   private async verifyAccuracyAndMemoryUnlocked(req: VerifyRequest): Promise<VerifyResult> {
     const startedMs = this.now();
+    const guardRemoteDir = this.getRemoteWorkDir(req.workDir);
+    const dirGuard = await this.ensureRemoteDirectoryUsable(guardRemoteDir);
+    if (!dirGuard.ok) {
+      return {
+        ok: false,
+        accuracy: emptyAccuracyResult(dirGuard.reason),
+        sanitizer: {
+          passed: false,
+          zeroError: false,
+          issueCount: 1,
+          issues: [{ kind: 'other', message: dirGuard.reason }],
+          rawSummary: dirGuard.reason,
+          completed: false,
+          executedCaseIds: [],
+        },
+        achievedRung: 'rung2_full_verify',
+        durationMs: Math.max(1, this.now() - startedMs),
+        rawLog: `[remote-quarantine] ${dirGuard.reason}`,
+        toolFailure: { reason: dirGuard.reason },
+        failureSource: 'tool',
+      };
+    }
     const deviceId = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? this.defaultDeviceId;
 
     const isSmoke = req.smokeOnly === true || req.maxRung === 'rung1_smoke';
@@ -1479,19 +1622,16 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         failureSource: 'tool',
       };
     }
-    const { layout, abiVersion } = built;
+    const { layout, abiVersion, remoteRoot } = built;
     const remoteDir = this.getRemoteWorkDir(req.workDir);
-    const remoteSo = `${remoteDir}/${layout.soRel}`;
+    const remoteSo = `${remoteRoot}/${layout.soRel}`;
 
     await this.syncDirectoryToRemote(req.workDir, remoteDir, {
       timeoutMs: req.timeoutMs,
       signal: req.signal,
     });
-    if (
-      (await fileExists(localFrozen)) &&
-      path.resolve(localFrozen) !== path.resolve(path.join(req.workDir, 'frozen'))
-    ) {
-      await this.syncDirectoryToRemote(localFrozen, `${remoteDir}/frozen`, {
+    if (await fileExists(localFrozen)) {
+      await this.syncDirectoryToRemote(localFrozen, `${remoteRoot}/frozen`, {
         cleanRemote: true,
         timeoutMs: req.timeoutMs,
         signal: req.signal,
@@ -1549,7 +1689,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     const verifyFlags = isSmoke ? ' --smoke-only --max-cases 2' : '';
     const goldenScript = [
       this.buildCannEnvPrefix(deviceId),
-      `cd ${shellQuote(remoteDir)}`,
+      `cd ${shellQuote(remoteRoot)}`,
       `${shellQuote(this.pythonBin)} ${layout.verifierRel} --work-dir . --frozen-dir ./frozen --worker-script ${layout.workerRel} --so ${shellQuote(remoteSo)} --abi-version ${abiVersion} --isolation-command ${shellQuote(JSON.stringify(this.workerIsolationCommand))}${expectationFlags}${verifyFlags}`,
     ].join(' && ');
     // The trusted verifier parent runs outside the candidate domain and only the worker
@@ -1558,6 +1698,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       cwd: req.workDir,
       timeoutMs: req.timeoutMs,
       signal: req.signal,
+      remoteDir,
     });
     throwIfAborted(req.signal);
 
@@ -1672,7 +1813,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       };
       sanExitCode = 0;
     } else {
-      const remoteSanSo = `${remoteDir}/${layout.sanSoRel}`;
+      const remoteSanSo = `${remoteRoot}/${layout.sanSoRel}`;
       // Verify the actual sanitizer-instrumented library before launching the sanitizer.
       // A stale/mismatched remote file must never execute candidate code.
       const expectedSanSha =
@@ -1703,7 +1844,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       } else {
       const sanScript = [
         this.buildCannEnvPrefix(deviceId),
-        `cd ${shellQuote(remoteDir)}`,
+        `cd ${shellQuote(remoteRoot)}`,
         `mssanitizer -t memcheck -- ${layout.sanBenchRel} --warmup 0 --repeat 1 --case-ids ${shellQuote(expectedCaseIds.join(','))} --artifact-path ${shellQuote(remoteSanSo)}`,
       ].join(' && ');
       const sanRes = await this.runDeviceJob(deviceId, sanScript, {
@@ -1711,6 +1852,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         timeoutMs: req.timeoutMs,
         signal: req.signal,
         isolate: true,
+        remoteDir,
       });
       throwIfAborted(req.signal);
       sanExitCode = sanRes.exitCode;
@@ -1903,6 +2045,13 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       toolFailure: { reason },
     });
 
+    const dirGuard = await this.ensureRemoteDirectoryUsable(
+      this.getRemoteWorkDir(req.workDir),
+    );
+    if (!dirGuard.ok) {
+      return fallbackProfile(dirGuard.reason, 125);
+    }
+
     const loaded = await this.loadFrozenManifest(
       localFrozen,
       req.workDir,
@@ -1929,20 +2078,17 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     if (!built.ok) {
       return fallbackProfile(built.reason, 1);
     }
-    const { layout, abiVersion } = built;
+    const { layout, abiVersion, remoteRoot } = built;
     const remoteDir = this.getRemoteWorkDir(req.workDir);
-    const remoteSo = `${remoteDir}/${layout.soRel}`;
+    const remoteSo = `${remoteRoot}/${layout.soRel}`;
 
     await this.syncDirectoryToRemote(req.workDir, remoteDir, {
       timeoutMs: req.timeoutMs,
       signal: req.signal,
     });
-    if (
-      (await fileExists(localFrozen)) &&
-      path.resolve(localFrozen) !== path.resolve(path.join(req.workDir, 'frozen'))
-    ) {
+    if (await fileExists(localFrozen)) {
       // Upload the exact immutable task-level frozen copy used for reference.
-      await this.syncDirectoryToRemote(localFrozen, `${remoteDir}/frozen`, {
+      await this.syncDirectoryToRemote(localFrozen, `${remoteRoot}/frozen`, {
         cleanRemote: true,
         timeoutMs: req.timeoutMs,
         signal: req.signal,
@@ -1962,7 +2108,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     ].join('');
     const benchScript = [
       this.buildCannEnvPrefix(deviceId),
-      `cd ${shellQuote(remoteDir)}`,
+      `cd ${shellQuote(remoteRoot)}`,
       `${shellQuote(this.pythonBin)} ${layout.streamBenchRel} --work-dir . --frozen-dir ./frozen --so ${shellQuote(remoteSo)} --abi-version ${abiVersion} --warmup ${warmupRuns} --repeat ${repeatRuns}${benchExpectations}`,
     ].join(' && ');
     const benchRes = await this.runDeviceJob(deviceId, benchScript, {
@@ -1970,6 +2116,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       timeoutMs: req.timeoutMs,
       signal: req.signal,
       isolate: true,
+      remoteDir,
     });
     throwIfAborted(req.signal);
 
@@ -1979,7 +2126,9 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     let benchFailureReason: string | undefined;
     let executedCaseIds = extractExecutedCaseIds(benchRes.stdout);
     if (benchRes.exitCode !== 0) {
-      benchFailureReason = `Stream-sync benchmark exited with code ${benchRes.exitCode}`;
+      benchFailureReason = benchRes.stderr.includes('quarantined')
+        ? benchRes.stderr.trim()
+        : `Stream-sync benchmark exited with code ${benchRes.exitCode}`;
     } else {
       try {
         benchParsed = BenchmarkOutputSchema.parse(extractMarkedJsonPayload(benchRes.stdout));
@@ -2007,6 +2156,20 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
           benchFailureReason = 'benchmark reported a different ABI version than the runner probed';
         } else if (benchParsed.device === 'cpu') {
           benchFailureReason = 'benchmark fell back to CPU; real-device profiling requires NPU';
+        } else if (benchParsed.timing?.protocolVersion !== '2') {
+          benchFailureReason = 'benchmark timing protocol is not version 2';
+        } else if (benchParsed.timing?.method !== 'npu_event') {
+          benchFailureReason = 'benchmark timing method is not an NPU device event';
+        } else if (benchParsed.timing?.primaryCaseId !== manifest.primaryCaseId) {
+          benchFailureReason = `benchmark primary case ${benchParsed.timing?.primaryCaseId ?? 'missing'} does not match manifest primary ${manifest.primaryCaseId}`;
+        } else if (
+          !Array.isArray(benchParsed.timing?.samplesUs) ||
+          benchParsed.timing.samplesUs.length === 0 ||
+          benchParsed.timing.samplesUs.some(
+            (sample) => !Number.isFinite(sample) || sample <= 0,
+          )
+        ) {
+          benchFailureReason = 'benchmark has no valid device-event samples for the manifest primary case';
         }
       } catch (err) {
         benchFailureReason = `Stream-sync benchmark emitted no valid JSON: ${
@@ -2043,7 +2206,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         const outDir = `./prof_out_${index}`;
         const profScript = [
           this.buildCannEnvPrefix(deviceId),
-          `cd ${shellQuote(remoteDir)}`,
+          `cd ${shellQuote(remoteRoot)}`,
           `rm -rf ${outDir} && mkdir -p ${outDir}`,
           `msprof --output=${outDir} --ai-core=on --aic-metrics=PipeUtilization --task-time=on --export=on --summary-format=csv ${layout.benchRel} --warmup ${warmupRuns} --repeat ${repeatRuns} --case-ids ${shellQuote(caseId)} --artifact-path ${shellQuote(remoteSo)}`,
           `SUMMARY_CSV="$(find ${outDir} -type f -name 'op_summary*.csv' | sort | head -n 1)"`,
@@ -2056,6 +2219,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
           timeoutMs: req.timeoutMs,
           signal: req.signal,
           isolate: true,
+          remoteDir,
         });
         throwIfAborted(req.signal);
         profExitCode = profRes.exitCode;
@@ -2126,7 +2290,12 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       devicePrimaryUs !== undefined &&
       Number.isFinite(devicePrimaryUs) &&
       devicePrimaryUs > 0 &&
-      benchParsed?.validMeasurements !== false;
+      benchParsed?.validMeasurements !== false &&
+      benchParsed?.timing?.protocolVersion === '2' &&
+      benchParsed?.timing?.method === 'npu_event' &&
+      benchParsed?.timing?.primaryCaseId === manifest.primaryCaseId &&
+      Array.isArray(benchParsed?.timing?.samplesUs) &&
+      benchParsed.timing.samplesUs.length > 0;
     if (!deviceTimingValid && benchFailureReason === undefined) {
       benchFailureReason = 'no valid device-event primary measurement';
     }

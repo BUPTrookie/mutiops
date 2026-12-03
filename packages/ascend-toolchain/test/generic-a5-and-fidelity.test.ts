@@ -268,6 +268,24 @@ describe('Generic A5 C ABI v2 & multi-operator scaffolds', () => {
     expect(a5Bench).toContain('geoMeanLatencyUs');
     expect(a5Bench).toContain('primaryShapeLatencyUs');
     expect(a5Bench).toContain('torch.randint');
+    // ABI v1/v2 prepare outputs, descriptors, attrs and stream before warmup; the timed
+    // section only invokes the prepared launcher.
+    expect(a5Bench).toContain('def _prepare_abi_v2');
+    expect(a5Bench).toContain('def _prepare_legacy_abi');
+    expect(a5Bench).toContain('_run_abi_v2.prepare = _prepare_abi_v2');
+    expect(a5Bench).toContain('candidate_fn.prepare(');
+    const eventTimedRegion =
+      /start_event\.record\(\)([\s\S]*?)end_event\.record\(\)/.exec(a5Bench)?.[1] ?? '';
+    expect(eventTimedRegion).toContain('_launch_kernel()');
+    for (const forbidden of [
+      'torch.empty',
+      '_to_tensor_desc',
+      'json.dumps',
+      '.contiguous(',
+      'torch.empty_like',
+    ]) {
+      expect(eventTimedRegion).not.toContain(forbidden);
+    }
 
     // Local python-scripts.ts delegates to the shared manifest-driven generator
     const localVerify = buildDoubleGoldenDriverScript(intBoolContract);
@@ -391,6 +409,14 @@ describe('Audit defect fixes & multi-fidelity evaluation', () => {
             repeatRuns: 3,
             samplesUs: [10.0, 10.2, 10.1, 4.0, 4.2, 4.1],
             medianLatencyUs: 7.1,
+            timing: {
+              protocolVersion: '2',
+              method: 'npu_event',
+              primaryCaseId: 'normal_main',
+              samplesUs: [10.0, 10.2, 10.1],
+              warmupRuns: 2,
+              repeatRuns: 3,
+            },
             geoMeanLatencyUs: 6.435,
             primaryShapeLatencyUs: 10.1,
             executedCaseIds: ['normal_main', 'mid_shape', 'boundary_min_1x1', 'tail_odd_37'],

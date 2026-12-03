@@ -3068,7 +3068,12 @@ def _load_candidate_runner(work_dir: Path, eps_default: float, so_path=None, for
             ]
             lib.launch_op.restype = ctypes.c_int
 
-            def _run_abi_v2(*tensors, output_specs=None, attrs=None):
+            def _prepare_abi_v2(*tensors, output_specs=None, attrs=None):
+                """Allocate outputs, descriptors, attrs and stream exactly once.
+
+                The returned closure only calls launch_op; the benchmark may therefore
+                time it with NPU events without allocating inside the measurement window.
+                """
                 contig_inputs = [t.contiguous() for t in tensors]
                 if not output_specs:
                     raise ValueError("ABI v2 runner requires explicit manifest output specs")
@@ -3085,17 +3090,26 @@ def _load_candidate_runner(work_dir: Path, eps_default: float, so_path=None, for
                     if (hasattr(torch, "npu") and torch.npu.is_available())
                     else 0
                 )
-                rc = lib.launch_op(
-                    len(contig_inputs),
-                    in_arr,
-                    len(out_tensors),
-                    out_arr,
-                    attrs_bytes,
-                    stream,
-                )
-                if rc != 0:
-                    raise RuntimeError(f"launch_op (ABI v2) rejected the tensor contract with status {rc}")
-                return out_tensors[0] if len(out_tensors) == 1 else tuple(out_tensors)
+
+                def _launch():
+                    rc = lib.launch_op(
+                        len(contig_inputs),
+                        in_arr,
+                        len(out_tensors),
+                        out_arr,
+                        attrs_bytes,
+                        stream,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"launch_op (ABI v2) rejected the tensor contract with status {rc}")
+                    return out_tensors[0] if len(out_tensors) == 1 else tuple(out_tensors)
+
+                return _launch
+
+            def _run_abi_v2(*tensors, output_specs=None, attrs=None):
+                return _prepare_abi_v2(*tensors, output_specs=output_specs, attrs=attrs)()
+
+            _run_abi_v2.prepare = _prepare_abi_v2
 
             return _run_abi_v2, 2
 
@@ -3111,7 +3125,8 @@ def _load_candidate_runner(work_dir: Path, eps_default: float, so_path=None, for
             ]
             lib.launch_op.restype = ctypes.c_int
 
-            def _run_legacy_abi(*tensors, output_specs=None, attrs=None, eps=eps_default):
+            def _prepare_legacy_abi(*tensors, output_specs=None, attrs=None, eps=eps_default):
+                """Allocate the output and prepare all launch arguments once."""
                 x = tensors[0].contiguous()
                 second = tensors[1].contiguous() if len(tensors) > 1 else x
                 if output_specs:
@@ -3127,18 +3142,29 @@ def _load_candidate_runner(work_dir: Path, eps_default: float, so_path=None, for
                     if (hasattr(torch, "npu") and torch.npu.is_available())
                     else 0
                 )
-                rc = lib.launch_op(
-                    x.data_ptr(),
-                    second.data_ptr(),
-                    y.data_ptr(),
-                    rows,
-                    cols,
-                    eff_eps,
-                    stream,
-                )
-                if rc != 0:
-                    raise RuntimeError(f"launch_op (legacy ABI v1) returned non-zero status {rc}")
-                return y
+
+                def _launch():
+                    rc = lib.launch_op(
+                        x.data_ptr(),
+                        second.data_ptr(),
+                        y.data_ptr(),
+                        rows,
+                        cols,
+                        eff_eps,
+                        stream,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"launch_op (legacy ABI v1) returned non-zero status {rc}")
+                    return y
+
+                return _launch
+
+            def _run_legacy_abi(*tensors, output_specs=None, attrs=None, eps=eps_default):
+                return _prepare_legacy_abi(
+                    *tensors, output_specs=output_specs, attrs=attrs, eps=eps
+                )()
+
+            _run_legacy_abi.prepare = _prepare_legacy_abi
 
             return _run_legacy_abi, 1
 
@@ -3658,10 +3684,20 @@ def main():
         npu_inputs = [t.to(device).contiguous() for t in cpu_inputs]
         use_device_events = device.startswith("npu") and hasattr(torch, "npu")
 
-        def _launch_kernel():
-            if abi_version >= 1:
-                return candidate_fn(*npu_inputs, output_specs=output_specs, attrs=case_attrs)
-            return candidate_fn(*npu_inputs)
+        if hasattr(candidate_fn, "prepare"):
+            # Allocate outputs, descriptors, attrs and stream once before warmup. The
+            # timed closure below only issues the launch call.
+            _prepared_launch = candidate_fn.prepare(
+                *npu_inputs, output_specs=output_specs, attrs=case_attrs
+            )
+
+            def _launch_kernel():
+                return _prepared_launch()
+        else:
+            def _launch_kernel():
+                if abi_version >= 1:
+                    return candidate_fn(*npu_inputs, output_specs=output_specs, attrs=case_attrs)
+                return candidate_fn(*npu_inputs)
 
         # Warmup keeps allocation, copy and ctypes preparation outside the timed region.
         for _ in range(WARMUP_RUNS):

@@ -128,6 +128,9 @@ interface FixtureOptions {
   sanPreflightShaOverride?: string;
   abortVerifierWith?: () => void;
   recoveryExit?: number;
+  verifyTransportFailure?: 'timeout' | 'disconnect';
+  benchTimingMethod?: string;
+  benchTimingPrimaryCaseId?: string;
   contract?: FrozenSpecContract;
   cases?: unknown;
 }
@@ -227,6 +230,17 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
     if (cmd.includes('flock -n') && options.recoveryExit !== undefined) {
       return { exitCode: options.recoveryExit, stdout: '', stderr: 'not confirmed', durationMs: 1 };
     }
+    if (cmd.includes('verify_double_golden.py') && options.verifyTransportFailure !== undefined) {
+      if (options.verifyTransportFailure === 'disconnect') {
+        return {
+          exitCode: 255,
+          stdout: '',
+          stderr: 'Connection reset by peer',
+          durationMs: 1,
+        };
+      }
+      return { exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: true };
+    }
     if (cmd.includes('verify_double_golden.py') && options.abortVerifierWith !== undefined) {
       options.abortVerifierWith();
       const err = new Error('Operation aborted');
@@ -289,8 +303,8 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
             perCaseLatenciesUs: { c0: 10.5, c1: 10.5 },
             timing: {
               protocolVersion: '2',
-              method: 'npu_event',
-              primaryCaseId: 'c0',
+              method: options.benchTimingMethod ?? 'npu_event',
+              primaryCaseId: options.benchTimingPrimaryCaseId ?? 'c0',
               samplesUs: [10, 11],
               warmupRuns: 1,
               repeatRuns: 2,
@@ -984,6 +998,38 @@ describe('remote device job deadline and cancellation quarantine (recheck G5 #5)
       fx.sshCommands.filter((cmd) => cmd.includes('verify_double_golden.py')),
     ).toHaveLength(executedBefore);
   });
+
+  it.each(['timeout', 'disconnect'] as const)(
+    'quarantines a device after a transport %s without a definitive remote exit',
+    async (failure) => {
+      const fx = await setupFixture({
+        verifyTransportFailure: failure,
+        recoveryExit: 42,
+      });
+      const first = await fx.runner.verifyAccuracyAndMemory({
+        workDir: fx.workDir,
+        contract: makeContract(),
+        frozenDirPath: fx.frozenDir,
+      });
+      expect(first.ok).toBe(false);
+      expect(first.failureSource).toBe('tool');
+
+      const verifierCommandsBefore = fx.sshCommands.filter((cmd) =>
+        cmd.includes('verify_double_golden.py'),
+      ).length;
+      expect(verifierCommandsBefore).toBe(1);
+
+      const second = await fx.runner.verifyAccuracyAndMemory({
+        workDir: fx.workDir,
+        contract: makeContract(),
+        frozenDirPath: fx.frozenDir,
+      });
+      expect(second.ok).toBe(false);
+      expect(
+        fx.sshCommands.filter((cmd) => cmd.includes('verify_double_golden.py')),
+      ).toHaveLength(verifierCommandsBefore);
+    },
+  );
 });
 
 describe('profiling coverage / CPU fallback / legacy contract failure (recheck #4/#8)', () => {
@@ -1037,6 +1083,26 @@ describe('profiling coverage / CPU fallback / legacy contract failure (recheck #
     expect(result.profiling.medianLatencyUs).toBeCloseTo(10.5, 4);
     expect(result.roofline.speedup).toBeCloseTo(1, 4);
     expect(result.timing?.method).toBe('npu_event');
+  });
+
+  it('rejects a benchmark that does not report NPU-event timing for the manifest primary', async () => {
+    const hostTiming = await setupFixture({ benchTimingMethod: 'host_sync' });
+    const hostResult = await hostTiming.runner.benchmarkAndProfile({
+      workDir: hostTiming.workDir,
+      contract: makeContract(),
+      frozenDirPath: hostTiming.frozenDir,
+    });
+    expect(hostResult.ok).toBe(false);
+    expect(hostResult.toolFailure?.reason).toContain('NPU device event');
+
+    const wrongPrimary = await setupFixture({ benchTimingPrimaryCaseId: 'c1' });
+    const primaryResult = await wrongPrimary.runner.benchmarkAndProfile({
+      workDir: wrongPrimary.workDir,
+      contract: makeContract(),
+      frozenDirPath: wrongPrimary.frozenDir,
+    });
+    expect(primaryResult.ok).toBe(false);
+    expect(primaryResult.toolFailure?.reason).toContain('primary case');
   });
 
   it('rejects a CPU fallback in real-device verification', async () => {
@@ -1140,6 +1206,47 @@ describe('Stage 2 MCP profile forwards the task frozen directory (recheck #5)', 
     expect(seen).toEqual([frozenDir]);
     budget.dispose();
   }, 30_000);
+});
+
+describe('trusted driver cache survives candidate source snapshots (recheck G5 #4)', () => {
+  it('keeps verify working after an intervening ordinary build replaces the source tree', async () => {
+    const fx = await setupFixture();
+    const contract = makeContract();
+    const first = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract,
+      frozenDirPath: fx.frozenDir,
+    });
+    expect(first.ok).toBe(true);
+    const trustedBuildsBefore = fx.sshCommands.filter(
+      (cmd) => cmd.includes('.multiops-runner/driver') && cmd.includes('cmake --build'),
+    ).length;
+
+    const rebuilt = await fx.runner.build({
+      workDir: fx.workDir,
+      operatorName: contract.operatorName,
+      clean: true,
+    });
+    expect(rebuilt.ok).toBe(true);
+
+    const second = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract,
+      frozenDirPath: fx.frozenDir,
+    });
+    expect(second.ok).toBe(true);
+    expect(second.accuracy.passed).toBe(true);
+    const trustedBuildsAfter = fx.sshCommands.filter(
+      (cmd) => cmd.includes('.multiops-runner/driver') && cmd.includes('cmake --build'),
+    ).length;
+    expect(trustedBuildsAfter).toBe(trustedBuildsBefore);
+    // Ordinary candidate builds target the source snapshot, never the trusted cache.
+    const candidateBuild = fx.sshCommands.find(
+      (cmd) => cmd.includes('cmake -S') && !cmd.includes('.multiops-runner/driver'),
+    );
+    expect(candidateBuild).toBeDefined();
+    expect(candidateBuild).not.toContain('.trusted-drivers');
+  });
 });
 
 describe('immutable cache re-validation (recheck #2)', () => {

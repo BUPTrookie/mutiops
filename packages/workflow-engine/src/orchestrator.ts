@@ -90,12 +90,33 @@ import {
 const HOST_LATENCY_FILENAME = 'host_latency.json';
 const BUDGET_STOP_SUMMARY_FILENAME = 'budget_stop_summary.json';
 
-interface HostLatencyState {
+export interface HostLatencyState {
   baselineLatencyUs?: number;
   firstCandidateLatencyUs?: number;
   timingProtocolVersion?: string;
   primaryCaseId?: string;
   device?: string;
+}
+
+/**
+ * Legacy baselines (no timing protocol marker or a different protocol) remain on disk for
+ * historical display but must never become the denominator of a new-protocol measurement.
+ */
+export function compatibleLatencyBaseline(state: HostLatencyState): {
+  baselineLatencyUs?: number;
+  firstCandidateLatencyUs?: number;
+} {
+  if (state.timingProtocolVersion !== '2') {
+    return {};
+  }
+  return {
+    ...(state.baselineLatencyUs !== undefined
+      ? { baselineLatencyUs: state.baselineLatencyUs }
+      : {}),
+    ...(state.firstCandidateLatencyUs !== undefined
+      ? { firstCandidateLatencyUs: state.firstCandidateLatencyUs }
+      : {}),
+  };
 }
 
 interface PendingStage2CheckpointPayload {
@@ -1088,6 +1109,7 @@ export class DurableWorkflowEngine {
     );
 
     const latencyState = await this.loadHostLatencyState(taskId);
+    const compatibleLatency = compatibleLatencyBaseline(latencyState);
     const meteredToolchain = new MeteredToolchainService({
       port: this.toolchainPort,
       leaseManager: this.leaseManager,
@@ -1170,8 +1192,8 @@ export class DurableWorkflowEngine {
       reworkDiagnostic: checkpoint.latestRejection,
       abortSignal: active.abortController.signal,
       dispatchId,
-      baselineLatencyUs: latencyState.baselineLatencyUs,
-      firstCandidateLatencyUs: latencyState.firstCandidateLatencyUs,
+      baselineLatencyUs: compatibleLatency.baselineLatencyUs,
+      firstCandidateLatencyUs: compatibleLatency.firstCandidateLatencyUs,
       onSnapshotSaved: async (info) => {
         const snapshotEvent = await this.emitEvent(
           taskId,
@@ -1330,8 +1352,9 @@ export class DurableWorkflowEngine {
         if (validLatency) {
           const persistedLatency = await this.loadHostLatencyState(taskId);
           if (
-            persistedLatency.baselineLatencyUs !== undefined ||
-            persistedLatency.firstCandidateLatencyUs !== undefined
+            persistedLatency.timingProtocolVersion === '2' &&
+            (persistedLatency.baselineLatencyUs !== undefined ||
+              persistedLatency.firstCandidateLatencyUs !== undefined)
           ) {
             const baselineUs =
               persistedLatency.baselineLatencyUs ??
@@ -1562,6 +1585,7 @@ export class DurableWorkflowEngine {
     });
 
     const latencyState = await this.loadHostLatencyState(taskId);
+    const compatibleLatency = compatibleLatencyBaseline(latencyState);
     const environment: EnvironmentFingerprint = {
       ...taskMeta.environment,
       ...(this.environmentDefaults ?? {}),
@@ -1595,8 +1619,8 @@ export class DurableWorkflowEngine {
         deliveryDir: layout.deliveryDir,
         expectedManifestSha256: checkpoint.frozenManifestSha256,
         environment,
-        baselineLatencyUs: latencyState.baselineLatencyUs,
-        firstCandidateLatencyUs: latencyState.firstCandidateLatencyUs,
+        baselineLatencyUs: compatibleLatency.baselineLatencyUs,
+        firstCandidateLatencyUs: compatibleLatency.firstCandidateLatencyUs,
         pPeakOpsPerSec: environment.pPeakOpsPerSec,
         bPeakBytesPerSec: environment.bPeakBytesPerSec,
         warmupRuns: opts.warmupRuns,
