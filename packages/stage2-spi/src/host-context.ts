@@ -267,6 +267,10 @@ export interface Stage2ToolchainPort {
     branchId: string,
     opts: { maxEvalQuota: number; allowRag: boolean },
   ): Promise<ScopedMcpEndpoint>;
+  /** Wave-merge hook: fix and durably persist the first valid baseline sample. */
+  persistBaselineSample?(
+    latencyUs: number,
+  ): Promise<{ baselineLatencyUs: number; firstCandidateLatencyUs: number } | undefined>;
 }
 
 /**

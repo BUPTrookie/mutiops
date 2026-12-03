@@ -1573,16 +1573,16 @@ describe('packages/workflow-engine', () => {
     await env.workspaceManager.appendOutbox(
       taskId,
       buildOutboxEntry({
-        entryId: 'cand-full',
+        entryId: 'cand-slow',
         taskId,
         stageRevision: 0,
         actionType: 'candidate.commit',
         replayClass: 'PROCESS_BOUND',
         status: 'completed',
         payload: {
-          candidateId: 'full',
+          candidateId: 'slow',
           branchId: 'arch-0',
-          candidateRef: 'refs/multiops/candidates/full',
+          candidateRef: 'refs/multiops/candidates/slow',
           metrics: {
             accuracyPassed: true,
             sanitizerZeroError: true,
@@ -1593,14 +1593,39 @@ describe('packages/workflow-engine', () => {
         },
       }),
     );
+    await env.workspaceManager.appendOutbox(
+      taskId,
+      buildOutboxEntry({
+        entryId: 'cand-fast',
+        taskId,
+        stageRevision: 0,
+        actionType: 'candidate.commit',
+        replayClass: 'PROCESS_BOUND',
+        status: 'completed',
+        payload: {
+          candidateId: 'fast',
+          branchId: 'arch-1',
+          candidateRef: 'refs/multiops/candidates/fast',
+          metrics: {
+            accuracyPassed: true,
+            sanitizerZeroError: true,
+            medianLatencyUs: 5,
+            speedupVsBase: 2,
+            gainVsFirst: 2,
+          },
+        },
+      }),
+    );
     const afterFull = await hydrate(
       taskId,
       await env.workspaceManager.loadCheckpoint(taskId),
     );
+    // Recovery ranks by the formal best metric, not by Git commit order: the later
+    // 10us commit must not shadow the earlier 5us candidate.
     expect(afterFull.bestCandidate).toMatchObject({
-      candidateId: 'full',
-      candidateRef: 'refs/multiops/candidates/full',
-      metrics: { medianLatencyUs: 10 },
+      candidateId: 'fast',
+      candidateRef: 'refs/multiops/candidates/fast',
+      metrics: { medianLatencyUs: 5 },
     });
   }, 30_000);
 

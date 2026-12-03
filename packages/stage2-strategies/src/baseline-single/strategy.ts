@@ -355,15 +355,25 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
         roofline: profileRes.roofline,
       });
 
+      const fixedBaseline = await ctx.toolchain.persistBaselineSample?.(
+        profileRes.medianLatencyUs,
+      );
       if (state.firstLatencyUs === undefined) {
-        state.firstLatencyUs = profileRes.medianLatencyUs;
+        state.firstLatencyUs =
+          fixedBaseline?.firstCandidateLatencyUs ?? profileRes.medianLatencyUs;
       }
 
       const metrics = buildCandidateMetrics(verifyRes, profileRes, state.firstLatencyUs);
       // The first accepted single-branch sample becomes the fixed baseline/first denominator.
-      if (state.firstLatencyUs !== undefined && state.firstLatencyUs > 0) {
-        metrics.speedupVsBase = state.firstLatencyUs / profileRes.medianLatencyUs;
-        metrics.gainVsFirst = state.firstLatencyUs / profileRes.medianLatencyUs;
+      const baselineUs =
+        fixedBaseline?.baselineLatencyUs ?? state.firstLatencyUs;
+      const firstUs =
+        fixedBaseline?.firstCandidateLatencyUs ?? state.firstLatencyUs;
+      if (baselineUs !== undefined && baselineUs > 0) {
+        metrics.speedupVsBase = baselineUs / profileRes.medianLatencyUs;
+        metrics.gainVsFirst =
+          (firstUs ?? baselineUs) / profileRes.medianLatencyUs;
+        state.firstLatencyUs = firstUs ?? baselineUs;
       }
       const mustAcceptForRework = Boolean(ctx.reworkDiagnostic && !state.reworkResolvedInRevision);
       const isBetter =

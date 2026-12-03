@@ -68,7 +68,10 @@ export interface CreateStage2HostContextDeps {
   dispatchId?: string;
   baselineLatencyUs?: number;
   firstCandidateLatencyUs?: number;
-  onLatencyUpdated?: (baselineLatencyUs: number, firstCandidateLatencyUs: number) => void;
+  onLatencyUpdated?: (
+    baselineLatencyUs: number,
+    firstCandidateLatencyUs: number,
+  ) => void | Promise<void>;
   onHumanAssistanceRequest?: (req: HumanAssistanceRequest) => Promise<HumanAssistanceResponse>;
   emitDomainEvent?: (event: Stage2DomainEvent) => Promise<void>;
 }
@@ -543,18 +546,6 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           skipSanitizer: opts?.skipSanitizer,
           signal: abortSignal,
         });
-        const measuredLatencyUs = res.profiling.medianLatencyUs;
-        const validFirstSample =
-          verifiedBranches.has(branchId) &&
-          res.ok &&
-          res.toolFailure === undefined &&
-          Number.isFinite(measuredLatencyUs) &&
-          measuredLatencyUs > 0;
-        if (validFirstSample && firstCandidateLatencyUs === undefined) {
-          firstCandidateLatencyUs = measuredLatencyUs;
-          baselineLatencyUs = baselineLatencyUs ?? measuredLatencyUs;
-          deps.onLatencyUpdated?.(baselineLatencyUs, firstCandidateLatencyUs);
-        }
         const rawLogRef = await persistRawLog('profile', branchId, res.rawLog);
         await emitDomainEvent({
           kind: 'profiling.collected',
@@ -574,6 +565,29 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           evalConsumed: 1,
           durationMs: res.durationMs,
           rawLogRef,
+        };
+      },
+
+      async persistBaselineSample(
+        latencyUs: number,
+      ): Promise<
+        { baselineLatencyUs: number; firstCandidateLatencyUs: number } | undefined
+      > {
+        if (
+          firstCandidateLatencyUs === undefined &&
+          Number.isFinite(latencyUs) &&
+          latencyUs > 0
+        ) {
+          firstCandidateLatencyUs = latencyUs;
+          baselineLatencyUs = baselineLatencyUs ?? latencyUs;
+          await deps.onLatencyUpdated?.(baselineLatencyUs, firstCandidateLatencyUs);
+        }
+        if (baselineLatencyUs === undefined || firstCandidateLatencyUs === undefined) {
+          return undefined;
+        }
+        return {
+          baselineLatencyUs,
+          firstCandidateLatencyUs,
         };
       },
 

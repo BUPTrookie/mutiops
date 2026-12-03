@@ -403,6 +403,11 @@ describe('Stage3VerificationRunner', () => {
     }
 
     expect(result.cleanSourceDir).not.toBe(result.cleanBuildDir);
+    // Success is packaged into an attempt-local staging directory; only the workflow
+    // publishes it to the final delivery directory after its deadline checks.
+    expect(result.deliveryDir).toContain('delivery-staging-1');
+    expect(result.deliveryDir).not.toBe(fx.deliveryDir);
+    await expect(fs.access(path.join(fx.deliveryDir, 'verification_report.json'))).rejects.toThrow();
     expect(result.metrics.accuracyPassed).toBe(true);
     expect(result.metrics.sanitizerZeroError).toBe(true);
     expect(result.metrics.speedupVsBase).toBeGreaterThan(1);

@@ -74,6 +74,9 @@ export interface RunSubagentBriefResult {
   summary: RunSummary;
   promotedSnapshot?: CandidateSnapshot;
   metrics?: CandidateMetrics;
+  /** Raw profile latency/eligibility for wave-ordered baseline fixing. */
+  profileLatencyUs?: number;
+  profileValid?: boolean;
   interrupted: boolean;
   providerSessionId?: string;
   resumeRejected?: boolean;
@@ -742,6 +745,12 @@ export async function runSubagentBrief(
       summary,
       promotedSnapshot: snapshot,
       metrics,
+      profileLatencyUs: profileRes.medianLatencyUs,
+      profileValid:
+        profileRes.ok &&
+        profileRes.toolFailure === undefined &&
+        Number.isFinite(profileRes.medianLatencyUs) &&
+        profileRes.medianLatencyUs > 0,
       interrupted: false,
       providerSessionId: activeSessionId,
       resumeRejected: execResult.resumeRejected,
@@ -797,6 +806,12 @@ export async function runSubagentBrief(
     return {
       summary,
       metrics,
+      profileLatencyUs: profileRes.medianLatencyUs,
+      profileValid:
+        profileRes.ok &&
+        profileRes.toolFailure === undefined &&
+        Number.isFinite(profileRes.medianLatencyUs) &&
+        profileRes.medianLatencyUs > 0,
       interrupted: false,
       providerSessionId: activeSessionId,
       resumeRejected: execResult.resumeRejected,

@@ -706,6 +706,35 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
       let interruptedInWave = false;
       let fatalInWave: { errorCode: string; retryable: boolean; message: string } | undefined;
 
+      // Fix the baseline in plan order over the whole wave, never by completion order.
+      let waveBaseline:
+        | { baselineLatencyUs: number; firstCandidateLatencyUs: number }
+        | undefined;
+      if (ctx.toolchain.persistBaselineSample !== undefined) {
+        for (let planIdx = 0; planIdx < waveBranches.length; planIdx += 1) {
+          const settledCandidate = settledResults[planIdx]!;
+          if (settledCandidate.status !== 'fulfilled') {
+            continue;
+          }
+          const candidate = settledCandidate.value;
+          if (
+            candidate.interrupted ||
+            candidate.fatalFailure !== undefined ||
+            candidate.profileValid !== true ||
+            candidate.profileLatencyUs === undefined ||
+            candidate.profileLatencyUs <= 0 ||
+            candidate.metrics?.accuracyPassed !== true ||
+            candidate.metrics.sanitizerZeroError !== true
+          ) {
+            continue;
+          }
+          waveBaseline = await ctx.toolchain.persistBaselineSample(
+            candidate.profileLatencyUs,
+          );
+          break;
+        }
+      }
+
       for (let idx = 0; idx < waveBranches.length; idx += 1) {
         const item = waveBranches[idx]!;
         const settled = settledResults[idx]!;
@@ -745,13 +774,50 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
           continue;
         }
 
+        const adjustedOutcome =
+          waveBaseline !== undefined &&
+          subagentOutcome.metrics !== undefined &&
+          subagentOutcome.profileLatencyUs !== undefined &&
+          subagentOutcome.profileLatencyUs > 0
+            ? (() => {
+                const fixedLatency = subagentOutcome.profileLatencyUs!;
+                const metrics = {
+                  ...subagentOutcome.metrics,
+                  speedupVsBase: waveBaseline!.baselineLatencyUs / fixedLatency,
+                  gainVsFirst: waveBaseline!.firstCandidateLatencyUs / fixedLatency,
+                };
+                return {
+                  ...subagentOutcome,
+                  metrics,
+                  ...(subagentOutcome.promotedSnapshot !== undefined
+                    ? {
+                        promotedSnapshot: {
+                          ...subagentOutcome.promotedSnapshot,
+                          metrics,
+                        },
+                      }
+                    : {}),
+                  summary: {
+                    ...subagentOutcome.summary,
+                    metrics: {
+                      accuracyPassed: metrics.accuracyPassed,
+                      sanitizerZeroError: metrics.sanitizerZeroError,
+                      medianLatencyUs: metrics.medianLatencyUs,
+                      speedupVsBase: metrics.speedupVsBase,
+                      gainVsFirst: metrics.gainVsFirst,
+                      etaHw: metrics.etaHw,
+                    },
+                  },
+                };
+              })()
+            : subagentOutcome;
         this.applySubagentOutcome(
           ctx,
           state,
           item.branch,
           item.brief,
           item.roundNum,
-          subagentOutcome,
+          adjustedOutcome,
           config,
         );
       }

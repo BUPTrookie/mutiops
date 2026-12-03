@@ -55,6 +55,7 @@ import {
 } from '@multiops/stage2-spi';
 import {
   Stage3VerificationRunner,
+  VERIFICATION_REPORT_FILENAME,
   type Stage3RagPort,
   type Stage3VerificationResult,
 } from '@multiops/stage3-verify';
@@ -1678,6 +1679,10 @@ export class DurableWorkflowEngine {
       );
     }
     if (budgetTracker.getSnapshot().exhaustedReason === 'wall_clock') {
+      const stagingDir = path.join(layout.stage3Dir, `delivery-staging-${attempt}`);
+      await fs.rm(stagingDir, { recursive: true, force: true });
+      // S8 delivery must contain only budget-stop artifacts, never a leaked success bundle.
+      await fs.rm(layout.deliveryDir, { recursive: true, force: true });
       return this.transitionToBudgetStop(
         taskMeta,
         { ...checkpoint, budgetUsage },
@@ -1688,6 +1693,10 @@ export class DurableWorkflowEngine {
     }
 
     if (verifyResult.passed) {
+      // Publish the staged bundle only after the final deadline/interrupt checks.
+      await fs.rm(layout.deliveryDir, { recursive: true, force: true });
+      await fs.rename(verifyResult.deliveryDir, layout.deliveryDir);
+      const publishedReportPath = path.join(layout.deliveryDir, VERIFICATION_REPORT_FILENAME);
       const gateEvent = await this.emitEvent(
         taskId,
         checkpoint.stageRevision,
@@ -1696,7 +1705,7 @@ export class DurableWorkflowEngine {
           passed: true,
           attempt: verifyResult.attempt,
           candidateRef: verifyResult.candidateRef,
-          reportPath: verifyResult.reportPath,
+          reportPath: publishedReportPath,
           metrics: verifyResult.metrics,
         },
       );
@@ -1751,7 +1760,7 @@ export class DurableWorkflowEngine {
         {
           attempt: verifyResult.attempt,
           candidateRef: verifyResult.candidateRef,
-          reportPath: verifyResult.reportPath,
+          reportPath: publishedReportPath,
         },
       );
       if (ragIntent !== undefined) {
@@ -2031,53 +2040,84 @@ export class DurableWorkflowEngine {
     taskId: string,
     checkpoint: TaskCheckpoint,
   ): Promise<TaskCheckpoint> {
+    const rejectedRefs = await this.rejectedCandidateRefs(taskId);
     const entries = projectLatestOutboxEntries(
       await this.workspaceManager.readOutbox(taskId),
     ).filter(
-      (entry) =>
-        entry.actionType === 'candidate.commit' &&
-        entry.status === 'completed',
+      (entry) => entry.actionType === 'candidate.commit' && entry.status === 'completed',
     );
-    // Only full evaluation results reach the submission pointer; intermediate Git
-    // snapshots without metrics are useful for branch recovery but must not satisfy
-    // BestCandidatePointerSchema.
-    const latest = entries
-      .slice()
-      .reverse()
-      .find((entry) => {
-        const payload = entry.payload as { metrics?: unknown };
-        return payload.metrics !== undefined;
-      });
-    if (latest === undefined) {
-      return checkpoint;
-    }
-    const payload = latest.payload as {
-      candidateId?: string;
-      branchId?: string;
-      candidateRef?: string;
-      metrics?: NonNullable<TaskCheckpoint['bestCandidate']>['metrics'];
+    const byRef = new Map<string, NonNullable<TaskCheckpoint['bestCandidate']>>();
+    const consider = (candidate: NonNullable<TaskCheckpoint['bestCandidate']>): void => {
+      if (rejectedRefs.has(candidate.candidateRef)) {
+        return;
+      }
+      const metrics = candidate.metrics;
+      if (
+        metrics.accuracyPassed !== true ||
+        metrics.sanitizerZeroError !== true ||
+        typeof metrics.medianLatencyUs !== 'number' ||
+        !Number.isFinite(metrics.medianLatencyUs) ||
+        metrics.medianLatencyUs <= 0
+      ) {
+        return;
+      }
+      const existing = byRef.get(candidate.candidateRef);
+      if (
+        existing === undefined ||
+        (existing.metrics.medianLatencyUs ?? Number.POSITIVE_INFINITY) >
+          metrics.medianLatencyUs
+      ) {
+        byRef.set(candidate.candidateRef, candidate);
+      }
     };
-    if (
-      payload.candidateId === undefined ||
-      payload.branchId === undefined ||
-      payload.candidateRef === undefined ||
-      payload.metrics === undefined
-    ) {
+    for (const entry of entries) {
+      const payload = entry.payload as {
+        candidateId?: string;
+        branchId?: string;
+        candidateRef?: string;
+        metrics?: NonNullable<TaskCheckpoint['bestCandidate']>['metrics'];
+      };
+      if (
+        payload.candidateId === undefined ||
+        payload.branchId === undefined ||
+        payload.candidateRef === undefined ||
+        payload.metrics === undefined
+      ) {
+        continue;
+      }
+      consider({
+        candidateId: payload.candidateId,
+        branchId: payload.branchId,
+        candidateRef: payload.candidateRef,
+        metrics: payload.metrics,
+      });
+    }
+    if (checkpoint.bestCandidate !== undefined) {
+      consider(checkpoint.bestCandidate);
+    }
+    // An already-selected S6 submission pointer wins over re-ranking.
+    const pending = parsePendingStage2Payload(checkpoint.stage2OpaqueState);
+    const pendingCandidate = pending?.pendingCandidateRef
+      ? byRef.get(pending.pendingCandidateRef)
+      : undefined;
+    const best = pendingCandidate ?? [...byRef.values()].sort((a, b) => {
+      const aLatency = a.metrics.medianLatencyUs ?? Number.POSITIVE_INFINITY;
+      const bLatency = b.metrics.medianLatencyUs ?? Number.POSITIVE_INFINITY;
+      if (aLatency !== bLatency) {
+        return aLatency - bLatency;
+      }
+      return a.candidateRef.localeCompare(b.candidateRef);
+    })[0];
+    if (best === undefined) {
       return checkpoint;
     }
     if (
-      checkpoint.bestCandidate?.candidateRef === payload.candidateRef &&
+      checkpoint.bestCandidate?.candidateRef === best.candidateRef &&
       checkpoint.bestCandidate.metrics !== undefined
     ) {
       return checkpoint;
     }
-    const bestCandidate: NonNullable<TaskCheckpoint['bestCandidate']> = {
-      candidateId: payload.candidateId,
-      branchId: payload.branchId,
-      candidateRef: payload.candidateRef,
-      metrics: payload.metrics,
-    };
-    const updated = TaskCheckpointSchema.parse({ ...checkpoint, bestCandidate });
+    const updated = TaskCheckpointSchema.parse({ ...checkpoint, bestCandidate: best });
     await this.workspaceManager.saveCheckpoint(taskId, updated);
     return updated;
   }

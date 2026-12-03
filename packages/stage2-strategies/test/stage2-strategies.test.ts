@@ -177,6 +177,10 @@ function makeProfileResult(
 
 function createScriptedHost(options: ScriptedHostOptions) {
   const branches = new Map<string, BranchWorkspaceHandle>();
+  const persistBaselineCalls: number[] = [];
+  let fixedBaseline:
+    | { baselineLatencyUs: number; firstCandidateLatencyUs: number }
+    | undefined;
   const snapshots: CandidateSnapshot[] = [];
   const rollbacks: Array<{ branchId: string; toCandidateRef: string }> = [];
   const emittedEvents: Stage2DomainEvent[] = [];
@@ -490,6 +494,16 @@ function createScriptedHost(options: ScriptedHostOptions) {
           }
           return makeProfileResult(45);
         },
+        async persistBaselineSample(latencyUs) {
+          persistBaselineCalls.push(latencyUs);
+          if (fixedBaseline === undefined) {
+            fixedBaseline = {
+              baselineLatencyUs: latencyUs,
+              firstCandidateLatencyUs: latencyUs,
+            };
+          }
+          return fixedBaseline;
+        },
         async issueBranchMcpRelay(branchId, opts) {
           let revoked = false;
           let quota = opts.maxEvalQuota;
@@ -624,6 +638,10 @@ function createScriptedHost(options: ScriptedHostOptions) {
     steeredMessages,
     verifyCallsWithOpts,
     profileCallsWithOpts,
+    persistBaselineCalls,
+    getFixedBaseline() {
+      return fixedBaseline;
+    },
     antiPatternQueries,
     getCheckpoint<T>() {
       return opaqueCheckpoint as T | undefined;
@@ -1829,6 +1847,59 @@ describe('Wave 2 DRDebug triage, KernelBrain multi-fidelity, and K-Search parall
     const pub = Stage2PublicSnapshotSchema.parse(cp?.publicSnapshot);
     expect(pub.branches).toHaveLength(2);
     expect(pub.deadEnds?.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('fixes the wave baseline in plan order even when arch-1 finishes first', async () => {
+    const strategy = new LeaderSubagentDualLoopStrategy();
+    const host = createScriptedHost({
+      totalEvals: 40,
+      maxBranchesK: 4,
+      subagentHandler: async (env) => {
+        // arch-1 completes first, but plan order (arch-0) must own the baseline.
+        await new Promise((resolve) =>
+          setTimeout(resolve, env.workingDirectory.endsWith('arch-0') ? 30 : 5),
+        );
+        return { outputText: 'optimized kernel' };
+      },
+      verifyHandler: async () => makeDefaultVerifyResult(true),
+      profileHandler: async (branchId) =>
+        makeProfileResult(branchId === 'arch-0' ? 10 : 5),
+      leaderHandler: async (_env, callIdx) =>
+        callIdx <= 2
+          ? {
+              decision: {
+                action: 'dispatch_inner',
+                reason: `Parallel wave ${callIdx}`,
+                taskBrief: {
+                  loopKind: callIdx === 1 ? 'initial_impl' : 'inner_tuning',
+                  objective: `Parallel step ${callIdx}`,
+                  ragSnippets: [],
+                  constraints: [],
+                },
+              },
+            }
+          : { decision: { action: 'converge', reason: 'Converged' } },
+    });
+    const cfg = strategy.configSchema.parse({
+      parallelBranches: 2,
+      enableMultiFidelity: true,
+      enableFailureTriage: false,
+      maxBranchesK: 4,
+      maxTotalRounds: 3,
+    });
+    const outcome = await strategy.execute(host.context, cfg);
+    expect(outcome.kind).toBe('candidate_ready');
+    if (outcome.kind !== 'candidate_ready') {
+      return;
+    }
+    expect(host.persistBaselineCalls[0]).toBe(10);
+    expect(host.getFixedBaseline()).toEqual({
+      baselineLatencyUs: 10,
+      firstCandidateLatencyUs: 10,
+    });
+    expect(outcome.metricsSummary.medianLatencyUs).toBe(5);
+    expect(outcome.metricsSummary.speedupVsBase).toBe(2);
+    expect(outcome.metricsSummary.gainVsFirst).toBe(2);
   });
 });
 

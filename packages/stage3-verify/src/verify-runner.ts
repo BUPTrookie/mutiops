@@ -133,6 +133,8 @@ export interface Stage3VerificationPassedResult {
   cleanSourceDir: string;
   cleanBuildDir: string;
   deliveryDir: string;
+  /** Attempt-local staging directory awaiting final publication. */
+  stagedDeliveryDir?: string;
   reportPath: string;
   report: VerificationReport;
   metrics: CandidateMetrics;
@@ -1271,8 +1273,12 @@ export class Stage3VerificationRunner {
 
     // Step 4: Final Decision & Payload / Delivery Output
     if (failedGates.size === 0 && semanticAudit !== undefined && semanticAudit.verdict === 'pass') {
+      // Package into an attempt-local staging directory. The workflow publishes it to
+      // `delivery/` only after the final deadline/interrupt checks pass.
+      const stagedDeliveryDir = path.join(stage3Dir, `delivery-staging-${input.attempt}`);
+      await fs.rm(stagedDeliveryDir, { recursive: true, force: true });
       const packaged = await packageDeliveryBundle({
-        deliveryDir,
+        deliveryDir: stagedDeliveryDir,
         cleanSourceDir,
         frozenDir,
         contract: frozenContract,
@@ -1302,6 +1308,7 @@ export class Stage3VerificationRunner {
         cleanSourceDir,
         cleanBuildDir,
         deliveryDir: packaged.deliveryDir,
+        stagedDeliveryDir,
         reportPath: packaged.reportPath,
         report: packaged.report,
         metrics,
