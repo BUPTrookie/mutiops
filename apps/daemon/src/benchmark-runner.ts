@@ -19,6 +19,7 @@ import {
   type BudgetLimit,
   type PrimaryBottleneck,
   type RoleHarnessBinding,
+  type TaskCheckpoint,
   type TaskLifecycleState,
   type TaskMeta,
   type TimingEvidence,
@@ -27,7 +28,7 @@ import { createEmbeddingProviderFromEnv, LocalHybridRagEngine } from '@multiops/
 import { Stage1ConfirmOverridesSchema } from '@multiops/stage1-design';
 import type { AgentHarnessRegistry } from '@multiops/stage2-spi';
 import { createDefaultStage2Registry, resolveStage2Config } from '@multiops/stage2-strategies';
-import { DurableWorkflowEngine } from '@multiops/workflow-engine';
+import { DurableWorkflowEngine, reconcileEvalUsage } from '@multiops/workflow-engine';
 import {
   TaskWorkspaceManager,
   writeFileAtomic,
@@ -445,39 +446,58 @@ export async function runBenchmarkSuite(
     const startedMs = Date.now();
 
     const taskBudget = spec.budgetLimit ?? budgetLimit;
-    const resolvedStage2 = resolveStage2Config(strategyRegistry, strategyId, {
-      strategyOptions: {
-        ...(opts.strategyOptions ?? {}),
-        ...(spec.strategyOptions ?? {}),
-      },
-      enableRag,
-      enableOuterLoop,
-      stagnationWindowW: spec.stagnationWindowW ?? stagnationWindowW,
-      maxBranchesK: taskBudget.maxBranchesK,
-    }, 'strict');
-    const taskMeta: TaskMeta = TaskMetaSchema.parse({
-      schemaVersion: '1.0',
-      taskId,
-      operatorName: spec.operatorName,
-      requirementPrompt:
-        spec.requirementPrompt ??
-        `Implement and optimize ${spec.operatorName} operator on Ascend NPU with double-golden verification.`,
-      ...(spec.initialInputs ? { initialInputs: spec.initialInputs } : {}),
-      config: {
-        stage2StrategyId: strategyId,
-        roleBindings: [...roleBindings],
-        budgetLimit: taskBudget,
-        deliveryMode: spec.deliveryMode ?? { kind: 'budget_optimal' },
+    let resolvedStage2: ReturnType<typeof resolveStage2Config> | undefined;
+    try {
+      // Per-task resolution and TaskMeta construction are inside this task's error
+      // boundary: an invalid task becomes an ERROR row while later tasks still run.
+      resolvedStage2 = resolveStage2Config(strategyRegistry, strategyId, {
+        strategyOptions: {
+          ...(opts.strategyOptions ?? {}),
+          ...(spec.strategyOptions ?? {}),
+        },
         enableRag,
         enableOuterLoop,
         stagnationWindowW: spec.stagnationWindowW ?? stagnationWindowW,
-        strategyOptions: resolvedStage2.effective as Record<string, unknown>,
-      },
-      environment,
-      createdAt: new Date().toISOString(),
-    });
+        maxBranchesK: taskBudget.maxBranchesK,
+      }, 'strict');
+      const resolvedEffective = resolvedStage2.effective as Record<string, unknown>;
+      const resolvedMaterialized = {
+        ...resolvedStage2.requested,
+        ...resolvedEffective,
+      };
+      const effectiveFlag = (key: string, fallback: boolean): boolean =>
+        typeof resolvedMaterialized[key] === 'boolean'
+          ? (resolvedMaterialized[key] as boolean)
+          : fallback;
+      const effectiveNumber = (key: string, fallback: number): number =>
+        typeof resolvedMaterialized[key] === 'number'
+          ? (resolvedMaterialized[key] as number)
+          : fallback;
+      const taskMeta: TaskMeta = TaskMetaSchema.parse({
+        schemaVersion: '1.0',
+        taskId,
+        operatorName: spec.operatorName,
+        requirementPrompt:
+          spec.requirementPrompt ??
+          `Implement and optimize ${spec.operatorName} operator on Ascend NPU with double-golden verification.`,
+        ...(spec.initialInputs ? { initialInputs: spec.initialInputs } : {}),
+        config: {
+          stage2StrategyId: strategyId,
+          roleBindings: [...roleBindings],
+          budgetLimit: taskBudget,
+          deliveryMode: spec.deliveryMode ?? { kind: 'budget_optimal' },
+          enableRag: effectiveFlag('enableRag', enableRag),
+          enableOuterLoop: effectiveFlag('enableOuterLoop', enableOuterLoop),
+          stagnationWindowW: effectiveNumber(
+            'stagnationWindowW',
+            spec.stagnationWindowW ?? stagnationWindowW,
+          ),
+          strategyOptions: resolvedEffective,
+        },
+        environment,
+        createdAt: new Date().toISOString(),
+      });
 
-    try {
       await engine.createTask(taskMeta);
       await engine.runStage1(taskId);
       await engine.confirmAndFreezeSpec(taskId, spec.stage1Overrides);
@@ -557,33 +577,32 @@ export async function runBenchmarkSuite(
           : {}),
       };
     } catch (err) {
-      let checkpoint:
-        | {
-            state: TaskLifecycleState;
-            budgetUsage: { evalsUsed: number; branchesCreated: number };
-            reworkAttempt: number;
-            bestCandidate?: { metrics?: { accuracyPassed: boolean; sanitizerZeroError: boolean } };
-          }
-        | undefined;
+      let checkpoint: TaskCheckpoint | undefined;
       try {
         checkpoint = await workspaceManager.loadCheckpoint(taskId);
       } catch {
         checkpoint = undefined;
       }
+      const outbox = await workspaceManager.readOutbox(taskId).catch(() => []);
+      const reconciledUsage =
+        checkpoint !== undefined ? reconcileEvalUsage(checkpoint, outbox) : undefined;
       const bestMetrics = checkpoint?.bestCandidate?.metrics;
       return {
         taskId,
         operatorName: spec.operatorName,
         finalState: 'ERROR',
-        requestedConfig: resolvedStage2.requested,
-        effectiveConfig: resolvedStage2.effective as Record<string, unknown>,
+        requestedConfig:
+          resolvedStage2?.requested ?? { ...(spec.strategyOptions ?? {}) },
+        effectiveConfig: (resolvedStage2?.effective ?? {}) as Record<string, unknown>,
         durationMs: Math.max(1, Date.now() - startedMs),
         ...(rungDurations.has(taskId) ? { rungDurationsMs: rungDurations.get(taskId) } : {}),
         deliveredCorrectly: false,
         accuracyPassed: Boolean(bestMetrics?.accuracyPassed),
         sanitizerZeroError: Boolean(bestMetrics?.sanitizerZeroError),
         wallClockMs: Math.max(1, Date.now() - startedMs),
-        evalsUsed: checkpoint?.budgetUsage.evalsUsed ?? 0,
+        // The outbox may contain started eval executions not yet reflected in an older
+        // checkpoint; reconcile by unique operationId so recovery is accurate/idempotent.
+        evalsUsed: reconciledUsage?.evalsUsed ?? 0,
         branchesCreated: checkpoint?.budgetUsage.branchesCreated ?? 0,
         reworkAttempt: checkpoint?.reworkAttempt ?? 0,
         errorMessage: err instanceof Error ? err.message : String(err),

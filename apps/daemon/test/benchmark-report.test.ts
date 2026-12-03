@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DurableWorkflowEngine } from '@multiops/workflow-engine';
+import { TaskWorkspaceManager } from '@multiops/workspace-manager';
 import { runBenchmarkSuite } from '../src/benchmark-runner.js';
 
 const dirs: string[] = [];
@@ -135,30 +136,132 @@ describe('benchmark report evidence', () => {
     expect(row).toContain(`| ${checkpoint.budgetUsage.branchesCreated} |`);
   }, 120_000);
 
-  it('rejects unknown explicit strategy options before running a benchmark task', async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-bench-strict-'));
+  it('reconciles outbox-started evals when the S6 checkpoint save fails', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-bench-s6-error-'));
     dirs.push(root);
-    await expect(
-      runBenchmarkSuite({
+    const originalSave = TaskWorkspaceManager.prototype.saveCheckpoint;
+    let injected = false;
+    const spy = vi
+      .spyOn(TaskWorkspaceManager.prototype, 'saveCheckpoint')
+      .mockImplementation(async function (
+        this: TaskWorkspaceManager,
+        taskId: string,
+        checkpoint: Parameters<TaskWorkspaceManager['saveCheckpoint']>[1],
+      ) {
+        if (!injected && checkpoint.state === 'S6_VERIFYING') {
+          injected = true;
+          throw new Error('injected S6 checkpoint save failure');
+        }
+        return originalSave.call(this, taskId, checkpoint);
+      });
+    let report;
+    try {
+      report = await runBenchmarkSuite({
         suite: {
-          suiteName: 'strict-options',
+          suiteName: 's6-error-evidence',
           tasks: [
             {
-              taskId: 'bench-strict-opt',
+              taskId: 'bench-s6-error',
               operatorName: 'RmsNorm',
               requirementPrompt: 'Implement RmsNorm.',
-              strategyOptions: { wrongOpt: true },
             },
           ],
         },
         outPath: path.join(root, 'report.json'),
         homeDir: path.join(root, 'home'),
+        strategyId: 'baseline-single',
         toolchainMode: 'mock',
         demoMode: true,
         enableRag: false,
         concurrency: 1,
-        budgetLimit: { maxEvals: 4, maxWallClockMs: 30_000, maxBranchesK: 2 },
-      }),
-    ).rejects.toThrow(/wrongOpt/);
-  }, 60_000);
+        budgetLimit: { maxEvals: 8, maxWallClockMs: 60_000, maxBranchesK: 2 },
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    const result = report.results[0]!;
+    expect(result.finalState).toBe('ERROR');
+    expect(result.errorMessage).toContain('injected S6 checkpoint save failure');
+    expect(injected).toBe(true);
+    expect(result.evalsUsed).toBeGreaterThan(0);
+    const outboxLines = (await fs.readFile(
+      path.join(root, 'home', 'tasks', result.taskId, 'outbox.jsonl'),
+      'utf8',
+    ))
+      .split('\n')
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as {
+        actionType: string;
+        payload?: { operationId?: string; startedAt?: string };
+      });
+    const startedOperationIds = new Set(
+      outboxLines
+        .filter(
+          (entry) =>
+            entry.actionType === 'eval.execute' &&
+            typeof entry.payload?.operationId === 'string' &&
+            typeof entry.payload?.startedAt === 'string',
+        )
+        .map((entry) => entry.payload!.operationId!),
+    );
+    expect(result.evalsUsed).toBe(startedOperationIds.size);
+    const checkpointOnDisk = JSON.parse(
+      await fs.readFile(
+        path.join(root, 'home', 'tasks', result.taskId, 'checkpoint.json'),
+        'utf8',
+      ),
+    ) as { budgetUsage: { evalsUsed: number } };
+    expect(result.evalsUsed).toBeGreaterThanOrEqual(checkpointOnDisk.budgetUsage.evalsUsed);
+
+    const json = JSON.parse(await fs.readFile(path.join(root, 'report.json'), 'utf8')) as {
+      results: Array<{ evalsUsed: number }>;
+    };
+    expect(json.results[0]?.evalsUsed).toBe(result.evalsUsed);
+    const markdown = await fs.readFile(report.markdownReportPath!, 'utf8');
+    const row = markdown
+      .split('\n')
+      .find((line) => line.includes(result.taskId) && line.includes('ERROR'))!;
+    expect(row).toContain(`| ${result.evalsUsed} |`);
+  }, 120_000);
+
+  it('isolates an invalid task config as an ERROR row and keeps valid tasks running', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-bench-strict-'));
+    dirs.push(root);
+    const report = await runBenchmarkSuite({
+      suite: {
+        suiteName: 'strict-options',
+        tasks: [
+          {
+            taskId: 'bench-strict-ok-1',
+            operatorName: 'RmsNorm',
+            requirementPrompt: 'Implement RmsNorm.',
+          },
+          {
+            taskId: 'bench-strict-opt',
+            operatorName: 'RmsNorm',
+            requirementPrompt: 'Implement RmsNorm.',
+            strategyOptions: { wrongOpt: true },
+          },
+          {
+            taskId: 'bench-strict-ok-2',
+            operatorName: 'RmsNorm',
+            requirementPrompt: 'Implement RmsNorm.',
+          },
+        ],
+      },
+      outPath: path.join(root, 'report.json'),
+      homeDir: path.join(root, 'home'),
+      toolchainMode: 'mock',
+      demoMode: true,
+      enableRag: false,
+      concurrency: 1,
+      budgetLimit: { maxEvals: 4, maxWallClockMs: 30_000, maxBranchesK: 2 },
+    });
+    expect(report.results).toHaveLength(3);
+    expect(report.results[0]?.finalState).toBe('S7_DELIVERED');
+    expect(report.results[1]?.finalState).toBe('ERROR');
+    expect(report.results[1]?.errorMessage).toContain('wrongOpt');
+    expect(report.results[2]?.finalState).toBe('S7_DELIVERED');
+    expect(await fs.readFile(path.join(root, 'report.json'), 'utf8')).toContain('"ERROR"');
+  }, 120_000);
 });

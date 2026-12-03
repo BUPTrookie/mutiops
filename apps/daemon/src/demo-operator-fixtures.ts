@@ -115,7 +115,8 @@ def compute_golden(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.matmul(a.to(torch.float64), b.to(torch.float64))
 
 def compute_baseline(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return torch.matmul(a.to(torch.float16), b.to(torch.float16))
+    # Keep the input contract dtype: FP32 stays FP32 and FP16 stays FP16.
+    return torch.matmul(a, b)
 `;
     testCases = [
       { caseId: 'normal_128x256', category: 'normal', description: `Aligned Cube workload for ${operatorName}`, inputShapes: { a: [128, 256], b: [256, 128] }, distribution: 'uniform', seed: 101 },
@@ -238,35 +239,77 @@ def compute_baseline(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -
   }
 
   if (initialInputs !== undefined && initialInputs.length > 0) {
-    const inputDtype = (initialInputs[0]?.dtype as Dtype | undefined) ?? dtype;
+    const semanticPrimaryNames = ['x', 'a', 'query', 'q', 'input', 'logits'];
+    const affineNames = new Set(['weight', 'gamma', 'beta', 'bias', 'scale', 'shift']);
+    const primaryInput =
+      inputs.find((input) => semanticPrimaryNames.includes(input.name.toLowerCase())) ??
+      inputs.find((input) => !affineNames.has(input.name.toLowerCase())) ??
+      inputs[0];
+    const inputDtype = (primaryInput?.dtype as Dtype | undefined) ?? dtype;
     const shapeFor = (name: string, index: number): number[] | undefined =>
       inputs.find((input) => input.name === name)?.targetShapes[index] ??
       inputs.find((input) => input.name === name)?.targetShapes[0];
-    const deriveOutputShapes = (index: number): number[][] => {
-      if (family === 'matmul') {
-        const aShape = shapeFor('a', index) ?? [8, 8];
-        const bShape = shapeFor('b', index) ?? [8, 8];
-        return [[aShape[0] ?? 1, bShape[bShape.length - 1] ?? 1]];
+    const broadcastBatch = (left: number[], right: number[]): number[] => {
+      const out: number[] = [];
+      const rank = Math.max(left.length, right.length);
+      for (let offset = 1; offset <= rank; offset += 1) {
+        const l = left[left.length - offset] ?? 1;
+        const r = right[right.length - offset] ?? 1;
+        out.unshift(l === 1 ? r : r === 1 ? l : l === r ? l : Math.max(l, r));
       }
-      const primary = inputs[0];
-      const shape = primary?.targetShapes[index] ?? primary?.targetShapes[0] ?? [8, 8];
-      return [shape];
+      return out;
     };
-    outputs = [tensor(family === 'matmul' ? 'c' : family === 'attention' ? 'o' : 'y', deriveOutputShapes(0), inputDtype)];
-    const categories = ['normal', 'boundary', 'tail'] as const;
-    testCases = categories.map((category, index) => ({
-      caseId: `${category}_user_${index + 1}`,
-      category,
-      description: `User supplied ${category} shape for ${operatorName}`,
-      inputShapes: Object.fromEntries(
-        inputs.map((input) => [
-          input.name,
-          input.targetShapes[index] ?? input.targetShapes[0] ?? [1],
-        ]),
+    const matmulOutputShape = (aShape: number[], bShape: number[]): number[] => {
+      if (aShape.length < 2 || bShape.length < 2) {
+        return [aShape[0] ?? 1, bShape[bShape.length - 1] ?? 1];
+      }
+      const batch = broadcastBatch(aShape.slice(0, -2), bShape.slice(0, -2));
+      return [...batch, aShape[aShape.length - 2]!, bShape[bShape.length - 1]!];
+    };
+    const caseCount = Math.max(1, ...inputs.map((input) => input.targetShapes.length));
+    const deriveOutputShapes = (): number[][] => {
+      if (family === 'matmul') {
+        return Array.from({ length: caseCount }, (_, index) =>
+          matmulOutputShape(
+            shapeFor('a', index) ?? [8, 8],
+            shapeFor('b', index) ?? [8, 8],
+          ),
+        );
+      }
+      const shapeList = primaryInput?.targetShapes ?? [[8, 8]];
+      return Array.from({ length: caseCount }, (_, index) =>
+        shapeList[index] ?? shapeList[0] ?? [8, 8],
+      );
+    };
+    outputs = [
+      tensor(
+        family === 'matmul' ? 'c' : family === 'attention' ? 'o' : 'y',
+        deriveOutputShapes(),
+        inputDtype,
       ),
-      distribution: index === 0 ? ('uniform' as const) : index === 1 ? ('near_zero' as const) : ('mixed_scale' as const),
-      seed: 201 + index,
-    }));
+    ];
+    const categories = ['normal', 'boundary', 'tail'] as const;
+    testCases = Array.from({ length: caseCount }, (_, index) => {
+      const category = categories[Math.min(index, categories.length - 1)]!;
+      return {
+        caseId: `${category}_user_${index + 1}`,
+        category,
+        description: `User supplied ${category} shape for ${operatorName}`,
+        inputShapes: Object.fromEntries(
+          inputs.map((input) => [
+            input.name,
+            input.targetShapes[index] ?? input.targetShapes[0] ?? [1],
+          ]),
+        ),
+        distribution:
+          category === 'normal'
+            ? ('uniform' as const)
+            : category === 'boundary'
+              ? ('near_zero' as const)
+              : ('mixed_scale' as const),
+        seed: 201 + index,
+      };
+    });
   }
   return {
     specContract: {

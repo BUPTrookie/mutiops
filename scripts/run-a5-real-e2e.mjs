@@ -2,6 +2,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
+  BenchmarkSuiteFileSchema,
   runBenchmarkSuite,
 } from '@multiops/daemon';
 
@@ -30,32 +31,19 @@ function parseArgs(argv) {
 
 async function loadSuite(suitePath) {
   const raw = JSON.parse(await fs.readFile(path.resolve(suitePath), 'utf8'));
-  const tasks = Array.isArray(raw) ? raw : raw?.tasks;
-  if (!Array.isArray(tasks) || tasks.length === 0) {
-    throw new Error('Suite must contain a non-empty tasks array');
-  }
+  // Use the exact benchmark schema in both dry-run and real execution. This rejects the
+  // same malformed tensors (for example targetShapes: [[5, 0]]) before any connection.
+  const parsed = BenchmarkSuiteFileSchema.parse(raw);
+  const tasks = Array.isArray(parsed) ? parsed : parsed.tasks;
   const ids = new Set();
   for (const task of tasks) {
-    if (typeof task?.operatorName !== 'string' || task.operatorName.trim().length === 0) {
-      throw new Error('Every suite task requires operatorName');
-    }
     const taskId = task.taskId ?? task.operatorName;
     if (ids.has(taskId)) {
       throw new Error(`Duplicate suite taskId: ${taskId}`);
     }
     ids.add(taskId);
-    if (task.initialInputs !== undefined) {
-      if (!Array.isArray(task.initialInputs)) {
-        throw new Error(`initialInputs must be an array for ${taskId}`);
-      }
-      for (const input of task.initialInputs) {
-        if (typeof input?.name !== 'string' || input.name.length === 0) {
-          throw new Error(`initial input is missing a name for ${taskId}`);
-        }
-      }
-    }
   }
-  return raw;
+  return parsed;
 }
 
 async function main() {

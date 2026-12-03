@@ -77,6 +77,111 @@ describe('A5 e2e script dry-run', () => {
     ).rejects.toBeTruthy();
   }, 60_000);
 
+  it('rejects the same malformed tensor shapes in dry-run and benchmark mode', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-a5-bad-shape-'));
+    dirs.push(root);
+    const suitePath = path.join(root, 'bad-shape.json');
+    await fs.writeFile(
+      suitePath,
+      JSON.stringify({
+        suiteName: 'bad-shape',
+        tasks: [
+          {
+            taskId: 'bad-shape-task',
+            operatorName: 'MatMul',
+            requirementPrompt: 'Bad shape probe.',
+            initialInputs: [
+              { name: 'a', dtype: 'FP32', format: 'ND', targetShapes: [[5, 0]] },
+              { name: 'b', dtype: 'FP32', format: 'ND', targetShapes: [[0, 5]] },
+            ],
+          },
+        ],
+      }),
+      'utf8',
+    );
+    await expect(
+      execFileAsync(
+        process.execPath,
+        [
+          path.resolve('scripts/run-a5-real-e2e.mjs'),
+          '--suite',
+          suitePath,
+          '--out',
+          path.join(root, 'dry.json'),
+          '--dry-run',
+        ],
+        { cwd: path.resolve('.'), timeout: 30_000 },
+      ),
+    ).rejects.toBeTruthy();
+
+    const { runBenchmarkSuite } = await import('../src/benchmark-runner.js');
+    await expect(
+      runBenchmarkSuite({
+        suitePath,
+        outPath: path.join(root, 'real.json'),
+        homeDir: path.join(root, 'home'),
+        toolchainMode: 'mock',
+        demoMode: true,
+        enableRag: false,
+      }),
+    ).rejects.toBeTruthy();
+  }, 60_000);
+
+  it('isolates an invalid task config, continues the remaining suite and aggregates ERROR', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-a5-mixed-'));
+    dirs.push(root);
+    const suite = JSON.parse(
+      await fs.readFile(path.resolve('scripts/suites/a5-five-operators.json'), 'utf8'),
+    ) as { suiteName: string; tasks: Array<Record<string, unknown>> };
+    suite.tasks = [
+      suite.tasks[0]!,
+      {
+        taskId: 'a5-wrong-option',
+        operatorName: 'LayerNorm',
+        requirementPrompt: 'Invalid nested option probe.',
+        strategyOptions: { wrongOpt: true },
+      },
+      suite.tasks[1]!,
+    ];
+    const suitePath = path.join(root, 'mixed.json');
+    await fs.writeFile(suitePath, JSON.stringify(suite), 'utf8');
+    const outPath = path.join(root, 'aggregate.json');
+
+    let exitCode = 0;
+    try {
+      await execFileAsync(
+        process.execPath,
+        [
+          path.resolve('scripts/run-a5-real-e2e.mjs'),
+          '--suite',
+          suitePath,
+          '--out',
+          outPath,
+        ],
+        {
+          cwd: path.resolve('.'),
+          timeout: 180_000,
+          env: {
+            ...process.env,
+            MULTIOPS_A5_HOME: root,
+            MULTIOPS_A5_TOOLCHAIN: 'mock',
+          },
+        },
+      );
+    } catch (err) {
+      exitCode = (err as { code?: number }).code ?? 1;
+    }
+    expect(exitCode).not.toBe(0);
+    const aggregate = JSON.parse(await fs.readFile(outPath, 'utf8')) as {
+      results: Array<{ finalState: string; errorMessage?: string }>;
+    };
+    expect(aggregate.results).toHaveLength(3);
+    expect(aggregate.results[0]?.finalState).toBe('S7_DELIVERED');
+    expect(aggregate.results[1]?.finalState).toBe('ERROR');
+    expect(aggregate.results[1]?.errorMessage).toContain('wrongOpt');
+    expect(aggregate.results[2]?.finalState).toBe('S7_DELIVERED');
+  }, 180_000);
+
   it('preserves the root home, continues after one task failure and writes aggregate JSON', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-a5-runroot-'));
     dirs.push(root);
