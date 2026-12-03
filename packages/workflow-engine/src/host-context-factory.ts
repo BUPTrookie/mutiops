@@ -77,13 +77,16 @@ export interface CreateStage2HostContextDeps {
   emitDomainEvent?: (event: Stage2DomainEvent) => Promise<void>;
 }
 
-function hasFinalCandidateRatios(metrics: CandidateMetrics | undefined): boolean {
-  return (
-    metrics?.speedupVsBase !== undefined &&
+function candidateMetricLevel(metrics: CandidateMetrics | undefined): 0 | 1 | 2 {
+  if (metrics === undefined) {
+    return 0;
+  }
+  const finalRatios =
+    metrics.speedupVsBase !== undefined &&
     metrics.gainVsFirst !== undefined &&
     metrics.roofline?.speedup !== undefined &&
-    metrics.roofline?.gainOpt !== undefined
-  );
+    metrics.roofline?.gainOpt !== undefined;
+  return finalRatios ? 2 : 1;
 }
 
 function combineSignals(
@@ -186,7 +189,7 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
   const branchWorktrees = new Map<string, string>();
   const branchHeadRefs = new Map<string, string>();
   const emittedCreatedBranches = new Set<string>();
-  const emittedCommitRefs = new Map<string, boolean>();
+  const emittedCommitRefs = new Map<string, 0 | 1 | 2>();
   const pendingRollbackKeys = new Set<string>();
 
   let candidateSeq = 0;
@@ -354,7 +357,7 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
               ...(meta.tags ? { tags: meta.tags } : {}),
             });
             branchHeadRefs.set(branchId, committed.candidateRef);
-            emittedCommitRefs.set(`${branchId}\0${committed.candidateRef}`, Boolean(meta.metrics));
+            emittedCommitRefs.set(`${branchId}\0${committed.candidateRef}`, candidateMetricLevel(meta.metrics));
             return committed;
           });
         } catch (err) {
@@ -800,13 +803,12 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           }
         } else if (event.kind === 'candidate.committed') {
           const key = `${event.branchId}\0${event.candidateRef}`;
-          const alreadyHadMetrics = emittedCommitRefs.get(key);
-          if (alreadyHadMetrics !== undefined) {
-            if (alreadyHadMetrics || !event.metrics) {
-              return;
-            }
-            emittedCommitRefs.set(key, true);
+          const incomingLevel = candidateMetricLevel(event.metrics);
+          const previousLevel = emittedCommitRefs.get(key);
+          if (previousLevel !== undefined && incomingLevel <= previousLevel) {
+            return;
           }
+          emittedCommitRefs.set(key, incomingLevel);
         } else if (event.kind === 'branch.rolled_back') {
           const key = `${event.branchId}\0${event.toCandidateRef}`;
           if (pendingRollbackKeys.delete(key)) {
