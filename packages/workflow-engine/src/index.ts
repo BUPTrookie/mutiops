@@ -24,6 +24,19 @@ export {
 } from './event-bus.js';
 
 export {
+  listStageSkillSummaries,
+  StageSkillLoader,
+  type Stage1SkillOverlay,
+  type Stage2SkillOverlay,
+  type Stage3SkillOverlay,
+  type StageSkillDiscovery,
+  type StageSkillInstallEntry,
+  type StageSkillLoaderOptions,
+  type StageSkillPackage,
+  type StageSkillPreparationResult,
+} from './stage-skills.js';
+
+export {
   DurableWorkflowEngine,
   type BudgetStopSummary,
   type ConfirmFreezeTaskResult,

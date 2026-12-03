@@ -24,6 +24,7 @@
     "@multiops/stage2-spi": "*",
     "@multiops/stage3-verify": "*",
     "@multiops/workspace-manager": "*",
+    "yaml": "^2.9.1",
     "zod": "^3.25.76"
   }
 }

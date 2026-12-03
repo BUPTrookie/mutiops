@@ -6,13 +6,14 @@ import type { CoordinatorBriefing, TaskMeta, WorkflowEventEnvelope } from '@mult
 import type { Stage2StrategyPlugin } from '@multiops/stage2-spi';
 import type { TaskAwareHarnessRegistry } from '@multiops/workflow-engine';
 import { createDefaultStage2Registry } from '@multiops/stage2-strategies';
-import { makeWritableRecursive, readJsonFile } from '@multiops/workspace-manager';
+import { makeWritableRecursive, readJsonFile, Stage2GitWorkspace } from '@multiops/workspace-manager';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import {
   JSON_RPC_ERROR_CODES,
   createToolchainPortFromConfig,
   getDefaultDaemonConfig,
+  getStage2FileDiff,
   loadDaemonConfig,
   MultiOpsDaemonServer,
   NOTIFICATION_METHODS,
@@ -264,6 +265,7 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         stage2Strategies: Array<{ id: string }>;
         harnessPresets: Array<{ profileId: string }>;
         ragStats: { enabled: boolean; collections: Record<string, number> };
+        stageSkills: Array<{ id: string; stages: string[] }>;
       };
     };
     expect(infoBody.result.npuPool.totalDevices).toBe(1);
@@ -277,10 +279,29 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       true,
     );
     expect(infoBody.result.ragStats.collections['cann_static_specs']).toBeGreaterThan(0);
+    expect(infoBody.result.stageSkills.map((s) => s.id)).toEqual(
+      expect.arrayContaining([
+        'ascend-stage1-spec',
+        'ascend-stage2-kernel',
+        'ascend-stage3-audit',
+      ]),
+    );
 
     // 3. Connect real WebSocket client
     const client = await connectWsRpcClient(address.wsUrl);
     try {
+      const liveSkillDir = path.join(homeDir, 'skills', 'stage1', 'live-skill');
+      await fs.mkdir(liveSkillDir, { recursive: true });
+      await fs.writeFile(
+        path.join(liveSkillDir, 'SKILL.md'),
+        '---\nname: live-skill\ndescription: Hot-added skill\n---\n\n# live\n',
+        'utf8',
+      );
+      const refreshedInfo = await client.call<{
+        stageSkills: Array<{ id: string }>;
+      }>(RPC_METHODS.SYSTEM_INFO);
+      expect(refreshedInfo.stageSkills.map((s) => s.id)).toContain('live-skill');
+
       // Create task
       const created = await client.call<{
         taskId: string;
@@ -293,6 +314,32 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       });
       expect(created.taskId).toBe('task-ws-rmsnorm');
       expect(created.checkpoint.state).toBe('S1_SPEC_DESIGNING');
+
+      const defaultMeta = await client.call<{
+        meta: { config: { enableStageSkills?: boolean } };
+      }>(RPC_METHODS.TASK_GET, { taskId: 'task-ws-rmsnorm' });
+      expect(defaultMeta.meta.config.enableStageSkills).toBe(true);
+
+      await client.call(RPC_METHODS.TASK_CREATE, {
+        taskId: 'task-ws-skills-off',
+        operatorName: 'VectorAdd',
+        requirementPrompt: 'Add vectors without stage skills.',
+        enableStageSkills: false,
+        stageSkills: { stage1: [] },
+        skillLibraryDir: path.join(tmpRoot, 'task-skills'),
+      });
+      const offMeta = await client.call<{
+        meta: {
+          config: {
+            enableStageSkills?: boolean;
+            stageSkills?: { stage1?: string[] };
+            skillLibraryDir?: string;
+          };
+        };
+      }>(RPC_METHODS.TASK_GET, { taskId: 'task-ws-skills-off' });
+      expect(offMeta.meta.config.enableStageSkills).toBe(false);
+      expect(offMeta.meta.config.stageSkills?.stage1).toEqual([]);
+      expect(offMeta.meta.config.skillLibraryDir).toBe(path.join(tmpRoot, 'task-skills'));
 
       // Subscribe from afterSeq=0 -> receives historical task.created and all live events
       const subAck = await client.call<{ subscribed: boolean }>(RPC_METHODS.SUBSCRIBE_TASK, {
@@ -1990,5 +2037,55 @@ describe('daemon isolation configuration passthrough (recheck #1)', () => {
       '--',
     ]);
     expect((port as unknown as { legacyAbiV1: boolean }).legacyAbiV1).toBe(true);
+  });
+});
+
+const diffTempDirs: string[] = [];
+afterEach(async () => {
+  for (const dir of diffTempDirs.splice(0)) {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+describe('Stage 2 diff skips loader-owned skill mounts', () => {
+  it('omits mount paths from worktree listings and explicit file diffs', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-daemon-diff-'));
+    diffTempDirs.push(tmpRoot);
+    const taskDir = path.join(tmpRoot, 'tasks', 'task-diff');
+    const repoDir = path.join(taskDir, 'stage2', 'repo.git');
+    const branchesDir = path.join(taskDir, 'stage2', 'branches');
+    const gitWs = new Stage2GitWorkspace(repoDir, branchesDir);
+    await gitWs.initRepo();
+    const branch = await gitWs.createBranch('arch-0');
+
+    const mountRel = '.agents/skills/demo-skill';
+    await fs.mkdir(path.join(branch.worktreePath, mountRel), { recursive: true });
+    await fs.writeFile(path.join(branch.worktreePath, mountRel, 'SKILL.md'), '# skill\n', 'utf8');
+    await fs.writeFile(
+      path.join(branch.worktreePath, '.multiops-stage-skills.json'),
+      JSON.stringify({
+        schemaVersion: '1.0',
+        skills: [{ id: 'demo-skill', scope: 'stage2_shared', targetRelPath: mountRel }],
+        updatedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+    await fs.mkdir(path.join(branch.worktreePath, 'op_kernel'), { recursive: true });
+    await fs.writeFile(
+      path.join(branch.worktreePath, 'op_kernel', 'vector_add.cpp'),
+      '// candidate kernel\n',
+      'utf8',
+    );
+
+    const listing = await getStage2FileDiff(taskDir, { branchId: 'arch-0' });
+    expect(listing.files.map((f) => f.path)).toContain('op_kernel/vector_add.cpp');
+    expect(listing.files.map((f) => f.path)).not.toContain(`${mountRel}/SKILL.md`);
+    expect(listing.files.map((f) => f.path)).not.toContain('.multiops-stage-skills.json');
+
+    const explicit = await getStage2FileDiff(taskDir, {
+      branchId: 'arch-0',
+      filePath: `${mountRel}/SKILL.md`,
+    });
+    expect(explicit.fileDiff).toBeUndefined();
   });
 });

@@ -491,6 +491,25 @@ const RAW_BUILTIN_PRESETS: readonly RuntimeProfile[] = [
   }),
 ];
 
+const NATIVE_SKILL_INSTALL_DIRS: Readonly<Record<string, string>> = {
+  'claude-code': '.claude/skills',
+  codex: '.agents/skills',
+  'codex-exec': '.agents/skills',
+  opencode: '.agents/skills',
+  antigravity: '.agents/skills',
+  'qwen-code': '.agents/skills',
+  kimi: '.agents/skills',
+  codebuddy: '.codebuddy/skills',
+  'codebuddy-stream': '.codebuddy/skills',
+};
+
+for (const preset of RAW_BUILTIN_PRESETS) {
+  const skillInstallDir = NATIVE_SKILL_INSTALL_DIRS[preset.profileId];
+  if (skillInstallDir !== undefined) {
+    preset.skillInstallDir = skillInstallDir;
+  }
+}
+
 const BUILTIN_PRESET_MAP = new Map<string, RuntimeProfile>(
   RAW_BUILTIN_PRESETS.map((preset) => [preset.profileId, preset]),
 );

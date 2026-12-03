@@ -19,6 +19,7 @@ import type { LocalHybridRagEngine } from '@multiops/rag-engine';
 import type {
   AgentHarnessInstance,
   AgentHarnessRegistry,
+  AgentTaskEnvelope,
   BranchWorkspaceHandle,
   BuildResult,
   CandidateCommitMeta,
@@ -42,6 +43,7 @@ import {
   type Stage2GitWorkspace,
   type TaskWorkspaceManager,
 } from '@multiops/workspace-manager';
+import type { Stage2SkillOverlay } from './stage-skills.js';
 
 /**
  * Dependencies required to assemble a guardrailed `Stage2HostContext`.
@@ -56,6 +58,7 @@ export interface CreateStage2HostContextDeps {
   meteredToolchain: MeteredToolchainService;
   ragEngine: LocalHybridRagEngine;
   harnessRegistry: AgentHarnessRegistry;
+  stage2Skills?: Stage2SkillOverlay;
   budgetTracker: BudgetTracker;
   mcpRelayServer?: HttpMcpRelayServer;
   reworkDiagnostic?: Stage2HostContext['reworkDiagnostic'];
@@ -236,6 +239,7 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
   const resolveWorktree = async (branchId: string): Promise<string> => {
     const cached = branchWorktrees.get(branchId);
     if (cached) {
+      await deps.stage2Skills?.ensureBranchMounts(cached);
       return cached;
     }
     const listed = await gitWorkspace.listBranches();
@@ -244,6 +248,7 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
       throw new Error(`Stage 2 branch "${branchId}" does not exist`);
     }
     branchWorktrees.set(branchId, found.worktreePath);
+    await deps.stage2Skills?.ensureBranchMounts(found.worktreePath);
     return found.worktreePath;
   };
 
@@ -275,6 +280,7 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
         return withGitMutationLock(async () => {
           budgetTracker.registerBranch(branchId);
           const handle = await gitWorkspace.createBranch(branchId, fromCandidateRef);
+          await deps.stage2Skills?.ensureBranchMounts(handle.worktreePath);
           const nowIso = new Date().toISOString();
           branchCreatedAt.set(branchId, nowIso);
           branchWorktrees.set(branchId, handle.worktreePath);
@@ -594,7 +600,26 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
     },
 
     harnesses: {
-      resolveForRole: (role) => resolveHarnessByRole(taskMeta, harnessRegistry, role),
+      resolveForRole: (role) => {
+        const instance = resolveHarnessByRole(taskMeta, harnessRegistry, role);
+        const overlay = deps.stage2Skills;
+        if (overlay === undefined) {
+          return instance;
+        }
+        const wrapped: AgentHarnessInstance = {
+          instanceId: instance.instanceId,
+          presetId: instance.presetId,
+          protocolDriver: instance.protocolDriver,
+          ...(instance.profile !== undefined ? { profile: instance.profile } : {}),
+          getCapabilities: () => instance.getCapabilities(),
+          healthCheck: () => instance.healthCheck(),
+          execute: async <TOutput = unknown>(envelope: AgentTaskEnvelope) =>
+            instance.execute<TOutput>(
+              await overlay.prepareEnvelope(role, instance, envelope),
+            ),
+        };
+        return wrapped;
+      },
     },
 
     rag: {

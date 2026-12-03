@@ -327,6 +327,34 @@ describe('Stage3VerificationRunner', () => {
     };
   }
 
+  it('applies the audit skill overlay immediately before Agent3 dispatch', async () => {
+    const fx = await setupFixture();
+    const result = await fx.stage3Runner.verifyCandidate({
+      candidateRef: fx.snapshot.candidateRef,
+      attempt: 1,
+      frozenDir: fx.frozenDir,
+      stage3Dir: fx.stage3Dir,
+      deliveryDir: fx.deliveryDir,
+      expectedManifestSha256: fx.freezeRes.manifestSha256,
+      environment: TEST_ENVIRONMENT,
+      prepareAuditEnvelope: async (envelope) => ({
+        ...envelope,
+        perTurnPrompt: `${envelope.perTurnPrompt}\n\nSTAGE3_SKILL_MARKER`,
+      }),
+    });
+
+    expect(result.passed).toBe(true);
+    expect(fx.auditHarness.recordedEnvelopes).toHaveLength(1);
+    const envelope = fx.auditHarness.recordedEnvelopes[0]!;
+    expect(envelope.perTurnPrompt).toContain('STAGE3_SKILL_MARKER');
+    expect(envelope.permissionMode).toBe('read_only');
+
+    if (result.passed) {
+      const deliveryPaths = await collectAllPaths(result.deliveryDir);
+      expect(deliveryPaths.some((p) => p.includes('.multiops-stage-skills'))).toBe(false);
+    }
+  });
+
   it('passes all gates and produces a reproducible delivery bundle without .git', async () => {
     const fx = await setupFixture();
 

@@ -87,6 +87,14 @@ export class TaskWorkspaceLayout {
     return path.join(this.stage3Dir, `clean-build-${attempt}`);
   }
 
+  /** Return the Stage 3 isolated audit directory for a given attempt (>= 1). */
+  getStage3AuditDir(attempt: number): string {
+    if (!Number.isInteger(attempt) || attempt < 1) {
+      throw new Error(`Stage 3 audit attempt must be a positive integer, got ${attempt}`);
+    }
+    return path.join(this.stage3Dir, `audit-${attempt}`);
+  }
+
   /** Return the Stage 2 dispatch archive directory path for a given `dispatchId`. */
   getDispatchDir(dispatchId: string): string {
     assertSafeIdentifier(dispatchId, 'dispatchId');

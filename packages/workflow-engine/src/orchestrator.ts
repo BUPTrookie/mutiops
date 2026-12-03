@@ -67,6 +67,7 @@ import {
 } from '@multiops/workspace-manager';
 import { WorkflowEventHub, type WorkflowEventListener } from './event-bus.js';
 import { createStage2HostContext } from './host-context-factory.js';
+import { StageSkillLoader } from './stage-skills.js';
 import {
   buildOutboxEntry,
   findUnsettledProcessBoundEntries,
@@ -112,6 +113,8 @@ export interface DurableWorkflowEngineDeps {
   environmentDefaults?: Partial<EnvironmentFingerprint>;
   eventHub?: WorkflowEventHub;
   designRunnerOptions?: DesignStageRunnerOptions;
+  /** Optional shared loader so daemon `system.info` and workflow dispatch see the same discovery. */
+  stageSkillLoader?: StageSkillLoader;
   auditOnDeterministicFailure?: boolean;
   armWallClockTimer?: boolean;
   now?: () => number;
@@ -259,6 +262,7 @@ export class DurableWorkflowEngine {
   readonly strategyRegistry: Stage2StrategyRegistry;
   readonly harnessRegistry: AgentHarnessRegistry;
   readonly eventHub: WorkflowEventHub;
+  readonly stageSkillLoader: StageSkillLoader;
 
   private readonly mcpRelayServer?: HttpMcpRelayServer;
   private readonly onHumanAssistanceRequest?: (
@@ -284,6 +288,7 @@ export class DurableWorkflowEngine {
     this.onHumanAssistanceRequest = deps.onHumanAssistanceRequest;
     this.environmentDefaults = deps.environmentDefaults;
     this.eventHub = deps.eventHub ?? new WorkflowEventHub(deps.workspaceManager);
+    this.stageSkillLoader = deps.stageSkillLoader ?? new StageSkillLoader();
     // Preserve an explicitly injected Stage 1 RAG port; otherwise adapt the shared RAG engine.
     this.stage1RagBase =
       deps.designRunnerOptions?.ragEngine ?? this.createGlobalStage1RagPort();
@@ -351,6 +356,12 @@ export class DurableWorkflowEngine {
 
       const layout = this.workspaceManager.getLayout(taskId);
       const harness = resolveHarnessForRole(taskMeta, this.harnessRegistry, 'stage1_design');
+      const stage1Skills = await this.stageSkillLoader.prepareStage1(
+        taskMeta,
+        taskMeta.environment,
+        layout.stage1Dir,
+        harness,
+      );
       const eventQueue = this.createSerialEventQueue(taskId, checkpoint.stageRevision);
 
       try {
@@ -363,6 +374,7 @@ export class DurableWorkflowEngine {
           maxAutoRepairRounds: opts.maxAutoRepairRounds,
           readOnlyPaths: opts.readOnlyPaths,
           modelOverride: opts.modelOverride,
+          stageSkillPrompt: stage1Skills.promptSuffix,
           ragEngine: this.createStage1RagPort(taskMeta),
           onEvent: (agentEvent: StandardAgentEvent) => {
             eventQueue.enqueue('agent.event', { role: 'stage1_design', event: agentEvent });
@@ -409,6 +421,12 @@ export class DurableWorkflowEngine {
         Stage1DesignDraftSchema,
       );
       const harness = resolveHarnessForRole(taskMeta, this.harnessRegistry, 'stage1_design');
+      const stage1Skills = await this.stageSkillLoader.prepareStage1(
+        taskMeta,
+        taskMeta.environment,
+        layout.stage1Dir,
+        harness,
+      );
       const eventQueue = this.createSerialEventQueue(taskId, checkpoint.stageRevision);
 
       try {
@@ -423,6 +441,7 @@ export class DurableWorkflowEngine {
           maxAutoRepairRounds: opts.maxAutoRepairRounds,
           readOnlyPaths: opts.readOnlyPaths,
           modelOverride: opts.modelOverride,
+          stageSkillPrompt: stage1Skills.promptSuffix,
           ragEngine: this.createStage1RagPort(taskMeta),
           onEvent: (agentEvent: StandardAgentEvent) => {
             eventQueue.enqueue('agent.event', { role: 'stage1_design', event: agentEvent });
@@ -1012,6 +1031,17 @@ export class DurableWorkflowEngine {
       },
     });
 
+    const stage2Skills = await this.stageSkillLoader.prepareStage2(
+      taskMeta,
+      taskMeta.environment,
+      {
+        taskDir: layout.taskDir,
+        leaderHarness: resolveHarnessForRole(taskMeta, this.harnessRegistry, 'stage2_leader'),
+        subagentHarness: resolveHarnessForRole(taskMeta, this.harnessRegistry, 'stage2_subagent'),
+        gitWorkspace,
+      },
+    );
+
     const hostContext = createStage2HostContext({
       taskMeta,
       stageRevision: checkpoint.stageRevision,
@@ -1022,6 +1052,7 @@ export class DurableWorkflowEngine {
       meteredToolchain,
       ragEngine: this.ragEngine,
       harnessRegistry: this.harnessRegistry,
+      stage2Skills,
       budgetTracker,
       mcpRelayServer: this.mcpRelayServer,
       reworkDiagnostic: checkpoint.latestRejection,
@@ -1306,6 +1337,11 @@ export class DurableWorkflowEngine {
     };
     const stage3RagPort = this.createStage3RagPort(taskMeta, environment);
     const stage3RagEnabled = taskMeta.config.enableRag && this.ragEngine.enabled;
+    const stage3Skills = await this.stageSkillLoader.prepareStage3(
+      taskMeta,
+      environment,
+      layout.getStage3AuditDir(attempt),
+    );
 
     const stage3Runner = new Stage3VerificationRunner({
       gitWorkspace,
@@ -1339,6 +1375,7 @@ export class DurableWorkflowEngine {
         auditModelOverride: opts.auditModelOverride,
         ragPort: stage3RagPort,
         enableRag: stage3RagEnabled,
+        prepareAuditEnvelope: stage3Skills.prepareAuditEnvelope,
         signal: active.abortController.signal,
       });
     } catch (err) {

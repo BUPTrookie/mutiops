@@ -89,6 +89,8 @@ export interface GenerateDraftInput {
   readOnlyPaths?: string[];
   modelOverride?: string;
   ragEngine?: Stage1RagPort;
+  /** Optional stage-scoped reference-skill overlay; appended to every turn prompt. */
+  stageSkillPrompt?: string;
   onEvent?: (event: StandardAgentEvent) => void;
 }
 
@@ -104,6 +106,7 @@ export interface ReviseDraftInput {
   readOnlyPaths?: string[];
   modelOverride?: string;
   ragEngine?: Stage1RagPort;
+  stageSkillPrompt?: string;
   onEvent?: (event: StandardAgentEvent) => void;
 }
 
@@ -355,6 +358,7 @@ export class DesignStageRunner {
       maxAutoRepairRounds: input.maxAutoRepairRounds,
       readOnlyPaths: input.readOnlyPaths,
       modelOverride: input.modelOverride,
+      stageSkillPrompt: input.stageSkillPrompt,
       onEvent: input.onEvent,
     });
   }
@@ -387,6 +391,7 @@ export class DesignStageRunner {
       maxAutoRepairRounds: input.maxAutoRepairRounds,
       readOnlyPaths: input.readOnlyPaths,
       modelOverride: input.modelOverride,
+      stageSkillPrompt: input.stageSkillPrompt,
       onEvent: input.onEvent,
     });
   }
@@ -497,6 +502,7 @@ export class DesignStageRunner {
     maxAutoRepairRounds?: number;
     readOnlyPaths?: string[];
     modelOverride?: string;
+    stageSkillPrompt?: string;
     onEvent?: (event: StandardAgentEvent) => void;
   }): Promise<DesignDraftResult> {
     throwIfAborted(params.abortSignal);
@@ -531,6 +537,7 @@ export class DesignStageRunner {
         harness: params.harness,
         staticBriefMarkdown,
         perTurnPrompt: currentPrompt,
+        stageSkillPrompt: params.stageSkillPrompt,
         timeoutMs,
         abortSignal: params.abortSignal,
         readOnlyPaths: params.readOnlyPaths ?? [],
@@ -595,6 +602,7 @@ export class DesignStageRunner {
     harness: AgentHarnessInstance;
     staticBriefMarkdown: string;
     perTurnPrompt: string;
+    stageSkillPrompt?: string;
     timeoutMs: number;
     abortSignal: AbortSignal;
     readOnlyPaths: string[];
@@ -622,7 +630,10 @@ export class DesignStageRunner {
         ...(params.modelOverride !== undefined ? { modelOverride: params.modelOverride } : {}),
         ...(resumeId !== undefined ? { resumeSessionId: resumeId } : {}),
         staticBriefMarkdown: params.staticBriefMarkdown,
-        perTurnPrompt: params.perTurnPrompt,
+        perTurnPrompt:
+          params.stageSkillPrompt !== undefined && params.stageSkillPrompt.length > 0
+            ? `${params.perTurnPrompt}\n\n${params.stageSkillPrompt}`.trim()
+            : params.perTurnPrompt,
         outputSchema: Stage1DesignDraftSchema,
         timeoutMs: params.timeoutMs,
         abortSignal: params.abortSignal,

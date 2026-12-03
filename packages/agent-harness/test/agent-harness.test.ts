@@ -1296,3 +1296,49 @@ describe('HarnessSessionRegistry, native resume commands, and cross-harness dele
     }
   });
 });
+
+describe('stage skill install dirs for all 18 presets', () => {
+  it('maps native discovery locations and leaves the rest on brief delivery', () => {
+    const expected: Record<string, string | undefined> = {
+      'claude-code': '.claude/skills',
+      codex: '.agents/skills',
+      'codex-exec': '.agents/skills',
+      antigravity: '.agents/skills',
+      'qwen-code': '.agents/skills',
+      kimi: '.agents/skills',
+      opencode: '.agents/skills',
+      codebuddy: '.codebuddy/skills',
+      'codebuddy-stream': '.codebuddy/skills',
+      qoder: undefined,
+      'qoder-cn': undefined,
+      'qoder-stream': undefined,
+      workbuddy: undefined,
+      cursor: undefined,
+      codearts: undefined,
+      deveco: undefined,
+      zcode: undefined,
+      'direct-llm-api': undefined,
+    };
+    const presets = listBuiltinPresets();
+    expect(presets).toHaveLength(18);
+    for (const preset of presets) {
+      expect(preset.skillInstallDir, preset.profileId).toBe(expected[preset.profileId]);
+    }
+  });
+
+  it('preserves a custom skillInstallDir through resolveRuntimeProfile', () => {
+    const profile = resolveRuntimeProfile({
+      role: 'stage2_subagent',
+      instanceId: 'custom-agent',
+      presetId: 'custom-agent',
+      customProfile: {
+        profileId: 'custom-agent',
+        protocolDriver: 'jsonl-cli',
+        fixedArgs: [],
+        blockedArgs: [],
+        skillInstallDir: '.custom/skills',
+      },
+    });
+    expect(profile.skillInstallDir).toBe('.custom/skills');
+  });
+});

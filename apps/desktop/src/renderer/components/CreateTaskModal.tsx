@@ -76,6 +76,7 @@ export function CreateTaskModal({
   const [stage2StrategyId, setStage2StrategyId] = useState('leader-subagent-dual-loop');
   const [enableOuterLoop, setEnableOuterLoop] = useState(true);
   const [enableRag, setEnableRag] = useState(true);
+  const [enableStageSkills, setEnableStageSkills] = useState(true);
   const [stagnationWindowW, setStagnationWindowW] = useState(2);
   const [parallelBranches, setParallelBranches] = useState(1);
   const [enableMultiFidelity, setEnableMultiFidelity] = useState(true);
@@ -146,6 +147,20 @@ export function CreateTaskModal({
     },
   ];
 
+  const stageSkillList = systemInfo?.stageSkills ?? [];
+  const stageSkillCounts = {
+    stage1: stageSkillList.filter((s) => s.stages.includes('stage1')).length,
+    stage2: stageSkillList.filter((s) => s.stages.some((stage) => stage.startsWith('stage2'))).length,
+    stage3: stageSkillList.filter((s) => s.stages.includes('stage3')).length,
+  };
+  const stageSkillOverview =
+    stageSkillList.length === 0
+      ? '未发现可用 Skill'
+      : `可用 ${stageSkillList.length} 个 · Stage1 ${stageSkillCounts.stage1} / Stage2 ${stageSkillCounts.stage2} / Stage3 ${stageSkillCounts.stage3} · ${stageSkillList
+          .slice(0, 3)
+          .map((s) => s.name)
+          .join('、')}${stageSkillList.length > 3 ? '…' : ''}`;
+
   const handleApplyTemplate = (tpl: OperatorTemplatePreset) => {
     setOperatorName(tpl.operatorName);
     setDtype(tpl.dtype);
@@ -214,6 +229,7 @@ export function CreateTaskModal({
         roleBindings,
         enableOuterLoop,
         enableRag,
+        enableStageSkills,
         stagnationWindowW: clampedWindowW,
         parallelBranches: clampedParallelBranches,
         enableMultiFidelity,
@@ -523,6 +539,21 @@ export function CreateTaskModal({
                     />
                     本地混合 RAG
                   </label>
+                  <label className="modal-check-label">
+                    <input
+                      type="checkbox"
+                      checked={enableStageSkills}
+                      onChange={(e) => setEnableStageSkills(e.target.checked)}
+                    />
+                    按阶段加载参考知识
+                  </label>
+                  <div
+                    className="mono text-muted"
+                    style={{ fontSize: 11, lineHeight: 1.5, wordBreak: 'break-word' }}
+                    title={stageSkillList.map((s) => s.sourcePath).join('\n')}
+                  >
+                    {stageSkillOverview}
+                  </div>
                   {isForgeAscend && (
                     <>
                       <label className="modal-check-label">

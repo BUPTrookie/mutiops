@@ -40,6 +40,7 @@ import {
   buildOutboxEntry,
   DurableWorkflowEngine,
   InvalidStateTransitionError,
+  StageSkillLoader,
   transitionState,
   WorkflowEventHub,
   type BudgetStopSummary,
@@ -295,6 +296,7 @@ describe('packages/workflow-engine', () => {
       stage2SubagentResponder?: (
         env: AgentTaskEnvelope,
       ) => AgentExecutionResult | Promise<AgentExecutionResult>;
+      stageSkillLoader?: import('../src/index.js').StageSkillLoader;
     } = {},
   ) {
     const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-wf-'));
@@ -379,6 +381,9 @@ describe('packages/workflow-engine', () => {
         leaseManager,
         strategyRegistry,
         harnessRegistry,
+        ...(options.stageSkillLoader !== undefined
+          ? { stageSkillLoader: options.stageSkillLoader }
+          : {}),
         armWallClockTimer: false,
       });
 
@@ -400,6 +405,50 @@ describe('packages/workflow-engine', () => {
       buildEngine,
     };
   }
+
+  it('injects Stage 1 reference skills into every draft and revision turn', async () => {
+    const env = await createHarnessEnv([], {});
+    const skillLibrary = path.join(env.rootDir, 'skills');
+    const skillDir = path.join(skillLibrary, 'stage1', 'stage1-marker');
+    await fs.mkdir(skillDir, { recursive: true });
+    await fs.writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: stage1-marker\ndescription: Stage 1 marker skill\n---\n\nSTAGE1_SKILL_MARKER\n',
+      'utf8',
+    );
+    const loader = new StageSkillLoader({
+      sharedLibraryDir: skillLibrary,
+      homeDir: env.rootDir,
+    });
+    const engine = new DurableWorkflowEngine({
+      workspaceManager: env.workspaceManager,
+      ragEngine: env.ragEngine,
+      toolchainPort: env.toolchainPort,
+      leaseManager: env.leaseManager,
+      strategyRegistry: env.strategyRegistry,
+      harnessRegistry: env.harnessRegistry,
+      stageSkillLoader: loader,
+      armWallClockTimer: false,
+    });
+    const meta = buildTaskMeta('task-skills-s1', 'baseline-single');
+    meta.config.skillLibraryDir = skillLibrary;
+    await engine.createTask(meta);
+    env.trackFrozenDir('task-skills-s1');
+
+    await engine.runStage1('task-skills-s1');
+    expect(env.stage1Harness.envelopes.at(-1)?.perTurnPrompt).toContain('STAGE1_SKILL_MARKER');
+    await expect(
+      fs.access(
+        path.join(
+          env.workspaceManager.getLayout('task-skills-s1').stage1Dir,
+          '.multiops-stage-skills/stage1/stage1-marker/SKILL.md',
+        ),
+      ),
+    ).resolves.toBeUndefined();
+
+    await engine.reviseStage1Draft('task-skills-s1', 'Tighten the tail accuracy threshold.');
+    expect(env.stage1Harness.envelopes.at(-1)?.perTurnPrompt).toContain('STAGE1_SKILL_MARKER');
+  });
 
   it('enforces pure FSM transitions, stageRevision increments, interruptedFromState, and Outbox classes', () => {
     const base = TaskCheckpointSchema.parse({

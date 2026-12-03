@@ -670,6 +670,21 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       '--exclude=node_modules',
       '--exclude=.ccache',
     ];
+    // Never send loader-owned reference knowledge to the remote CANN host.
+    try {
+      const record = JSON.parse(
+        await fs.readFile(path.join(localDir, '.multiops-stage-skills.json'), 'utf8'),
+      ) as { skills?: Array<{ targetRelPath?: unknown }> };
+      const mounts = (record.skills ?? [])
+        .map((entry) => entry.targetRelPath)
+        .filter((rel): rel is string => typeof rel === 'string' && rel.length > 0);
+      excludeArgs.push('--exclude=.multiops-stage-skills.json');
+      for (const rel of mounts) {
+        excludeArgs.push(`--exclude=${rel.replaceAll('\\', '/')}`);
+      }
+    } catch {
+      // No stage skill mount record for this directory.
+    }
     const tarRes = await this.commandExecutor({
       command: this.tarBin,
       args: [...excludeArgs, '-cf', '-', '-C', localDir, '.'],

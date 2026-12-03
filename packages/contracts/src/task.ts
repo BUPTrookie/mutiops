@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { TensorSpecSchema } from './metrics.js';
+import { SkillInstallDirSchema, StageSkillSelectionSchema } from './stage-skills.js';
 import { AgentRoleSchema, BudgetLimitSchema, DeliveryModeSchema } from './states.js';
 
 /**
@@ -93,6 +94,8 @@ export const RuntimeProfileSchema = z.object({
   resumeStrategy: ResumeStrategyConfigSchema.optional(),
   dialectId: z.string().min(1).optional(),
   protocolOptions: z.record(z.unknown()).optional(),
+  /** Workspace-relative directory where this runtime discovers Agent Skills natively. */
+  skillInstallDir: SkillInstallDirSchema.optional(),
 });
 
 export type RuntimeProfile = z.infer<typeof RuntimeProfileSchema>;
@@ -188,6 +191,11 @@ export const TaskConfigSchema = z.object({
   enableM0AuditOnGreen: z.boolean().optional(),
   enableCompanionPackageExemption: z.boolean().optional(),
   strategyOptions: z.record(z.unknown()).optional(),
+  /** Stage-scoped reference skills are enabled unless explicitly set to false. */
+  enableStageSkills: z.boolean().optional(),
+  stageSkills: StageSkillSelectionSchema.optional(),
+  /** Additional task-scoped skill library, resolved on the daemon host. */
+  skillLibraryDir: z.string().min(1).optional(),
 });
 
 export type TaskConfig = z.infer<typeof TaskConfigSchema>;

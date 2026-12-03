@@ -12,6 +12,8 @@ import {
   RejectionDiagnosticSchema,
   RoleHarnessBindingSchema,
   RuntimeProfileSchema,
+  StageSkillSelectionSchema,
+  StageSkillSummarySchema,
   TaskCheckpointSchema,
   TaskLifecycleStateSchema,
   TaskMetaSchema,
@@ -293,6 +295,7 @@ export const SystemInfoResultSchema = z.object({
   ragStats: RagEngineStatsSchema,
   defaultRoleBindings: z.array(RoleHarnessBindingSchema),
   defaultBudgetLimit: BudgetLimitSchema,
+  stageSkills: z.array(StageSkillSummarySchema).default([]),
 });
 
 // 3. task.list
@@ -337,6 +340,9 @@ export const TaskCreateParamsSchema = z.object({
   enableM0AuditOnGreen: z.boolean().optional(),
   enableCompanionPackageExemption: z.boolean().optional(),
   strategyOptions: z.record(z.unknown()).optional(),
+  enableStageSkills: z.boolean().optional(),
+  stageSkills: StageSkillSelectionSchema.optional(),
+  skillLibraryDir: z.string().min(1).optional(),
 });
 export const TaskCreateResultSchema = z.object({
   taskId: z.string().min(1),

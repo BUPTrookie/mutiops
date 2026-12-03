@@ -526,3 +526,60 @@ describe('Stage2GitWorkspace', () => {
     ).toBe('#pragma once\nconstexpr int TILE_K = 64;\n');
   });
 });
+
+describe('loader mount hygiene in Stage 2 git workspaces', () => {
+  it('ignores and unstages loader-owned paths while committing ordinary candidate sources', async () => {
+    const root = await makeTempDir('multiops-git-mounts-');
+    const repoDir = path.join(root, 'stage2', 'repo.git');
+    const branchesDir = path.join(root, 'stage2', 'branches');
+    const gitWs = new Stage2GitWorkspace(repoDir, branchesDir);
+    await gitWs.initRepo();
+    const branch = await gitWs.createBranch('arch-0');
+
+    const mountRel = '.agents/skills/demo-skill';
+    await fs.mkdir(path.join(branch.worktreePath, mountRel), { recursive: true });
+    await fs.writeFile(path.join(branch.worktreePath, mountRel, 'SKILL.md'), '# skill\n', 'utf8');
+    await fs.writeFile(
+      path.join(branch.worktreePath, '.multiops-stage-skills.json'),
+      JSON.stringify({
+        schemaVersion: '1.0',
+        skills: [
+          { id: 'demo-skill', scope: 'stage2_shared', targetRelPath: mountRel },
+        ],
+        updatedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+    await gitWs.addInfoExcludes([mountRel, '.multiops-stage-skills.json']);
+
+    const { stdout: ignored } = await execFileAsync('git', [
+      '-C',
+      branch.worktreePath,
+      'check-ignore',
+      mountRel,
+    ]);
+    expect(ignored).toContain(mountRel);
+
+    await fs.mkdir(path.join(branch.worktreePath, 'op_kernel'), { recursive: true });
+    await fs.writeFile(
+      path.join(branch.worktreePath, 'op_kernel', 'vector_add.cpp'),
+      '// candidate kernel\n',
+      'utf8',
+    );
+    const snap = await gitWs.commitCandidate('arch-0', {
+      candidateId: 'cand-mounts',
+      summary: 'mount hygiene',
+    });
+    const { stdout: tree } = await execFileAsync('git', [
+      '--git-dir',
+      repoDir,
+      'ls-tree',
+      '-r',
+      '--name-only',
+      snap.candidateRef,
+    ]);
+    expect(tree).toContain('op_kernel/vector_add.cpp');
+    expect(tree).not.toContain(mountRel);
+    expect(tree).not.toContain('.multiops-stage-skills.json');
+  });
+});

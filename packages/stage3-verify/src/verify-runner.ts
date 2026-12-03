@@ -115,6 +115,11 @@ export interface VerifyCandidateInput {
   auditModelOverride?: string;
   ragPort?: Stage3RagPort;
   enableRag?: boolean;
+  /** Optional stage-scoped skill overlay applied right before the audit harness runs. */
+  prepareAuditEnvelope?: (
+    envelope: AgentTaskEnvelope,
+    harness: AgentHarnessInstance,
+  ) => Promise<AgentTaskEnvelope>;
   signal?: AbortSignal;
 }
 
@@ -1219,7 +1224,11 @@ export class Stage3VerificationRunner {
           abortSignal: abortController.signal,
         };
 
-        const session = await auditHarness.execute<SemanticAuditVerdict>(envelope);
+        const preparedEnvelope =
+          input.prepareAuditEnvelope !== undefined
+            ? await input.prepareAuditEnvelope(envelope, auditHarness)
+            : envelope;
+        const session = await auditHarness.execute<SemanticAuditVerdict>(preparedEnvelope);
         const execResult = await session.result;
         semanticAuditRawText = execResult.outputText;
 

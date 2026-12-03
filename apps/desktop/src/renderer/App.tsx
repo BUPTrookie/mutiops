@@ -197,6 +197,18 @@ export function App() {
     }
   }, []);
 
+  const openCreateModal = useCallback(() => {
+    setCreateModalOpen(true);
+    // Refresh only the skill overview; never overwrite other state while the modal is edited.
+    const client = clientRef.current;
+    if (client) {
+      void client
+        .systemInfo()
+        .then((info) => setSystemInfo(info))
+        .catch(() => undefined);
+    }
+  }, []);
+
   const loadTaskDetails = useCallback(async (taskId: string, subscribe = true) => {
     const client = clientRef.current;
     if (!client) return;
@@ -1144,7 +1156,7 @@ export function App() {
             tasks={tasks}
             selectedTaskId={selectedTaskId}
             onSelectTask={setSelectedTaskId}
-            onOpenCreateModal={() => setCreateModalOpen(true)}
+            onOpenCreateModal={openCreateModal}
           />
         )}
 
@@ -1170,7 +1182,7 @@ export function App() {
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={() => setCreateModalOpen(true)}
+                  onClick={openCreateModal}
                 >
                   + 新建任务
                 </button>

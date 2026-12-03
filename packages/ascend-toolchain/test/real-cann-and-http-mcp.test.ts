@@ -897,3 +897,50 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     expect(sshCalls.some((c) => (c.args.at(-1) ?? '').includes('Ascend950DT_9582'))).toBe(true);
   });
 });
+
+describe('SSH sync excludes stage skill mounts', () => {
+  it('passes exact loader paths as tar excludes while keeping ordinary sources', async () => {
+    const workDir = await createTempDir('multiops-ssh-skills-');
+    const mountRel = '.agents/skills/demo-skill';
+    await fs.mkdir(path.join(workDir, mountRel), { recursive: true });
+    await fs.writeFile(path.join(workDir, mountRel, 'SKILL.md'), '# skill\n', 'utf8');
+    await fs.mkdir(path.join(workDir, 'op_kernel'), { recursive: true });
+    await fs.writeFile(path.join(workDir, 'op_kernel', 'vector_add.cpp'), '// kernel\n', 'utf8');
+    await fs.writeFile(
+      path.join(workDir, '.multiops-stage-skills.json'),
+      JSON.stringify({
+        schemaVersion: '1.0',
+        skills: [{ id: 'demo-skill', scope: 'stage2_shared', targetRelPath: mountRel }],
+        updatedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+
+    const tarArgs: string[] = [];
+    const executor: SshCommandExecutor = async (req) => {
+      if (req.command === 'tar') {
+        tarArgs.push(...req.args);
+        return {
+          exitCode: 0,
+          stdout: 'TAR',
+          stdoutBuffer: Buffer.from('TAR'),
+          stderr: '',
+          durationMs: 1,
+        };
+      }
+      if (req.args.at(-1)?.includes('libmultiops_op.so')) {
+        return { exitCode: 0, stdout: '', stdoutBuffer: Buffer.from([0x7f, 0x45, 0x4c, 0x46]), stderr: '', durationMs: 1 };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 };
+    };
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@a5-host',
+      commandExecutor: executor,
+    });
+    await runner.build({ workDir, contract: makeSampleContract() });
+
+    expect(tarArgs).toContain(`--exclude=${mountRel}`);
+    expect(tarArgs).toContain('--exclude=.multiops-stage-skills.json');
+    expect(tarArgs).not.toContain('--exclude=op_kernel');
+  });
+});

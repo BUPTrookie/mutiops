@@ -354,6 +354,73 @@ export class Stage2GitWorkspace {
   }
 
   /**
+   * Add precise loader-owned paths to `repo.git/info/exclude` for every worktree of this repo.
+   * Existing user rules are preserved.
+   */
+  async addInfoExcludes(patterns: readonly string[]): Promise<void> {
+    const cleaned = patterns
+      .map((p) => p.replaceAll('\\', '/').trim())
+      .filter((p) => p.length > 0 && !/[\r\n]/.test(p));
+    if (cleaned.length === 0) {
+      return;
+    }
+    const excludeFile = path.join(this.repoDir, 'info', 'exclude');
+    let existing = '';
+    try {
+      existing = await fs.readFile(excludeFile, 'utf8');
+    } catch (err) {
+      if (!isErrnoException(err) || err.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    const existingLines = new Set(
+      existing
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0),
+    );
+    const additions = cleaned.filter((p) => !existingLines.has(`/${p}`) && !existingLines.has(p));
+    if (additions.length === 0) {
+      return;
+    }
+    await fs.mkdir(path.dirname(excludeFile), { recursive: true });
+    const prefix = existing.length > 0 && !existing.endsWith('\n') ? `${existing}\n` : existing;
+    await fs.writeFile(
+      excludeFile,
+      `${prefix}${additions.map((p) => `/${p}`).join('\n')}\n`,
+      'utf8',
+    );
+  }
+
+  /** Remove any loader mount paths accidentally staged by `git add -A` before committing. */
+  private async unstageLoaderMounts(worktreePath: string): Promise<void> {
+    let recordRaw: string;
+    try {
+      recordRaw = await fs.readFile(
+        path.join(worktreePath, '.multiops-stage-skills.json'),
+        'utf8',
+      );
+    } catch {
+      return;
+    }
+    let targets: string[] = ['.multiops-stage-skills.json'];
+    try {
+      const parsed = JSON.parse(recordRaw.replace(/^﻿/, '')) as {
+        skills?: Array<{ targetRelPath?: unknown }>;
+      };
+      targets = [
+        ...targets,
+        ...(parsed.skills ?? [])
+          .map((entry) => entry.targetRelPath)
+          .filter((rel): rel is string => typeof rel === 'string' && rel.length > 0),
+      ];
+    } catch {
+      // Malformed records are ignored for commit hygiene; install-time validation reports them.
+    }
+    await this.gitWorktree(worktreePath, ['reset', '-q', '--', ...targets]);
+  }
+
+  /**
    * Stage all worktree changes (including untracked files), commit on the branch, and record an
    * immutable hidden ref `refs/multiops/candidates/<candidateId>` without polluting `git branch`.
    */
@@ -378,6 +445,7 @@ export class Stage2GitWorkspace {
     }
 
     await this.gitWorktree(worktreePath, ['add', '-A']);
+    await this.unstageLoaderMounts(worktreePath);
     await this.gitWorktree(worktreePath, [
       'commit',
       '--allow-empty',

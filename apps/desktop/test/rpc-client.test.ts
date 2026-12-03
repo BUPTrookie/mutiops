@@ -114,6 +114,9 @@ describe('@multiops/desktop MultiOpsRpcClient E2E', () => {
     expect(sysInfo.demoMode).toBe(true);
     expect(sysInfo.harnessPresets.length).toBeGreaterThanOrEqual(16);
     expect(sysInfo.stage2Strategies.some((s) => s.id === 'leader-subagent-dual-loop')).toBe(true);
+    expect(sysInfo.stageSkills.map((s) => s.id)).toEqual(
+      expect.arrayContaining(['ascend-stage1-spec', 'ascend-stage2-kernel', 'ascend-stage3-audit']),
+    );
 
     // 2. createTask
     const created = await client.createTask({
@@ -124,6 +127,20 @@ describe('@multiops/desktop MultiOpsRpcClient E2E', () => {
     });
     expect(created.taskId).toBe('task-desktop-rmsnorm');
     expect(created.checkpoint.state).toBe('S1_SPEC_DESIGNING');
+    const defaultTask = await client.getTask('task-desktop-rmsnorm');
+    expect(defaultTask.meta.config.enableStageSkills).toBe(true);
+
+    await client.createTask({
+      taskId: 'task-desktop-skills-off',
+      operatorName: 'VectorAdd',
+      requirementPrompt: 'Add two vectors without stage skills.',
+      enableStageSkills: false,
+      stageSkills: { stage1: [] },
+      skillLibraryDir: path.join(tmpRoot, 'task-skills'),
+    });
+    const offTask = await client.getTask('task-desktop-skills-off');
+    expect(offTask.meta.config.enableStageSkills).toBe(false);
+    expect(offTask.meta.config.stageSkills?.stage1).toEqual([]);
 
     // 3. subscribeTask(afterSeq: 0)
     const waitCreated = waitForNotification(

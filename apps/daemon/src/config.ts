@@ -149,6 +149,8 @@ export const DaemonConfigSchema = z.object({
     .min(1)
     .default(() => structuredClone(DEFAULT_ROLE_BINDINGS) as RoleHarnessBinding[]),
   defaultBudgetLimit: BudgetLimitSchema.default(() => ({ ...DEFAULT_BUDGET_LIMIT })),
+  /** Optional shared skill library; relative paths resolve against `homeDir`. */
+  skillLibraryDir: z.string().min(1).optional(),
 });
 
 export type DaemonConfig = z.infer<typeof DaemonConfigSchema>;

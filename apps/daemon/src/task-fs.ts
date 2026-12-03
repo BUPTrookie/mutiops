@@ -1024,6 +1024,33 @@ export async function getStage2FileDiff(
   const baseRef = options.baseRef ?? 'HEAD';
   assertSafeGitRefArg(baseRef, 'baseRef');
 
+  // Loader-owned skill mounts are workspace-local knowledge copies, never candidate source.
+  const loaderMountPaths: string[] = [];
+  try {
+    const record = JSON.parse(
+      (await fs.readFile(path.join(worktreeDir, '.multiops-stage-skills.json'), 'utf8')).replace(
+        /^﻿/,
+        '',
+      ),
+    ) as { skills?: Array<{ targetRelPath?: unknown }> };
+    for (const entry of record.skills ?? []) {
+      if (typeof entry.targetRelPath === 'string' && entry.targetRelPath.length > 0) {
+        loaderMountPaths.push(entry.targetRelPath.replaceAll('\\', '/').replace(/\/+$/, ''));
+      }
+    }
+  } catch {
+    // No mount record: ordinary diff behavior.
+  }
+  const isLoaderPath = (relPath: string): boolean => {
+    const normalized = relPath.replaceAll('\\', '/');
+    return (
+      normalized === '.multiops-stage-skills.json' ||
+      loaderMountPaths.some(
+        (mount) => normalized === mount || normalized.startsWith(`${mount}/`),
+      )
+    );
+  };
+
   const gitPrefix = ['-c', 'core.quotepath=false'];
   await runGitBuffer(
     [...gitPrefix, 'rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`],
@@ -1042,6 +1069,9 @@ export async function getStage2FileDiff(
 
   const filesMap = new Map<string, Stage2DiffFileEntry>();
   for (const filePath of new Set([...nameStatusMap.keys(), ...numstatMap.keys()])) {
+    if (isLoaderPath(filePath)) {
+      continue;
+    }
     const ns = nameStatusMap.get(filePath);
     const num = numstatMap.get(filePath);
     const oldPath = ns?.oldPath ?? num?.oldPath;
@@ -1056,7 +1086,7 @@ export async function getStage2FileDiff(
   }
 
   for (const untrackedPath of untrackedPaths) {
-    if (filesMap.has(untrackedPath)) {
+    if (filesMap.has(untrackedPath) || isLoaderPath(untrackedPath)) {
       continue;
     }
     const readRes = await readTaskFile(worktreeDir, untrackedPath).catch(() => undefined);
@@ -1074,7 +1104,7 @@ export async function getStage2FileDiff(
   );
 
   let fileDiff: Stage2SingleFileDiff | undefined;
-  if (normalizedFilePath) {
+  if (normalizedFilePath && !isLoaderPath(normalizedFilePath)) {
     const matchedEntry = filesMap.get(normalizedFilePath);
     const origPath = matchedEntry?.oldPath ?? normalizedFilePath;
     const isUntracked = untrackedPaths.includes(normalizedFilePath);

@@ -55,6 +55,7 @@ import {
   DurableWorkflowEngine,
   InvalidStateTransitionError,
   normalizeStage2PublicSnapshot,
+  StageSkillLoader,
   WorkflowEventHub,
   type TaskAwareHarnessRegistry,
 } from '@multiops/workflow-engine';
@@ -458,6 +459,7 @@ export class MultiOpsDaemonServer {
   readonly eventHub: WorkflowEventHub;
   readonly coordinatorReporter: CoordinatorReporter;
   readonly engine: DurableWorkflowEngine;
+  readonly stageSkillLoader: StageSkillLoader;
 
   private readonly dynamicHarnessRegistry?: DynamicTaskHarnessRegistry;
   private readonly pendingAssistance = new Map<string, PendingAssistanceEntry>();
@@ -501,6 +503,16 @@ export class MultiOpsDaemonServer {
     this.strategyRegistry = options.strategyRegistry ?? createDefaultStage2Registry();
     this.sessionRegistry = options.sessionRegistry ?? new HarnessSessionRegistry();
     this.sessionStore = new SessionStore(this.config.homeDir);
+    this.stageSkillLoader = new StageSkillLoader({
+      homeDir: this.config.homeDir,
+      ...(this.config.skillLibraryDir !== undefined
+        ? {
+            sharedLibraryDir: path.isAbsolute(this.config.skillLibraryDir)
+              ? this.config.skillLibraryDir
+              : path.resolve(this.config.homeDir, this.config.skillLibraryDir),
+          }
+        : {}),
+    });
     this.mcpRelayServer = options.mcpRelayServer ?? new HttpMcpRelayServer();
     const rawEventHub = new WorkflowEventHub(this.workspaceManager);
     const rawPublish = rawEventHub.publish.bind(rawEventHub);
@@ -631,6 +643,7 @@ export class MultiOpsDaemonServer {
       leaseManager: this.leaseManager,
       strategyRegistry: this.strategyRegistry,
       harnessRegistry: this.harnessRegistry,
+      stageSkillLoader: this.stageSkillLoader,
       mcpRelayServer: this.mcpRelayServer,
       eventHub: this.eventHub,
       armWallClockTimer: true,
@@ -1112,6 +1125,7 @@ export class MultiOpsDaemonServer {
           ragStats: this.ragEngine.getStats(),
           defaultRoleBindings: this.config.defaultRoleBindings,
           defaultBudgetLimit: this.config.defaultBudgetLimit,
+          stageSkills: await this.stageSkillLoader.listAvailable(),
         };
       }
 
@@ -1206,6 +1220,9 @@ export class MultiOpsDaemonServer {
               ? { enableCompanionPackageExemption: p.enableCompanionPackageExemption }
               : {}),
             ...(p.strategyOptions ? { strategyOptions: p.strategyOptions } : {}),
+            enableStageSkills: p.enableStageSkills ?? true,
+            ...(p.stageSkills !== undefined ? { stageSkills: p.stageSkills } : {}),
+            ...(p.skillLibraryDir !== undefined ? { skillLibraryDir: p.skillLibraryDir } : {}),
           },
           environment: buildEnvironmentFingerprint(this.config),
           createdAt: new Date().toISOString(),
