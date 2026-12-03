@@ -815,11 +815,15 @@ export class StageSkillLoader {
     },
   ): Promise<Stage2SkillOverlay> {
     if (taskMeta.config.enableStageSkills === false) {
+      const cleanupBranch = async (worktreePath: string): Promise<void> => {
+        await cleanupMountScope(worktreePath, 'stage2_shared');
+      };
       return {
-        ensureBranchMounts: async (worktreePath) => {
-          await cleanupMountScope(worktreePath, 'stage2_shared');
-        },
+        ensureBranchMounts: cleanupBranch,
         prepareEnvelope: async (role, _harness, envelope) => {
+          // Reuse path branches never call createBranch; clean shared native copies before
+          // the role harness can dispatch in a resumed worktree.
+          await cleanupBranch(envelope.workingDirectory);
           const roleKey =
             role === 'stage2_leader'
               ? 'stage2_leader'

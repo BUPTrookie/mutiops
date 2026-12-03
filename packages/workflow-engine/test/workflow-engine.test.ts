@@ -8,10 +8,12 @@ import {
 } from '@multiops/ascend-toolchain';
 import {
   DEFAULT_ACCURACY_POLICY_BY_DTYPE,
+  RuntimeProfileSchema,
   TaskCheckpointSchema,
   type AgentRole,
   type HarnessCapabilities,
   type RefactorExperienceDraft,
+  type RuntimeProfile,
   type TaskCheckpoint,
   type TaskMeta,
   type WorkflowEventEnvelope,
@@ -139,6 +141,7 @@ class ScriptedMockHarness implements AgentHarnessInstance {
   readonly instanceId: string;
   readonly presetId = 'direct-llm-api';
   readonly protocolDriver = 'direct-llm-api' as const;
+  readonly profile?: Readonly<RuntimeProfile>;
   readonly envelopes: AgentTaskEnvelope[] = [];
   private readonly responder: (
     envelope: AgentTaskEnvelope,
@@ -147,9 +150,13 @@ class ScriptedMockHarness implements AgentHarnessInstance {
   constructor(
     instanceId: string,
     responder: (envelope: AgentTaskEnvelope) => AgentExecutionResult | Promise<AgentExecutionResult>,
+    profile?: Readonly<RuntimeProfile>,
   ) {
     this.instanceId = instanceId;
     this.responder = responder;
+    if (profile !== undefined) {
+      this.profile = profile;
+    }
   }
 
   getCapabilities(): HarnessCapabilities {
@@ -297,6 +304,7 @@ describe('packages/workflow-engine', () => {
         env: AgentTaskEnvelope,
       ) => AgentExecutionResult | Promise<AgentExecutionResult>;
       stageSkillLoader?: import('../src/index.js').StageSkillLoader;
+      leaderProfile?: RuntimeProfile;
     } = {},
   ) {
     const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-wf-'));
@@ -339,7 +347,11 @@ describe('packages/workflow-engine', () => {
     }));
 
     const stage2LeaderHarness = options.stage2LeaderResponder
-      ? new ScriptedMockHarness('stage2_leader', options.stage2LeaderResponder)
+      ? new ScriptedMockHarness(
+          'stage2_leader',
+          options.stage2LeaderResponder,
+          options.leaderProfile,
+        )
       : noopHarness;
     const stage2SubagentHarness = options.stage2SubagentResponder
       ? new ScriptedMockHarness('stage2_subagent', options.stage2SubagentResponder)
@@ -1168,6 +1180,146 @@ describe('packages/workflow-engine', () => {
     await emit('e7');
     expect(received.map((e) => e.seq)).toEqual([3, 4, 5, 6]);
   });
+
+  it('cleans shared stage2 skill mounts before a disabled-resume leader dispatch', async () => {
+    const taskId = 'task-skill-resume-001';
+    let resolveFirstLeader!: () => void;
+    const firstLeaderEntered = new Promise<void>((resolve) => {
+      resolveFirstLeader = resolve;
+    });
+    let leaderCalls = 0;
+    let resumePrompt = '';
+    let skillFileExists = true;
+    let settingsFileExists = false;
+
+    const stage2LeaderResponder = async (
+      env: AgentTaskEnvelope,
+    ): Promise<AgentExecutionResult> => {
+      leaderCalls += 1;
+      if (leaderCalls === 1) {
+        resolveFirstLeader();
+        await new Promise<void>((resolve) => {
+          if (env.abortSignal.aborted) {
+            resolve();
+            return;
+          }
+          env.abortSignal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return { status: 'interrupted', outputText: '' };
+      }
+      if (leaderCalls === 2) {
+        resumePrompt = env.perTurnPrompt;
+        skillFileExists = await fs
+          .access(path.join(env.workingDirectory, '.claude/skills/shared-skill/SKILL.md'))
+          .then(() => true)
+          .catch(() => false);
+        settingsFileExists = await fs
+          .access(path.join(env.workingDirectory, '.claude/settings.json'))
+          .then(() => true)
+          .catch(() => false);
+      }
+      const hasGlobalBest = env.perTurnPrompt.includes('## Global Best Candidate');
+      const decision = hasGlobalBest
+        ? {
+            action: 'converge',
+            reason: 'Converged on the verified best candidate after resume.',
+          }
+        : {
+            action: 'dispatch_inner',
+            reason: 'Implement the initial RmsNorm kernel.',
+            taskBrief: {
+              loopKind: 'initial_impl',
+              objective: 'Implement FP16 RmsNorm with 32B-aligned UB tiling.',
+              ragSnippets: [],
+              constraints: ['Pass double-golden accuracy and msSanitizer'],
+            },
+          };
+      return {
+        status: 'completed',
+        outputText: JSON.stringify(decision),
+        structuredOutput: decision,
+      };
+    };
+
+    const stage2SubagentResponder = async (
+      env: AgentTaskEnvelope,
+    ): Promise<AgentExecutionResult> => {
+      const kernelDir = path.join(env.workingDirectory, 'op_kernel');
+      const entries = await fs.readdir(kernelDir).catch(() => [] as string[]);
+      const kernelFile = entries.find((entry) => /\.(cpp|cc|c)$/i.test(entry));
+      if (kernelFile) {
+        const absPath = path.join(kernelDir, kernelFile);
+        const source = await fs.readFile(absPath, 'utf8');
+        if (!source.includes('// OPT: DOUBLE_BUFFER')) {
+          await fs.writeFile(absPath, `// OPT: DOUBLE_BUFFER\n${source}`, 'utf8');
+        }
+      }
+      return { status: 'completed', outputText: 'Applied UB tiling.' };
+    };
+
+    const skillRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-skill-resume-'));
+    cleanupDirs.push({ rootDir: skillRoot, frozenDirs: [] });
+    const env = await createHarnessEnv([new LeaderSubagentDualLoopStrategy()], {
+      stage2LeaderResponder,
+      stage2SubagentResponder,
+      leaderProfile: RuntimeProfileSchema.parse({
+        profileId: 'claude-code',
+        protocolDriver: 'stream-json',
+        fixedArgs: [],
+        blockedArgs: [],
+        skillInstallDir: '.claude/skills',
+      }),
+      stageSkillLoader: new StageSkillLoader({
+        sharedLibraryDir: skillRoot,
+        homeDir: path.dirname(skillRoot),
+      }),
+    });
+    env.trackFrozenDir(taskId);
+    const skillDir = path.join(skillRoot, 'stage2', 'shared-skill');
+    await fs.mkdir(skillDir, { recursive: true });
+    await fs.writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: shared-skill\ndescription: Shared stage2 skill\n---\n\nSHARED_STAGE2_BODY\n',
+      'utf8',
+    );
+
+    const engine1 = env.buildEngine();
+    await engine1.createTask(buildTaskMeta(taskId, 'leader-subagent-dual-loop'));
+    await engine1.runStage1(taskId);
+    await engine1.confirmAndFreezeSpec(taskId);
+
+    const run1Promise = engine1.runFromCurrentState(taskId);
+    await firstLeaderEntered;
+    const worktree = path.join(
+      env.workspaceManager.getLayout(taskId).stage2BranchesDir,
+      'arch-0',
+    );
+    await fs.access(path.join(worktree, '.claude/skills/shared-skill/SKILL.md'));
+    await fs.writeFile(
+      path.join(worktree, '.claude/settings.json'),
+      '{"keep":true}',
+      'utf8',
+    );
+    await engine1.interruptTask(taskId, 'pause to disable stage skills');
+    const interruptedSnap = await run1Promise;
+    expect(interruptedSnap.state).toBe('S4_INTERRUPTED');
+
+    const layout = env.workspaceManager.getLayout(taskId);
+    const meta = await env.workspaceManager.loadTaskMeta(taskId);
+    meta.config.enableStageSkills = false;
+    await fs.writeFile(layout.taskMetaFile, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+
+    const engine2 = env.buildEngine();
+    await engine2.recoverInterruptedTask(taskId);
+    const finalSnap = await engine2.runFromCurrentState(taskId);
+
+    expect(finalSnap.state).toBe('S7_DELIVERED');
+    expect(leaderCalls).toBeGreaterThanOrEqual(2);
+    expect(resumePrompt).not.toContain('shared-skill');
+    expect(resumePrompt).not.toContain('SHARED_STAGE2_BODY');
+    expect(skillFileExists).toBe(false);
+    expect(settingsFileExists).toBe(true);
+  }, 60_000);
 
   it('runs leader-subagent-dual-loop with parallelBranches=2, multi-fidelity and failure triage through DurableWorkflowEngine, persisting publicSnapshot.branches and rungStats', async () => {
     const taskId = 'task-leader-parallel-001';
