@@ -42,6 +42,30 @@ describe('Stage 2 snapshot response gating', () => {
     ).toBe(true);
   });
 
+  it('drops the old A load after A→B→A even though the sequence floor resets', () => {
+    // A load token 2, B switch/load advances to 4, returning to A advances to 6.
+    expect(
+      acceptStage2SnapshotResponse({
+        responseTaskId: 'task-a',
+        selectedTaskId: 'task-a',
+        responseSeq: 4,
+        minimumSeq: -1,
+        requestToken: 2,
+        currentToken: 6,
+      }),
+    ).toBe(false);
+    expect(
+      acceptStage2SnapshotResponse({
+        responseTaskId: 'task-a',
+        selectedTaskId: 'task-a',
+        responseSeq: 8,
+        minimumSeq: -1,
+        requestToken: 6,
+        currentToken: 6,
+      }),
+    ).toBe(true);
+  });
+
   it('raises the acceptance floor from snapshot_saved notifications before refresh', () => {
     expect(advanceStage2SnapshotMinimum(-1, 1)).toBe(1);
     expect(advanceStage2SnapshotMinimum(1, 4)).toBe(4);

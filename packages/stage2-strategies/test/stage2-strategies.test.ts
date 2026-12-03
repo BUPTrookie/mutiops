@@ -1970,6 +1970,7 @@ describe('resolveStage2Config', () => {
       unknownOption: 1,
     });
     expect(baseline.effective).not.toHaveProperty('parallelBranches');
+    expect(baseline.requested.parallelBranches).toBe(4);
     expect(baseline.adjustments.join(';')).toContain('unsupported option');
     expect(baseline.adjustments.join(';')).toContain('parallelBranches');
 
@@ -1977,6 +1978,7 @@ describe('resolveStage2Config', () => {
       parallelBranches: 4,
     });
     expect(forge.effective).toMatchObject({ parallelBranches: 1 });
+    expect(forge.requested.parallelBranches).toBe(4);
     expect(forge.adjustments.join(';')).toContain('clamped');
 
     const capped = resolveStage2Config(registry, 'leader-subagent-dual-loop', {
@@ -1984,6 +1986,7 @@ describe('resolveStage2Config', () => {
       maxBranchesK: 2,
     });
     expect(capped.effective).toMatchObject({ parallelBranches: 2 });
+    expect(capped.requested.parallelBranches).toBe(4);
     expect(capped.adjustments.join(';')).toContain('maxBranchesK=2');
 
     expect(() =>

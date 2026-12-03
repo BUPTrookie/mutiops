@@ -345,6 +345,9 @@ export function resolveStage2Config<TConfig = Record<string, unknown>>(
   }
   if (requested['parallelBranches'] === undefined) requested['parallelBranches'] = 1;
   if (requested['enableMultiFidelity'] === undefined) requested['enableMultiFidelity'] = false;
+  // Keep an untouched snapshot of the caller's request. Filtering and K clamping below
+  // operate on a separate working copy so reports can always show requested vs effective.
+  const requestedOriginal: Record<string, unknown> = { ...requested };
 
   const adjustments: string[] = [];
   const optionKeys = new Set(plugin.optionKeys ?? []);
@@ -403,5 +406,5 @@ export function resolveStage2Config<TConfig = Record<string, unknown>>(
   }
 
   const effective = registry.validateConfig<TConfig>(strategyId, requested);
-  return { requested, effective, adjustments };
+  return { requested: requestedOriginal, effective, adjustments };
 }

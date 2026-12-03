@@ -1221,6 +1221,21 @@ export class MultiOpsDaemonServer {
           this.dynamicHarnessRegistry.registerBindingsIfAbsent(roleBindings);
         }
 
+        const resolvedEffective = resolvedStage2.effective as Record<string, unknown>;
+        // Effective values win; the preserved request fills any strategy-schema field the
+        // plugin did not echo back so a nested false/9 can never fall back to a hardcoded default.
+        const resolvedMaterialized = {
+          ...resolvedStage2.requested,
+          ...resolvedEffective,
+        };
+        const effectiveFlag = (key: string, fallback: boolean): boolean =>
+          typeof resolvedMaterialized[key] === 'boolean'
+            ? (resolvedMaterialized[key] as boolean)
+            : fallback;
+        const effectiveNumber = (key: string, fallback: number): number =>
+          typeof resolvedMaterialized[key] === 'number'
+            ? (resolvedMaterialized[key] as number)
+            : fallback;
         const taskMeta: TaskMeta = TaskMetaSchema.parse({
           schemaVersion: '1.0',
           taskId,
@@ -1232,15 +1247,25 @@ export class MultiOpsDaemonServer {
             roleBindings,
             budgetLimit: effectiveBudget,
             deliveryMode: p.deliveryMode ?? { kind: 'budget_optimal' },
-            enableRag: p.enableRag ?? true,
-            enableOuterLoop: p.enableOuterLoop ?? true,
-            stagnationWindowW: p.stagnationWindowW ?? 2,
-            ...(p.parallelBranches !== undefined
-              ? { parallelBranches: p.parallelBranches }
-              : {}),
-            ...(p.enableMultiFidelity !== undefined
-              ? { enableMultiFidelity: p.enableMultiFidelity }
-              : {}),
+            // Materialize the resolved effective values, not hardcoded defaults. Nested
+            // strategyOptions such as {enableRag:false, enableOuterLoop:false,
+            // stagnationWindowW:9} must remain authoritative during execution.
+            enableRag: effectiveFlag('enableRag', p.enableRag ?? true),
+            enableOuterLoop: effectiveFlag('enableOuterLoop', p.enableOuterLoop ?? true),
+            stagnationWindowW: effectiveNumber(
+              'stagnationWindowW',
+              p.stagnationWindowW ?? 2,
+            ),
+            ...(resolvedMaterialized['parallelBranches'] !== undefined
+              ? { parallelBranches: resolvedMaterialized['parallelBranches'] as number }
+              : p.parallelBranches !== undefined
+                ? { parallelBranches: p.parallelBranches }
+                : {}),
+            ...(resolvedMaterialized['enableMultiFidelity'] !== undefined
+              ? { enableMultiFidelity: resolvedMaterialized['enableMultiFidelity'] as boolean }
+              : p.enableMultiFidelity !== undefined
+                ? { enableMultiFidelity: p.enableMultiFidelity }
+                : {}),
             ...(p.enableFailureTriage !== undefined
               ? { enableFailureTriage: p.enableFailureTriage }
               : {}),
@@ -1254,7 +1279,7 @@ export class MultiOpsDaemonServer {
             ...(p.enableCompanionPackageExemption !== undefined
               ? { enableCompanionPackageExemption: p.enableCompanionPackageExemption }
               : {}),
-            strategyOptions: resolvedStage2.effective as Record<string, unknown>,
+            strategyOptions: resolvedEffective,
             enableStageSkills: p.enableStageSkills ?? true,
             ...(p.stageSkills !== undefined ? { stageSkills: p.stageSkills } : {}),
             ...(p.skillLibraryDir !== undefined ? { skillLibraryDir: p.skillLibraryDir } : {}),

@@ -334,6 +334,35 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       ).rejects.toBeTruthy();
 
       await client.call(RPC_METHODS.TASK_CREATE, {
+        taskId: 'task-ws-nested-options',
+        operatorName: 'RmsNorm',
+        requirementPrompt: 'Nested option materialization probe.',
+        strategyOptions: {
+          enableRag: false,
+          enableOuterLoop: false,
+          stagnationWindowW: 9,
+        },
+      });
+      const nestedMeta = await client.call<{
+        meta: {
+          config: {
+            enableRag: boolean;
+            enableOuterLoop: boolean;
+            stagnationWindowW: number;
+            strategyOptions?: Record<string, unknown>;
+          };
+        };
+      }>(RPC_METHODS.TASK_GET, { taskId: 'task-ws-nested-options' });
+      expect(nestedMeta.meta.config.enableRag).toBe(false);
+      expect(nestedMeta.meta.config.enableOuterLoop).toBe(false);
+      expect(nestedMeta.meta.config.stagnationWindowW).toBe(9);
+      expect(nestedMeta.meta.config.strategyOptions).toMatchObject({
+        enableRag: false,
+        enableOuterLoop: false,
+        stagnationWindowW: 9,
+      });
+
+      await client.call(RPC_METHODS.TASK_CREATE, {
         taskId: 'task-ws-skills-off',
         operatorName: 'VectorAdd',
         requirementPrompt: 'Add vectors without stage skills.',

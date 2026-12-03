@@ -240,6 +240,9 @@ export function App() {
   const loadTaskDetails = useCallback(async (taskId: string, subscribe = true) => {
     const client = clientRef.current;
     if (!client) return;
+    // A selection load is itself a request generation. Any newer load/refresh (including
+    // A → B → A) invalidates this response before it can write task or snapshot state.
+    const loadToken = ++stage2RequestTokenRef.current;
 
     const [taskDetail, evRes, brRes, stage2Res, delivRes, sessRes, briefRes] = await Promise.all([
       client.getTask(taskId),
@@ -251,7 +254,12 @@ export function App() {
       client.listCoordinatorBriefings(taskId).catch(() => ({ briefings: [] })),
     ]);
 
-    if (selectedTaskIdRef.current !== taskId) return;
+    if (
+      selectedTaskIdRef.current !== taskId ||
+      loadToken !== stage2RequestTokenRef.current
+    ) {
+      return;
+    }
 
     setSelectedTask(taskDetail);
     setTaskEvents(() => {
@@ -269,8 +277,8 @@ export function App() {
         selectedTaskId: selectedTaskIdRef.current,
         responseSeq: stage2Res.snapshotSeq,
         minimumSeq: stage2SnapshotSeqRef.current,
-        requestToken: 0,
-        currentToken: 0,
+        requestToken: loadToken,
+        currentToken: stage2RequestTokenRef.current,
       })
     ) {
       if (stage2Res.snapshotSeq !== undefined) {
