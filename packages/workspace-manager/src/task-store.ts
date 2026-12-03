@@ -280,6 +280,7 @@ export class TaskWorkspaceManager {
   }
 
   private readonly stage2SnapshotSeq = new Map<string, number>();
+  private readonly stage2SnapshotQueues = new Map<string, Promise<void>>();
 
   /** Atomically persist opaque strategy state together with its snapshot sequence. */
   async saveStage2Snapshot<T>(
@@ -287,20 +288,33 @@ export class TaskWorkspaceManager {
     state: T,
     stageRevision: number,
   ): Promise<{ snapshotSeq: number; stageRevision: number }> {
-    const layout = this.getLayout(taskId);
-    let previous = this.stage2SnapshotSeq.get(taskId);
-    if (previous === undefined) {
-      previous = (await this.loadStage2Snapshot<T>(taskId))?.snapshotSeq ?? 0;
-    }
-    const snapshotSeq = previous + 1;
-    await writeJsonAtomic(layout.stage2StateFile, {
-      schemaVersion: '1.0',
-      snapshotSeq,
-      stageRevision,
-      state,
+    const previous = this.stage2SnapshotQueues.get(taskId) ?? Promise.resolve();
+    let resolveCurrent!: () => void;
+    const current = new Promise<void>((resolve) => {
+      resolveCurrent = resolve;
     });
-    this.stage2SnapshotSeq.set(taskId, snapshotSeq);
-    return { snapshotSeq, stageRevision };
+    const chained = previous.then(() => current);
+    this.stage2SnapshotQueues.set(taskId, chained);
+    await previous;
+    try {
+      const layout = this.getLayout(taskId);
+      const diskSeq = (await this.loadStage2Snapshot<T>(taskId))?.snapshotSeq ?? 0;
+      const remembered = this.stage2SnapshotSeq.get(taskId) ?? 0;
+      const snapshotSeq = Math.max(diskSeq, remembered) + 1;
+      await writeJsonAtomic(layout.stage2StateFile, {
+        schemaVersion: '1.0',
+        snapshotSeq,
+        stageRevision,
+        state,
+      });
+      this.stage2SnapshotSeq.set(taskId, snapshotSeq);
+      return { snapshotSeq, stageRevision };
+    } finally {
+      resolveCurrent();
+      if (this.stage2SnapshotQueues.get(taskId) === chained) {
+        this.stage2SnapshotQueues.delete(taskId);
+      }
+    }
   }
 
   /** Read snapshot metadata; legacy bare strategy JSON is treated as sequence 0. */
@@ -322,9 +336,6 @@ export class TaskWorkspaceManager {
           snapshotSeq?: number;
           stageRevision?: number;
         };
-        if (record.snapshotSeq !== undefined) {
-          this.stage2SnapshotSeq.set(taskId, record.snapshotSeq);
-        }
         return {
           state: record.state,
           ...(record.snapshotSeq !== undefined ? { snapshotSeq: record.snapshotSeq } : {}),

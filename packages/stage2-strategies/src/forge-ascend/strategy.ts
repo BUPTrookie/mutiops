@@ -414,7 +414,7 @@ export class ForgeAscendLoopStrategy implements Stage2StrategyPlugin<ForgeAscend
     'enableOuterLoop','enableRag','enableMultiFidelity','enableFailureTriage',
     'plateauWindowW','stagnationWindowW','maxBranchesK','pPeakOpsPerSec',
     'bPeakBytesPerSec','hardwarePeakOps','hardwarePeakBytes','maxFruitlessReopens',
-    'enableM0AuditOnGreen','enableCompanionPackageExemption','maxTotalRounds',
+    'enableM0AuditOnGreen','enableCompanionPackageExemption','maxTotalRounds','parallelBranches',
     'maxDebugRetries','minGainPct',
   ];
   readonly capabilities: Stage2StrategyCapabilities = {
@@ -424,6 +424,7 @@ export class ForgeAscendLoopStrategy implements Stage2StrategyPlugin<ForgeAscend
     supportsCheckpointResume: true,
     supportsRagToggle: true,
     supportsOuterLoopToggle: true,
+    supportsParallelExecution: false,
     supportsMultiFidelity: true,
   };
 

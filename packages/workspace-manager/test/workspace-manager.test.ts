@@ -707,6 +707,14 @@ describe('atomic Stage 2 snapshot sequence', () => {
     const legacy = await manager.loadStage2Snapshot<{ legacy: boolean }>(legacyId);
     expect(legacy?.state).toEqual({ legacy: true });
     expect(legacy?.snapshotSeq).toBeUndefined();
+
+    await manager.createTaskWorkspace(taskMetaFor('task-snapshot-concurrent'), checkpointFor('task-snapshot-concurrent'));
+    const concurrent = await Promise.all([
+      manager.saveStage2Snapshot('task-snapshot-concurrent', { n: 1 }, 1),
+      manager.saveStage2Snapshot('task-snapshot-concurrent', { n: 2 }, 1),
+    ]);
+    expect(concurrent.map((entry) => entry.snapshotSeq).sort((a, b) => a - b)).toEqual([1, 2]);
+    expect((await manager.loadStage2Snapshot('task-snapshot-concurrent'))?.snapshotSeq).toBe(2);
   });
 });
 

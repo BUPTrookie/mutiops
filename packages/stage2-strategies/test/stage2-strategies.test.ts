@@ -1978,5 +1978,21 @@ describe('resolveStage2Config', () => {
     });
     expect(forge.effective).toMatchObject({ parallelBranches: 1 });
     expect(forge.adjustments.join(';')).toContain('clamped');
+
+    const capped = resolveStage2Config(registry, 'leader-subagent-dual-loop', {
+      parallelBranches: 4,
+      maxBranchesK: 2,
+    });
+    expect(capped.effective).toMatchObject({ parallelBranches: 2 });
+    expect(capped.adjustments.join(';')).toContain('maxBranchesK=2');
+
+    expect(() =>
+      resolveStage2Config(
+        registry,
+        'leader-subagent-dual-loop',
+        { strategyOptions: { wrongOpt: true } },
+        'strict',
+      ),
+    ).toThrow(/Unsupported Stage 2 option "wrongOpt"/);
   });
 });

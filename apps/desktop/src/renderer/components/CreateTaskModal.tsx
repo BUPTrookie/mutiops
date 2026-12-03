@@ -176,6 +176,12 @@ export function CreateTaskModal({
     },
   ];
 
+  const selectedStrategyInfo = systemInfo?.stage2Strategies.find(
+    (strategy) => strategy.id === stage2StrategyId,
+  );
+  const supportsParallelBranches =
+    selectedStrategyInfo?.execution?.parallelBranches ?? true;
+  const supportsMultiFidelity = selectedStrategyInfo?.execution?.multiFidelity ?? true;
   const stageSkillList = systemInfo?.stageSkills ?? [];
   const stageSkillCounts = {
     stage1: stageSkillList.filter((s) => s.stages.includes('stage1')).length,
@@ -237,8 +243,10 @@ export function CreateTaskModal({
         : { kind: 'budget_optimal' as const };
 
     const strategyOptions: Record<string, unknown> = {
-      parallelBranches: clampedParallelBranches,
-      enableMultiFidelity,
+      ...(supportsParallelBranches
+        ? { parallelBranches: clampedParallelBranches }
+        : {}),
+      ...(supportsMultiFidelity ? { enableMultiFidelity } : {}),
       enableFailureTriage,
       enableCrossBranchCrossover,
       ...(isForgeAscend
@@ -261,8 +269,10 @@ export function CreateTaskModal({
         enableRag,
         enableStageSkills,
         stagnationWindowW: clampedWindowW,
-        parallelBranches: clampedParallelBranches,
-        enableMultiFidelity,
+        ...(supportsParallelBranches
+          ? { parallelBranches: clampedParallelBranches }
+          : {}),
+        ...(supportsMultiFidelity ? { enableMultiFidelity } : {}),
         enableFailureTriage,
         enableCrossBranchCrossover,
         ...(isForgeAscend
@@ -496,17 +506,19 @@ export function CreateTaskModal({
                       onChange={(e) => setStagnationWindowW(Number(e.target.value))}
                     />
                   </div>
-                  <div>
-                    <label className="form-label">并行分支数 (1–6)</label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={6}
-                      className="input mono"
-                      value={parallelBranches}
-                      onChange={(e) => setParallelBranches(Number(e.target.value))}
-                    />
-                  </div>
+                  {supportsParallelBranches && (
+                    <div>
+                      <label className="form-label">并行分支数 (1–6)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={6}
+                        className="input mono"
+                        value={parallelBranches}
+                        onChange={(e) => setParallelBranches(Number(e.target.value))}
+                      />
+                    </div>
+                  )}
                   <div>
                     <label className="form-label">评测上限</label>
                     <input
@@ -549,14 +561,16 @@ export function CreateTaskModal({
                 </div>
 
                 <div style={{ display: 'flex', gap: '8px 16px', flexWrap: 'wrap', fontSize: 12 }}>
-                  <label className="modal-check-label">
-                    <input
-                      type="checkbox"
-                      checked={enableMultiFidelity}
-                      onChange={(e) => setEnableMultiFidelity(e.target.checked)}
-                    />
-                    多保真早停
-                  </label>
+                  {supportsMultiFidelity && (
+                    <label className="modal-check-label">
+                      <input
+                        type="checkbox"
+                        checked={enableMultiFidelity}
+                        onChange={(e) => setEnableMultiFidelity(e.target.checked)}
+                      />
+                      多保真早停
+                    </label>
+                  )}
                   <label className="modal-check-label">
                     <input
                       type="checkbox"

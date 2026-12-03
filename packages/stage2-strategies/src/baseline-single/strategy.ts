@@ -61,7 +61,7 @@ export class SingleHarnessBaselineStrategy implements Stage2StrategyPlugin<Basel
   readonly displayName = 'Single Harness Baseline Strategy';
   readonly version = '0.1.0';
   readonly configSchema = BaselineSingleConfigSchema;
-  readonly optionKeys = ['maxRounds', 'localEvalQuotaPerRound', 'enableRag', 'subagentTimeoutMs'];
+  readonly optionKeys = ['maxRounds', 'localEvalQuotaPerRound', 'enableRag', 'subagentTimeoutMs', 'enableOuterLoop', 'enableFailureTriage', 'enableCrossBranchCrossover'];
   readonly capabilities: Stage2StrategyCapabilities = {
     supportsReworkResume: true,
     supportsMultiBranch: false,
@@ -69,6 +69,7 @@ export class SingleHarnessBaselineStrategy implements Stage2StrategyPlugin<Basel
     supportsCheckpointResume: true,
     supportsRagToggle: true,
     supportsOuterLoopToggle: false,
+    supportsParallelExecution: false,
     supportsMultiFidelity: false,
   };
 

@@ -182,6 +182,7 @@ export class LeaderSubagentDualLoopStrategy
     supportsCheckpointResume: true,
     supportsRagToggle: true,
     supportsOuterLoopToggle: true,
+    supportsParallelExecution: true,
     supportsMultiFidelity: true,
   };
 

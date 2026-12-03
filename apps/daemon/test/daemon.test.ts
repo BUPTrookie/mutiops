@@ -262,7 +262,7 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
     const infoBody = (await infoRpcRes.json()) as {
       result: {
         npuPool: { totalDevices: number; freeDeviceIds: number[] };
-        stage2Strategies: Array<{ id: string }>;
+        stage2Strategies: Array<{ id: string; execution?: { parallelBranches: boolean } }>;
         harnessPresets: Array<{ profileId: string }>;
         ragStats: { enabled: boolean; collections: Record<string, number> };
         stageSkills: Array<{ id: string; stages: string[] }>;
@@ -279,6 +279,10 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       true,
     );
     expect(infoBody.result.ragStats.collections['cann_static_specs']).toBeGreaterThan(0);
+    expect(
+      infoBody.result.stage2Strategies.find((s) => s.id === 'forge-ascend-loop')?.execution
+        ?.parallelBranches,
+    ).toBe(false);
     expect(infoBody.result.stageSkills.map((s) => s.id)).toEqual(
       expect.arrayContaining([
         'ascend-stage1-spec',
@@ -319,6 +323,15 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         meta: { config: { enableStageSkills?: boolean } };
       }>(RPC_METHODS.TASK_GET, { taskId: 'task-ws-rmsnorm' });
       expect(defaultMeta.meta.config.enableStageSkills).toBe(true);
+
+      await expect(
+        client.call(RPC_METHODS.TASK_CREATE, {
+          taskId: 'task-ws-wrong-option',
+          operatorName: 'RmsNorm',
+          requirementPrompt: 'Invalid option probe.',
+          strategyOptions: { wrongOpt: true },
+        }),
+      ).rejects.toBeTruthy();
 
       await client.call(RPC_METHODS.TASK_CREATE, {
         taskId: 'task-ws-skills-off',

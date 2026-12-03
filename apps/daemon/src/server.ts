@@ -1126,7 +1126,7 @@ export class MultiOpsDaemonServer {
             version: s.version,
             capabilities: s.capabilities,
             execution: {
-              parallelBranches: s.capabilities.supportsMultiBranch,
+              parallelBranches: s.capabilities.supportsParallelExecution ?? false,
               multiFidelity: s.capabilities.supportsMultiFidelity ?? false,
               outerLoop: s.capabilities.supportsOuterLoopToggle,
               optionKeys: [...(s.optionKeys ?? [])],
@@ -1210,7 +1210,7 @@ export class MultiOpsDaemonServer {
             enableM0AuditOnGreen: p.enableM0AuditOnGreen,
             enableCompanionPackageExemption: p.enableCompanionPackageExemption,
             maxBranchesK: effectiveBudget.maxBranchesK,
-          });
+          }, 'strict');
         } catch (err) {
           throw new RpcError(
             JSON_RPC_ERROR_CODES.INVALID_PARAMS,

@@ -72,6 +72,11 @@ export interface CreateStage2HostContextDeps {
   onLatencyUpdated?: (
     baselineLatencyUs: number,
     firstCandidateLatencyUs: number,
+    timing?: {
+      timingProtocolVersion?: string;
+      primaryCaseId?: string;
+      device?: string;
+    },
   ) => void | Promise<void>;
   onHumanAssistanceRequest?: (req: HumanAssistanceRequest) => Promise<HumanAssistanceResponse>;
   emitDomainEvent?: (event: Stage2DomainEvent) => Promise<void>;
@@ -200,6 +205,8 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
   let logSeq = 0;
   let baselineLatencyUs = deps.baselineLatencyUs;
   let firstCandidateLatencyUs = deps.firstCandidateLatencyUs;
+  let lastProfileTiming: import('@multiops/contracts').TimingEvidence | undefined;
+  let lastProfileDevice: string | undefined;
   const verifiedBranches = new Set<string>();
 
   const abortSignal = combineSignals(budgetTracker.signal, deps.abortSignal);
@@ -564,6 +571,8 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           signal: abortSignal,
         });
         const rawLogRef = await persistRawLog('profile', branchId, res.rawLog);
+        lastProfileTiming = res.timing;
+        lastProfileDevice = res.verificationEvidence?.profiling?.device;
         await emitDomainEvent({
           kind: 'profiling.collected',
           branchId,
@@ -598,7 +607,21 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
         ) {
           firstCandidateLatencyUs = latencyUs;
           baselineLatencyUs = baselineLatencyUs ?? latencyUs;
-          await deps.onLatencyUpdated?.(baselineLatencyUs, firstCandidateLatencyUs);
+          await deps.onLatencyUpdated?.(
+            baselineLatencyUs,
+            firstCandidateLatencyUs,
+            lastProfileTiming !== undefined || lastProfileDevice !== undefined
+              ? {
+                  ...(lastProfileTiming?.protocolVersion !== undefined
+                    ? { timingProtocolVersion: lastProfileTiming.protocolVersion }
+                    : {}),
+                  ...(lastProfileTiming?.primaryCaseId !== undefined
+                    ? { primaryCaseId: lastProfileTiming.primaryCaseId }
+                    : {}),
+                  ...(lastProfileDevice !== undefined ? { device: lastProfileDevice } : {}),
+                }
+              : undefined,
+          );
         }
         if (baselineLatencyUs === undefined || firstCandidateLatencyUs === undefined) {
           return undefined;

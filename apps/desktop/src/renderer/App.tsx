@@ -27,6 +27,10 @@ import { TopBar } from './components/TopBar';
 import { inferCodeLanguage } from './lib/code-engine';
 import { getInitialDaemonUrl } from './lib/desktop-bridge';
 import {
+  acceptStage2SnapshotResponse,
+  advanceStage2SnapshotMinimum,
+} from './lib/stage2-snapshot-gate';
+import {
   MultiOpsRpcClient,
   NOTIFICATION_METHODS,
   type ConnectionState,
@@ -176,10 +180,14 @@ export function App() {
         .getStage2State(taskId)
         .then((res) => {
           if (
-            selectedTaskIdRef.current === taskId &&
-            requestToken === stage2RequestTokenRef.current &&
-            (res.snapshotSeq === undefined ||
-              res.snapshotSeq >= stage2SnapshotSeqRef.current)
+            acceptStage2SnapshotResponse({
+              responseTaskId: taskId,
+              selectedTaskId: selectedTaskIdRef.current,
+              responseSeq: res.snapshotSeq,
+              minimumSeq: stage2SnapshotSeqRef.current,
+              requestToken,
+              currentToken: stage2RequestTokenRef.current,
+            })
           ) {
             if (res.snapshotSeq !== undefined) {
               stage2SnapshotSeqRef.current = res.snapshotSeq;
@@ -256,8 +264,14 @@ export function App() {
     setBranches(brRes.branches);
     if (
       stage2Res !== undefined &&
-      (stage2Res.snapshotSeq === undefined ||
-        stage2Res.snapshotSeq >= stage2SnapshotSeqRef.current)
+      acceptStage2SnapshotResponse({
+        responseTaskId: taskId,
+        selectedTaskId: selectedTaskIdRef.current,
+        responseSeq: stage2Res.snapshotSeq,
+        minimumSeq: stage2SnapshotSeqRef.current,
+        requestToken: 0,
+        currentToken: 0,
+      })
     ) {
       if (stage2Res.snapshotSeq !== undefined) {
         stage2SnapshotSeqRef.current = stage2Res.snapshotSeq;
@@ -324,6 +338,14 @@ export function App() {
           });
 
           const evType = envelope.type as string;
+          if (envelope.type === 'stage2.snapshot_saved') {
+            const snapshotSeq = (envelope.payload as { snapshotSeq?: number }).snapshotSeq;
+            stage2SnapshotSeqRef.current = advanceStage2SnapshotMinimum(
+              stage2SnapshotSeqRef.current,
+              snapshotSeq,
+            );
+            scheduleStage2StateRefresh(taskId);
+          }
           if (
             envelope.type === 'state.transitioned' ||
             envelope.type === 'spec.frozen' ||

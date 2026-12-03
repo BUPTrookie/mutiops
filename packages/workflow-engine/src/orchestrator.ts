@@ -43,6 +43,7 @@ import {
 } from '@multiops/stage1-design';
 import {
   Stage2OutcomeSchema,
+  resolveStage2Config,
   type AgentHarnessInstance,
   type AgentHarnessRegistry,
   type HumanAssistanceRequest,
@@ -92,6 +93,9 @@ const BUDGET_STOP_SUMMARY_FILENAME = 'budget_stop_summary.json';
 interface HostLatencyState {
   baselineLatencyUs?: number;
   firstCandidateLatencyUs?: number;
+  timingProtocolVersion?: string;
+  primaryCaseId?: string;
+  device?: string;
 }
 
 interface PendingStage2CheckpointPayload {
@@ -1057,51 +1061,25 @@ export class DurableWorkflowEngine {
     const strategy = this.strategyRegistry.createForExecution(taskMeta.config.stage2StrategyId);
     const config = taskMeta.config;
     const maxBranchesK = config.budgetLimit.maxBranchesK;
-    const rawStrategyConfig: Record<string, unknown> = {
+    const resolvedStage2 = resolveStage2Config(this.strategyRegistry, taskMeta.config.stage2StrategyId, {
+      strategyOptions: {
+        hardwarePeakOps: taskMeta.environment.pPeakOpsPerSec,
+        hardwarePeakBytes: taskMeta.environment.bPeakBytesPerSec,
+        ...(config.strategyOptions ?? {}),
+      },
       enableRag: config.enableRag,
       enableOuterLoop: config.enableOuterLoop,
       stagnationWindowW: config.stagnationWindowW,
-      // Forge-Ascend accepts `plateauWindowW`; mirror the task-level stagnation window
-      // unless `strategyOptions` overrides it below.
-      plateauWindowW: config.stagnationWindowW,
+      parallelBranches: config.parallelBranches,
+      enableMultiFidelity: config.enableMultiFidelity,
+      enableFailureTriage: config.enableFailureTriage,
+      enableCrossBranchCrossover: config.enableCrossBranchCrossover,
+      maxDebugRetries: config.maxDebugRetries,
+      enableM0AuditOnGreen: config.enableM0AuditOnGreen,
+      enableCompanionPackageExemption: config.enableCompanionPackageExemption,
       maxBranchesK,
-      hardwarePeakOps: taskMeta.environment.pPeakOpsPerSec,
-      hardwarePeakBytes: taskMeta.environment.bPeakBytesPerSec,
-      ...(config.parallelBranches !== undefined
-        ? { parallelBranches: config.parallelBranches }
-        : {}),
-      // Optional ablation flag: only opt into multi-fidelity when the task explicitly
-      // requests it; otherwise keep the legacy single-fidelity Stage 2 evaluation path.
-      ...(config.enableMultiFidelity !== undefined
-        ? { enableMultiFidelity: config.enableMultiFidelity }
-        : { enableMultiFidelity: false }),
-      ...(config.enableFailureTriage !== undefined
-        ? { enableFailureTriage: config.enableFailureTriage }
-        : {}),
-      ...(config.enableCrossBranchCrossover !== undefined
-        ? { enableCrossBranchCrossover: config.enableCrossBranchCrossover }
-        : {}),
-      ...(config.maxDebugRetries !== undefined ? { maxDebugRetries: config.maxDebugRetries } : {}),
-      ...(config.enableM0AuditOnGreen !== undefined
-        ? { enableM0AuditOnGreen: config.enableM0AuditOnGreen }
-        : {}),
-      ...(config.enableCompanionPackageExemption !== undefined
-        ? { enableCompanionPackageExemption: config.enableCompanionPackageExemption }
-        : {}),
-      ...(config.strategyOptions ?? {}),
-    };
-    // Clamp explicit or strategy-provided parallelism to the hardware/budget branch ceiling.
-    const requestedParallelBranches = rawStrategyConfig['parallelBranches'];
-    if (typeof requestedParallelBranches === 'number') {
-      rawStrategyConfig['parallelBranches'] = Math.max(
-        1,
-        Math.min(requestedParallelBranches, maxBranchesK),
-      );
-    }
-    const validatedConfig = strategy.configSchema
-      ? this.strategyRegistry.validateConfig(taskMeta.config.stage2StrategyId, rawStrategyConfig)
-      : rawStrategyConfig;
-
+    }, 'compat');
+    const validatedConfig = resolvedStage2.effective;
     const frozenContract = await loadFrozenSpec(
       layout.frozenDir,
       checkpoint.frozenManifestSha256 !== undefined
@@ -1203,10 +1181,17 @@ export class DurableWorkflowEngine {
         );
         await this.syncCheckpointSeq(taskId, snapshotEvent.seq).catch(() => undefined);
       },
-      onLatencyUpdated: (baseUs, firstUs) => {
+      onLatencyUpdated: (baseUs, firstUs, timing) => {
         void this.saveHostLatencyState(taskId, {
           baselineLatencyUs: baseUs,
           firstCandidateLatencyUs: firstUs,
+          ...(timing?.timingProtocolVersion !== undefined
+            ? { timingProtocolVersion: timing.timingProtocolVersion }
+            : {}),
+          ...(timing?.primaryCaseId !== undefined
+            ? { primaryCaseId: timing.primaryCaseId }
+            : {}),
+          ...(timing?.device !== undefined ? { device: timing.device } : {}),
         }).catch(() => undefined);
       },
       onHumanAssistanceRequest: this.onHumanAssistanceRequest,
@@ -1361,6 +1346,15 @@ export class DurableWorkflowEngine {
               await this.saveHostLatencyState(taskId, {
                 baselineLatencyUs: baselineUs,
                 firstCandidateLatencyUs: firstUs,
+                ...(persistedLatency.timingProtocolVersion !== undefined
+                  ? { timingProtocolVersion: persistedLatency.timingProtocolVersion }
+                  : {}),
+                ...(persistedLatency.primaryCaseId !== undefined
+                  ? { primaryCaseId: persistedLatency.primaryCaseId }
+                  : {}),
+                ...(persistedLatency.device !== undefined
+                  ? { device: persistedLatency.device }
+                  : {}),
               });
             }
             metrics = {
