@@ -13,7 +13,7 @@ import {
   type RagSpecQuery,
 } from '@multiops/contracts';
 import { z } from 'zod';
-import { BudgetExhaustedError, type BudgetTracker } from './budget.js';
+import { BudgetExhaustedError, type BudgetReservation, type BudgetTracker } from './budget.js';
 import type { NpuDeviceLeaseManager } from './npu-lease.js';
 import type {
   AscendToolchainPort,
@@ -218,6 +218,7 @@ export class ScopedMcpToolDispatcher {
   private readonly auditLog: McpToolAuditEntry[] = [];
 
   private localEvalsUsed = 0;
+  private operationSeq = 0;
   private revoked = false;
   private revokeReason?: string;
 
@@ -377,7 +378,7 @@ export class ScopedMcpToolDispatcher {
       throw err;
     }
 
-    this.reserveEvalQuota('ascend_verify', startedMs);
+    const reservation = this.reserveEvalQuota('ascend_verify', startedMs);
 
     const signal = combineSignals(this.revokeController.signal, this.budget.wallClockSignal);
     let deviceId: number | undefined;
@@ -387,6 +388,10 @@ export class ScopedMcpToolDispatcher {
         `${this.taskId}:${this.branchId}:verify`,
         async (lease) => {
           deviceId = lease.deviceId;
+          reservation.start();
+          if (reservation.started) {
+            this.localEvalsUsed += 1;
+          }
           return this.port.verifyAccuracyAndMemory({
             workDir: this.worktreePath,
             contract: this.contract,
@@ -406,7 +411,7 @@ export class ScopedMcpToolDispatcher {
       const summary = result.ok
         ? `Verify passed (maxRelErr=${result.accuracy.worstMaxRelError.toExponential(2)}, sanitizerZeroError=${result.sanitizer.zeroError})`
         : `Verify failed (accuracyPassed=${result.accuracy.passed}, sanitizerZeroError=${result.sanitizer.zeroError})`;
-      this.recordAudit('ascend_verify', result.ok, startedMs, 1, deviceId, undefined, summary);
+      this.recordAudit('ascend_verify', result.ok, startedMs, reservation.started ? 1 : 0, deviceId, undefined, summary);
       return result;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -414,12 +419,14 @@ export class ScopedMcpToolDispatcher {
         'ascend_verify',
         false,
         startedMs,
-        1,
+        reservation.started ? 1 : 0,
         deviceId,
         'EXECUTION_ERROR',
         message,
       );
       throw err;
+    } finally {
+      reservation.settle();
     }
   }
 
@@ -431,7 +438,7 @@ export class ScopedMcpToolDispatcher {
       throw err;
     }
 
-    this.reserveEvalQuota('ascend_profile', startedMs);
+    const reservation = this.reserveEvalQuota('ascend_profile', startedMs);
 
     const signal = combineSignals(this.revokeController.signal, this.budget.wallClockSignal);
     let deviceId: number | undefined;
@@ -441,6 +448,10 @@ export class ScopedMcpToolDispatcher {
         `${this.taskId}:${this.branchId}:profile`,
         async (lease) => {
           deviceId = lease.deviceId;
+          reservation.start();
+          if (reservation.started) {
+            this.localEvalsUsed += 1;
+          }
           return this.port.benchmarkAndProfile({
             workDir: this.worktreePath,
             contract: this.contract,
@@ -467,7 +478,7 @@ export class ScopedMcpToolDispatcher {
         `Profile median=${result.profiling.medianLatencyUs.toFixed(2)}us, ` +
         `speedup=${result.roofline.speedup.toFixed(2)}x, etaHw=${result.roofline.etaHw.toFixed(3)}, ` +
         `bottleneck=${result.profiling.primaryBottleneck}`;
-      this.recordAudit('ascend_profile', result.ok, startedMs, 1, deviceId, undefined, summary);
+      this.recordAudit('ascend_profile', result.ok, startedMs, reservation.started ? 1 : 0, deviceId, undefined, summary);
       return result;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -475,12 +486,14 @@ export class ScopedMcpToolDispatcher {
         'ascend_profile',
         false,
         startedMs,
-        1,
+        reservation.started ? 1 : 0,
         deviceId,
         'EXECUTION_ERROR',
         message,
       );
       throw err;
+    } finally {
+      reservation.settle();
     }
   }
 
@@ -623,7 +636,7 @@ export class ScopedMcpToolDispatcher {
     return result;
   }
 
-  private reserveEvalQuota(toolName: McpToolName, startedMs: number): void {
+  private reserveEvalQuota(toolName: McpToolName, startedMs: number): BudgetReservation {
     if (this.localEvalsUsed + 1 > this.maxEvalQuota) {
       const err = new McpRelayError(
         'LOCAL_QUOTA_EXCEEDED',
@@ -634,7 +647,11 @@ export class ScopedMcpToolDispatcher {
     }
 
     try {
-      this.budget.consumeEval(1, `mcp:${toolName}:${this.branchId}`);
+      this.operationSeq += 1;
+      return this.budget.reserve(
+        `${this.taskId}:${this.branchId}:${toolName}:${this.operationSeq}`,
+        1,
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.recordAudit(
@@ -648,8 +665,6 @@ export class ScopedMcpToolDispatcher {
       );
       throw err;
     }
-
-    this.localEvalsUsed += 1;
   }
 
   private recordAudit(

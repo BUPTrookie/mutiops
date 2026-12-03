@@ -1,4 +1,14 @@
 export {
+  EvalOutboxLedger,
+  EVAL_EXECUTE_ACTION,
+  reconcileEvalOutbox,
+  reconcileEvalUsage,
+  startedEvalOperationIds,
+} from './eval-ledger.js';
+
+export { projectTaskJournal, type TaskJournalResult } from './task-journal.js';
+
+export {
   buildOutboxEntry,
   findUnsettledProcessBoundEntries,
   InvalidStateTransitionError,

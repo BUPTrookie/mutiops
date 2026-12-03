@@ -42,6 +42,7 @@ export interface CheckpointTransitionPatch {
   frozenManifestSha256?: string;
   bestCandidate?: BestCandidatePointer;
   budgetUsage?: BudgetUsage;
+  evalLedgerBaseUsed?: number;
   reworkAttempt?: number;
   latestRejection?: RejectionDiagnostic;
   clearLatestRejection?: boolean;
@@ -107,6 +108,9 @@ export function transitionState(
       ? { bestCandidate: patch.bestCandidate ?? checkpoint.bestCandidate }
       : {}),
     budgetUsage: patch.budgetUsage ?? checkpoint.budgetUsage,
+    ...(patch.evalLedgerBaseUsed !== undefined || checkpoint.evalLedgerBaseUsed !== undefined
+      ? { evalLedgerBaseUsed: patch.evalLedgerBaseUsed ?? checkpoint.evalLedgerBaseUsed }
+      : {}),
     reworkAttempt: patch.reworkAttempt ?? checkpoint.reworkAttempt,
     ...(nextLatestRejection !== undefined ? { latestRejection: nextLatestRejection } : {}),
     ...(nextStage2OpaqueState !== undefined ? { stage2OpaqueState: nextStage2OpaqueState } : {}),

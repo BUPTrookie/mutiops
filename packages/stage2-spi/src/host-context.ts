@@ -126,6 +126,14 @@ export interface VerifyResult {
   rawLogRef: string;
 }
 
+export interface VerifyWithFidelityResult {
+  ok: boolean;
+  smoke?: VerifyResult;
+  full: VerifyResult;
+  achievedRung: 'rung1_smoke' | 'rung2_full_verify';
+  evalsConsumed: number;
+}
+
 /**
  * Result of stream-synchronized ACLNN latency benchmarking and msprof bottleneck profiling.
  */
@@ -245,6 +253,11 @@ export interface Stage2ToolchainPort {
   initOperatorProject(branchId: string): Promise<InitProjectResult>;
   build(branchId: string, opts?: { clean?: boolean; timeoutMs?: number }): Promise<BuildResult>;
   verifyAccuracyAndMemory(branchId: string, opts?: ToolchainVerifyOptions): Promise<VerifyResult>;
+  /** Host-only R1→R2 chain sharing one admission and lease; optional for legacy mocks. */
+  verifyWithFidelity?(
+    branchId: string,
+    opts?: ToolchainVerifyOptions & { enableMultiFidelity?: boolean; operationId?: string },
+  ): Promise<VerifyWithFidelityResult>;
   benchmarkAndProfile(
     branchId: string,
     opts?: ToolchainProfileOptions,

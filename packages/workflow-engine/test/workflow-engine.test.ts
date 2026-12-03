@@ -143,6 +143,7 @@ class ScriptedMockHarness implements AgentHarnessInstance {
   readonly protocolDriver = 'direct-llm-api' as const;
   readonly profile?: Readonly<RuntimeProfile>;
   readonly envelopes: AgentTaskEnvelope[] = [];
+  readonly steeredTargets: Array<{ workingDirectory: string; instruction: string }> = [];
   private readonly responder: (
     envelope: AgentTaskEnvelope,
   ) => AgentExecutionResult | Promise<AgentExecutionResult>;
@@ -173,14 +174,18 @@ class ScriptedMockHarness implements AgentHarnessInstance {
     envelope: AgentTaskEnvelope,
   ): Promise<AgentSessionHandle<TOutput>> {
     this.envelopes.push(envelope);
-    const result = (await this.responder(envelope)) as AgentExecutionResult<TOutput>;
+    const resultPromise = Promise.resolve()
+      .then(() => this.responder(envelope))
+      .then((result) => result as AgentExecutionResult<TOutput>);
     return {
       dispatchId: envelope.dispatchId,
       events: (async function* () {
         yield { type: 'text.delta', text: 'executing scripted turn' };
-        yield { type: 'turn.terminal', status: result.status };
       })(),
-      result: Promise.resolve(result),
+      result: resultPromise,
+      steer: async (instruction: string) => {
+        this.steeredTargets.push({ workingDirectory: envelope.workingDirectory, instruction });
+      },
       abort: async () => {},
     };
   }
@@ -410,6 +415,8 @@ describe('packages/workflow-engine', () => {
       strategyRegistry,
       harnessRegistry,
       stage1Harness,
+      stage2LeaderHarness,
+      stage2SubagentHarness,
       stage3Harness,
       trackFrozenDir: (taskId: string) => {
         tracker.frozenDirs.push(workspaceManager.getLayout(taskId).frozenDir);
@@ -663,6 +670,14 @@ describe('packages/workflow-engine', () => {
     );
     expect(report.taskId).toBe(taskId);
     expect(report.semanticAudit.verdict).toBe('pass');
+
+    const journalPath = path.join(layout.taskDir, `journal-${taskId}.md`);
+    const journal = await fs.readFile(journalPath, 'utf8');
+    expect(journal).toContain('S7_DELIVERED');
+    const outbox = await env.workspaceManager.readOutbox(taskId);
+    expect(
+      outbox.some((entry) => entry.actionType === 'rag.writeback' && entry.status === 'completed'),
+    ).toBe(true);
 
     // Verify automatic RAG refactor experience writeback on S7_DELIVERED
     const ragHits = await env.ragEngine.queryRefactorCases({
@@ -1319,6 +1334,92 @@ describe('packages/workflow-engine', () => {
     expect(resumePrompt).not.toContain('SHARED_STAGE2_BODY');
     expect(skillFileExists).toBe(false);
     expect(settingsFileExists).toBe(true);
+  }, 60_000);
+
+  it('routes branch steering to the matching live subagent session only', async () => {
+    const taskId = 'task-branch-steer-001';
+    let started = 0;
+    let resolveBoth!: () => void;
+    const bothStarted = new Promise<void>((resolve) => {
+      resolveBoth = resolve;
+    });
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+
+    const stage2LeaderResponder = (env: AgentTaskEnvelope): AgentExecutionResult => {
+      const hasGlobalBest = env.perTurnPrompt.includes('## Global Best Candidate');
+      const decision = hasGlobalBest
+        ? { action: 'converge', reason: 'Converged.' }
+        : {
+            action: 'dispatch_inner',
+            reason: 'Dispatch parallel branches.',
+            taskBrief: {
+              loopKind: 'initial_impl',
+              objective: 'Implement RmsNorm with UB tiling.',
+              ragSnippets: [],
+              constraints: ['Pass double-golden accuracy'],
+            },
+          };
+      return {
+        status: 'completed',
+        outputText: JSON.stringify(decision),
+        structuredOutput: decision,
+      };
+    };
+
+    const stage2SubagentResponder = async (
+      env: AgentTaskEnvelope,
+    ): Promise<AgentExecutionResult> => {
+      started += 1;
+      if (started === 2) {
+        resolveBoth();
+      }
+      await gate;
+      const kernelDir = path.join(env.workingDirectory, 'op_kernel');
+      const entries = await fs.readdir(kernelDir).catch(() => [] as string[]);
+      const kernelFile = entries.find((entry) => /\.(cpp|cc|c)$/i.test(entry));
+      if (kernelFile) {
+        const absPath = path.join(kernelDir, kernelFile);
+        const source = await fs.readFile(absPath, 'utf8');
+        if (!source.includes('// OPT: DOUBLE_BUFFER')) {
+          await fs.writeFile(absPath, `// OPT: DOUBLE_BUFFER\n${source}`, 'utf8');
+        }
+      }
+      return { status: 'completed', outputText: 'Applied UB tiling.' };
+    };
+
+    const env = await createHarnessEnv([new LeaderSubagentDualLoopStrategy()], {
+      stage2LeaderResponder,
+      stage2SubagentResponder,
+    });
+    env.trackFrozenDir(taskId);
+    const engine = env.buildEngine();
+    const meta = buildTaskMeta(taskId, 'leader-subagent-dual-loop');
+    meta.config.parallelBranches = 2;
+    await engine.createTask(meta);
+    await engine.runStage1(taskId);
+    await engine.confirmAndFreezeSpec(taskId);
+
+    const runPromise = engine.runFromCurrentState(taskId);
+    await bothStarted;
+    const steerRes = await engine.steerActiveStage2(taskId, {
+      branchId: 'arch-0',
+      instruction: 'BRANCH_ZERO_ONLY',
+    });
+    expect(steerRes.delivered).toBe(true);
+    releaseGate();
+    const finalSnap = await runPromise;
+    expect(finalSnap.state).toBe('S7_DELIVERED');
+
+    const targeted = env.stage2SubagentHarness.steeredTargets.filter((entry) =>
+      entry.instruction.includes('BRANCH_ZERO_ONLY'),
+    );
+    expect(targeted.length).toBeGreaterThanOrEqual(1);
+    for (const entry of targeted) {
+      expect(entry.workingDirectory.replaceAll('\\', '/')).toContain('/arch-0');
+    }
   }, 60_000);
 
   it('runs leader-subagent-dual-loop with parallelBranches=2, multi-fidelity and failure triage through DurableWorkflowEngine, persisting publicSnapshot.branches and rungStats', async () => {

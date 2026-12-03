@@ -134,6 +134,8 @@ export interface Stage3VerificationPassedResult {
   report: VerificationReport;
   metrics: CandidateMetrics;
   manifestSha256: string;
+  /** Pending candidate-caused anti-pattern; workflow persists it after the main state. */
+  antiPatternDraft?: AntiPatternDraft;
 }
 
 export interface Stage3VerificationRejectedResult {
@@ -146,6 +148,8 @@ export interface Stage3VerificationRejectedResult {
   rawReportRef: string;
   rejectionDiagnostic: RejectionDiagnostic;
   manifestSha256: string;
+  /** Pending candidate-caused anti-pattern; workflow persists it after the main state. */
+  antiPatternDraft?: AntiPatternDraft;
 }
 
 export type Stage3VerificationResult =
@@ -1344,17 +1348,17 @@ export class Stage3VerificationRunner {
         observedEvidence?.sanitizer?.toolFailure !== true) ||
       failedGates.has('semantic_audit') ||
       failedGates.has('perf_target');
-    if (ragActive && effectiveRagPort.recordAntiPattern && candidateCaused) {
-      const antiPatternDraft = buildStage3RejectionAntiPattern({
-        contract: frozenContract,
-        attempt: input.attempt,
-        candidateRef: input.candidateRef,
-        environment,
-        rejectionDiagnostic,
-        deterministicResult: normalizedDeterministicResult,
-      });
-      await effectiveRagPort.recordAntiPattern(antiPatternDraft).catch(() => undefined);
-    }
+    const antiPatternDraft =
+      ragActive && effectiveRagPort.recordAntiPattern && candidateCaused
+        ? buildStage3RejectionAntiPattern({
+            contract: frozenContract,
+            attempt: input.attempt,
+            candidateRef: input.candidateRef,
+            environment,
+            rejectionDiagnostic,
+            deterministicResult: normalizedDeterministicResult,
+          })
+        : undefined;
 
     return {
       passed: false,
@@ -1366,6 +1370,7 @@ export class Stage3VerificationRunner {
       rawReportRef,
       rejectionDiagnostic,
       manifestSha256,
+      ...(antiPatternDraft !== undefined ? { antiPatternDraft } : {}),
     };
   }
 }

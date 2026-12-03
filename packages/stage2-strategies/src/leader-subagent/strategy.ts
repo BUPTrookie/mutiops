@@ -179,18 +179,35 @@ export class LeaderSubagentDualLoopStrategy
   };
 
   private readonly pendingSteering: HumanSteeringMessage[] = [];
+  private readonly pendingBranchSteering = new Map<string, HumanSteeringMessage[]>();
   private readonly activeSessions = new Set<AgentSessionHandle>();
-  private activeSession: AgentSessionHandle | undefined;
+  private leaderSession: AgentSessionHandle | undefined;
+  private readonly branchSessions = new Map<string, AgentSessionHandle>();
   private aborted = false;
   private abortReason: AbortReason | undefined;
 
   async onHumanSteering(message: HumanSteeringMessage): Promise<void> {
-    if (this.activeSession?.steer) {
+    if (message.branchId !== undefined) {
+      const session = this.branchSessions.get(message.branchId);
+      if (session?.steer) {
+        try {
+          await session.steer(`[${message.messageId}] ${message.instruction}`);
+          return;
+        } catch {
+          // Fall back to that branch's queue.
+        }
+      }
+      const queue = this.pendingBranchSteering.get(message.branchId) ?? [];
+      queue.push(message);
+      this.pendingBranchSteering.set(message.branchId, queue);
+      return;
+    }
+    if (this.leaderSession?.steer) {
       try {
-        await this.activeSession.steer(`[${message.messageId}] ${message.instruction}`);
+        await this.leaderSession.steer(`[${message.messageId}] ${message.instruction}`);
         return;
       } catch {
-        // Fall back to queuing for the next decision/subagent turn.
+        // Fall back to queuing for the next Leader turn.
       }
     }
     this.pendingSteering.push(message);
@@ -200,9 +217,6 @@ export class LeaderSubagentDualLoopStrategy
     this.aborted = true;
     this.abortReason = reason;
     const sessions = Array.from(this.activeSessions);
-    if (this.activeSession && !this.activeSessions.has(this.activeSession)) {
-      sessions.push(this.activeSession);
-    }
     await Promise.allSettled(
       sessions.map(async (s) => {
         try {
@@ -218,16 +232,32 @@ export class LeaderSubagentDualLoopStrategy
     return this.aborted || ctx.abortSignal.aborted;
   }
 
-  private registerSession(session: AgentSessionHandle): void {
+  private registerLeaderSession(session: AgentSessionHandle): void {
     this.activeSessions.add(session);
-    this.activeSession = session;
+    this.leaderSession = session;
+  }
+
+  private registerBranchSession(branchId: string, session: AgentSessionHandle): void {
+    this.activeSessions.add(session);
+    this.branchSessions.set(branchId, session);
   }
 
   private unregisterSession(session: AgentSessionHandle): void {
     this.activeSessions.delete(session);
-    if (this.activeSession === session) {
-      this.activeSession = this.activeSessions.values().next().value;
+    if (this.leaderSession === session) {
+      this.leaderSession = undefined;
     }
+    for (const [branchId, candidate] of this.branchSessions) {
+      if (candidate === session) {
+        this.branchSessions.delete(branchId);
+      }
+    }
+  }
+
+  private consumeBranchSteering(branchId: string): HumanSteeringMessage[] {
+    const queued = this.pendingBranchSteering.get(branchId) ?? [];
+    this.pendingBranchSteering.delete(branchId);
+    return queued;
   }
 
   private async saveCheckpoint(
@@ -266,12 +296,17 @@ export class LeaderSubagentDualLoopStrategy
     }
   }
 
-  async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<Stage2Outcome> {
+    createInstance(): LeaderSubagentDualLoopStrategy {
+    return new LeaderSubagentDualLoopStrategy();
+  }
+
+async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<Stage2Outcome> {
     const config = LeaderSubagentConfigSchema.parse(rawConfig ?? {});
     this.aborted = false;
     this.abortReason = undefined;
     this.activeSessions.clear();
-    this.activeSession = undefined;
+    this.leaderSession = undefined;
+    this.branchSessions.clear();
 
     const loaded = await ctx.state.loadStrategyCheckpoint<LeaderStrategyCheckpoint>();
     const state = this.initializeState(ctx, loaded);
@@ -619,7 +654,7 @@ export class LeaderSubagentDualLoopStrategy
             return {
               onSessionStarted: (s: AgentSessionHandle) => {
                 captured = s;
-                this.registerSession(s);
+                this.registerBranchSession(item.branch.branchId, s);
               },
               onSessionEnded: () => {
                 if (captured) {
@@ -634,7 +669,10 @@ export class LeaderSubagentDualLoopStrategy
             branchWorkspace,
             bestCandidateOnBranch: item.branch.bestCandidate,
             firstLatencyOnBranchUs: item.branch.firstLatencyUs,
-            pendingSteering: idx === 0 ? steeringBatch : [],
+            pendingSteering: [
+              ...(idx === 0 ? steeringBatch : []),
+              ...this.consumeBranchSteering(item.branch.branchId),
+            ],
             reworkDiagnostic:
               ctx.reworkDiagnostic && !state.reworkResolvedInRevision
                 ? ctx.reworkDiagnostic
@@ -1172,7 +1210,7 @@ export class LeaderSubagentDualLoopStrategy
       {
         onSessionStarted: (s) => {
           capturedSession = s;
-          this.registerSession(s);
+          this.registerLeaderSession(s);
         },
         onSessionEnded: () => {
           if (capturedSession) {

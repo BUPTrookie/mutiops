@@ -680,6 +680,22 @@ describe('createDefaultStage2Registry', () => {
   });
 });
 
+  it('creates an isolated execution instance per task revision', () => {
+    const registry = createDefaultStage2Registry();
+    for (const id of [
+      'baseline-single',
+      'leader-subagent-dual-loop',
+      'forge-ascend-loop',
+    ]) {
+      const first = registry.createForExecution(id);
+      const second = registry.createForExecution(id);
+      expect(first.id).toBe(id);
+      expect(second).not.toBe(first);
+      // Display/validation callers still share the registered descriptor.
+      expect(registry.require(id)).not.toBe(first);
+    }
+  });
+
 describe('SingleHarnessBaselineStrategy', () => {
   it('completes normal delivery, injects live steering, and revokes scoped MCP relay', async () => {
     const strategy = new SingleHarnessBaselineStrategy();

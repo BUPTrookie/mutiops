@@ -496,7 +496,11 @@ export class ForgeAscendLoopStrategy implements Stage2StrategyPlugin<ForgeAscend
     await ctx.state.saveStrategyCheckpoint(state);
   }
 
-  async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Stage2Outcome> {
+    createInstance(): ForgeAscendLoopStrategy {
+    return new ForgeAscendLoopStrategy();
+  }
+
+async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Stage2Outcome> {
     const config = ForgeAscendConfigSchema.parse(rawConfig ?? {});
     this.aborted = false;
     this.abortReason = undefined;

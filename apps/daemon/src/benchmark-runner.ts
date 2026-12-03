@@ -300,9 +300,12 @@ export async function runBenchmarkSuite(
   const ragEngine = new LocalHybridRagEngine({
     storeDir: path.join(homeDir, 'rag_store'),
     enabled: enableRag,
-    embeddingProvider: createEmbeddingProviderFromEnv(),
+    // A disabled ablation must not construct a remote embedding provider or seed a store.
+    ...(enableRag ? { embeddingProvider: createEmbeddingProviderFromEnv() } : {}),
   });
-  await ragEngine.initialize({ seedDefaultSpecs: true });
+  if (enableRag) {
+    await ragEngine.initialize({ seedDefaultSpecs: true });
+  }
 
   const toolchainPort: AscendToolchainPort = createToolchainPortFromConfig(daemonConfig);
 
@@ -330,7 +333,7 @@ export async function runBenchmarkSuite(
     strategyRegistry,
     harnessRegistry,
     environmentDefaults: environment,
-    armWallClockTimer: false,
+    armWallClockTimer: true,
   });
 
   const results: BenchmarkTaskResult[] = new Array(suite.tasks.length);

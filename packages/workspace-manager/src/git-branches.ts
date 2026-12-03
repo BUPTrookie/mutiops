@@ -26,6 +26,8 @@ export interface CandidateCommitMeta {
   candidateId: string;
   summary: string;
   tags?: CandidateTags;
+  /** Stable operation id recorded in the commit trailer for crash recovery. */
+  operationId?: string;
 }
 
 export interface CandidateSnapshot {
@@ -439,8 +441,11 @@ export class Stage2GitWorkspace {
     }
 
     const commitMessageLines = [meta.summary.trim() || `Candidate ${meta.candidateId}`];
+    commitMessageLines.push('', `MultiOps-Candidate-Id: ${meta.candidateId}`);
+    if (meta.operationId !== undefined) {
+      commitMessageLines.push(`MultiOps-Operation-Id: ${meta.operationId}`);
+    }
     if (meta.tags !== undefined) {
-      commitMessageLines.push('', `MultiOps-Candidate-Id: ${meta.candidateId}`);
       commitMessageLines.push(`MultiOps-Tags: ${JSON.stringify(meta.tags)}`);
     }
 
@@ -465,6 +470,36 @@ export class Stage2GitWorkspace {
       summary: meta.summary,
       ...(meta.tags !== undefined ? { tags: meta.tags } : {}),
     };
+  }
+
+  /** True when the hidden candidate ref already exists. */
+  async hasCandidateRef(candidateRef: string): Promise<boolean> {
+    return this.refExists(candidateRef);
+  }
+
+  /** Create a hidden candidate ref pointing at an existing commit (recovery helper). */
+  async createCandidateRef(candidateRef: string, commitSha: string): Promise<void> {
+    await this.verifyCommitRef(commitSha);
+    await this.gitRepo(['update-ref', candidateRef, commitSha]);
+  }
+
+  /**
+   * Find the commit carrying a stable `MultiOps-Candidate-Id` trailer on a branch.
+   * Used only to finish a crash between `git commit` and hidden-ref creation.
+   */
+  async findCandidateCommit(branchId: string, candidateId: string): Promise<string | undefined> {
+    const worktreePath = await this.resolveBranchWorktree(branchId);
+    const out = await this.gitWorktree(worktreePath, [
+      'log',
+      '--all',
+      '--fixed-strings',
+      `--grep=MultiOps-Candidate-Id: ${candidateId}`,
+      '--format=%H',
+      '-n',
+      '1',
+    ]);
+    const sha = out.trim().split(String.fromCharCode(10))[0];
+    return sha && /^[0-9a-f]{40}$/i.test(sha) ? sha : undefined;
   }
 
   /**

@@ -141,7 +141,7 @@ describe('NpuDeviceLeaseManager', () => {
 });
 
 describe('BudgetTracker', () => {
-  it('aborts signal and throws BudgetExhaustedError when eval ceiling is reached', () => {
+  it('blocks new admissions without aborting the final admitted operation', () => {
     const tracker = new BudgetTracker({
       maxEvals: 3,
       maxWallClockMs: 60_000,
@@ -162,7 +162,8 @@ describe('BudgetTracker', () => {
     expect(s2.remainingEvals).toBe(0);
     expect(s2.exhausted).toBe(true);
     expect(s2.exhaustedReason).toBe('evals');
-    expect(tracker.signal.aborted).toBe(true);
+    // Exhaustion only stops new admissions; an already-started final operation is not cancelled.
+    expect(tracker.signal.aborted).toBe(false);
     expect(tracker.hasEvalBudget(1)).toBe(false);
 
     expect(() => tracker.consumeEval(1)).toThrow(BudgetExhaustedError);

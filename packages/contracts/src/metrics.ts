@@ -364,12 +364,17 @@ export type FidelityRungStats = z.infer<typeof FidelityRungStatsSchema>;
 /**
  * Hardware SoC and CANN version compatibility metadata attached to retrieved knowledge.
  */
+export const HardwareMatchStateSchema = z.enum(['exact', 'family', 'unknown', 'mismatch']);
+export type HardwareMatchState = z.infer<typeof HardwareMatchStateSchema>;
+
 export const HardwareValiditySchema = z.object({
   targetSoc: z.string().optional(),
   cannVersion: z.string().optional(),
   socMatched: z.boolean().optional(),
   cannMatched: z.boolean().optional(),
   validityScore: z.number().min(0).max(1),
+  matchState: HardwareMatchStateSchema.optional(),
+  matchReason: z.string().optional(),
 });
 
 export type HardwareValidity = z.infer<typeof HardwareValiditySchema>;

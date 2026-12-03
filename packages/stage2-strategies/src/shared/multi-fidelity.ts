@@ -8,6 +8,8 @@ import type {
 
 export interface MultiFidelityEvalOptions<TStop = never> {
   enableMultiFidelity: boolean;
+  /** Stable host operation id for the shared R1/R2 admission. */
+  operationId?: string;
   rungStats: FidelityRungStats;
   afterBuildHook?: (
     buildRes: BuildResult,
@@ -115,7 +117,7 @@ export async function runMultiFidelityEvaluation<TStop = never>(
   let verifyRes: VerifyResult;
 
   if (enableMultiFidelity) {
-    // Rung 1: Fast smoke screen (skipSanitizer: true)
+    // One admission and one lease cover R1 + R2 when the host supports the chain.
     if (!ctx.budget.hasEvalBudget(1)) {
       return {
         stage: 'budget_before_verify',
@@ -125,52 +127,72 @@ export async function runMultiFidelityEvaluation<TStop = never>(
       };
     }
 
-    const smokeRes = await ctx.toolchain.verifyAccuracyAndMemory(branchId, {
-      smokeOnly: true,
-      skipSanitizer: true,
-      maxRung: 'rung1_smoke',
-    });
-    evalsConsumed += smokeRes.evalConsumed;
-
-    if (!smokeRes.ok || !smokeRes.accuracy.passed || !smokeRes.sanitizer.zeroError) {
-      rungStats.earlyPrunedCount += 1;
-      return {
-        stage: 'verify_failed',
-        buildRes,
-        verifyRes: smokeRes,
-        achievedRung: 'rung1_smoke',
-        evalsConsumed,
-      };
+    if (ctx.toolchain.verifyWithFidelity) {
+      const chain = await ctx.toolchain.verifyWithFidelity(branchId, {
+        enableMultiFidelity: true,
+        ...(options.operationId !== undefined ? { operationId: options.operationId } : {}),
+      });
+      evalsConsumed += chain.evalsConsumed;
+      if (chain.smoke !== undefined) {
+        if (!chain.smoke.ok || !chain.smoke.accuracy.passed || !chain.smoke.sanitizer.zeroError) {
+          rungStats.earlyPrunedCount += 1;
+          return {
+            stage: 'verify_failed',
+            buildRes,
+            verifyRes: chain.smoke,
+            achievedRung: 'rung1_smoke',
+            evalsConsumed,
+          };
+        }
+        rungStats.rung1Passed += 1;
+      }
+      verifyRes = chain.full;
+      if (!chain.ok || !verifyRes.accuracy.passed || !verifyRes.sanitizer.zeroError) {
+        rungStats.earlyPrunedCount += 1;
+        return {
+          stage: 'verify_failed',
+          buildRes,
+          verifyRes,
+          achievedRung: 'rung2_full_verify',
+          evalsConsumed,
+        };
+      }
+      rungStats.rung2Passed += 1;
+    } else {
+      const smokeRes = await ctx.toolchain.verifyAccuracyAndMemory(branchId, {
+        smokeOnly: true,
+        skipSanitizer: true,
+        maxRung: 'rung1_smoke',
+      });
+      evalsConsumed += smokeRes.evalConsumed;
+      if (!smokeRes.ok || !smokeRes.accuracy.passed || !smokeRes.sanitizer.zeroError) {
+        rungStats.earlyPrunedCount += 1;
+        return {
+          stage: 'verify_failed',
+          buildRes,
+          verifyRes: smokeRes,
+          achievedRung: 'rung1_smoke',
+          evalsConsumed,
+        };
+      }
+      rungStats.rung1Passed += 1;
+      verifyRes = await ctx.toolchain.verifyAccuracyAndMemory(branchId, {
+        smokeOnly: false,
+        maxRung: 'rung2_full_verify',
+      });
+      evalsConsumed += verifyRes.evalConsumed;
+      if (!verifyRes.ok || !verifyRes.accuracy.passed || !verifyRes.sanitizer.zeroError) {
+        rungStats.earlyPrunedCount += 1;
+        return {
+          stage: 'verify_failed',
+          buildRes,
+          verifyRes,
+          achievedRung: 'rung2_full_verify',
+          evalsConsumed,
+        };
+      }
+      rungStats.rung2Passed += 1;
     }
-    rungStats.rung1Passed += 1;
-
-    // Rung 2: Full double-golden accuracy + msSanitizer verification
-    if (!ctx.budget.hasEvalBudget(1)) {
-      return {
-        stage: 'budget_before_verify',
-        buildRes,
-        achievedRung: 'rung1_smoke',
-        evalsConsumed,
-      };
-    }
-
-    verifyRes = await ctx.toolchain.verifyAccuracyAndMemory(branchId, {
-      smokeOnly: false,
-      maxRung: 'rung2_full_verify',
-    });
-    evalsConsumed += verifyRes.evalConsumed;
-
-    if (!verifyRes.ok || !verifyRes.accuracy.passed || !verifyRes.sanitizer.zeroError) {
-      rungStats.earlyPrunedCount += 1;
-      return {
-        stage: 'verify_failed',
-        buildRes,
-        verifyRes,
-        achievedRung: 'rung2_full_verify',
-        evalsConsumed,
-      };
-    }
-    rungStats.rung2Passed += 1;
   } else {
     // Single-fidelity ablation mode: direct full verification
     if (!ctx.budget.hasEvalBudget(1)) {

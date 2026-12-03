@@ -20,6 +20,114 @@ export type RagCollectionName = z.infer<typeof RagCollectionNameSchema>;
 /**
  * Stored knowledge record persisted inside JSONL collections.
  */
+export const RagOriginStageSchema = z.enum(['stage1', 'stage2', 'stage3']);
+export type RagOriginStage = z.infer<typeof RagOriginStageSchema>;
+
+export const RagEffectLabelSchema = z.enum([
+  'effective',
+  'partial',
+  'ineffective',
+  'negative',
+]);
+export type RagEffectLabel = z.infer<typeof RagEffectLabelSchema>;
+
+export const RagEffectValiditySchema = z.enum(['verified', 'unknown', 'deprecated']);
+export type RagEffectValidity = z.infer<typeof RagEffectValiditySchema>;
+
+/** Optional provenance shared by stored docs, retrieval results and writeback drafts. */
+export const RagLineageFields = {
+  originStage: RagOriginStageSchema.optional(),
+  attempt: z.number().int().positive().optional(),
+  candidateRef: z.string().min(1).optional(),
+  lineageId: z.string().min(1).optional(),
+  supersedesId: z.string().min(1).optional(),
+  effectLabel: RagEffectLabelSchema.optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  validity: RagEffectValiditySchema.optional(),
+  platformSpecific: z.boolean().optional(),
+  operationId: z.string().min(1).optional(),
+} as const;
+
+/** Optional task attribution, shared by documents, retrieval results and drafts. */
+export const RagTaskLineageFields = {
+  taskId: z.string().min(1).optional(),
+  operatorName: z.string().min(1).optional(),
+} as const;
+
+/** Effect labels derived only from trusted measured ratios (never an extra LLM call). */
+export interface EffectRatioInput {
+  gainOpt?: number;
+  speedupVsBase?: number;
+}
+
+export interface DerivedEffectLabel {
+  effectLabel?: RagEffectLabel;
+  confidence?: number;
+  metric?: 'gainOpt' | 'speedupVsBase';
+  ratio?: number;
+}
+
+export const EFFECT_CONFIDENCE = {
+  single: 0.75,
+  agreeing: 0.9,
+  conflicting: 0.6,
+} as const;
+
+function labelForRatio(ratio: number | undefined): RagEffectLabel | undefined {
+  if (ratio === undefined || !Number.isFinite(ratio) || ratio <= 0) {
+    return undefined;
+  }
+  const delta = ratio - 1;
+  if (delta < 0) {
+    return 'negative';
+  }
+  if (delta < 0.01 - 1e-9) {
+    return 'ineffective';
+  }
+  if (delta <= 0.05 + 1e-9) {
+    return 'partial';
+  }
+  return 'effective';
+}
+
+export function deriveEffectLabel(input: EffectRatioInput): DerivedEffectLabel {
+  const gainLabel = labelForRatio(input.gainOpt);
+  const speedupLabel = labelForRatio(input.speedupVsBase);
+  if (gainLabel !== undefined && speedupLabel !== undefined) {
+    if (gainLabel === speedupLabel) {
+      return {
+        effectLabel: gainLabel,
+        confidence: EFFECT_CONFIDENCE.agreeing,
+        metric: 'gainOpt',
+        ratio: input.gainOpt,
+      };
+    }
+    return {
+      effectLabel: gainLabel,
+      confidence: EFFECT_CONFIDENCE.conflicting,
+      metric: 'gainOpt',
+      ratio: input.gainOpt,
+    };
+  }
+  if (gainLabel !== undefined) {
+    return {
+      effectLabel: gainLabel,
+      confidence: EFFECT_CONFIDENCE.single,
+      metric: 'gainOpt',
+      ratio: input.gainOpt,
+    };
+  }
+  if (speedupLabel !== undefined) {
+    return {
+      effectLabel: speedupLabel,
+      confidence: EFFECT_CONFIDENCE.single,
+      metric: 'speedupVsBase',
+      ratio: input.speedupVsBase,
+    };
+  }
+  return {};
+}
+
 export const RagDocumentSchema = z.object({
   id: z.string().min(1),
   collection: RagCollectionNameSchema,
@@ -36,6 +144,8 @@ export const RagDocumentSchema = z.object({
   source: z.string().optional(),
   createdAt: z.string().datetime(),
   metadata: z.record(z.unknown()).optional(),
+  ...RagTaskLineageFields,
+  ...RagLineageFields,
 });
 
 export type RagDocument = z.infer<typeof RagDocumentSchema>;
@@ -55,6 +165,8 @@ export const RagKnowledgeSnippetSchema = z.object({
   failureClass: FailureClassSchema.optional(),
   targetSoc: z.string().optional(),
   cannVersion: z.string().optional(),
+  ...RagTaskLineageFields,
+  ...RagLineageFields,
 });
 
 export type RagKnowledgeSnippet = z.infer<typeof RagKnowledgeSnippetSchema>;
@@ -76,6 +188,8 @@ export const RagSpecQuerySchema = z.object({
   operatorCategory: z.string().min(1).optional(),
   dtypes: z.array(DtypeSchema).optional(),
   topK: z.number().int().positive().default(5),
+  targetSoc: z.string().optional(),
+  cannVersion: z.string().optional(),
 });
 
 export type RagSpecQuery = z.infer<typeof RagSpecQuerySchema>;
@@ -115,6 +229,8 @@ export const RagRefactorCaseSchema = z.object({
   cannVersion: z.string().optional(),
   hardwareValidity: HardwareValiditySchema.optional(),
   antiPatterns: z.array(RagSnippetSchema).optional(),
+  ...RagTaskLineageFields,
+  ...RagLineageFields,
 });
 
 export type RagRefactorCase = z.infer<typeof RagRefactorCaseSchema>;
@@ -137,6 +253,7 @@ export const RefactorExperienceDraftSchema = z.object({
   targetSoc: z.string().optional(),
   cannVersion: z.string().optional(),
   tags: z.array(z.string()).default([]),
+  ...RagLineageFields,
 });
 
 export type RefactorExperienceDraft = z.infer<typeof RefactorExperienceDraftSchema>;
@@ -164,6 +281,8 @@ export const AntiPatternDraftSchema = z.object({
   attemptedChange: z.string().min(1),
   rootCause: z.string().min(1),
   tags: z.array(z.string()).default([]),
+  operatorName: z.string().min(1).optional(),
+  ...RagLineageFields,
 });
 
 export type AntiPatternDraft = z.infer<typeof AntiPatternDraftSchema>;

@@ -31,6 +31,23 @@ export interface BudgetTrackerOptions {
   armWallClockTimer?: boolean;
 }
 
+/** One chargeable operation: reserved on admission, charged only once the runner starts. */
+export interface BudgetReservation {
+  readonly operationId: string;
+  readonly count: number;
+  readonly started: boolean;
+  /** Persist `started`, then move the reserved amount into the used ledger. */
+  start(): void;
+  /** Release an admission that never started. No-op after `start()`. */
+  cancel(): void;
+  /** Final cleanup; releases the reservation if it never started. */
+  settle(): void;
+}
+
+interface HoldEntry {
+  count: number;
+}
+
 /**
  * Deterministic host-enforced budget controller for evaluation counts, wall-clock time,
  * and architecture branches (B = {maxEvals, maxWallClockMs, maxBranchesK}).
@@ -44,6 +61,8 @@ export class BudgetTracker {
   private readonly branches = new Set<string>();
 
   private usedEvals = 0;
+  private reservedEvals = 0;
+  private readonly holds = new Map<string, HoldEntry>();
   private exhaustedReason?: 'evals' | 'wall_clock';
   private wallClockTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
@@ -154,7 +173,96 @@ export class BudgetTracker {
     if (this.exhaustedReason !== undefined) {
       return false;
     }
-    return this.usedEvals + needed <= this.limit.maxEvals;
+    return this.getAvailableEvals() >= needed;
+  }
+
+  /** Billable capacity remaining after started work, in-memory reservations and holds. */
+  getAvailableEvals(): number {
+    return Math.max(
+      0,
+      this.limit.maxEvals - this.usedEvals - this.reservedEvals - this.getHeldEvals(),
+    );
+  }
+
+  /** Reserve quota so concurrent admissions cannot overcommit the hard ledger. */
+  reserve(operationId: string, count = 1): BudgetReservation {
+    if (operationId.trim().length === 0) {
+      throw new Error('reserve requires a non-empty operationId');
+    }
+    if (!Number.isInteger(count) || count <= 0) {
+      throw new RangeError(`reserve requires a positive integer count, got ${count}`);
+    }
+    this.checkWallClock();
+    if (this.exhaustedReason === 'wall_clock') {
+      throw new BudgetExhaustedError('wall_clock', this.buildSnapshot());
+    }
+    if (this.getAvailableEvals() < count) {
+      const snapshot = this.buildSnapshot();
+      throw new BudgetExhaustedError('evals', snapshot, `Cannot admit ${operationId}: insufficient evals`);
+    }
+    this.reservedEvals += count;
+    let started = false;
+    let settled = false;
+    const reservation: BudgetReservation = {
+      operationId,
+      count,
+      get started() {
+        return started;
+      },
+      start: () => {
+        if (started || settled) {
+          return;
+        }
+        started = true;
+        this.reservedEvals = Math.max(0, this.reservedEvals - count);
+        this.usedEvals += count;
+        if (this.usedEvals >= this.limit.maxEvals) {
+          // Exhaustion blocks new admissions only; the started operation must finish.
+          this.exhaustedReason = 'evals';
+        }
+      },
+      cancel: () => {
+        if (started || settled) {
+          return;
+        }
+        settled = true;
+        this.reservedEvals = Math.max(0, this.reservedEvals - count);
+      },
+      settle: () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (!started) {
+          this.reservedEvals = Math.max(0, this.reservedEvals - count);
+        }
+      },
+    };
+    return reservation;
+  }
+
+  /** Hold quota for a later stage (for example the Stage 3 clean-build reservation). */
+  holdEval(owner: string, count = 1): void {
+    if (!Number.isInteger(count) || count < 0) {
+      throw new RangeError(`holdEval requires a non-negative integer count, got ${count}`);
+    }
+    if (count === 0) {
+      this.holds.delete(owner);
+      return;
+    }
+    this.holds.set(owner, { count });
+  }
+
+  releaseHold(owner: string): void {
+    this.holds.delete(owner);
+  }
+
+  getHeldEvals(): number {
+    let total = 0;
+    for (const hold of this.holds.values()) {
+      total += hold.count;
+    }
+    return total;
   }
 
   /**
@@ -202,7 +310,9 @@ export class BudgetTracker {
     if (reason === 'wall_clock' && !this.wallClockAbortController.signal.aborted) {
       this.wallClockAbortController.abort(abortErr);
     }
-    if (!this.abortController.signal.aborted) {
+    // Evaluation exhaustion only blocks new admissions; it must never cancel an
+    // already-admitted in-flight operation (for example the final R2/profile step).
+    if (reason === 'wall_clock' && !this.abortController.signal.aborted) {
       this.abortController.abort(abortErr);
     }
     if (this.wallClockTimer !== undefined) {

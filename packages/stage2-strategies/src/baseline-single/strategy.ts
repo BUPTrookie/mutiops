@@ -104,7 +104,11 @@ export class SingleHarnessBaselineStrategy implements Stage2StrategyPlugin<Basel
     return this.aborted || ctx.abortSignal.aborted;
   }
 
-  async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<Stage2Outcome> {
+    createInstance(): SingleHarnessBaselineStrategy {
+    return new SingleHarnessBaselineStrategy();
+  }
+
+async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<Stage2Outcome> {
     const config = BaselineSingleConfigSchema.parse(rawConfig ?? {});
     this.aborted = false;
     this.abortReason = undefined;

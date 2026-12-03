@@ -137,6 +137,8 @@ export interface Stage2StrategyPlugin<TConfig = Record<string, unknown>> {
   readonly capabilities: Stage2StrategyCapabilities;
   readonly configSchema?: ZodType<TConfig, ZodTypeDef, unknown>;
   execute(ctx: Stage2HostContext, config: TConfig): Promise<Stage2Outcome>;
+  /** Produce an isolated execution instance; defaults to the registered plugin itself. */
+  createInstance?(): Stage2StrategyPlugin<TConfig>;
   onHumanSteering?(message: HumanSteeringMessage): Promise<void>;
   onAbort?(reason: AbortReason): Promise<void>;
 }
@@ -151,6 +153,8 @@ export class Stage2StrategyRegistry {
   // Store plugins erased over their concrete TConfig so heterogeneous strategies coexist cleanly.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly plugins = new Map<string, Stage2StrategyPlugin<any>>();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private readonly factories = new Map<string, () => Stage2StrategyPlugin<any>>();
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   constructor(initialPlugins?: Iterable<Stage2StrategyPlugin<any>>) {
@@ -199,6 +203,12 @@ export class Stage2StrategyRegistry {
     }
 
     this.plugins.set(plugin.id, plugin);
+    this.factories.set(
+      plugin.id,
+      plugin.createInstance !== undefined
+        ? () => plugin.createInstance!()
+        : () => plugin,
+    );
     return this;
   }
 
@@ -206,7 +216,20 @@ export class Stage2StrategyRegistry {
    * Unregister a strategy plugin by ID. Returns true if an entry was removed.
    */
   unregister(id: string): boolean {
+    this.factories.delete(id);
     return this.plugins.delete(id);
+  }
+
+  /**
+   * Create a fresh strategy instance for one task revision. Display/validation callers keep
+   * using `get/list/validateConfig`; execution never shares mutable strategy state.
+   */
+  createForExecution<TConfig = Record<string, unknown>>(id: string): Stage2StrategyPlugin<TConfig> {
+    const factory = this.factories.get(id);
+    if (factory === undefined) {
+      throw new Error(`Stage2StrategyPlugin "${id}" is not registered`);
+    }
+    return factory() as Stage2StrategyPlugin<TConfig>;
   }
 
   /**

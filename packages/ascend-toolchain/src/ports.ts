@@ -58,6 +58,8 @@ export interface BuildResult {
 
 export interface VerifyRequest {
   workDir: string;
+  /** Stable id for budget/outbox ledger accounting (host-generated). */
+  operationId?: string;
   contract: FrozenSpecContract;
   frozenDirPath?: string;
   timeoutMs?: number;
@@ -84,6 +86,7 @@ export interface VerifyResult {
 
 export interface ProfileRequest {
   workDir: string;
+  operationId?: string;
   contract: FrozenSpecContract;
   frozenDirPath?: string;
   baselineLatencyUs?: number;
@@ -128,6 +131,7 @@ export type CleanBuildGate =
 
 export interface CleanBuildVerifyRequest {
   cleanDir: string;
+  operationId?: string;
   sourceDir: string;
   contract: FrozenSpecContract;
   frozenDirPath?: string;

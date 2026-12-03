@@ -583,3 +583,63 @@ describe('loader mount hygiene in Stage 2 git workspaces', () => {
     expect(tree).not.toContain('.multiops-stage-skills.json');
   });
 });
+
+describe('candidate commit recovery helpers', () => {
+  it('finds a trailer-only commit and can rebuild the hidden candidate ref', async () => {
+    const root = await makeTempDir('multiops-candidate-recovery-');
+    const repoDir = path.join(root, 'stage2', 'repo.git');
+    const branchesDir = path.join(root, 'stage2', 'branches');
+    const gitWs = new Stage2GitWorkspace(repoDir, branchesDir);
+    await gitWs.initRepo();
+    const branch = await gitWs.createBranch('arch-0');
+    await fs.writeFile(path.join(branch.worktreePath, 'op_kernel.cpp'), '// k\n', 'utf8');
+    await execFileAsync('git', ['-C', branch.worktreePath, 'add', '-A']);
+    await execFileAsync('git', [
+      '-C',
+      branch.worktreePath,
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@local',
+      'commit',
+      '-m',
+      'crash between commit and ref',
+      '-m',
+      'MultiOps-Candidate-Id: cand-crash-1',
+      '-m',
+      'MultiOps-Operation-Id: task:branch:cand-crash-1',
+    ]);
+
+    const sha = await gitWs.findCandidateCommit('arch-0', 'cand-crash-1');
+    expect(sha).toMatch(/^[0-9a-f]{40}$/);
+    const ref = 'refs/multiops/candidates/cand-crash-1';
+    expect(await gitWs.hasCandidateRef(ref)).toBe(false);
+    await gitWs.createCandidateRef(ref, sha!);
+    expect(await gitWs.hasCandidateRef(ref)).toBe(true);
+  });
+
+  it('always records candidate and operation trailers when committing normally', async () => {
+    const root = await makeTempDir('multiops-candidate-trailer-');
+    const repoDir = path.join(root, 'stage2', 'repo.git');
+    const gitWs = new Stage2GitWorkspace(repoDir, path.join(root, 'stage2', 'branches'));
+    await gitWs.initRepo();
+    const branch = await gitWs.createBranch('arch-0');
+    await fs.writeFile(path.join(branch.worktreePath, 'op_kernel.cpp'), '// k\n', 'utf8');
+    const snap = await gitWs.commitCandidate('arch-0', {
+      candidateId: 'cand-trailer-1',
+      summary: 'normal commit',
+      operationId: 'task:branch:cand-trailer-1',
+    });
+    const { stdout } = await execFileAsync('git', [
+      '--git-dir',
+      repoDir,
+      'log',
+      '-1',
+      '--format=%B',
+      snap.commitSha,
+    ]);
+    expect(stdout).toContain('MultiOps-Candidate-Id: cand-trailer-1');
+    expect(stdout).toContain('MultiOps-Operation-Id: task:branch:cand-trailer-1');
+    expect(await gitWs.findCandidateCommit('arch-0', 'cand-trailer-1')).toBe(snap.commitSha);
+  });
+});

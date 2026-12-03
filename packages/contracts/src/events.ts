@@ -244,6 +244,8 @@ export const TaskCheckpointSchema = z.object({
   frozenManifestSha256: z.string().min(1).optional(),
   bestCandidate: BestCandidatePointerSchema.optional(),
   budgetUsage: BudgetUsageSchema,
+  /** Frozen pre-ledger baseline; new work counts base + distinct started operations. */
+  evalLedgerBaseUsed: z.number().int().nonnegative().optional(),
   reworkAttempt: z.number().int().nonnegative(),
   latestRejection: RejectionDiagnosticSchema.optional(),
   stage2OpaqueState: z.unknown().optional(),

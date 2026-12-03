@@ -28,6 +28,37 @@ export interface MeteredToolchainServiceConfig {
   ragPort?: McpRagPort;
   defaultPPeakOpsPerSec?: number;
   defaultBPeakBytesPerSec?: number;
+  /** Optional durable ledger for `eval.execute` outbox accounting. */
+  evalLedger?: EvalOperationLedger;
+}
+
+export type EvalOperationKind = 'verify' | 'profile' | 'clean_build' | 'verify_fidelity';
+
+export interface EvalOperationRecord {
+  operationId: string;
+  kind: EvalOperationKind;
+  ownerTag: string;
+}
+
+export interface EvalOperationLedger {
+  started(record: EvalOperationRecord): Promise<void>;
+  settled(record: EvalOperationRecord, status: 'completed' | 'failed' | 'cancelled', reason?: string): Promise<void>;
+}
+
+export interface VerifyWithFidelityOptions {
+  smokeOnly?: boolean;
+  maxRung?: 'rung1_smoke' | 'rung2_full_verify';
+  enableMultiFidelity?: boolean;
+  timeoutMs?: number;
+  operationId?: string;
+}
+
+export interface VerifyWithFidelityResult {
+  ok: boolean;
+  smoke?: VerifyResult;
+  full: VerifyResult;
+  achievedRung: 'rung1_smoke' | 'rung2_full_verify';
+  evalsConsumed: number;
 }
 
 export interface IssueBranchMcpRelayOptions {
@@ -72,6 +103,8 @@ export class MeteredToolchainService {
   private readonly ragPort?: McpRagPort;
   private readonly defaultPPeakOpsPerSec?: number;
   private readonly defaultBPeakBytesPerSec?: number;
+  private readonly evalLedger?: EvalOperationLedger;
+  private operationSeq = 0;
   private readonly issuedRelays = new Set<ScopedMcpToolDispatcher>();
 
   constructor(config: MeteredToolchainServiceConfig) {
@@ -82,6 +115,56 @@ export class MeteredToolchainService {
     this.ragPort = config.ragPort;
     this.defaultPPeakOpsPerSec = config.defaultPPeakOpsPerSec;
     this.defaultBPeakBytesPerSec = config.defaultBPeakBytesPerSec;
+    this.evalLedger = config.evalLedger;
+  }
+
+  private nextOperationId(kind: EvalOperationKind, ownerTag: string, explicit?: string): string {
+    if (explicit !== undefined && explicit.length > 0) {
+      return explicit;
+    }
+    this.operationSeq += 1;
+    return `${kind}:${ownerTag}:${this.operationSeq}`;
+  }
+
+  /**
+   * Reserve → acquire lease → persist `started` → charge → run, releasing reservation and
+   * lease in `finally`. Cancellation while queued releases the reservation with zero charge.
+   */
+  private async withChargedOperation<T>(
+    operationId: string,
+    kind: EvalOperationKind,
+    ownerTag: string,
+    signal: AbortSignal | undefined,
+    fn: (lease: { env: Readonly<Record<string, string>> }) => Promise<T>,
+  ): Promise<T> {
+    const reservation = this.budget.reserve(operationId, 1);
+    let lease: Awaited<ReturnType<NpuDeviceLeaseManager['acquire']>> | undefined;
+    let started = false;
+    let status: 'completed' | 'failed' | 'cancelled' = 'failed';
+    let failure: unknown;
+    try {
+      lease = await this.leaseManager.acquire(ownerTag, signal);
+      await this.evalLedger?.started({ operationId, kind, ownerTag });
+      reservation.start();
+      started = true;
+      const result = await fn(lease as { env: Readonly<Record<string, string>> });
+      status = 'completed';
+      return result;
+    } catch (err) {
+      failure = err;
+      status = started ? 'failed' : 'cancelled';
+      throw err;
+    } finally {
+      reservation.settle();
+      lease?.release();
+      await this.evalLedger
+        ?.settled(
+          { operationId, kind, ownerTag },
+          status,
+          failure instanceof Error ? failure.message : undefined,
+        )
+        .catch(() => undefined);
+    }
   }
 
   initOperatorProject(req: InitProjectRequest): Promise<InitProjectResult> {
@@ -102,39 +185,86 @@ export class MeteredToolchainService {
     req: VerifyRequest,
     ownerTag = `verify:${req.contract.taskId}`,
   ): Promise<VerifyResult> {
-    this.budget.consumeEval(1, `verify:${ownerTag}`);
     const signal = combineSignals(req.signal, this.budget.wallClockSignal);
-
-    return this.leaseManager.withLease(
-      ownerTag,
-      (lease) =>
-        this.port.verifyAccuracyAndMemory({
-          ...req,
-          deviceEnv: { ...req.deviceEnv, ...lease.env },
-          signal,
-        }),
-      signal,
+    const operationId = this.nextOperationId('verify', ownerTag, req.operationId);
+    return this.withChargedOperation(operationId, 'verify', ownerTag, signal, (lease) =>
+      this.port.verifyAccuracyAndMemory({
+        ...req,
+        deviceEnv: { ...req.deviceEnv, ...lease.env },
+        signal,
+      }),
     );
+  }
+
+  /**
+   * Multi-fidelity verification under one admission and one NPU lease: R1 smoke, then R2
+   * full only when R1 passes. A non-multi-fidelity call performs a single full verify.
+   */
+  async verifyWithFidelity(
+    req: VerifyRequest,
+    options: VerifyWithFidelityOptions = {},
+    ownerTag = `verify:${req.contract.taskId}`,
+  ): Promise<VerifyWithFidelityResult> {
+    const signal = combineSignals(req.signal, this.budget.wallClockSignal);
+    const operationId = this.nextOperationId('verify', ownerTag, options.operationId ?? req.operationId);
+    const multiFidelity = options.enableMultiFidelity !== false && options.smokeOnly !== true;
+    return this.withChargedOperation(operationId, 'verify_fidelity', ownerTag, signal, async (lease) => {
+      const smoke = multiFidelity
+        ? await this.port.verifyAccuracyAndMemory({
+            ...req,
+            smokeOnly: true,
+            skipSanitizer: true,
+            maxRung: 'rung1_smoke',
+            deviceEnv: { ...req.deviceEnv, ...lease.env },
+            signal,
+          })
+        : undefined;
+      if (
+        smoke !== undefined &&
+        (!smoke.ok || !smoke.accuracy.passed || !smoke.sanitizer.zeroError)
+      ) {
+        return {
+          ok: false,
+          smoke,
+          full: smoke,
+          achievedRung: 'rung1_smoke' as const,
+          evalsConsumed: 1,
+        };
+      }
+      if (multiFidelity) {
+        // Aggregate rung pass counters are handled by the strategy helper.
+      }
+      const full = await this.port.verifyAccuracyAndMemory({
+        ...req,
+        smokeOnly: false,
+        maxRung: 'rung2_full_verify',
+        deviceEnv: { ...req.deviceEnv, ...lease.env },
+        signal,
+      });
+      return {
+        ok: full.ok && full.accuracy.passed && full.sanitizer.zeroError,
+        ...(smoke !== undefined ? { smoke } : {}),
+        full,
+        achievedRung: 'rung2_full_verify' as const,
+        evalsConsumed: 1,
+      };
+    });
   }
 
   async benchmarkAndProfile(
     req: ProfileRequest,
     ownerTag = `profile:${req.contract.taskId}`,
   ): Promise<ProfileResult> {
-    this.budget.consumeEval(1, `profile:${ownerTag}`);
     const signal = combineSignals(req.signal, this.budget.wallClockSignal);
-
-    return this.leaseManager.withLease(
-      ownerTag,
-      (lease) =>
-        this.port.benchmarkAndProfile({
-          ...req,
-          pPeakOpsPerSec: req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec,
-          bPeakBytesPerSec: req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec,
-          deviceEnv: { ...req.deviceEnv, ...lease.env },
-          signal,
-        }),
-      signal,
+    const operationId = this.nextOperationId('profile', ownerTag, req.operationId);
+    return this.withChargedOperation(operationId, 'profile', ownerTag, signal, (lease) =>
+      this.port.benchmarkAndProfile({
+        ...req,
+        pPeakOpsPerSec: req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec,
+        bPeakBytesPerSec: req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec,
+        deviceEnv: { ...req.deviceEnv, ...lease.env },
+        signal,
+      }),
     );
   }
 
@@ -142,20 +272,16 @@ export class MeteredToolchainService {
     req: CleanBuildVerifyRequest,
     ownerTag = `clean-build:${req.contract.taskId}`,
   ): Promise<CleanBuildVerifyResult> {
-    this.budget.consumeEval(1, `clean-build:${ownerTag}`);
     const signal = combineSignals(req.signal, this.budget.wallClockSignal);
-
-    return this.leaseManager.withLease(
-      ownerTag,
-      (lease) =>
-        this.port.runCleanBuildVerification({
-          ...req,
-          pPeakOpsPerSec: req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec,
-          bPeakBytesPerSec: req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec,
-          deviceEnv: { ...req.deviceEnv, ...lease.env },
-          signal,
-        }),
-      signal,
+    const operationId = this.nextOperationId('clean_build', ownerTag, req.operationId);
+    return this.withChargedOperation(operationId, 'clean_build', ownerTag, signal, (lease) =>
+      this.port.runCleanBuildVerification({
+        ...req,
+        pPeakOpsPerSec: req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec,
+        bPeakBytesPerSec: req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec,
+        deviceEnv: { ...req.deviceEnv, ...lease.env },
+        signal,
+      }),
     );
   }
 

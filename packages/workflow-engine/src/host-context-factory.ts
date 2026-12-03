@@ -37,6 +37,7 @@ import type {
   ToolchainVerifyOptions,
   UnifiedDiffResult,
   VerifyResult,
+  VerifyWithFidelityResult,
 } from '@multiops/stage2-spi';
 import {
   writeFileAtomic,
@@ -44,6 +45,7 @@ import {
   type TaskWorkspaceManager,
 } from '@multiops/workspace-manager';
 import type { Stage2SkillOverlay } from './stage-skills.js';
+import { buildOutboxEntry, settleOutboxEntry } from './state-machine.js';
 
 /**
  * Dependencies required to assemble a guardrailed `Stage2HostContext`.
@@ -252,21 +254,6 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
     return found.worktreePath;
   };
 
-  const recordLatencySample = (medianLatencyUs: number): void => {
-    let updated = false;
-    if (baselineLatencyUs === undefined) {
-      baselineLatencyUs = medianLatencyUs;
-      updated = true;
-    }
-    if (firstCandidateLatencyUs === undefined) {
-      firstCandidateLatencyUs = medianLatencyUs;
-      updated = true;
-    }
-    if (updated && baselineLatencyUs !== undefined && firstCandidateLatencyUs !== undefined) {
-      deps.onLatencyUpdated?.(baselineLatencyUs, firstCandidateLatencyUs);
-    }
-  };
-
   const hostContext: Stage2HostContext = {
     taskId,
     stageRevision,
@@ -324,18 +311,60 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
         branchId: string,
         meta: CandidateCommitMeta,
       ): Promise<CandidateSnapshot> {
-        const snap = await withGitMutationLock(async () => {
-          candidateSeq += 1;
-          const candidateId = meta.candidateId ?? `cand-r${stageRevision}-${candidateSeq}`;
-          const committed = await gitWorkspace.commitCandidate(branchId, {
+        candidateSeq += 1;
+        const candidateId = meta.candidateId ?? `cand-r${stageRevision}-${candidateSeq}`;
+        const operationId = `${taskId}:${branchId}:${candidateId}`;
+        const intent = buildOutboxEntry({
+          entryId: `cand-${operationId}`,
+          taskId,
+          stageRevision,
+          actionType: 'candidate.commit',
+          replayClass: 'PROCESS_BOUND',
+          status: 'in_flight',
+          payload: {
             candidateId,
+            operationId,
+            branchId,
             summary: meta.summary,
-            ...(meta.tags ? { tags: meta.tags } : {}),
-          });
-          branchHeadRefs.set(branchId, committed.candidateRef);
-          emittedCommitRefs.set(`${branchId}\0${committed.candidateRef}`, Boolean(meta.metrics));
-          return committed;
+            ...(meta.metrics ? { metrics: meta.metrics } : {}),
+          },
         });
+        await workspaceManager.appendOutbox(taskId, intent);
+        let snap: CandidateSnapshot;
+        try {
+          snap = await withGitMutationLock(async () => {
+            const committed = await gitWorkspace.commitCandidate(branchId, {
+              candidateId,
+              summary: meta.summary,
+              operationId,
+              ...(meta.tags ? { tags: meta.tags } : {}),
+            });
+            branchHeadRefs.set(branchId, committed.candidateRef);
+            emittedCommitRefs.set(`${branchId}\0${committed.candidateRef}`, Boolean(meta.metrics));
+            return committed;
+          });
+        } catch (err) {
+          await workspaceManager.appendOutbox(
+            taskId,
+            settleOutboxEntry(intent, 'failed', err instanceof Error ? err.message : String(err)),
+          );
+          throw err;
+        }
+        await workspaceManager.appendOutbox(
+          taskId,
+          settleOutboxEntry(
+            {
+              ...intent,
+              payload: {
+                ...(intent.payload as Record<string, unknown>),
+                candidateRef: snap.candidateRef,
+                commitSha: snap.commitSha,
+                ...(meta.metrics ? { metrics: meta.metrics } : {}),
+              },
+            },
+            'completed',
+          ),
+        );
         await emitDomainEvent({
           kind: 'candidate.committed',
           branchId,
@@ -449,6 +478,43 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
         };
       },
 
+      async verifyWithFidelity(
+        branchId: string,
+        opts?: ToolchainVerifyOptions & { enableMultiFidelity?: boolean; operationId?: string },
+      ): Promise<VerifyWithFidelityResult> {
+        const workDir = await resolveWorktree(branchId);
+        const res = await meteredToolchain.verifyWithFidelity(
+          {
+            workDir,
+            contract: frozenContract,
+            frozenDirPath,
+            timeoutMs: opts?.timeoutMs,
+            ...(opts?.operationId !== undefined ? { operationId: opts.operationId } : {}),
+            signal: abortSignal,
+          },
+          {
+            enableMultiFidelity: opts?.enableMultiFidelity,
+            ...(opts?.operationId !== undefined ? { operationId: opts.operationId } : {}),
+          },
+        );
+        const toSpi = async (raw: typeof res.full): Promise<VerifyResult> => ({
+          ok: raw.ok,
+          accuracy: raw.accuracy,
+          sanitizer: raw.sanitizer,
+          ...(raw.achievedRung !== undefined ? { achievedRung: raw.achievedRung } : {}),
+          evalConsumed: 1,
+          durationMs: raw.durationMs,
+          rawLogRef: await persistRawLog('verify', branchId, raw.rawLog),
+        });
+        return {
+          ok: res.ok,
+          ...(res.smoke !== undefined ? { smoke: await toSpi(res.smoke) } : {}),
+          full: await toSpi(res.full),
+          achievedRung: res.achievedRung,
+          evalsConsumed: res.evalsConsumed,
+        };
+      },
+
       async benchmarkAndProfile(
         branchId: string,
         opts?: ToolchainProfileOptions,
@@ -470,7 +536,6 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           skipSanitizer: opts?.skipSanitizer,
           signal: abortSignal,
         });
-        recordLatencySample(res.profiling.medianLatencyUs);
         const rawLogRef = await persistRawLog('profile', branchId, res.rawLog);
         await emitDomainEvent({
           kind: 'profiling.collected',
@@ -543,7 +608,6 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
               roofline?: RooflineMetrics;
             };
             if (prof.profiling) {
-              recordLatencySample(prof.profiling.medianLatencyUs);
               await emitDomainEvent({
                 kind: 'profiling.collected',
                 branchId,
