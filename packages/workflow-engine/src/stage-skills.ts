@@ -194,7 +194,16 @@ async function readSkillPackage(
   } catch {
     return undefined;
   }
-  const { data, body } = splitFrontmatter(raw);
+  let data: unknown;
+  let body: string;
+  try {
+    ({ data, body } = splitFrontmatter(raw));
+  } catch (err) {
+    warnings.push(
+      `skill at ${skillFile} has invalid YAML frontmatter: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return undefined;
+  }
   const parsed = z
     .object({ name: z.string().min(1), description: z.string().min(1) })
     .safeParse(data);
@@ -210,16 +219,28 @@ async function readSkillPackage(
     return undefined;
   }
   let sidecar: z.infer<typeof SidecarSchema> | undefined;
+  const sidecarFile = path.join(skillDir, 'multiops-skill.json');
+  let rawSidecar: string | undefined;
   try {
-    const rawSidecar = await fs.readFile(path.join(skillDir, 'multiops-skill.json'), 'utf8');
-    const parsedSidecar = SidecarSchema.safeParse(JSON.parse(rawSidecar.replace(/^﻿/, '')));
-    if (!parsedSidecar.success) {
-      warnings.push(`skill sidecar at ${skillDir}/multiops-skill.json is invalid`);
-    } else {
-      sidecar = parsedSidecar.data;
-    }
+    rawSidecar = await fs.readFile(sidecarFile, 'utf8');
   } catch {
     // Absent sidecar is the common case.
+  }
+  if (rawSidecar !== undefined) {
+    try {
+      const parsedSidecar = SidecarSchema.safeParse(
+        JSON.parse(rawSidecar.replace(/^﻿/, '')),
+      );
+      if (!parsedSidecar.success) {
+        throw new Error('sidecar does not match the stage-skills schema');
+      }
+      sidecar = parsedSidecar.data;
+    } catch (err) {
+      warnings.push(
+        `skill sidecar at ${sidecarFile} is invalid: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    }
   }
   const stages = sidecar?.stages !== undefined
     ? normalizeStages(sidecar.stages)
@@ -264,7 +285,15 @@ async function scanSkillRoot(
     }
     if (entries.some((e) => e.isFile() && e.name === 'SKILL.md')) {
       const inferredStage = stageFromRelativeDir(path.dirname(rel));
-      const pkg = await readSkillPackage(dir, rootDir, source, inferredStage, warnings);
+      let pkg: StageSkillPackage | undefined;
+      try {
+        pkg = await readSkillPackage(dir, rootDir, source, inferredStage, warnings);
+      } catch (err) {
+        warnings.push(
+          `failed to read skill package at ${dir}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return;
+      }
       if (pkg !== undefined) {
         if (seen.has(pkg.id)) {
           warnings.push(`duplicate skill id "${pkg.id}" under ${rootDir}; keeping the first copy`);
@@ -486,6 +515,40 @@ async function writeMountRecord(
   );
 }
 
+/** Remove only loader-recorded copies for one scope; adjacent user files are untouched. */
+async function cleanupMountScope(
+  rootDir: string,
+  scope: StageSkillMountEntry['scope'],
+): Promise<boolean> {
+  const recordFile = path.join(rootDir, StageSkillMetadataFile);
+  let record: { skills: StageSkillMountEntry[] };
+  try {
+    record = StageSkillMountRecordSchema.parse(
+      JSON.parse((await fs.readFile(recordFile, 'utf8')).replace(/^﻿/, '')),
+    );
+  } catch {
+    return false;
+  }
+  let removed = false;
+  const retained: StageSkillMountEntry[] = [];
+  for (const entry of record.skills) {
+    if (entry.scope === scope) {
+      await fs.rm(path.join(rootDir, entry.targetRelPath), { recursive: true, force: true });
+      removed = true;
+      continue;
+    }
+    retained.push(entry);
+  }
+  if (removed) {
+    if (retained.length === 0) {
+      await fs.rm(recordFile, { force: true });
+    } else {
+      await writeMountRecord(rootDir, retained);
+    }
+  }
+  return removed;
+}
+
 async function pathExists(target: string): Promise<boolean> {
   try {
     await fs.access(target);
@@ -523,7 +586,8 @@ export class StageSkillLoader {
       options.builtinDir ?? fileURLToPath(new URL('../skills/', import.meta.url)),
     );
     this.homeDir = path.resolve(options.homeDir ?? os.homedir());
-    this.sharedLibraryDir = path.resolve(options.sharedLibraryDir ?? path.join(this.homeDir, 'skills'));
+    // One resolution entry point: `~` expands to the OS home, relative paths to homeDir.
+    this.sharedLibraryDir = this.resolveLibraryDir(options.sharedLibraryDir ?? 'skills');
     this.gitWorkspace = options.gitWorkspace;
   }
 
@@ -617,6 +681,9 @@ export class StageSkillLoader {
     },
   ): Promise<{ mounted: StageSkillInstallEntry[]; brief: StageSkillPackage[] }> {
     if (packages.length === 0) {
+      // No selected skill is still a reconciliation event: drop previously mounted
+      // copies for this scope so a harness cannot keep discovering withdrawn skills.
+      await cleanupMountScope(rootDir, options.scope);
       return { mounted: [], brief: [] };
     }
     await fs.mkdir(rootDir, { recursive: true });
@@ -717,6 +784,8 @@ export class StageSkillLoader {
     harness: AgentHarnessInstance,
   ): Promise<Stage1SkillOverlay> {
     if (taskMeta.config.enableStageSkills === false) {
+      // Do not scan libraries or deliver prompts, but reconcile previously recorded mounts.
+      await cleanupMountScope(stage1Dir, 'stage1');
       return { promptSuffix: '', mountedIds: [] };
     }
     const warnings: string[] = [];
@@ -740,15 +809,31 @@ export class StageSkillLoader {
     env: EnvironmentFingerprint | undefined,
     opts: {
       taskDir: string;
-      leaderHarness: AgentHarnessInstance;
-      subagentHarness: AgentHarnessInstance;
+      leaderHarness?: AgentHarnessInstance;
+      subagentHarness?: AgentHarnessInstance;
       gitWorkspace?: Stage2GitWorkspace;
     },
   ): Promise<Stage2SkillOverlay> {
     if (taskMeta.config.enableStageSkills === false) {
       return {
-        ensureBranchMounts: async () => undefined,
-        prepareEnvelope: async (_role, _harness, envelope) => envelope,
+        ensureBranchMounts: async (worktreePath) => {
+          await cleanupMountScope(worktreePath, 'stage2_shared');
+        },
+        prepareEnvelope: async (role, _harness, envelope) => {
+          const roleKey =
+            role === 'stage2_leader'
+              ? 'stage2_leader'
+              : role === 'stage2_subagent'
+                ? 'stage2_subagent'
+                : undefined;
+          if (roleKey !== undefined) {
+            await cleanupMountScope(
+              path.join(opts.taskDir, 'stage2', 'dispatches', envelope.dispatchId, 'stage-skills'),
+              roleKey,
+            );
+          }
+          return envelope;
+        },
         branchMountTargets: () => [],
       };
     }
@@ -758,9 +843,9 @@ export class StageSkillLoader {
       stage2_leader: await this.selectForStage(taskMeta, 'stage2_leader', env, warnings),
       stage2_subagent: await this.selectForStage(taskMeta, 'stage2_subagent', env, warnings),
     };
-    const roleHarness: Record<'stage2_leader' | 'stage2_subagent', AgentHarnessInstance> = {
-      stage2_leader: opts.leaderHarness,
-      stage2_subagent: opts.subagentHarness,
+    const roleHarness: Partial<Record<'stage2_leader' | 'stage2_subagent', AgentHarnessInstance>> = {
+      ...(opts.leaderHarness !== undefined ? { stage2_leader: opts.leaderHarness } : {}),
+      ...(opts.subagentHarness !== undefined ? { stage2_subagent: opts.subagentHarness } : {}),
     };
     const branchInstalls = new Map<string, Promise<Map<string, StageSkillInstallEntry>>>();
     const branchTargets = new Map<string, string[]>();
@@ -773,7 +858,8 @@ export class StageSkillLoader {
       }
       const nativeDirs = new Set<string>();
       for (const role of ['stage2_leader', 'stage2_subagent'] as const) {
-        const dir = harnessNativeInstallDir(roleHarness[role]);
+        const harnessForRole = roleHarness[role];
+        const dir = harnessForRole !== undefined ? harnessNativeInstallDir(harnessForRole) : undefined;
         if (dir !== undefined) {
           nativeDirs.add(dir);
         }
@@ -781,6 +867,9 @@ export class StageSkillLoader {
       const promise = (async () => {
         const installed = new Map<string, StageSkillInstallEntry>();
         if (nativeDirs.size === 0) {
+          // Brief-only delivery no longer needs native copies in the worktree.
+          await cleanupMountScope(worktreePath, 'stage2_shared');
+          branchEntries.set(worktreePath, []);
           return installed;
         }
         const result = await this.install(worktreePath, shared, {
@@ -872,13 +961,19 @@ export class StageSkillLoader {
     auditDir: string,
   ): Promise<Stage3SkillOverlay> {
     if (taskMeta.config.enableStageSkills === false) {
-      return { prepareAuditEnvelope: async (envelope) => envelope };
+      return {
+        prepareAuditEnvelope: async (envelope) => {
+          await cleanupMountScope(auditDir, 'stage3');
+          return envelope;
+        },
+      };
     }
     const warnings: string[] = [];
     const packages = await this.selectForStage(taskMeta, 'stage3', env, warnings);
     return {
       prepareAuditEnvelope: async (envelope, harness) => {
         if (packages.length === 0) {
+          await cleanupMountScope(auditDir, 'stage3');
           return envelope;
         }
         const nativeDir = harnessNativeInstallDir(harness);

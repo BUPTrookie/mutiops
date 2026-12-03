@@ -2089,3 +2089,38 @@ describe('Stage 2 diff skips loader-owned skill mounts', () => {
     expect(explicit.fileDiff).toBeUndefined();
   });
 });
+
+describe('daemon skill library path resolution', () => {
+  it('passes raw ~ and relative paths to the loader for one consistent expansion', async () => {
+    const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-daemon-skill-path-'));
+    diffTempDirs.push(homeDir);
+    const tildeName = `multiops-tilde-skills-${crypto.randomUUID().slice(0, 8)}`;
+    const tildeServer = new MultiOpsDaemonServer({
+      config: {
+        homeDir,
+        host: '127.0.0.1',
+        port: 0,
+        toolchainMode: 'mock',
+        npuDeviceIds: [0],
+        skillLibraryDir: `~/${tildeName}`,
+      },
+    });
+    expect(tildeServer.stageSkillLoader.sharedLibraryDir).toBe(
+      path.join(os.homedir(), tildeName),
+    );
+
+    const relativeServer = new MultiOpsDaemonServer({
+      config: {
+        homeDir,
+        host: '127.0.0.1',
+        port: 0,
+        toolchainMode: 'mock',
+        npuDeviceIds: [0],
+        skillLibraryDir: 'custom-skills',
+      },
+    });
+    expect(relativeServer.stageSkillLoader.sharedLibraryDir).toBe(
+      path.join(homeDir, 'custom-skills'),
+    );
+  });
+});

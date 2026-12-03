@@ -1,5 +1,5 @@
 import { X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatStrategyDisplayName, formatStrategyShort } from '../lib/formatters';
 import type {
   Dtype,
@@ -8,6 +8,7 @@ import type {
   SystemInfoResult,
   TaskCreateParams,
 } from '../lib/rpc-client';
+import { budgetFromDefaults, mergeRoleDefaults } from '../lib/task-form-defaults';
 import {
   OPERATOR_TEMPLATES,
   parseInitialInputsText,
@@ -97,26 +98,53 @@ export function CreateTaskModal({
   >(DEFAULT_FALLBACK_BINDINGS);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const editedRolesRef = useRef(false);
+  const editedBudgetRef = useRef(false);
+  const wasOpenRef = useRef(false);
+  const systemInfoRef = useRef(systemInfo);
+  systemInfoRef.current = systemInfo;
 
+  const applyRoleDefaults = (info: SystemInfoResult) => {
+    setRoleConfig((prev) => mergeRoleDefaults(prev, info.defaultRoleBindings, false));
+  };
+
+  const applyBudgetDefaults = (info: SystemInfoResult) => {
+    const next = budgetFromDefaults(info.defaultBudgetLimit);
+    setMaxEvals(next.maxEvals);
+    setMaxBranchesK(next.maxBranchesK);
+    setMaxWallClockSec(next.maxWallClockSec);
+  };
+
+  // A new open session starts from daemon defaults, then tracks user edits.
   useEffect(() => {
-    if (!systemInfo) return;
-    setRoleConfig((prev) => {
-      const next = { ...prev };
-      for (const binding of systemInfo.defaultRoleBindings) {
-        const r = binding.role as AgentRoleKey;
-        if (r in next) {
-          next[r] = {
-            presetId: binding.presetId ?? next[r].presetId,
-            model: binding.model ?? next[r].model,
-          };
-        }
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      editedRolesRef.current = false;
+      editedBudgetRef.current = false;
+      const info = systemInfoRef.current;
+      if (info) {
+        applyRoleDefaults(info);
+        applyBudgetDefaults(info);
       }
-      return next;
-    });
-    setMaxEvals(systemInfo.defaultBudgetLimit.maxEvals);
-    setMaxBranchesK(systemInfo.defaultBudgetLimit.maxBranchesK);
-    setMaxWallClockSec(Math.round(systemInfo.defaultBudgetLimit.maxWallClockMs / 1000));
-  }, [systemInfo]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  // Late system.info responses only fill fields the user has not edited.
+  useEffect(() => {
+    if (!open || !systemInfo) return;
+    if (!editedRolesRef.current) {
+      applyRoleDefaults(systemInfo);
+    }
+    if (!editedBudgetRef.current) {
+      applyBudgetDefaults(systemInfo);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [systemInfo, open]);
 
   if (!open) return null;
 
@@ -348,12 +376,13 @@ export function CreateTaskModal({
                     <select
                       className="select mono"
                       value={roleConfig[role].presetId}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        editedRolesRef.current = true;
                         setRoleConfig((prev) => ({
                           ...prev,
                           [role]: { ...prev[role], presetId: e.target.value },
-                        }))
-                      }
+                        }));
+                      }}
                     >
                       {presets.map((p) => (
                         <option key={p.profileId} value={p.profileId}>
@@ -364,12 +393,13 @@ export function CreateTaskModal({
                     <input
                       className="input mono"
                       value={roleConfig[role].model}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        editedRolesRef.current = true;
                         setRoleConfig((prev) => ({
                           ...prev,
                           [role]: { ...prev[role], model: e.target.value },
-                        }))
-                      }
+                        }));
+                      }}
                       placeholder="model id"
                     />
                   </div>
@@ -473,7 +503,10 @@ export function CreateTaskModal({
                       min={1}
                       className="input mono"
                       value={maxEvals}
-                      onChange={(e) => setMaxEvals(Number(e.target.value))}
+                      onChange={(e) => {
+                        editedBudgetRef.current = true;
+                        setMaxEvals(Number(e.target.value));
+                      }}
                     />
                   </div>
                   <div>
@@ -483,7 +516,10 @@ export function CreateTaskModal({
                       min={1}
                       className="input mono"
                       value={maxBranchesK}
-                      onChange={(e) => setMaxBranchesK(Number(e.target.value))}
+                      onChange={(e) => {
+                        editedBudgetRef.current = true;
+                        setMaxBranchesK(Number(e.target.value));
+                      }}
                     />
                   </div>
                   <div>
@@ -493,7 +529,10 @@ export function CreateTaskModal({
                       min={10}
                       className="input mono"
                       value={maxWallClockSec}
-                      onChange={(e) => setMaxWallClockSec(Number(e.target.value))}
+                      onChange={(e) => {
+                        editedBudgetRef.current = true;
+                        setMaxWallClockSec(Number(e.target.value));
+                      }}
                     />
                   </div>
                 </div>

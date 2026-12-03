@@ -386,6 +386,124 @@ describe('stage-scoped skill loader', () => {
     expect(leaderPrepared.perTurnPrompt).not.toContain('ROLE_SUB_MARKER');
   });
 
+  it('skips one invalid package without blocking valid skills or unrelated stages', async () => {
+    const builtin = await tempDir('multiops-skills-builtin-');
+    const shared = await tempDir('multiops-skills-shared-');
+    await writeSkill(path.join(shared, 'stage1'), 'valid-skill', { body: 'VALID_BODY' });
+    const badDir = path.join(shared, 'stage3', 'broken-skill');
+    await fs.mkdir(badDir, { recursive: true });
+    await fs.writeFile(
+      path.join(badDir, 'SKILL.md'),
+      '---\nname: [unclosed\ndescription: broken\n---\n\n# broken\n',
+      'utf8',
+    );
+    const badSidecarDir = path.join(shared, 'stage1', 'bad-sidecar');
+    await writeSkill(path.join(shared, 'stage1'), 'bad-sidecar', { body: 'SHOULD_NOT_LOAD' });
+    await fs.writeFile(path.join(badSidecarDir, 'multiops-skill.json'), '{not json', 'utf8');
+
+    const loader = new StageSkillLoader({
+      builtinDir: builtin,
+      sharedLibraryDir: shared,
+      homeDir: path.dirname(shared),
+    });
+
+    const available = await loader.listAvailable(taskMeta({}));
+    expect(available.map((s) => s.id)).toContain('valid-skill');
+    expect(available.map((s) => s.id)).not.toContain('broken-skill');
+    expect(available.map((s) => s.id)).not.toContain('bad-sidecar');
+
+    const stage1Dir = await tempDir('multiops-stage1-bad-');
+    const stage1 = await loader.prepareStage1(
+      taskMeta({}),
+      ENV,
+      stage1Dir,
+      fakeHarness('claude-code', 'stream-json', '.claude/skills'),
+    );
+    expect(stage1.mountedIds).toEqual(['valid-skill']);
+    expect(
+      await fs.readFile(
+        path.join(stage1Dir, '.claude/skills/valid-skill/SKILL.md'),
+        'utf8',
+      ),
+    ).toContain('VALID_BODY');
+  });
+
+  it('cleans recorded native mounts when disabled, withdrawn or switched to brief', async () => {
+    const builtin = await tempDir('multiops-skills-builtin-');
+    const shared = await tempDir('multiops-skills-shared-');
+    await writeSkill(path.join(shared, 'stage1'), 'native-skill');
+    const loader = new StageSkillLoader({
+      builtinDir: builtin,
+      sharedLibraryDir: shared,
+      homeDir: path.dirname(shared),
+    });
+    const stage1Dir = await tempDir('multiops-stage1-clean-');
+    const harness = fakeHarness('claude-code', 'stream-json', '.claude/skills');
+    const adjacent = path.join(stage1Dir, '.claude', 'settings.json');
+    await fs.mkdir(path.dirname(adjacent), { recursive: true });
+    await fs.writeFile(adjacent, '{"keep":true}', 'utf8');
+
+    await loader.prepareStage1(taskMeta({}), ENV, stage1Dir, harness);
+    const mountedFile = path.join(stage1Dir, '.claude/skills/native-skill/SKILL.md');
+    await expect(fs.access(mountedFile)).resolves.toBeUndefined();
+
+    // Same directory, feature disabled: loader copy is removed, user file survives.
+    await loader.prepareStage1(taskMeta({ enableStageSkills: false }), ENV, stage1Dir, harness);
+    await expect(fs.access(mountedFile)).rejects.toThrow();
+    expect(await fs.readFile(adjacent, 'utf8')).toBe('{"keep":true}');
+    await expect(fs.access(path.join(stage1Dir, StageSkillMetadataFile))).rejects.toThrow();
+
+    // Re-enable, then withdraw the last skill: the stale native copy is pruned.
+    await loader.prepareStage1(taskMeta({}), ENV, stage1Dir, harness);
+    await fs.rm(path.join(shared, 'stage1', 'native-skill'), { recursive: true, force: true });
+    await loader.prepareStage1(taskMeta({}), ENV, stage1Dir, harness);
+    await expect(fs.access(mountedFile)).rejects.toThrow();
+    expect(await fs.readFile(adjacent, 'utf8')).toBe('{"keep":true}');
+
+    // Switching to a brief-only harness removes the earlier native copy too.
+    await writeSkill(path.join(shared, 'stage1'), 'native-skill');
+    await loader.prepareStage1(taskMeta({}), ENV, stage1Dir, harness);
+    await loader.prepareStage1(
+      taskMeta({}),
+      ENV,
+      stage1Dir,
+      fakeHarness('direct-llm-api', 'direct-llm-api'),
+    );
+    await expect(fs.access(mountedFile)).rejects.toThrow();
+    expect(await fs.readFile(adjacent, 'utf8')).toBe('{"keep":true}');
+  });
+
+  it('resolves shared libraries relative to its workspace home', async () => {
+    const home = await tempDir('multiops-skill-home-');
+    await writeSkill(path.join(home, 'skills', 'stage1'), 'home-skill');
+    const loader = new StageSkillLoader({
+      builtinDir: path.join(home, 'missing-builtin'),
+      homeDir: home,
+    });
+    expect(loader.sharedLibraryDir).toBe(path.join(home, 'skills'));
+    expect((await loader.listAvailable()).map((s) => s.id)).toContain('home-skill');
+  });
+
+  it('expands a ~ shared library path with the loader entry point', async () => {
+    const fakeHome = await tempDir('multiops-skill-tilde-');
+    const previousProfile = process.env.USERPROFILE;
+    const previousHome = process.env.HOME;
+    process.env.USERPROFILE = fakeHome;
+    process.env.HOME = fakeHome;
+    try {
+      const loader = new StageSkillLoader({
+        homeDir: path.join(fakeHome, 'daemon-home'),
+        sharedLibraryDir: '~/知识库/skills',
+      });
+      expect(loader.sharedLibraryDir).toBe(path.join(fakeHome, '知识库', 'skills'));
+    } finally {
+      if (previousProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = previousProfile;
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+    }
+  });
+
   it('does not create mounts or prompts when stage skills are disabled', async () => {
     const builtin = await tempDir('multiops-skills-builtin-');
     const shared = await tempDir('multiops-skills-shared-');

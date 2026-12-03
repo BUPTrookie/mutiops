@@ -506,11 +506,7 @@ export class MultiOpsDaemonServer {
     this.stageSkillLoader = new StageSkillLoader({
       homeDir: this.config.homeDir,
       ...(this.config.skillLibraryDir !== undefined
-        ? {
-            sharedLibraryDir: path.isAbsolute(this.config.skillLibraryDir)
-              ? this.config.skillLibraryDir
-              : path.resolve(this.config.homeDir, this.config.skillLibraryDir),
-          }
+        ? { sharedLibraryDir: this.config.skillLibraryDir }
         : {}),
     });
     this.mcpRelayServer = options.mcpRelayServer ?? new HttpMcpRelayServer();

@@ -214,6 +214,19 @@ function resolveHarnessForRole(
   return harnessRegistry.resolveForRole(role);
 }
 
+/** Resolve an optional Stage 2 role without forcing strategies to bind unused roles. */
+function tryResolveHarnessForRole(
+  taskMeta: TaskMeta,
+  harnessRegistry: AgentHarnessRegistry,
+  role: string,
+): AgentHarnessInstance | undefined {
+  try {
+    return resolveHarnessForRole(taskMeta, harnessRegistry, role);
+  } catch {
+    return undefined;
+  }
+}
+
 function toBudgetUsage(snapshot: BudgetSnapshot): BudgetUsage {
   return {
     evalsUsed: snapshot.usedEvals,
@@ -288,7 +301,9 @@ export class DurableWorkflowEngine {
     this.onHumanAssistanceRequest = deps.onHumanAssistanceRequest;
     this.environmentDefaults = deps.environmentDefaults;
     this.eventHub = deps.eventHub ?? new WorkflowEventHub(deps.workspaceManager);
-    this.stageSkillLoader = deps.stageSkillLoader ?? new StageSkillLoader();
+    this.stageSkillLoader =
+      deps.stageSkillLoader ??
+      new StageSkillLoader({ homeDir: deps.workspaceManager.baseDir });
     // Preserve an explicitly injected Stage 1 RAG port; otherwise adapt the shared RAG engine.
     this.stage1RagBase =
       deps.designRunnerOptions?.ragEngine ?? this.createGlobalStage1RagPort();
@@ -1031,13 +1046,26 @@ export class DurableWorkflowEngine {
       },
     });
 
+    const stageSkillsEnabled = taskMeta.config.enableStageSkills !== false;
     const stage2Skills = await this.stageSkillLoader.prepareStage2(
       taskMeta,
       taskMeta.environment,
       {
         taskDir: layout.taskDir,
-        leaderHarness: resolveHarnessForRole(taskMeta, this.harnessRegistry, 'stage2_leader'),
-        subagentHarness: resolveHarnessForRole(taskMeta, this.harnessRegistry, 'stage2_subagent'),
+        ...(stageSkillsEnabled
+          ? {
+              leaderHarness: tryResolveHarnessForRole(
+                taskMeta,
+                this.harnessRegistry,
+                'stage2_leader',
+              ),
+              subagentHarness: tryResolveHarnessForRole(
+                taskMeta,
+                this.harnessRegistry,
+                'stage2_subagent',
+              ),
+            }
+          : {}),
         gitWorkspace,
       },
     );

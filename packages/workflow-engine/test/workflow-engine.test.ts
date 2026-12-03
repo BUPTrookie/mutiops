@@ -29,7 +29,7 @@ import {
   type Stage2HostContext,
   type Stage2StrategyPlugin,
 } from '@multiops/stage2-spi';
-import { LeaderSubagentDualLoopStrategy } from '@multiops/stage2-strategies';
+import { LeaderSubagentDualLoopStrategy, SingleHarnessBaselineStrategy } from '@multiops/stage2-strategies';
 import {
   makeWritableRecursive,
   readJsonFile,
@@ -405,6 +405,28 @@ describe('packages/workflow-engine', () => {
       buildEngine,
     };
   }
+
+  it('runs baseline-single without a stage2_leader binding, with skills on and off', async () => {
+    for (const enabled of [true, false]) {
+      const taskId = `task-baseline-${enabled ? 'skills-on' : 'skills-off'}`;
+      const env = await createHarnessEnv([new SingleHarnessBaselineStrategy()]);
+      const meta = buildTaskMeta(taskId, 'baseline-single');
+      meta.config.roleBindings = meta.config.roleBindings.filter(
+        (binding) => binding.role !== 'stage2_leader',
+      );
+      meta.config.enableStageSkills = enabled;
+      env.trackFrozenDir(taskId);
+      const engine = env.buildEngine();
+      expect(engine.stageSkillLoader.sharedLibraryDir).toBe(
+        path.join(env.workspaceManager.baseDir, 'skills'),
+      );
+      await engine.createTask(meta);
+      await engine.runStage1(taskId);
+      await engine.confirmAndFreezeSpec(taskId);
+      const finalSnap = await engine.runFromCurrentState(taskId);
+      expect(finalSnap.state).toBe('S7_DELIVERED');
+    }
+  }, 60_000);
 
   it('injects Stage 1 reference skills into every draft and revision turn', async () => {
     const env = await createHarnessEnv([], {});

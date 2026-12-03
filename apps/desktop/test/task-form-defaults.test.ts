@@ -1,0 +1,102 @@
+import { describe, expect, it } from 'vitest';
+import {
+  applyLateSystemInfo,
+  budgetFromDefaults,
+  mergeRoleDefaults,
+  mergeStageSkillRefresh,
+} from '../src/renderer/lib/task-form-defaults.js';
+
+type Role = 'stage1_design' | 'stage2_leader' | 'stage2_subagent' | 'stage3_verify' | 'coordinator';
+
+const initialRoles: Record<Role, { presetId: string; model: string }> = {
+  coordinator: { presetId: 'claude-code', model: 'sonnet' },
+  stage1_design: { presetId: 'claude-code', model: 'sonnet' },
+  stage2_leader: { presetId: 'direct-llm-api', model: 'gpt-4o' },
+  stage2_subagent: { presetId: 'qoder', model: 'qwen' },
+  stage3_verify: { presetId: 'workbuddy', model: 'deepseek' },
+};
+
+const incomingBindings = [
+  { role: 'stage1_design', presetId: 'codex', model: 'gpt-5' },
+  { role: 'stage2_subagent', presetId: 'kimi', model: 'kimi-k2' },
+];
+
+const incomingBudget = { maxEvals: 99, maxBranchesK: 9, maxWallClockMs: 999_000 };
+
+describe('modal late system.info application', () => {
+  it('preserves edited roles and budget when a delayed response arrives', () => {
+    const editedRoles = {
+      ...initialRoles,
+      stage1_design: { presetId: 'claude-code', model: 'user-model' },
+    };
+    const editedBudget = { maxEvals: 7, maxBranchesK: 2, maxWallClockSec: 42 };
+    const applied = applyLateSystemInfo(
+      {
+        roles: editedRoles,
+        budget: editedBudget,
+        rolesEdited: true,
+        budgetEdited: true,
+      },
+      { bindings: incomingBindings, budget: incomingBudget },
+    );
+    expect(applied.roles).toBe(editedRoles);
+    expect(applied.budget).toBe(editedBudget);
+  });
+
+  it('fills only untouched fields independently', () => {
+    const editedRoles = {
+      ...initialRoles,
+      stage2_subagent: { presetId: 'qoder', model: 'user-edit' },
+    };
+    const applied = applyLateSystemInfo(
+      {
+        roles: editedRoles,
+        budget: budgetFromDefaults({ maxEvals: 1, maxBranchesK: 1, maxWallClockMs: 10_000 }),
+        rolesEdited: true,
+        budgetEdited: false,
+      },
+      { bindings: incomingBindings, budget: incomingBudget },
+    );
+    expect(applied.roles).toBe(editedRoles);
+    expect(applied.budget).toEqual({ maxEvals: 99, maxBranchesK: 9, maxWallClockSec: 999 });
+
+    const budgetEdited = applyLateSystemInfo(
+      {
+        roles: initialRoles,
+        budget: { maxEvals: 5, maxBranchesK: 2, maxWallClockSec: 30 },
+        rolesEdited: false,
+        budgetEdited: true,
+      },
+      { bindings: incomingBindings, budget: incomingBudget },
+    );
+    expect(budgetEdited.roles.stage1_design).toEqual({ presetId: 'codex', model: 'gpt-5' });
+    expect(budgetEdited.roles.stage2_leader).toEqual(initialRoles.stage2_leader);
+    expect(budgetEdited.budget).toEqual({ maxEvals: 5, maxBranchesK: 2, maxWallClockSec: 30 });
+  });
+
+  it('a new modal session re-seeds both roles and budget from the latest defaults', () => {
+    const reseededRoles = mergeRoleDefaults(initialRoles, incomingBindings, false);
+    const reseededBudget = budgetFromDefaults(incomingBudget);
+    expect(reseededRoles.stage1_design).toEqual({ presetId: 'codex', model: 'gpt-5' });
+    expect(reseededRoles.stage2_subagent).toEqual({ presetId: 'kimi', model: 'kimi-k2' });
+    expect(reseededBudget).toEqual({ maxEvals: 99, maxBranchesK: 9, maxWallClockSec: 999 });
+  });
+
+  it('global refresh merges only skills and presets, keeping other system fields', () => {
+    const previous = {
+      homeDir: '/home/u/.multiops',
+      toolchainMode: 'mock',
+      stageSkills: [{ id: 'old' }],
+      harnessPresets: [{ profileId: 'old' }],
+      ragStats: { enabled: true },
+    };
+    const merged = mergeStageSkillRefresh(previous, {
+      stageSkills: [{ id: 'new' }],
+      harnessPresets: [{ profileId: 'new' }],
+    });
+    expect(merged.stageSkills).toEqual([{ id: 'new' }]);
+    expect(merged.harnessPresets).toEqual([{ profileId: 'new' }]);
+    expect(merged.homeDir).toBe(previous.homeDir);
+    expect(merged.ragStats).toBe(previous.ragStats);
+  });
+});

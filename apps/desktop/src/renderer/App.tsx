@@ -10,6 +10,7 @@ import {
 } from './components/CodeWorkbenchOverlay';
 import { CoordinatorPanel, type WorkbenchTab } from './components/CoordinatorPanel';
 import { CreateTaskModal } from './components/CreateTaskModal';
+import { mergeStageSkillRefresh } from './lib/task-form-defaults';
 import {
   DEFAULT_DRAWER_WIDTH,
   MAX_DRAWER_WIDTH,
@@ -204,7 +205,15 @@ export function App() {
     if (client) {
       void client
         .systemInfo()
-        .then((info) => setSystemInfo(info))
+        .then((info) =>
+          setSystemInfo((prev) =>
+            prev
+              ? // Refresh only the stage-skill overview and preset list; the modal owns
+                // all other edited state and must not be reset by this late response.
+                mergeStageSkillRefresh(prev, info)
+              : info,
+          ),
+        )
         .catch(() => undefined);
     }
   }, []);

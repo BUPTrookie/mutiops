@@ -1,0 +1,96 @@
+/**
+ * Pure form-state helpers shared by `CreateTaskModal` and `App`.
+ *
+ * Opening the modal refreshes `system.info` asynchronously. Only the skill overview and
+ * preset list may be merged globally; daemon defaults for roles/budget may fill a form
+ * only while the corresponding user edit flag is clean.
+ */
+
+export interface RoleFormValue {
+  presetId: string;
+  model: string;
+}
+
+export interface RoleBindingDefaults {
+  role: string;
+  presetId?: string;
+  model?: string;
+}
+
+export interface BudgetFormValues {
+  maxEvals: number;
+  maxBranchesK: number;
+  maxWallClockSec: number;
+}
+
+export interface BudgetDefaults {
+  maxEvals: number;
+  maxBranchesK: number;
+  maxWallClockMs: number;
+}
+
+export interface StageSkillRefreshable {
+  stageSkills: unknown;
+  harnessPresets: unknown;
+}
+
+export function mergeStageSkillRefresh<T extends StageSkillRefreshable>(
+  previous: T,
+  incoming: Pick<T, 'stageSkills' | 'harnessPresets'>,
+): T {
+  return {
+    ...previous,
+    stageSkills: incoming.stageSkills,
+    harnessPresets: incoming.harnessPresets,
+  };
+}
+
+export function mergeRoleDefaults<K extends string>(
+  previous: Record<K, RoleFormValue>,
+  bindings: readonly RoleBindingDefaults[],
+  edited: boolean,
+): Record<K, RoleFormValue> {
+  if (edited) {
+    return previous;
+  }
+  const next = { ...previous };
+  for (const binding of bindings) {
+    const role = binding.role as K;
+    if (!(role in next)) {
+      continue;
+    }
+    next[role] = {
+      presetId: binding.presetId ?? next[role].presetId,
+      model: binding.model ?? next[role].model,
+    };
+  }
+  return next;
+}
+
+export function budgetFromDefaults(defaults: BudgetDefaults): BudgetFormValues {
+  return {
+    maxEvals: defaults.maxEvals,
+    maxBranchesK: defaults.maxBranchesK,
+    maxWallClockSec: Math.round(defaults.maxWallClockMs / 1000),
+  };
+}
+
+export interface LateSystemInfoApplication<K extends string> {
+  roles: Record<K, RoleFormValue>;
+  budget: BudgetFormValues;
+  rolesEdited: boolean;
+  budgetEdited: boolean;
+}
+
+/** Apply a late `system.info` without overwriting fields the user already edited. */
+export function applyLateSystemInfo<K extends string>(
+  state: LateSystemInfoApplication<K>,
+  incoming: { bindings: readonly RoleBindingDefaults[]; budget: BudgetDefaults },
+): LateSystemInfoApplication<K> {
+  return {
+    roles: mergeRoleDefaults(state.roles, incoming.bindings, state.rolesEdited),
+    budget: state.budgetEdited ? state.budget : budgetFromDefaults(incoming.budget),
+    rolesEdited: state.rolesEdited,
+    budgetEdited: state.budgetEdited,
+  };
+}
