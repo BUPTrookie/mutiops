@@ -2265,8 +2265,31 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       roofline: profileRes.roofline,
     });
 
-    const firstLat = state.firstCandidateLatencyUs ?? profileRes.medianLatencyUs;
+    const profileValid =
+      profileRes.ok &&
+      profileRes.toolFailure === undefined &&
+      Number.isFinite(profileRes.medianLatencyUs) &&
+      profileRes.medianLatencyUs > 0;
+    if (!profileValid) {
+      state.lastFeedback = `Profiling invalid for round ${round}; candidate not admitted.`;
+      return { interrupted: false, justTurnedGreen: false };
+    }
+    const fixedBaseline = await ctx.toolchain.persistBaselineSample?.(
+      profileRes.medianLatencyUs,
+    );
+    const firstLat =
+      fixedBaseline?.firstCandidateLatencyUs ??
+      state.firstCandidateLatencyUs ??
+      profileRes.medianLatencyUs;
+    const baselineLat =
+      fixedBaseline?.baselineLatencyUs ??
+      state.baselineLatencyUs ??
+      firstLat;
+    state.firstCandidateLatencyUs = firstLat;
+    state.baselineLatencyUs = baselineLat;
     const metrics: CandidateMetrics = buildCandidateMetrics(verifyRes, profileRes, firstLat);
+    metrics.speedupVsBase = baselineLat / profileRes.medianLatencyUs;
+    metrics.gainVsFirst = firstLat / profileRes.medianLatencyUs;
     if (!state.initialBottleneck) {
       state.initialBottleneck = profileRes.bottleneck.primaryBottleneck;
     }

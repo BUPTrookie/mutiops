@@ -811,6 +811,26 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
                 };
               })()
             : subagentOutcome;
+        if (
+          adjustedOutcome !== subagentOutcome &&
+          adjustedOutcome.metrics !== undefined &&
+          adjustedOutcome.promotedSnapshot !== undefined
+        ) {
+          const snapshot = adjustedOutcome.promotedSnapshot;
+          await ctx.state.emitEvent({
+            kind: 'candidate.committed',
+            branchId: snapshot.branchId,
+            candidateId: snapshot.candidateId,
+            candidateRef: snapshot.candidateRef,
+            metrics: adjustedOutcome.metrics,
+          });
+          await ctx.state.emitEvent({
+            kind: 'dispatch.completed',
+            dispatchId: adjustedOutcome.summary.dispatchId,
+            branchId: snapshot.branchId,
+            summary: adjustedOutcome.summary,
+          });
+        }
         this.applySubagentOutcome(
           ctx,
           state,

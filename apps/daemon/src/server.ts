@@ -1514,14 +1514,22 @@ export class MultiOpsDaemonServer {
               list = [];
               candidatesByBranch.set(domain.branchId, list);
             }
-            list.push({
+            const entry = {
               candidateId: domain.candidateId,
               candidateRef: domain.candidateRef,
               commitSha: refShaMap.get(domain.candidateRef) ?? '',
               summary: `Candidate ${domain.candidateId}`,
               ...(domain.metrics ? { metrics: domain.metrics } : {}),
               timestamp: ev.timestamp,
-            });
+            };
+            const existingIdx = list.findIndex(
+              (candidate) => candidate.candidateRef === domain.candidateRef,
+            );
+            if (existingIdx >= 0) {
+              list[existingIdx] = entry;
+            } else {
+              list.push(entry);
+            }
           }
         }
 

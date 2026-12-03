@@ -1335,32 +1335,33 @@ export class DurableWorkflowEngine {
         let metrics = outcome.metricsSummary;
         if (validLatency) {
           const persistedLatency = await this.loadHostLatencyState(taskId);
-          const outcomeSpeedup = outcome.metricsSummary.speedupVsBase;
-          const outcomeGain = outcome.metricsSummary.gainVsFirst;
-          const baselineUs =
-            persistedLatency.baselineLatencyUs ??
-            (Number.isFinite(outcomeSpeedup) && (outcomeSpeedup ?? 0) > 0
-              ? outcomeSpeedup! * latency
-              : latency);
-          const firstUs =
-            persistedLatency.firstCandidateLatencyUs ??
-            (Number.isFinite(outcomeGain) && (outcomeGain ?? 0) > 0
-              ? outcomeGain! * latency
-              : baselineUs);
           if (
-            persistedLatency.baselineLatencyUs === undefined ||
-            persistedLatency.firstCandidateLatencyUs === undefined
+            persistedLatency.baselineLatencyUs !== undefined ||
+            persistedLatency.firstCandidateLatencyUs !== undefined
           ) {
-            await this.saveHostLatencyState(taskId, {
-              baselineLatencyUs: baselineUs,
-              firstCandidateLatencyUs: firstUs,
-            });
+            const baselineUs =
+              persistedLatency.baselineLatencyUs ??
+              persistedLatency.firstCandidateLatencyUs ??
+              latency;
+            const firstUs =
+              persistedLatency.firstCandidateLatencyUs ?? baselineUs;
+            if (
+              persistedLatency.baselineLatencyUs === undefined ||
+              persistedLatency.firstCandidateLatencyUs === undefined
+            ) {
+              await this.saveHostLatencyState(taskId, {
+                baselineLatencyUs: baselineUs,
+                firstCandidateLatencyUs: firstUs,
+              });
+            }
+            metrics = {
+              ...outcome.metricsSummary,
+              speedupVsBase: baselineUs / latency,
+              gainVsFirst: firstUs / latency,
+            };
           }
-          metrics = {
-            ...outcome.metricsSummary,
-            speedupVsBase: baselineUs / latency,
-            gainVsFirst: firstUs / latency,
-          };
+          // Without an explicitly persisted denominator, keep the raw measurement and
+          // never reverse-engineer a baseline from a runner fallback ratio (often 1x).
         }
         const pendingPayload: PendingStage2CheckpointPayload = {
           pendingCandidateId: outcome.candidateId,

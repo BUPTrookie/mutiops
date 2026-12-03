@@ -691,6 +691,9 @@ export async function runSubagentBrief(
 
   const firstLat = options.firstLatencyOnBranchUs ?? profileRes.medianLatencyUs;
   const metrics = buildCandidateMetrics(verifyRes, profileRes, firstLat);
+  // Ratios are intentionally deferred until the wave merge fixes the denominator.
+  delete metrics.speedupVsBase;
+  delete metrics.gainVsFirst;
   const prevBestUs = options.bestCandidateOnBranch?.metrics.medianLatencyUs;
   const shouldPromote =
     !options.bestCandidateOnBranch ||

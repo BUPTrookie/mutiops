@@ -258,6 +258,10 @@ function createForgeScriptedHost(options: ForgeScriptedHostOptions) {
   const revokedEndpoints: string[] = [];
   const verifyCallsWithOpts: Array<{ branchId: string; opts?: unknown }> = [];
   const profileCallsWithOpts: Array<{ branchId: string; opts?: unknown }> = [];
+  const persistBaselineCalls: number[] = [];
+  let fixedBaseline:
+    | { baselineLatencyUs: number; firstCandidateLatencyUs: number }
+    | undefined;
 
   const abortController = new AbortController();
   let opaqueCheckpoint: unknown = options.initialCheckpoint;
@@ -481,6 +485,16 @@ function createForgeScriptedHost(options: ForgeScriptedHostOptions) {
         }
         return makeProfileResult(40);
       },
+      persistBaselineSample: async (latencyUs) => {
+        persistBaselineCalls.push(latencyUs);
+        if (fixedBaseline === undefined) {
+          fixedBaseline = {
+            baselineLatencyUs: latencyUs,
+            firstCandidateLatencyUs: latencyUs,
+          };
+        }
+        return fixedBaseline;
+      },
       issueBranchMcpRelay: async (branchId, opts) => {
         const endpoint: ScopedMcpEndpoint = {
           endpointId: `mcp-${branchId}-${Math.random().toString(36).slice(2, 6)}`,
@@ -578,6 +592,8 @@ function createForgeScriptedHost(options: ForgeScriptedHostOptions) {
     revokedEndpoints,
     verifyCallsWithOpts,
     profileCallsWithOpts,
+    persistBaselineCalls,
+    getFixedBaseline: () => fixedBaseline,
     getCheckpoint: () => opaqueCheckpoint as ForgeAscendCheckpoint | undefined,
   };
 }
@@ -1040,6 +1056,14 @@ describe('ForgeAscendLoopStrategy E2E Lifecycle', () => {
     if (outcome.kind === 'candidate_ready') {
       expect(outcome.branchId).toBe('arch-2');
       expect(outcome.metricsSummary.medianLatencyUs).toBe(24);
+      // The first valid Forge measurement (50us) fixes the shared denominator.
+      expect(host.persistBaselineCalls[0]).toBe(50);
+      expect(host.getFixedBaseline()).toEqual({
+        baselineLatencyUs: 50,
+        firstCandidateLatencyUs: 50,
+      });
+      expect(outcome.metricsSummary.speedupVsBase).toBeCloseTo(50 / 24, 5);
+      expect(outcome.metricsSummary.gainVsFirst).toBeCloseTo(50 / 24, 5);
       expect(RefactorExperienceDraftSchema.safeParse(outcome.experienceDraft).success).toBe(true);
     }
 
