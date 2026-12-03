@@ -757,7 +757,13 @@ export function createDemoHarnessRegistry(
             envelope.perTurnPrompt,
           );
           const feedbackHint = isRevision ? feedbackMatch?.[1]?.trim() : undefined;
-          const draft = buildDemoStage1Draft(taskId, operatorName, deliveryMode, feedbackHint);
+          const draft = buildDemoStage1Draft(
+            taskId,
+            operatorName,
+            deliveryMode,
+            feedbackHint,
+            taskInitialInputs.get(taskId),
+          );
           const providerSessionId = `sess_${profile.profileId}_${taskId}_s1_${progress.stage1Seq}`;
           const toolCallId = `call-s1-${progress.stage1Seq}`;
 
@@ -1562,6 +1568,8 @@ export function createDemoHarnessRegistry(
     ['stage3_verify', stage3Raw],
   ]);
 
+  const taskInitialInputs = new Map<string, TaskMeta['initialInputs']>();
+
   const demoById = new Map<string, AgentHarnessInstance>([
     [bCoord.instanceId, coordinatorRaw],
     [b1.instanceId, stage1Raw],
@@ -1574,6 +1582,9 @@ export function createDemoHarnessRegistry(
     resolveForTaskRole(taskMeta: TaskMeta, role: AgentRole | (string & {})): AgentHarnessInstance;
   } = {
     resolveForTaskRole(taskMeta: TaskMeta, role: AgentRole | (string & {})): AgentHarnessInstance {
+      if (taskMeta.initialInputs !== undefined) {
+        taskInitialInputs.set(taskMeta.taskId, taskMeta.initialInputs);
+      }
       const taskBinding = taskMeta.config.roleBindings.find((b) => b.role === role);
       if (taskBinding) {
         return createDemoInstanceForBinding(role, taskBinding);

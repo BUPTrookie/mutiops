@@ -103,6 +103,12 @@ export interface BenchmarkTaskResult {
   requestedConfig?: Record<string, unknown>;
   effectiveConfig?: Record<string, unknown>;
   durationMs?: number;
+  rungDurationsMs?: {
+    r0BuildMs?: number;
+    r1SmokeMs?: number;
+    r2FullMs?: number;
+    r3ProfileMs?: number;
+  };
   rungStats?: {
     rung0Attempted: number;
     rung0Passed: number;
@@ -259,8 +265,8 @@ export function formatBenchmarkMarkdownReport(report: BenchmarkReport): string {
     '',
     '## Per-Task Evidence',
     '',
-    '| Task ID | Requested | Effective | Duration (ms) | R0/R1/R2/R3 | manifest SHA | source SHA | artifact SHA | timing | device |',
-    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
+    '| Task ID | Requested | Effective | Duration (ms) | R0/R1/R2/R3 | Rung ms (R0/R1/R2/R3) | manifest SHA | source SHA | artifact SHA | timing | device |',
+    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
   );
   for (const r of report.results) {
     const rungs =
@@ -268,7 +274,7 @@ export function formatBenchmarkMarkdownReport(report: BenchmarkReport): string {
         ? `${r.rungStats.rung0Passed}/${r.rungStats.rung1Passed}/${r.rungStats.rung2Passed}/${r.rungStats.rung3Passed}`
         : 'n/a';
     lines.push(
-      `| ${r.taskId} | ${r.requestedConfig ? JSON.stringify(r.requestedConfig) : 'n/a'} | ${r.effectiveConfig ? JSON.stringify(r.effectiveConfig) : 'n/a'} | ${formatNum(r.durationMs, 0)} | ${rungs} | ${r.manifestSha256 ?? 'n/a'} | ${r.sourceSha256 ?? 'n/a'} | ${r.artifactSha256 ?? 'n/a'} | ${r.timing ? `${r.timing.method}@${r.timing.protocolVersion}` : 'n/a'} | ${r.device ?? 'n/a'} |`,
+      `| ${r.taskId} | ${r.requestedConfig ? JSON.stringify(r.requestedConfig) : 'n/a'} | ${r.effectiveConfig ? JSON.stringify(r.effectiveConfig) : 'n/a'} | ${formatNum(r.durationMs, 0)} | ${rungs} | ${[r.rungDurationsMs?.r0BuildMs, r.rungDurationsMs?.r1SmokeMs, r.rungDurationsMs?.r2FullMs, r.rungDurationsMs?.r3ProfileMs].map((v) => formatNum(v, 0)).join('/')} | ${r.manifestSha256 ?? 'n/a'} | ${r.sourceSha256 ?? 'n/a'} | ${r.artifactSha256 ?? 'n/a'} | ${r.timing ? `${r.timing.method}@${r.timing.protocolVersion}` : 'n/a'} | ${r.device ?? 'n/a'} |`,
     );
   }
 
@@ -284,6 +290,60 @@ function resolveMarkdownPath(jsonOutPath: string, explicitMdPath?: string): stri
     return `${jsonOutPath.slice(0, -5)}.md`;
   }
   return `${jsonOutPath}.md`;
+}
+
+interface RungDurations {
+  r0BuildMs?: number;
+  r1SmokeMs?: number;
+  r2FullMs?: number;
+  r3ProfileMs?: number;
+}
+
+function taskIdFromWorkDir(workDir: string): string | undefined {
+  const normalized = workDir.replaceAll(String.fromCharCode(92), '/');
+  const match = /\/tasks\/([^/]+)(?:\/|$)/.exec(normalized);
+  return match?.[1];
+}
+
+/** Transparent toolchain wrapper that records independent per-rung physical durations. */
+function instrumentRungDurations(
+  port: AscendToolchainPort,
+  sink: Map<string, RungDurations>,
+): AscendToolchainPort {
+  const record = (workDir: string, key: keyof RungDurations, durationMs: number): void => {
+    const taskId = taskIdFromWorkDir(workDir);
+    if (taskId === undefined) return;
+    const current = sink.get(taskId) ?? {};
+    current[key] = (current[key] ?? 0) + Math.max(0, durationMs);
+    sink.set(taskId, current);
+  };
+  return new Proxy(port, {
+    get(target, prop, receiver) {
+      if (prop === 'build') {
+        return async (req: Parameters<AscendToolchainPort['build']>[0]) => {
+          const res = await target.build(req);
+          record(req.workDir, 'r0BuildMs', res.durationMs);
+          return res;
+        };
+      }
+      if (prop === 'verifyAccuracyAndMemory') {
+        return async (req: Parameters<AscendToolchainPort['verifyAccuracyAndMemory']>[0]) => {
+          const res = await target.verifyAccuracyAndMemory(req);
+          record(req.workDir, req.smokeOnly === true ? 'r1SmokeMs' : 'r2FullMs', res.durationMs);
+          return res;
+        };
+      }
+      if (prop === 'benchmarkAndProfile') {
+        return async (req: Parameters<AscendToolchainPort['benchmarkAndProfile']>[0]) => {
+          const res = await target.benchmarkAndProfile(req);
+          record(req.workDir, 'r3ProfileMs', res.durationMs);
+          return res;
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
 }
 
 /**
@@ -342,7 +402,11 @@ export async function runBenchmarkSuite(
     await ragEngine.initialize({ seedDefaultSpecs: true });
   }
 
-  const toolchainPort: AscendToolchainPort = createToolchainPortFromConfig(daemonConfig);
+  const rungDurations = new Map<string, RungDurations>();
+  const toolchainPort: AscendToolchainPort = instrumentRungDurations(
+    createToolchainPortFromConfig(daemonConfig),
+    rungDurations,
+  );
 
   const leaseManager = new NpuDeviceLeaseManager({ deviceIds: npuDeviceIds });
   const strategyRegistry = createDefaultStage2Registry();
@@ -390,7 +454,7 @@ export async function runBenchmarkSuite(
       enableOuterLoop,
       stagnationWindowW: spec.stagnationWindowW ?? stagnationWindowW,
       maxBranchesK: taskBudget.maxBranchesK,
-    });
+    }, 'strict');
     const taskMeta: TaskMeta = TaskMetaSchema.parse({
       schemaVersion: '1.0',
       taskId,
@@ -458,6 +522,7 @@ export async function runBenchmarkSuite(
         requestedConfig: resolvedStage2.requested,
         effectiveConfig: resolvedStage2.effective as Record<string, unknown>,
         durationMs: wallClockMs,
+        ...(rungDurations.has(taskId) ? { rungDurationsMs: rungDurations.get(taskId) } : {}),
         ...(strategyState?.publicSnapshot?.rungStats !== undefined
           ? { rungStats: strategyState.publicSnapshot.rungStats }
           : {}),
@@ -492,17 +557,35 @@ export async function runBenchmarkSuite(
           : {}),
       };
     } catch (err) {
+      let checkpoint:
+        | {
+            state: TaskLifecycleState;
+            budgetUsage: { evalsUsed: number; branchesCreated: number };
+            reworkAttempt: number;
+            bestCandidate?: { metrics?: { accuracyPassed: boolean; sanitizerZeroError: boolean } };
+          }
+        | undefined;
+      try {
+        checkpoint = await workspaceManager.loadCheckpoint(taskId);
+      } catch {
+        checkpoint = undefined;
+      }
+      const bestMetrics = checkpoint?.bestCandidate?.metrics;
       return {
         taskId,
         operatorName: spec.operatorName,
         finalState: 'ERROR',
+        requestedConfig: resolvedStage2.requested,
+        effectiveConfig: resolvedStage2.effective as Record<string, unknown>,
+        durationMs: Math.max(1, Date.now() - startedMs),
+        ...(rungDurations.has(taskId) ? { rungDurationsMs: rungDurations.get(taskId) } : {}),
         deliveredCorrectly: false,
-        accuracyPassed: false,
-        sanitizerZeroError: false,
+        accuracyPassed: Boolean(bestMetrics?.accuracyPassed),
+        sanitizerZeroError: Boolean(bestMetrics?.sanitizerZeroError),
         wallClockMs: Math.max(1, Date.now() - startedMs),
-        evalsUsed: 0,
-        branchesCreated: 0,
-        reworkAttempt: 0,
+        evalsUsed: checkpoint?.budgetUsage.evalsUsed ?? 0,
+        branchesCreated: checkpoint?.budgetUsage.branchesCreated ?? 0,
+        reworkAttempt: checkpoint?.reworkAttempt ?? 0,
         errorMessage: err instanceof Error ? err.message : String(err),
       };
     }

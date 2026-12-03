@@ -76,4 +76,61 @@ describe('A5 e2e script dry-run', () => {
       ),
     ).rejects.toBeTruthy();
   }, 60_000);
+
+  it('preserves the root home, continues after one task failure and writes aggregate JSON', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-a5-runroot-'));
+    dirs.push(root);
+    const historyFile = path.join(root, 'history.json');
+    await fs.writeFile(historyFile, '{"keep":true}', 'utf8');
+    const suite = JSON.parse(
+      await fs.readFile(path.resolve('scripts/suites/a5-five-operators.json'), 'utf8'),
+    ) as { suiteName: string; tasks: Array<Record<string, unknown>> };
+    suite.tasks[2] = {
+      taskId: 'a5-bad-fp64',
+      operatorName: 'LayerNorm',
+      requirementPrompt: 'Intentional FP64 rejection probe.',
+      initialInputs: [
+        { name: 'x', dtype: 'FP64', format: 'ND', targetShapes: [[4, 8]] },
+        { name: 'gamma', dtype: 'FP32', format: 'ND', targetShapes: [[8]] },
+        { name: 'beta', dtype: 'FP32', format: 'ND', targetShapes: [[8]] },
+      ],
+      budgetLimit: { maxEvals: 4, maxWallClockMs: 120_000, maxBranchesK: 2 },
+    };
+    const suitePath = path.join(root, 'suite.json');
+    await fs.writeFile(suitePath, JSON.stringify(suite), 'utf8');
+    const outPath = path.join(root, 'aggregate.json');
+
+    let exitCode = 0;
+    try {
+      await execFileAsync(
+        process.execPath,
+        [
+          path.resolve('scripts/run-a5-real-e2e.mjs'),
+          '--suite',
+          suitePath,
+          '--out',
+          outPath,
+        ],
+        {
+          cwd: path.resolve('.'),
+          timeout: 180_000,
+          env: {
+            ...process.env,
+            MULTIOPS_A5_HOME: root,
+            MULTIOPS_A5_TOOLCHAIN: 'mock',
+          },
+        },
+      );
+    } catch (err) {
+      exitCode = (err as { code?: number }).code ?? 1;
+    }
+    expect(exitCode).not.toBe(0);
+    expect(await fs.readFile(historyFile, 'utf8')).toBe('{"keep":true}');
+    const aggregate = JSON.parse(await fs.readFile(outPath, 'utf8')) as {
+      results: Array<{ operatorName: string; finalState: string }>;
+    };
+    expect(aggregate.results).toHaveLength(5);
+    expect(aggregate.results.filter((r) => r.finalState === 'S7_DELIVERED').length).toBeGreaterThanOrEqual(4);
+  }, 180_000);
+
 });

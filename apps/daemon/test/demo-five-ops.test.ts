@@ -87,4 +87,34 @@ print("OK", tuple(golden.shape), float(diff.max()))
     expect(res.code, `${operator}: ${res.stderr}`).toBe(0);
     expect(res.stdout).toContain('OK');
   }, 60_000);
+
+  it('threads user-provided MatMul and mixed-precision RmsNorm inputs into frozen cases', () => {
+    const matmul = buildDemoStage1Draft('task-user-matmul', 'MatMul', undefined, undefined, [
+      { name: 'a', dtype: 'FP32', targetShapes: [[2, 3]] },
+      { name: 'b', dtype: 'FP32', targetShapes: [[3, 4]] },
+    ]);
+    expect(matmul.specContract.outputs[0]).toMatchObject({
+      name: 'c',
+      dtype: 'FP32',
+      targetShapes: [[2, 4]],
+    });
+    const manifest = buildCaseManifest(matmul.testCases, contractFor(matmul));
+    const primary = manifest.cases.find((c) => c.caseId === manifest.primaryCaseId)!;
+    expect(primary.inputs.map((i) => [i.name, i.shape])).toEqual([
+      ['a', [2, 3]],
+      ['b', [3, 4]],
+    ]);
+
+    const rms = buildDemoStage1Draft('task-user-rms', 'RmsNorm', undefined, undefined, [
+      { name: 'x', dtype: 'FP16', targetShapes: [[4, 8]] },
+      { name: 'weight', dtype: 'FP32', targetShapes: [[8]] },
+    ]);
+    expect(rms.specContract.inputs.map((i) => [i.name, i.dtype])).toEqual([
+      ['x', 'FP16'],
+      ['weight', 'FP32'],
+    ]);
+    const rmsManifest = buildCaseManifest(rms.testCases, contractFor(rms));
+    expect(rmsManifest.cases[0]?.inputs.map((i) => i.dtype)).toEqual(['FP16', 'FP32']);
+  });
+
 });

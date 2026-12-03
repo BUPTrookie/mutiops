@@ -237,6 +237,37 @@ def compute_baseline(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -
     ];
   }
 
+  if (initialInputs !== undefined && initialInputs.length > 0) {
+    const inputDtype = (initialInputs[0]?.dtype as Dtype | undefined) ?? dtype;
+    const shapeFor = (name: string, index: number): number[] | undefined =>
+      inputs.find((input) => input.name === name)?.targetShapes[index] ??
+      inputs.find((input) => input.name === name)?.targetShapes[0];
+    const deriveOutputShapes = (index: number): number[][] => {
+      if (family === 'matmul') {
+        const aShape = shapeFor('a', index) ?? [8, 8];
+        const bShape = shapeFor('b', index) ?? [8, 8];
+        return [[aShape[0] ?? 1, bShape[bShape.length - 1] ?? 1]];
+      }
+      const primary = inputs[0];
+      const shape = primary?.targetShapes[index] ?? primary?.targetShapes[0] ?? [8, 8];
+      return [shape];
+    };
+    outputs = [tensor(family === 'matmul' ? 'c' : family === 'attention' ? 'o' : 'y', deriveOutputShapes(0), inputDtype)];
+    const categories = ['normal', 'boundary', 'tail'] as const;
+    testCases = categories.map((category, index) => ({
+      caseId: `${category}_user_${index + 1}`,
+      category,
+      description: `User supplied ${category} shape for ${operatorName}`,
+      inputShapes: Object.fromEntries(
+        inputs.map((input) => [
+          input.name,
+          input.targetShapes[index] ?? input.targetShapes[0] ?? [1],
+        ]),
+      ),
+      distribution: index === 0 ? ('uniform' as const) : index === 1 ? ('near_zero' as const) : ('mixed_scale' as const),
+      seed: 201 + index,
+    }));
+  }
   return {
     specContract: {
       schemaVersion: '1.0',
@@ -248,11 +279,11 @@ def compute_baseline(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -
       outputs,
       attributes,
       theoreticalCost: { ops, minBytes, dominantUnit: profile.dominantUnit },
-      accuracyPolicy: DEFAULT_ACCURACY_POLICY_BY_DTYPE[dtype],
+      accuracyPolicy: DEFAULT_ACCURACY_POLICY_BY_DTYPE[outputs[0]?.dtype ?? dtype],
       deliveryMode,
     },
     goldenScriptContent,
     testCases: { randomSeed: 42, cases: testCases },
-    rationale: `Double-golden ${dtype} specification for ${operatorName} (${profile.category}, ${profile.dominantUnit}) covering normal, boundary, and non-divisible tail shapes.${revisionNote}`,
+    rationale: `Double-golden ${outputs[0]?.dtype ?? dtype} specification for ${operatorName} (${profile.category}, ${profile.dominantUnit}) covering normal, boundary, and non-divisible tail shapes.${revisionNote}`,
   };
 }
