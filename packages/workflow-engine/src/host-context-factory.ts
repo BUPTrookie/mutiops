@@ -569,6 +569,7 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
         return {
           ok: res.ok,
           medianLatencyUs: res.profiling.medianLatencyUs,
+          ...(res.timing !== undefined ? { timing: res.timing } : {}),
           ...(res.toolFailure !== undefined ? { toolFailure: res.toolFailure } : {}),
           speedupVsBase: res.roofline.speedup,
           gainVsFirst: res.roofline.gainOpt,

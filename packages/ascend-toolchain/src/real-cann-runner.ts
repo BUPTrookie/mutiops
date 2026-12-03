@@ -114,6 +114,15 @@ const BenchmarkOutputSchema = z.object({
   medianLatencyUs: z.number().positive(),
   perCaseLatenciesUs: z.record(z.number().positive()).optional(),
   primaryShapeLatencyUs: z.number().positive().optional(),
+  timing: z.object({
+    protocolVersion: z.string(),
+    method: z.string(),
+    primaryCaseId: z.string().optional(),
+    samplesUs: z.array(z.number().positive()).optional(),
+    caseMediansUs: z.record(z.number().positive()).optional(),
+    warmupRuns: z.number().int().nonnegative().optional(),
+    repeatRuns: z.number().int().positive().optional(),
+  }).optional(),
   geoMeanLatencyUs: z.number().positive().optional(),
   executedCaseIds: z.array(z.string()).optional(),
   validMeasurements: z.boolean().optional(),
@@ -1720,6 +1729,7 @@ export class RealCANNToolchainRunner implements AscendToolchainPort {
             },
           }
         : {}),
+      ...(benchParsed?.timing !== undefined ? { timing: benchParsed.timing } : {}),
       ...(msprofMedianByCase[manifest.primaryCaseId] !== undefined ||
       benchParsed?.primaryShapeLatencyUs !== undefined
         ? {

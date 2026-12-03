@@ -936,11 +936,25 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
     const expectedCaseIds = manifestCases?.map((c) => c.caseId) ?? [];
     const artifactSha256 = await computeMockArtifactSha256(req.workDir);
 
+    const primaryCaseId =
+      manifestCases?.find((c) => c.category === 'normal')?.caseId ??
+      manifestCases?.[0]?.caseId;
     return {
       ok: true,
       profiling,
       roofline,
       samplesUs,
+      timing: {
+        protocolVersion: '2',
+        method: 'mock_host_sync',
+        ...(primaryCaseId !== undefined ? { primaryCaseId } : {}),
+        samplesUs,
+        caseMediansUs: Object.fromEntries(
+          expectedCaseIds.map((id) => [id, profiling.medianLatencyUs]),
+        ),
+        warmupRuns,
+        repeatRuns,
+      },
       achievedRung: 'rung3_profile',
       warmupRuns,
       repeatRuns,

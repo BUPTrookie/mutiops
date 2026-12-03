@@ -3638,6 +3638,7 @@ def main():
     per_case_latencies_us = {}
     case_medians = []
     primary_latency_us = None
+    primary_samples_us = []
 
     for case_spec in CASES:
         case_id = case_spec["caseId"]
@@ -3655,32 +3656,47 @@ def main():
         ]
 
         npu_inputs = [t.to(device).contiguous() for t in cpu_inputs]
-        for _ in range(WARMUP_RUNS):
+        use_device_events = device.startswith("npu") and hasattr(torch, "npu")
+
+        def _launch_kernel():
             if abi_version >= 1:
-                _ = candidate_fn(*npu_inputs, output_specs=output_specs, attrs=case_attrs)
-            else:
-                _ = candidate_fn(*npu_inputs)
+                return candidate_fn(*npu_inputs, output_specs=output_specs, attrs=case_attrs)
+            return candidate_fn(*npu_inputs)
+
+        # Warmup keeps allocation, copy and ctypes preparation outside the timed region.
+        for _ in range(WARMUP_RUNS):
+            _launch_kernel()
         _sync_device()
 
         case_samples = []
         for _ in range(REPEAT_RUNS):
             _sync_device()
-            start_ns = time.perf_counter_ns()
-            if abi_version >= 1:
-                _ = candidate_fn(*npu_inputs, output_specs=output_specs, attrs=case_attrs)
+            if use_device_events:
+                start_event = torch.npu.Event(enable_timing=True)
+                end_event = torch.npu.Event(enable_timing=True)
+                start_event.record()
+                _launch_kernel()
+                end_event.record()
+                torch.npu.synchronize()
+                elapsed_us = start_event.elapsed_time(end_event) * 1000.0
             else:
-                _ = candidate_fn(*npu_inputs)
-            _sync_device()
-            elapsed_us = (time.perf_counter_ns() - start_ns) / 1000.0
+                start_ns = time.perf_counter_ns()
+                _launch_kernel()
+                _sync_device()
+                elapsed_us = (time.perf_counter_ns() - start_ns) / 1000.0
             case_samples.append(max(0.001, elapsed_us))
 
         case_median = float(statistics.median(case_samples))
         per_case_latencies_us[case_id] = case_median
         case_medians.append(case_median)
-        all_samples_us.extend(case_samples)
         executed_ids.append(case_id)
         if case_id == MANIFEST.get("primaryCaseId"):
             primary_latency_us = case_median
+            primary_samples_us = list(case_samples)
+
+    if primary_latency_us is None:
+        primary_latency_us = float(statistics.median(case_medians))
+        primary_samples_us = list(case_medians)
 
     median_us = float(statistics.median(case_medians))
     geo_mean_us = float(math.exp(sum(math.log(m) for m in case_medians) / len(case_medians)))
@@ -3689,8 +3705,9 @@ def main():
     print(json.dumps({
         "warmupRuns": WARMUP_RUNS,
         "repeatRuns": REPEAT_RUNS,
-        "samplesUs": all_samples_us,
-        "medianLatencyUs": median_us,
+        "samplesUs": primary_samples_us,
+        "medianLatencyUs": primary_latency_us,
+        "allSamplesUs": all_samples_us,
         "geoMeanLatencyUs": geo_mean_us,
         "primaryShapeLatencyUs": primary_latency_us if primary_latency_us is not None else median_us,
         "perCaseLatenciesUs": per_case_latencies_us,
@@ -3700,6 +3717,15 @@ def main():
         "device": device,
         "soSha256": loaded_so_sha256,
         "manifestSha256": frozen_manifest_sha256,
+        "timing": {
+            "protocolVersion": "2",
+            "method": "npu_event" if use_device_events else "host_sync",
+            "primaryCaseId": MANIFEST.get("primaryCaseId"),
+            "samplesUs": primary_samples_us,
+            "caseMediansUs": per_case_latencies_us,
+            "warmupRuns": WARMUP_RUNS,
+            "repeatRuns": REPEAT_RUNS,
+        },
     }))
     print(JSON_END)
 

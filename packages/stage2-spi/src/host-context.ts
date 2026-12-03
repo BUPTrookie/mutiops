@@ -140,6 +140,7 @@ export interface VerifyWithFidelityResult {
 export interface ProfileResult {
   ok: boolean;
   medianLatencyUs: number;
+  timing?: import('@multiops/contracts').TimingEvidence;
   toolFailure?: { reason: string };
   speedupVsBase?: number;
   gainVsFirst?: number;

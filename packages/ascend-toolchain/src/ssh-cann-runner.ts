@@ -116,6 +116,15 @@ const BenchmarkOutputSchema = z.object({
   medianLatencyUs: z.number().positive(),
   perCaseLatenciesUs: z.record(z.number().positive()).optional(),
   primaryShapeLatencyUs: z.number().positive().optional(),
+  timing: z.object({
+    protocolVersion: z.string(),
+    method: z.string(),
+    primaryCaseId: z.string().optional(),
+    samplesUs: z.array(z.number().positive()).optional(),
+    caseMediansUs: z.record(z.number().positive()).optional(),
+    warmupRuns: z.number().int().nonnegative().optional(),
+    repeatRuns: z.number().int().positive().optional(),
+  }).optional(),
   geoMeanLatencyUs: z.number().positive().optional(),
   executedCaseIds: z.array(z.string()).optional(),
   validMeasurements: z.boolean().optional(),
@@ -300,6 +309,16 @@ function toKernelClassName(name: string): string {
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function deviceFlockCommand(
+  deviceId: string | undefined,
+  script: string,
+  timeoutMs: number | undefined,
+): string {
+  const physicalId = (deviceId ?? '0').replace(/[^a-zA-Z0-9_.-]/g, '_');
+  const seconds = Math.max(1, Math.ceil((timeoutMs ?? 300_000) / 1000));
+  return `flock -w ${seconds} ${shellQuote(`/tmp/multiops-a5-npu-${physicalId}.lock`)} -c ${shellQuote(script)}`;
 }
 
 async function fileExists(targetPath: string): Promise<boolean> {
@@ -698,7 +717,10 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       );
     }
 
-    const payload = tarRes.stdoutBuffer ?? Buffer.from(tarRes.stdout, 'binary');
+    const payload = tarRes.stdoutBuffer;
+    if (payload === undefined) {
+      throw new Error(`Local tar for ${localDir} did not produce a binary stream`);
+    }
     const qRemote = shellQuote(remoteDir);
     const prepCmd = opts.cleanRemote
       ? `(chmod -R u+rwx ${qRemote} 2>/dev/null || true) && rm -rf ${qRemote} && mkdir -p ${qRemote} && tar -xf - -C ${qRemote}`
@@ -819,12 +841,22 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
             signal: req.signal,
           },
         );
-        const buf =
-          pullRes.stdoutBuffer ??
-          (pullRes.stdout.length > 0 ? Buffer.from(pullRes.stdout, 'latin1') : undefined);
+        const buf = pullRes.stdoutBuffer;
+        const remoteShaRes =
+          pullRes.exitCode === 0
+            ? await this.runRemoteBashSafe(
+                `sha256sum ${shellQuote(remoteArtifactPath)} | awk '{print $1}'`,
+                { cwd: req.workDir, timeoutMs: req.timeoutMs, signal: req.signal },
+              )
+            : undefined;
+        const remoteSha = remoteShaRes?.stdout.trim();
+        const localSha =
+          buf !== undefined ? createHash('sha256').update(buf).digest('hex') : undefined;
         if (
           pullRes.exitCode === 0 &&
           buf &&
+          remoteSha !== undefined &&
+          localSha === remoteSha &&
           buf.length >= 4 &&
           buf[0] === 0x7f &&
           buf[1] === 0x45 &&
@@ -833,15 +865,19 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         ) {
           const localBuildDir = path.join(req.workDir, 'build');
           const localArtifactPath = path.join(localBuildDir, 'libmultiops_op.so');
+          const tempPath = `${localArtifactPath}.download-${process.pid}-${Date.now()}`;
           await fs.mkdir(localBuildDir, { recursive: true });
-          await fs.writeFile(localArtifactPath, buf);
+          await fs.writeFile(tempPath, buf);
+          await fs.rename(tempPath, localArtifactPath);
           artifactPath = localArtifactPath;
         } else {
           ok = false;
           const detail =
             pullRes.exitCode !== 0
               ? `remote pull exited with code ${pullRes.exitCode}: ${pullRes.stderr || 'missing remote artifact'}`.trim()
-              : `pulled payload is not a valid ELF shared library (${buf?.length ?? 0} bytes)`;
+              : localSha !== remoteSha
+                ? `downloaded artifact SHA-256 mismatch (remote=${remoteSha ?? 'missing'}, local=${localSha ?? 'missing'})`
+                : `pulled payload is not a valid ELF shared library (${buf?.length ?? 0} bytes)`;
           pullLog = `[ssh-artifact-pull error] Failed to pull libmultiops_op.so from ${remoteArtifactPath}: ${detail}`;
           diagnostics.push({
             severity: 'error',
@@ -1128,8 +1164,13 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       if (res.exitCode !== 0) {
         throw new Error(`failed to pull ${remotePath}: ${res.stderr || 'missing'}`);
       }
-      const buf = res.stdoutBuffer ?? Buffer.from(res.stdout, 'latin1');
-      await fs.writeFile(localPath, buf);
+      const buf = res.stdoutBuffer;
+      if (buf === undefined) {
+        throw new Error(`failed to pull ${remotePath}: no binary stream`);
+      }
+      const tempPath = `${localPath}.download-${process.pid}-${Date.now()}`;
+      await fs.writeFile(tempPath, buf);
+      await fs.rename(tempPath, localPath);
     };
     try {
       await pull(`${remoteDriver}/build/libmultiops_op.so`, layout.soRel);
@@ -1292,6 +1333,40 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     const expectedManifestSha256 = await sha256OfFile(
       path.join(localFrozen, 'manifest.sha256'),
     );
+    const requiredIdentity = req.expectedArtifactIdentity;
+    if (requiredIdentity !== undefined) {
+      const actualSourceSha = await computeSourceSetSha256(req.workDir);
+      const identityMismatch =
+        (requiredIdentity.artifactSha256 !== undefined &&
+          requiredIdentity.artifactSha256 !== expectedSoSha256) ||
+        (requiredIdentity.sourceSha256 !== undefined &&
+          requiredIdentity.sourceSha256 !== actualSourceSha) ||
+        (requiredIdentity.manifestSha256 !== undefined &&
+          requiredIdentity.manifestSha256 !== expectedManifestSha256) ||
+        (requiredIdentity.abiVersion !== undefined &&
+          requiredIdentity.abiVersion !== abiVersion);
+      if (identityMismatch) {
+        const reason = 'R2 artifact identity does not match the registered R1 candidate';
+        return {
+          ok: false,
+          accuracy: emptyAccuracyResult(reason),
+          sanitizer: {
+            passed: false,
+            zeroError: false,
+            issueCount: 1,
+            issues: [{ kind: 'other', message: reason }],
+            rawSummary: reason,
+            completed: false,
+            executedCaseIds: [],
+          },
+          achievedRung,
+          durationMs: Math.max(1, this.now() - startedMs),
+          rawLog: `[artifact-identity] ${reason}`,
+          toolFailure: { reason },
+          failureSource: 'tool',
+        };
+      }
+    }
     const expectationFlags = [
       expectedSoSha256 !== undefined ? ` --expect-so-sha256 ${expectedSoSha256}` : '',
       expectedManifestSha256 !== undefined
@@ -1300,11 +1375,11 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       ' --require-npu',
     ].join('');
     const verifyFlags = isSmoke ? ' --smoke-only --max-cases 2' : '';
-    const goldenCmd = [
+    const goldenCmd = deviceFlockCommand(deviceId, [
       this.buildCannEnvPrefix(deviceId),
       `cd ${shellQuote(remoteDir)}`,
       `${shellQuote(this.pythonBin)} ${layout.verifierRel} --work-dir . --frozen-dir ./frozen --worker-script ${layout.workerRel} --so ${shellQuote(remoteSo)} --abi-version ${abiVersion} --isolation-command ${shellQuote(JSON.stringify(this.workerIsolationCommand))}${expectationFlags}${verifyFlags}`,
-    ].join(' && ');
+    ].join(' && '), req.timeoutMs);
     // The trusted verifier parent runs outside the candidate domain and only the worker
     // subprocess is launched through the isolation command.
     const pyRes = await this.runRemoteBashSafe(goldenCmd, {
@@ -1424,11 +1499,11 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       sanExitCode = 0;
     } else {
       const remoteSanSo = `${remoteDir}/${layout.sanSoRel}`;
-      const sanCmd = [
+      const sanCmd = deviceFlockCommand(deviceId, [
         this.buildCannEnvPrefix(deviceId),
         `cd ${shellQuote(remoteDir)}`,
         `mssanitizer -t memcheck -- ${layout.sanBenchRel} --warmup 0 --repeat 1 --case-ids ${shellQuote(expectedCaseIds.join(','))} --artifact-path ${shellQuote(remoteSanSo)}`,
-      ].join(' && ');
+      ].join(' && '), req.timeoutMs);
       const sanRes = await this.runRemoteBashSafe(sanCmd, {
         cwd: req.workDir,
         timeoutMs: req.timeoutMs,
@@ -1678,11 +1753,11 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         : '',
       ' --require-npu',
     ].join('');
-    const benchCmd = [
+    const benchCmd = deviceFlockCommand(deviceId, [
       this.buildCannEnvPrefix(deviceId),
       `cd ${shellQuote(remoteDir)}`,
       `${shellQuote(this.pythonBin)} ${layout.streamBenchRel} --work-dir . --frozen-dir ./frozen --so ${shellQuote(remoteSo)} --abi-version ${abiVersion} --warmup ${warmupRuns} --repeat ${repeatRuns}${benchExpectations}`,
-    ].join(' && ');
+    ].join(' && '), req.timeoutMs);
     const benchRes = await this.runRemoteBashSafe(benchCmd, {
       cwd: req.workDir,
       timeoutMs: req.timeoutMs,
@@ -1759,7 +1834,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       for (let index = 0; index < expectedCaseIds.length; index += 1) {
         const caseId = expectedCaseIds[index]!;
         const outDir = `./prof_out_${index}`;
-        const profCmd = [
+        const profCmd = deviceFlockCommand(deviceId, [
           this.buildCannEnvPrefix(deviceId),
           `cd ${shellQuote(remoteDir)}`,
           `rm -rf ${outDir} && mkdir -p ${outDir}`,
@@ -1768,7 +1843,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
           `echo ${shellQuote(PROF_BEGIN_MARKER)}`,
           'if [ -n "$SUMMARY_CSV" ] && [ -f "$SUMMARY_CSV" ]; then cat "$SUMMARY_CSV"; fi',
           `echo ${shellQuote(PROF_END_MARKER)}`,
-        ].join(' && ');
+        ].join(' && '), req.timeoutMs);
         const profRes = await this.runRemoteBashSafe(profCmd, {
           cwd: req.workDir,
           timeoutMs: req.timeoutMs,
@@ -1879,6 +1954,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
             },
           }
         : {}),
+      ...(benchParsed?.timing !== undefined ? { timing: benchParsed.timing } : {}),
       ...(msprofMedianByCase[manifest.primaryCaseId] !== undefined ||
       benchParsed?.primaryShapeLatencyUs !== undefined
         ? {

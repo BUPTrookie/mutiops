@@ -8,6 +8,7 @@ import {
   ProfilingBottleneckSummarySchema,
   RooflineMetricsSchema,
   SanitizerResultSchema,
+  TimingEvidenceSchema,
   VerificationEvidenceSchema,
   type EnvironmentFingerprint,
   type FrozenSpecContract,
@@ -50,6 +51,7 @@ export const VerificationReportSchema = z.object({
   }),
   profiling: ProfilingBottleneckSummarySchema,
   roofline: RooflineMetricsSchema,
+  timing: TimingEvidenceSchema.optional(),
   semanticAudit: SemanticAuditVerdictSchema,
   verificationEvidence: VerificationEvidenceSchema.optional(),
   deliveredFiles: z.array(z.string().min(1)),
@@ -224,6 +226,9 @@ export async function packageDeliveryBundle(
     },
     profiling: deterministicResult.profile.profiling,
     roofline: deterministicResult.profile.roofline,
+    ...(deterministicResult.profile.timing !== undefined
+      ? { timing: deterministicResult.profile.timing }
+      : {}),
     semanticAudit: input.semanticAudit,
     ...(deterministicResult.verificationEvidence !== undefined
       ? { verificationEvidence: deterministicResult.verificationEvidence }

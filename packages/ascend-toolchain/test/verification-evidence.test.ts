@@ -509,6 +509,15 @@ describe('independent verification evidence gates (G1)', () => {
         if (cmd.includes('verify_double_golden.py')) {
           throw new Error('spawn ssh ENOENT');
         }
+        if (cmd.includes('cat ') && cmd.includes('libmultiops_op.so')) {
+          return {
+            exitCode: 0,
+            stdout: '',
+            stdoutBuffer: Buffer.from('FAKE_ELF_BINARY'),
+            stderr: '',
+            durationMs: 1,
+          };
+        }
         return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 };
       },
     });
@@ -801,7 +810,8 @@ describe('single immutable build & candidate isolation (recheck #3)', () => {
     // The trusted verifier parent stays outside the wrapper and only passes the isolation
     // command down to its candidate worker.
     const verifierCommand = fx.sshCommands.find((c) => c.includes('verify_double_golden.py'))!;
-    expect(verifierCommand.startsWith("bash -lc 'source")).toBe(true);
+    expect(verifierCommand.startsWith("bash -lc 'flock -w")).toBe(true);
+    expect(verifierCommand).toContain('source');
     expect(verifierCommand).not.toContain("'runuser' '-u' 'multiops-worker' '--' 'bash");
     expect(verifierCommand).toContain('--isolation-command');
   }, 30_000);

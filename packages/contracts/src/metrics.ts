@@ -364,6 +364,18 @@ export type FidelityRungStats = z.infer<typeof FidelityRungStatsSchema>;
 /**
  * Hardware SoC and CANN version compatibility metadata attached to retrieved knowledge.
  */
+export const TimingEvidenceSchema = z.object({
+  protocolVersion: z.string().min(1),
+  method: z.string().min(1),
+  primaryCaseId: z.string().min(1).optional(),
+  samplesUs: z.array(z.number().positive()).optional(),
+  caseMediansUs: z.record(z.number().positive()).optional(),
+  warmupRuns: z.number().int().nonnegative().optional(),
+  repeatRuns: z.number().int().positive().optional(),
+});
+
+export type TimingEvidence = z.infer<typeof TimingEvidenceSchema>;
+
 export const HardwareMatchStateSchema = z.enum(['exact', 'family', 'unknown', 'mismatch']);
 export type HardwareMatchState = z.infer<typeof HardwareMatchStateSchema>;
 

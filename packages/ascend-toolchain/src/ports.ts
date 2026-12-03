@@ -117,6 +117,7 @@ export interface ProfileResult {
   profiling: ProfilingBottleneckSummary;
   roofline: RooflineMetrics;
   samplesUs: number[];
+  timing?: import('@multiops/contracts').TimingEvidence;
   perCaseLatenciesUs?: Record<string, number>;
   primaryShapeLatencyUs?: number;
   geoMeanLatencyUs?: number;
