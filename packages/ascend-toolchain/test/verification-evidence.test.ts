@@ -124,6 +124,10 @@ interface FixtureOptions {
   msprofLatencyByCase?: Record<string, number>;
   msprofFailCase?: string;
   msprofExit?: number;
+  remoteSanShaOverride?: string;
+  sanPreflightShaOverride?: string;
+  abortVerifierWith?: () => void;
+  recoveryExit?: number;
   contract?: FrozenSpecContract;
   cases?: unknown;
 }
@@ -154,6 +158,7 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
 
   const executed = options.executed ?? ['c0', 'c1'];
   const sshCommands: string[] = [];
+  let sanShaCalls = 0;
 
   const executor: SshCommandExecutor = async (req: SshExecRequest) => {
     if (req.command === 'tar') {
@@ -206,7 +211,27 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
       return { exitCode: 0, stdout: elf.toString('latin1'), stderr: '', stdoutBuffer: elf, durationMs: 1 };
     }
     if (cmd.includes('sha256sum')) {
-      return { exitCode: 0, stdout: `${ELF_SHA}\n`, stderr: '', durationMs: 1 };
+      let sha = ELF_SHA;
+      if (cmd.includes('build_san')) {
+        sanShaCalls += 1;
+        // The first hash belongs to the trusted download; later hashes are the
+        // pre-run sanitizer identity check.
+        if (sanShaCalls > 1 && options.sanPreflightShaOverride !== undefined) {
+          sha = options.sanPreflightShaOverride;
+        } else if (options.remoteSanShaOverride !== undefined) {
+          sha = options.remoteSanShaOverride;
+        }
+      }
+      return { exitCode: 0, stdout: `${sha}\n`, stderr: '', durationMs: 1 };
+    }
+    if (cmd.includes('flock -n') && options.recoveryExit !== undefined) {
+      return { exitCode: options.recoveryExit, stdout: '', stderr: 'not confirmed', durationMs: 1 };
+    }
+    if (cmd.includes('verify_double_golden.py') && options.abortVerifierWith !== undefined) {
+      options.abortVerifierWith();
+      const err = new Error('Operation aborted');
+      err.name = 'AbortError';
+      throw err;
     }
     if (cmd.includes('verify_double_golden.py')) {
       const defaultStdout = [
@@ -262,6 +287,14 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
             samplesUs: [10, 11],
             medianLatencyUs: 10.5,
             perCaseLatenciesUs: { c0: 10.5, c1: 10.5 },
+            timing: {
+              protocolVersion: '2',
+              method: 'npu_event',
+              primaryCaseId: 'c0',
+              samplesUs: [10, 11],
+              warmupRuns: 1,
+              repeatRuns: 2,
+            },
             executedCaseIds: ['c0', 'c1'],
             abiVersion: effectiveAbi(options),
             device: 'npu:0',
@@ -276,7 +309,7 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
     }
     if (cmd.includes('msprof')) {
       const requested =
-        /--case-ids[\s\S]{0,24}?\b(c[0-9]+)\b/.exec(cmd)?.[1] ?? 'c0';
+        /--case-ids[\s\S]{0,200}?\b(c[0-9]+)\b/.exec(cmd)?.[1] ?? 'c0';
       if (
         options.msprofFailCase !== undefined &&
         requested === options.msprofFailCase
@@ -508,6 +541,14 @@ describe('independent verification evidence gates (G1)', () => {
         }
         if (cmd.includes('verify_double_golden.py')) {
           throw new Error('spawn ssh ENOENT');
+        }
+        if (cmd.includes('sha256sum')) {
+          return {
+            exitCode: 0,
+            stdout: `${createHash('sha256').update(Buffer.from('FAKE_ELF_BINARY')).digest('hex')}\n`,
+            stderr: '',
+            durationMs: 1,
+          };
         }
         if (cmd.includes('cat ') && cmd.includes('libmultiops_op.so')) {
           return {
@@ -879,6 +920,72 @@ describe('explicit frozen path never falls back (recheck #5)', () => {
   });
 });
 
+describe('sanitizer artifact identity is checked before execution (recheck G5 #3)', () => {
+  it('refuses to launch mssanitizer when the remote sanitizer library SHA differs', async () => {
+    const fx = await setupFixture({
+      sanPreflightShaOverride: 'f'.repeat(64),
+    });
+    const result = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failureSource).toBe('tool');
+    expect(result.toolFailure?.reason).toContain('before execution');
+    expect(fx.sshCommands.some((cmd) => cmd.includes('mssanitizer'))).toBe(false);
+  });
+
+  it('rejects a registered R1 sanitizer identity before the verifier or sanitizer starts', async () => {
+    const fx = await setupFixture();
+    const result = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+      expectedArtifactIdentity: { sanitizerArtifactSha256: '0'.repeat(64) },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failureSource).toBe('tool');
+    expect(result.toolFailure?.reason).toContain('R2 artifact identity');
+    expect(fx.sshCommands.some((cmd) => cmd.includes('verify_double_golden.py'))).toBe(false);
+    expect(fx.sshCommands.some((cmd) => cmd.includes('mssanitizer'))).toBe(false);
+  });
+});
+
+describe('remote device job deadline and cancellation quarantine (recheck G5 #5)', () => {
+  it('does not hand a device to the next evaluation until the cancelled job is confirmed gone', async () => {
+    const controller = new AbortController();
+    const fx = await setupFixture({
+      abortVerifierWith: () => controller.abort('user cancelled'),
+      recoveryExit: 42,
+    });
+    await expect(
+      fx.runner.verifyAccuracyAndMemory({
+        workDir: fx.workDir,
+        contract: makeContract(),
+        frozenDirPath: fx.frozenDir,
+        signal: controller.signal,
+      }),
+    ).rejects.toBeTruthy();
+
+    const executedBefore = fx.sshCommands.filter((cmd) =>
+      cmd.includes('verify_double_golden.py'),
+    ).length;
+    expect(executedBefore).toBe(1);
+
+    const second = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+    });
+    expect(second.ok).toBe(false);
+    expect(second.toolFailure?.reason).toContain('quarantined');
+    expect(
+      fx.sshCommands.filter((cmd) => cmd.includes('verify_double_golden.py')),
+    ).toHaveLength(executedBefore);
+  });
+});
+
 describe('profiling coverage / CPU fallback / legacy contract failure (recheck #4/#8)', () => {
   it('rejects when msprof measured fewer cases than the Python benchmark', async () => {
     const fx = await setupFixture({ msprofFailCase: 'c1' });
@@ -915,17 +1022,21 @@ describe('profiling coverage / CPU fallback / legacy contract failure (recheck #
     expect(result.toolFailure?.reason).toContain('actually completed [c0,c1]');
   });
 
-  it('uses the manifest primary case for the perf_target latency scalar', async () => {
-    const fx = await setupFixture({ msprofLatencyByCase: { c0: 10.5, c1: 999 } });
+  it('uses the manifest primary case and device-event medians as the timing authority', async () => {
+    const fx = await setupFixture({ msprofLatencyByCase: { c0: 90, c1: 999 } });
     const result = await fx.runner.benchmarkAndProfile({
       workDir: fx.workDir,
       contract: makeContract(),
       frozenDirPath: fx.frozenDir,
     });
     expect(result.ok).toBe(true);
-    expect(result.perCaseLatenciesUs).toMatchObject({ c0: 10.5, c1: 999 });
+    // The CSV diagnostics report 90/999 us, but the validated device-event samples
+    // ([10, 11] us for the primary case) must remain the sole timing authority.
+    expect(result.perCaseLatenciesUs).toMatchObject({ c0: 10.5, c1: 10.5 });
     expect(result.primaryShapeLatencyUs).toBeCloseTo(10.5, 4);
     expect(result.profiling.medianLatencyUs).toBeCloseTo(10.5, 4);
+    expect(result.roofline.speedup).toBeCloseTo(1, 4);
+    expect(result.timing?.method).toBe('npu_event');
   });
 
   it('rejects a CPU fallback in real-device verification', async () => {

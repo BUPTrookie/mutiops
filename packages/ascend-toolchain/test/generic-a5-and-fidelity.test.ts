@@ -521,6 +521,9 @@ describe('Audit defect fixes & multi-fidelity evaluation', () => {
         if (cmd.includes('__MULTIOPS_ABI__')) {
           return { exitCode: 0, stdout: '__MULTIOPS_ABI__{"v":2}', stderr: '', durationMs: 1 };
         }
+        if (cmd.includes('sha256sum')) {
+          return { exitCode: 0, stdout: `${ELF_SHA}\n`, stderr: '', durationMs: 1 };
+        }
         if (cmd.includes('libmultiops_op.so') && cmd.includes('cat ')) {
           const elf = ELF_BYTES;
           return { exitCode: 0, stdout: elf.toString('latin1'), stderr: '', stdoutBuffer: elf, durationMs: 1 };

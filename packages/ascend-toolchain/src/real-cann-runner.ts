@@ -1147,6 +1147,43 @@ export class RealCANNToolchainRunner implements AscendToolchainPort {
     const expectedManifestSha256 = await sha256OfFile(
       path.join(localFrozen, 'manifest.sha256'),
     );
+    const requiredIdentity = req.expectedArtifactIdentity;
+    if (requiredIdentity !== undefined) {
+      const actualSourceSha = await computeSourceSetSha256(req.workDir);
+      const actualSanSha = await sha256OfFile(path.join(req.workDir, layout.sanSoRel));
+      const mismatch =
+        (requiredIdentity.artifactSha256 !== undefined &&
+          requiredIdentity.artifactSha256 !== expectedSoSha256) ||
+        (requiredIdentity.sourceSha256 !== undefined &&
+          requiredIdentity.sourceSha256 !== actualSourceSha) ||
+        (requiredIdentity.manifestSha256 !== undefined &&
+          requiredIdentity.manifestSha256 !== expectedManifestSha256) ||
+        (requiredIdentity.abiVersion !== undefined &&
+          requiredIdentity.abiVersion !== abiVersion) ||
+        (requiredIdentity.sanitizerArtifactSha256 !== undefined &&
+          requiredIdentity.sanitizerArtifactSha256 !== actualSanSha);
+      if (mismatch) {
+        const reason = 'R2 artifact identity does not match the registered R1 candidate';
+        return {
+          ok: false,
+          accuracy: emptyAccuracyResult(reason),
+          sanitizer: {
+            passed: false,
+            zeroError: false,
+            issueCount: 1,
+            issues: [{ kind: 'other', message: reason }],
+            rawSummary: reason,
+            completed: false,
+            executedCaseIds: [],
+          },
+          achievedRung,
+          durationMs: Math.max(1, this.now() - startedMs),
+          rawLog: `[artifact-identity] ${reason}`,
+          toolFailure: { reason },
+          failureSource: 'tool',
+        };
+      }
+    }
 
     const pyArgs = [
       path.join(req.workDir, layout.verifierRel),
@@ -1286,6 +1323,26 @@ export class RealCANNToolchainRunner implements AscendToolchainPort {
         executedCaseIds: [],
       };
     } else {
+      const expectedSanPath = path.join(req.workDir, layout.sanSoRel);
+      const expectedSanSha = await sha256OfFile(expectedSanPath);
+      const requiredSanSha = req.expectedArtifactIdentity?.sanitizerArtifactSha256;
+      if (
+        expectedSanSha === undefined ||
+        (requiredSanSha !== undefined && requiredSanSha !== expectedSanSha)
+      ) {
+        sanitizerToolFailure = true;
+        sanitizerFailureReason = `sanitizer artifact SHA-256 ${expectedSanSha ?? 'missing'} does not match the registered ${requiredSanSha ?? 'missing'} value before execution`;
+        sanitizer = {
+          passed: false,
+          zeroError: false,
+          issueCount: 1,
+          issues: [{ kind: 'other', message: sanitizerFailureReason }],
+          rawSummary: sanitizerFailureReason,
+          completed: false,
+          executedCaseIds: [],
+        };
+        sanLog = `[msSanitizer preflight] ${sanitizerFailureReason}`;
+      } else {
       const sanRes = await this.runCommandSafe({
         command: this.msSanitizerBin,
         isolate: true,
@@ -1300,7 +1357,7 @@ export class RealCANNToolchainRunner implements AscendToolchainPort {
           '--case-ids',
           expectedCaseIds.join(','),
           '--artifact-path',
-          path.join(req.workDir, layout.sanSoRel),
+          expectedSanPath,
         ],
         cwd: req.workDir,
         env,
@@ -1322,15 +1379,12 @@ export class RealCANNToolchainRunner implements AscendToolchainPort {
       const sanCovers = expectedCaseIds.every((id) => parsedCases.includes(id));
       if (sanitizerFailureReason === undefined) {
         const artifactLine = /multiops_bench ok .*?abi=(\d+)\s+artifact=(\S+)/.exec(sanCombined);
-        const expectedSanPath = path.join(req.workDir, layout.sanSoRel);
-        const expectedSanSha = await sha256OfFile(expectedSanPath);
         if (artifactLine === null) {
           sanitizerToolFailure = true;
           sanitizerFailureReason = 'sanitizer binary did not report its loaded artifact path and ABI';
         } else if (
           Number(artifactLine[1]) !== abiVersion ||
-          artifactLine[2] !== expectedSanPath ||
-          expectedSanSha === undefined
+          artifactLine[2] !== expectedSanPath
         ) {
           sanitizerToolFailure = true;
           sanitizerFailureReason = `sanitizer binary reported ABI=${artifactLine[1]} artifact=${artifactLine[2]}, expected ABI ${abiVersion} ${expectedSanPath}`;
@@ -1358,6 +1412,7 @@ export class RealCANNToolchainRunner implements AscendToolchainPort {
           rawSummary: sanitizerFailureReason,
           ...(completedSummary !== undefined ? { completedSummary } : {}),
         };
+      }
       }
     }
 
@@ -1687,7 +1742,21 @@ export class RealCANNToolchainRunner implements AscendToolchainPort {
 
     const pPeak = req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec;
     const bPeak = req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec;
-    const tBestUs = profiling.medianLatencyUs;
+    // Device-event primary measurement is the single timing authority; msprof CSV only
+    // contributes bottleneck/diagnostics fields.
+    const devicePrimaryUs = benchParsed?.medianLatencyUs;
+    const deviceTimingValid =
+      devicePrimaryUs !== undefined &&
+      Number.isFinite(devicePrimaryUs) &&
+      devicePrimaryUs > 0 &&
+      benchParsed?.validMeasurements !== false;
+    if (!deviceTimingValid && benchFailureReason === undefined) {
+      benchFailureReason = 'no valid device-event primary measurement';
+    }
+    if (deviceTimingValid) {
+      profiling = { ...profiling, medianLatencyUs: devicePrimaryUs };
+    }
+    const tBestUs = deviceTimingValid ? devicePrimaryUs : profiling.medianLatencyUs;
     const tBaseUs = req.baselineLatencyUs ?? tBestUs;
     const tFirstUs = req.firstCandidateLatencyUs ?? tBestUs;
     const roofline = computeRooflineMetrics({
@@ -1724,8 +1793,8 @@ export class RealCANNToolchainRunner implements AscendToolchainPort {
       ...(Object.keys(msprofMedianByCase).length > 0 || benchParsed?.perCaseLatenciesUs
         ? {
             perCaseLatenciesUs: {
-              ...(benchParsed?.perCaseLatenciesUs ?? {}),
               ...msprofMedianByCase,
+              ...(benchParsed?.perCaseLatenciesUs ?? {}),
             },
           }
         : {}),
@@ -1734,8 +1803,7 @@ export class RealCANNToolchainRunner implements AscendToolchainPort {
       benchParsed?.primaryShapeLatencyUs !== undefined
         ? {
             primaryShapeLatencyUs:
-              msprofMedianByCase[manifest.primaryCaseId] ??
-              benchParsed?.primaryShapeLatencyUs,
+              benchParsed?.primaryShapeLatencyUs ?? devicePrimaryUs,
           }
         : {}),
       ...(benchParsed?.geoMeanLatencyUs !== undefined

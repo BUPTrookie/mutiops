@@ -50,6 +50,102 @@ function contract(): FrozenSpecContract {
 const ELF = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x00, 0x00, 0xff]);
 const TAR = Buffer.from([0x00, 0xff, 0xfe, 0x01, 0x80, 0x7f]);
 
+describe('SSH remote directory snapshot lifecycle (recheck G5 #4)', () => {
+  const elfSha = createHash('sha256').update(ELF).digest('hex');
+
+  function buildExecutor(onRemote?: (remote: string) => void): SshCommandExecutor {
+    return async (req) => {
+      if (req.command === 'tar') {
+        return { exitCode: 0, stdout: '', stdoutBuffer: TAR, stderr: '', durationMs: 1 };
+      }
+      const remote = req.args.at(-1) ?? '';
+      onRemote?.(remote);
+      if (remote.includes('sha256sum')) {
+        return { exitCode: 0, stdout: `${elfSha}\n`, stderr: '', durationMs: 1 };
+      }
+      if (remote.includes('cat ') && remote.includes('libmultiops_op.so')) {
+        return { exitCode: 0, stdout: '', stdoutBuffer: ELF, stderr: '', durationMs: 1 };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 };
+    };
+  }
+
+  it('replaces the remote source snapshot so deleted local files cannot survive', async () => {
+    const workDir = await tempDir('multiops-ssh-snapshot-');
+    await fs.mkdir(path.join(workDir, 'op_kernel'), { recursive: true });
+    const oldPath = path.join(workDir, 'op_kernel', 'old.cpp');
+    await fs.writeFile(oldPath, '// old\n', 'utf8');
+    const remoteCommands: string[] = [];
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@fake-a5',
+      commandExecutor: buildExecutor((remote) => remoteCommands.push(remote)),
+    });
+
+    expect((await runner.build({ workDir, contract: contract() })).ok).toBe(true);
+    await fs.rm(oldPath);
+    await fs.writeFile(path.join(workDir, 'op_kernel', 'new.cpp'), '// new\n', 'utf8');
+    remoteCommands.length = 0;
+    expect((await runner.build({ workDir, contract: contract() })).ok).toBe(true);
+
+    // The second publish must remove the previous remote tree before extracting the
+    // fresh snapshot; a tar overlay would keep old.cpp and feed it to the compiler.
+    expect(
+      remoteCommands.some((cmd) => cmd.includes('rm -rf') && cmd.includes('tar -xf -')),
+    ).toBe(true);
+  });
+
+  it('serializes two interleaved builds of the same worktree', async () => {
+    const workDir = await tempDir('multiops-ssh-interleaved-');
+    await fs.mkdir(path.join(workDir, 'op_kernel'), { recursive: true });
+    await fs.writeFile(path.join(workDir, 'op_kernel', 'k.cpp'), '// k\n', 'utf8');
+    let active = 0;
+    let maxActive = 0;
+    const base = buildExecutor();
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@fake-a5',
+      commandExecutor: async (req) => {
+        if (req.command === 'ssh') {
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          try {
+            return await base(req);
+          } finally {
+            active -= 1;
+          }
+        }
+        return base(req);
+      },
+    });
+
+    const [first, second] = await Promise.all([
+      runner.build({ workDir, contract: contract() }),
+      runner.build({ workDir, contract: contract() }),
+    ]);
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(maxActive).toBe(1);
+  });
+
+  it('cleans .download temp files when publishing the artifact fails', async () => {
+    const workDir = await tempDir('multiops-ssh-rename-');
+    await fs.mkdir(path.join(workDir, 'op_kernel'), { recursive: true });
+    await fs.writeFile(path.join(workDir, 'op_kernel', 'k.cpp'), '// k\n', 'utf8');
+    // A directory at the destination makes rename fail on every supported platform.
+    await fs.mkdir(path.join(workDir, 'build', 'libmultiops_op.so'), { recursive: true });
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@fake-a5',
+      commandExecutor: buildExecutor(),
+    });
+    const result = await runner.build({ workDir, contract: contract() });
+    expect(result.ok).toBe(false);
+    const leftovers = (await fs.readdir(path.join(workDir, 'build'))).filter((name) =>
+      name.includes('.download-'),
+    );
+    expect(leftovers).toEqual([]);
+  });
+});
+
 describe('SSH lifecycle binary transport', () => {
   it('streams tar/high-byte artifact payloads through buffers without text fallback', async () => {
     const workDir = await tempDir('multiops-ssh-binary-');

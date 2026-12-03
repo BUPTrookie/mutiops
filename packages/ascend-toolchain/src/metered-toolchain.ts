@@ -86,6 +86,9 @@ function artifactIdentityOf(result: VerifyResult): ArtifactIdentity | undefined 
     ...(accuracy.sourceSha256 !== undefined ? { sourceSha256: accuracy.sourceSha256 } : {}),
     ...(accuracy.manifestSha256 !== undefined ? { manifestSha256: accuracy.manifestSha256 } : {}),
     ...(accuracy.abiVersion !== undefined ? { abiVersion: accuracy.abiVersion } : {}),
+    ...(result.verificationEvidence?.sanitizer?.artifactSha256 !== undefined
+      ? { sanitizerArtifactSha256: result.verificationEvidence.sanitizer.artifactSha256 }
+      : {}),
   };
 }
 
@@ -102,7 +105,9 @@ function identityMismatch(
     (expected.sourceSha256 !== undefined && expected.sourceSha256 !== actual.sourceSha256) ||
     (expected.manifestSha256 !== undefined &&
       expected.manifestSha256 !== actual.manifestSha256) ||
-    (expected.abiVersion !== undefined && expected.abiVersion !== actual.abiVersion)
+    (expected.abiVersion !== undefined && expected.abiVersion !== actual.abiVersion) ||
+    (expected.sanitizerArtifactSha256 !== undefined &&
+      expected.sanitizerArtifactSha256 !== actual.sanitizerArtifactSha256)
   );
 }
 

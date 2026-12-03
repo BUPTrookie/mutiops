@@ -61,6 +61,8 @@ export interface ArtifactIdentity {
   sourceSha256?: string;
   manifestSha256?: string;
   abiVersion?: number;
+  /** SHA-256 of the runner-built sanitizer-instrumented shared library. */
+  sanitizerArtifactSha256?: string;
 }
 
 export interface VerifyRequest {

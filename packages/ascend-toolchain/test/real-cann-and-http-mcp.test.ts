@@ -434,7 +434,7 @@ describe('RealCANNToolchainRunner', () => {
           path.join(profSubDir, 'op_summary_0.csv'),
           [
             'Op Name,Task Duration(us),aic_mac_ratio,aic_vec_ratio,aic_scalar_ratio,aic_mte2_ratio,pipe_bubble_ratio,gm_bw_amplification',
-            'VectorAdd,20.0,0.08,0.72,0.05,0.22,0.06,1.15',
+            'VectorAdd,90.0,0.08,0.72,0.05,0.22,0.06,1.15',
           ].join('\n'),
           'utf8',
         );
@@ -516,10 +516,11 @@ describe('RealCANNToolchainRunner', () => {
       deviceEnv: { ASCEND_RT_VISIBLE_DEVICES: '1' },
     });
     expect(profRes.ok).toBe(true);
-    expect(profRes.profiling.medianLatencyUs).toBeCloseTo(20.0, 4);
+    // The device-event median (20.2 us) is authoritative; CSV diagnostics never replace it.
+    expect(profRes.profiling.medianLatencyUs).toBeCloseTo(20.2, 4);
     expect(profRes.profiling.primaryBottleneck).toBe('compute_vector');
-    expect(profRes.roofline.speedup).toBeCloseTo(2.5, 4);
-    expect(profRes.roofline.gainOpt).toBeCloseTo(2.0, 4);
+    expect(profRes.roofline.speedup).toBeCloseTo(50 / 20.2, 4);
+    expect(profRes.roofline.gainOpt).toBeCloseTo(40 / 20.2, 4);
     expect(profRes.samplesUs).toEqual([20.5, 20.0, 20.1, 20.2, 20.4]);
 
     // 5. Stage 3 Clean Build verification: strips .git, disables ccache, mounts frozenDir
@@ -832,7 +833,7 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
           'Op Name,Task Type,Task Duration(us),aicore_time(us),aiv_time(us),aiv_vec_ratio,aiv_scalar_ratio,aiv_mte2_ratio,aiv_mte3_ratio',
           'rms_norm_kernel,AI_VECTOR_CORE,6.309,0.0,5.54,0.175,0.228,0.354,0.156',
         ].join('\n');
-        const profiledCase = /--case-ids[\s\S]{0,24}?\b(c[0-9]+)\b/.exec(remoteCmd)?.[1] ?? 'c0';
+        const profiledCase = /--case-ids[\s\S]{0,200}?\b(c[0-9]+)\b/.exec(remoteCmd)?.[1] ?? 'c0';
         return {
           exitCode: 0,
           stdout: `multiops_bench ok (1 cases: ${profiledCase}) abi=2 artifact=${extractArtifactPath(remoteCmd)}\n__MULTIOPS_PROF_BEGIN__\n${csv}\n__MULTIOPS_PROF_END__`,
@@ -889,7 +890,8 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     expect(cleanRes.build.ok).toBe(true);
     expect(cleanRes.verify?.accuracy.passed).toBe(true);
     expect(cleanRes.verify?.sanitizer.zeroError).toBe(true);
-    expect(cleanRes.profile?.profiling.medianLatencyUs).toBeCloseTo(6.309, 3);
+    // Device-event median (7.0 us) wins over the CSV diagnostic value (6.309 us).
+    expect(cleanRes.profile?.profiling.medianLatencyUs).toBeCloseTo(7.0, 4);
     expect(cleanRes.profile?.profiling.mteRatio).toBeCloseTo(0.354, 4);
 
     const sshCalls = recorded.filter((c) => c.command === 'ssh');

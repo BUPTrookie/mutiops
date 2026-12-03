@@ -88,6 +88,9 @@ export interface SshExecResult {
 
 export type SshCommandExecutor = (req: SshExecRequest) => Promise<SshExecResult>;
 
+/** Process-wide serialization for one remote target + directory, shared by runner instances. */
+const REMOTE_WORK_QUEUES = new Map<string, Promise<void>>();
+
 export interface SshRemoteCannRunnerOptions {
   sshTarget: string;
   remoteWorkRoot?: string;
@@ -309,16 +312,6 @@ function toKernelClassName(name: string): string {
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-function deviceFlockCommand(
-  deviceId: string | undefined,
-  script: string,
-  timeoutMs: number | undefined,
-): string {
-  const physicalId = (deviceId ?? '0').replace(/[^a-zA-Z0-9_.-]/g, '_');
-  const seconds = Math.max(1, Math.ceil((timeoutMs ?? 300_000) / 1000));
-  return `flock -w ${seconds} ${shellQuote(`/tmp/multiops-a5-npu-${physicalId}.lock`)} -c ${shellQuote(script)}`;
 }
 
 async function fileExists(targetPath: string): Promise<boolean> {
@@ -575,6 +568,9 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
   private readonly legacyAbiV1: boolean;
   private readonly workerIsolationCommand: readonly string[];
   private readonly now: () => number;
+  /** Devices whose previous remote job has not yet been confirmed terminated. */
+  private readonly quarantinedDevices = new Map<string, string>();
+  private deviceJobSeq = 0;
 
   constructor(options: SshRemoteCannRunnerOptions) {
     this.sshTarget = options.sshTarget;
@@ -610,6 +606,145 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     const base = path.basename(resolved).replace(/[^a-zA-Z0-9._-]/g, '_') || 'work';
     const hash = createHash('sha256').update(resolved).digest('hex').slice(0, 10);
     return `${this.remoteWorkRoot}/${base}-${hash}`;
+  }
+
+  /**
+   * Serialize publishing/building/evaluating the same remote directory. Different worktrees
+   * keep running concurrently, while two builds of the same key can never interleave their
+   * snapshot replacement or artifact registration.
+   */
+  private async withRemoteWorkLock<T>(workDir: string, fn: () => Promise<T>): Promise<T> {
+    const key = `${this.sshTarget}::${this.getRemoteWorkDir(workDir)}`;
+    const previous = REMOTE_WORK_QUEUES.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => gate);
+    REMOTE_WORK_QUEUES.set(key, tail);
+    await previous.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (REMOTE_WORK_QUEUES.get(key) === tail) {
+        REMOTE_WORK_QUEUES.delete(key);
+      }
+    }
+  }
+
+  private deviceKey(deviceId: string | undefined): string {
+    const physical = (deviceId ?? this.defaultDeviceId).replace(/[^a-zA-Z0-9_.-]/g, '_');
+    return `${this.sshTarget}::${physical}`;
+  }
+
+  /**
+   * Bounded remote recovery: try to terminate the recorded job process group and wait
+   * until both its marker file is gone and the physical-device flock is free.
+   */
+  private async confirmRemoteDeviceIdle(
+    deviceId: string | undefined,
+    markerPath: string,
+    lockPath: string,
+  ): Promise<boolean> {
+    const marker = shellQuote(markerPath);
+    const lock = shellQuote(lockPath);
+    const deadlineSeconds = 2;
+    const script =
+      `end=$(( $(date +%s) + ${deadlineSeconds} )); ` +
+      `pid=''; [ -f ${marker} ] && pid=$(cat ${marker} 2>/dev/null || true); ` +
+      `if [ -n "$pid" ]; then kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true; fi; ` +
+      `while [ -f ${marker} ] && [ $(date +%s) -lt $end ]; do sleep 0.1; done; ` +
+      `if [ -f ${marker} ]; then ` +
+      `if [ -n "$pid" ]; then kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; fi; ` +
+      `sleep 0.2; fi; ` +
+      `[ ! -f ${marker} ] || exit 42; ` +
+      `flock -n ${lock} -c true 2>/dev/null || exit 43; exit 0`;
+    try {
+      const res = await this.commandExecutor({
+        command: this.sshBin,
+        args: [...this.sshOptions, this.sshTarget, `bash -lc ${shellQuote(script)}`],
+        cwd: process.cwd(),
+        timeoutMs: 10_000,
+      });
+      return res.exitCode === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Run one device-bound command with a hard remote deadline, a locatable job marker and
+   * a bounded cancel/termination confirmation. If the local SSH process is aborted and
+   * the job cannot be confirmed gone, the device stays quarantined so the next evaluation
+   * cannot silently reuse it while the old candidate may still be running.
+   */
+  private async runDeviceJob(
+    deviceId: string | undefined,
+    script: string,
+    opts: {
+      cwd: string;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      isolate?: boolean;
+    },
+  ): Promise<SshExecResult> {
+    const physical = (deviceId ?? this.defaultDeviceId).replace(/[^a-zA-Z0-9_.-]/g, '_');
+    const key = this.deviceKey(deviceId);
+    const previousMarker = this.quarantinedDevices.get(key);
+    if (previousMarker !== undefined) {
+      const lockPath = `/tmp/multiops-a5-npu-${physical}.lock`;
+      if (await this.confirmRemoteDeviceIdle(deviceId, previousMarker, lockPath)) {
+        this.quarantinedDevices.delete(key);
+      } else {
+        return {
+          exitCode: 125,
+          stdout: '',
+          stderr: `physical device ${physical} is quarantined: the previous remote job has not been confirmed terminated`,
+          durationMs: 1,
+        };
+      }
+    }
+
+    this.deviceJobSeq += 1;
+    const jobId = createHash('sha256')
+      .update(`${this.sshTarget}\0${process.pid}\0${Date.now()}\0${this.deviceJobSeq}`)
+      .digest('hex')
+      .slice(0, 16);
+    const markerPath = `/tmp/multiops-a5-job-${jobId}.pid`;
+    const lockPath = `/tmp/multiops-a5-npu-${physical}.lock`;
+    const timeoutSeconds = Math.max(1, Math.ceil((opts.timeoutMs ?? 300_000) / 1000));
+    const lockSeconds = timeoutSeconds + 5;
+    const wrapper =
+      `setsid timeout --signal=TERM --kill-after=5 ${timeoutSeconds} bash -lc ${shellQuote(script)} & ` +
+      `pid=$!; printf '%s' "$pid" > ${shellQuote(markerPath)}; ` +
+      `wait "$pid"; rc=$?; rm -f ${shellQuote(markerPath)}; exit $rc`;
+    const cmd = `flock -w ${lockSeconds} ${shellQuote(lockPath)} -c ${shellQuote(wrapper)}`;
+    try {
+      return await this.runRemoteBash(cmd, {
+        cwd: opts.cwd,
+        timeoutMs: (opts.timeoutMs ?? 300_000) + 10_000,
+        signal: opts.signal,
+        isolate: opts.isolate,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        const confirmed = await this.confirmRemoteDeviceIdle(deviceId, markerPath, lockPath);
+        if (!confirmed) {
+          this.quarantinedDevices.set(key, markerPath);
+        }
+        throw err;
+      }
+      if (opts.signal?.aborted) {
+        throw createAbortError(opts.signal.reason);
+      }
+      return {
+        exitCode: 127,
+        stdout: '',
+        stderr: `[ssh-executor error] ${err instanceof Error ? err.message : String(err)}`,
+        durationMs: 1,
+      };
+    }
   }
 
   private async runRemoteBash(
@@ -800,11 +935,17 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
 
   async build(req: BuildRequest): Promise<BuildResult> {
     throwIfAborted(req.signal);
+    return this.withRemoteWorkLock(req.workDir, () => this.buildUnlocked(req));
+  }
+
+  private async buildUnlocked(req: BuildRequest): Promise<BuildResult> {
     const startedMs = this.now();
     const remoteDir = this.getRemoteWorkDir(req.workDir);
 
+    // Every build publishes a fresh source snapshot. A plain tar overlay would leave
+    // files that were deleted locally (for example `old.cpp`) visible to the toolchain.
     await this.syncDirectoryToRemote(req.workDir, remoteDir, {
-      cleanRemote: req.clean === true,
+      cleanRemote: true,
       timeoutMs: req.timeoutMs,
       signal: req.signal,
     });
@@ -867,8 +1008,12 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
           const localArtifactPath = path.join(localBuildDir, 'libmultiops_op.so');
           const tempPath = `${localArtifactPath}.download-${process.pid}-${Date.now()}`;
           await fs.mkdir(localBuildDir, { recursive: true });
-          await fs.writeFile(tempPath, buf);
-          await fs.rename(tempPath, localArtifactPath);
+          try {
+            await fs.writeFile(tempPath, buf);
+            await fs.rename(tempPath, localArtifactPath);
+          } finally {
+            await fs.rm(tempPath, { force: true }).catch(() => undefined);
+          }
           artifactPath = localArtifactPath;
         } else {
           ok = false;
@@ -1157,6 +1302,16 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     const pull = async (remotePath: string, localRel: string): Promise<void> => {
       const localPath = path.join(params.workDir, localRel);
       await fs.mkdir(path.dirname(localPath), { recursive: true });
+      // Trusted downloads must prove the bytes match the remote build before they are
+      // registered locally; a corrupted/truncated stream can never become a candidate.
+      const remoteShaRes = await this.runRemoteBashSafe(
+        `sha256sum ${shellQuote(remotePath)} 2>/dev/null | awk '{print $1}'`,
+        { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal },
+      );
+      const remoteSha = remoteShaRes.stdout.trim();
+      if (remoteShaRes.exitCode !== 0 || remoteSha.length === 0) {
+        throw new Error(`failed to hash ${remotePath}: ${remoteShaRes.stderr || 'missing'}`);
+      }
       const res = await this.runRemoteBashSafe(
         `if [ -f ${shellQuote(remotePath)} ]; then cat ${shellQuote(remotePath)}; else exit 42; fi`,
         { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal },
@@ -1168,9 +1323,19 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       if (buf === undefined) {
         throw new Error(`failed to pull ${remotePath}: no binary stream`);
       }
+      const localSha = createHash('sha256').update(buf).digest('hex');
+      if (localSha !== remoteSha) {
+        throw new Error(
+          `downloaded ${remotePath} SHA-256 mismatch (remote=${remoteSha}, local=${localSha})`,
+        );
+      }
       const tempPath = `${localPath}.download-${process.pid}-${Date.now()}`;
-      await fs.writeFile(tempPath, buf);
-      await fs.rename(tempPath, localPath);
+      try {
+        await fs.writeFile(tempPath, buf);
+        await fs.rename(tempPath, localPath);
+      } finally {
+        await fs.rm(tempPath, { force: true }).catch(() => undefined);
+      }
     };
     try {
       await pull(`${remoteDriver}/build/libmultiops_op.so`, layout.soRel);
@@ -1231,6 +1396,10 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
 
   async verifyAccuracyAndMemory(req: VerifyRequest): Promise<VerifyResult> {
     throwIfAborted(req.signal);
+    return this.withRemoteWorkLock(req.workDir, () => this.verifyAccuracyAndMemoryUnlocked(req));
+  }
+
+  private async verifyAccuracyAndMemoryUnlocked(req: VerifyRequest): Promise<VerifyResult> {
     const startedMs = this.now();
     const deviceId = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? this.defaultDeviceId;
 
@@ -1336,6 +1505,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     const requiredIdentity = req.expectedArtifactIdentity;
     if (requiredIdentity !== undefined) {
       const actualSourceSha = await computeSourceSetSha256(req.workDir);
+      const actualSanSha = await sha256OfFile(path.join(req.workDir, layout.sanSoRel));
       const identityMismatch =
         (requiredIdentity.artifactSha256 !== undefined &&
           requiredIdentity.artifactSha256 !== expectedSoSha256) ||
@@ -1344,7 +1514,9 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         (requiredIdentity.manifestSha256 !== undefined &&
           requiredIdentity.manifestSha256 !== expectedManifestSha256) ||
         (requiredIdentity.abiVersion !== undefined &&
-          requiredIdentity.abiVersion !== abiVersion);
+          requiredIdentity.abiVersion !== abiVersion) ||
+        (requiredIdentity.sanitizerArtifactSha256 !== undefined &&
+          requiredIdentity.sanitizerArtifactSha256 !== actualSanSha);
       if (identityMismatch) {
         const reason = 'R2 artifact identity does not match the registered R1 candidate';
         return {
@@ -1375,14 +1547,14 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       ' --require-npu',
     ].join('');
     const verifyFlags = isSmoke ? ' --smoke-only --max-cases 2' : '';
-    const goldenCmd = deviceFlockCommand(deviceId, [
+    const goldenScript = [
       this.buildCannEnvPrefix(deviceId),
       `cd ${shellQuote(remoteDir)}`,
       `${shellQuote(this.pythonBin)} ${layout.verifierRel} --work-dir . --frozen-dir ./frozen --worker-script ${layout.workerRel} --so ${shellQuote(remoteSo)} --abi-version ${abiVersion} --isolation-command ${shellQuote(JSON.stringify(this.workerIsolationCommand))}${expectationFlags}${verifyFlags}`,
-    ].join(' && '), req.timeoutMs);
+    ].join(' && ');
     // The trusted verifier parent runs outside the candidate domain and only the worker
     // subprocess is launched through the isolation command.
-    const pyRes = await this.runRemoteBashSafe(goldenCmd, {
+    const pyRes = await this.runDeviceJob(deviceId, goldenScript, {
       cwd: req.workDir,
       timeoutMs: req.timeoutMs,
       signal: req.signal,
@@ -1395,7 +1567,9 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     let executedCaseIds = extractExecutedCaseIds(pyRes.stdout);
     if (pyRes.exitCode !== 0) {
       accuracyToolFailure = true;
-      accuracyFailureReason = `Double-golden driver exited with code ${pyRes.exitCode}`;
+      accuracyFailureReason = pyRes.stderr.includes('quarantined')
+        ? pyRes.stderr.trim()
+        : `Double-golden driver exited with code ${pyRes.exitCode}`;
       accuracy = { ...emptyAccuracyResult(accuracyFailureReason), executedCaseIds };
     } else {
       try {
@@ -1499,12 +1673,40 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       sanExitCode = 0;
     } else {
       const remoteSanSo = `${remoteDir}/${layout.sanSoRel}`;
-      const sanCmd = deviceFlockCommand(deviceId, [
+      // Verify the actual sanitizer-instrumented library before launching the sanitizer.
+      // A stale/mismatched remote file must never execute candidate code.
+      const expectedSanSha =
+        req.expectedArtifactIdentity?.sanitizerArtifactSha256 ??
+        (await sha256OfFile(path.join(req.workDir, layout.sanSoRel)));
+      const sanPreflight = await this.runRemoteBashSafe(
+        `sha256sum ${shellQuote(remoteSanSo)} 2>/dev/null | awk '{print $1}'`,
+        { cwd: req.workDir, timeoutMs: req.timeoutMs, signal: req.signal },
+      );
+      const actualRemoteSanSha = sanPreflight.stdout.trim();
+      if (
+        expectedSanSha === undefined ||
+        sanPreflight.exitCode !== 0 ||
+        actualRemoteSanSha !== expectedSanSha
+      ) {
+        sanitizerToolFailure = true;
+        sanitizerFailureReason = `sanitizer artifact SHA-256 ${actualRemoteSanSha || 'missing'} does not match the registered ${expectedSanSha ?? 'missing'} value before execution`;
+        sanitizer = {
+          passed: false,
+          zeroError: false,
+          issueCount: 1,
+          issues: [{ kind: 'other', message: sanitizerFailureReason }],
+          rawSummary: sanitizerFailureReason,
+          completed: false,
+          executedCaseIds: [],
+        };
+        sanLog = `[ssh-mssanitizer preflight] ${sanitizerFailureReason}`;
+      } else {
+      const sanScript = [
         this.buildCannEnvPrefix(deviceId),
         `cd ${shellQuote(remoteDir)}`,
         `mssanitizer -t memcheck -- ${layout.sanBenchRel} --warmup 0 --repeat 1 --case-ids ${shellQuote(expectedCaseIds.join(','))} --artifact-path ${shellQuote(remoteSanSo)}`,
-      ].join(' && '), req.timeoutMs);
-      const sanRes = await this.runRemoteBashSafe(sanCmd, {
+      ].join(' && ');
+      const sanRes = await this.runDeviceJob(deviceId, sanScript, {
         cwd: req.workDir,
         timeoutMs: req.timeoutMs,
         signal: req.signal,
@@ -1529,8 +1731,8 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
           { cwd: req.workDir, timeoutMs: req.timeoutMs, signal: req.signal },
         );
         const actualSha = remoteSha.stdout.trim();
-        const expectedSanSha = await sha256OfFile(path.join(req.workDir, layout.sanSoRel));
-        if (expectedSanSha === undefined || actualSha !== expectedSanSha) {
+        const expectedSanShaAfterRun = await sha256OfFile(path.join(req.workDir, layout.sanSoRel));
+        if (expectedSanShaAfterRun === undefined || actualSha !== expectedSanShaAfterRun) {
           sanitizerToolFailure = true;
           sanitizerFailureReason = `sanitizer loaded artifact SHA-256 ${actualSha || 'unknown'} does not match the runner-built sanitizer library`;
         }
@@ -1575,6 +1777,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
           rawSummary: sanitizerFailureReason,
           ...(completedSummary !== undefined ? { completedSummary } : {}),
         };
+      }
       }
     }
 
@@ -1654,6 +1857,10 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
 
   async benchmarkAndProfile(req: ProfileRequest): Promise<ProfileResult> {
     throwIfAborted(req.signal);
+    return this.withRemoteWorkLock(req.workDir, () => this.benchmarkAndProfileUnlocked(req));
+  }
+
+  private async benchmarkAndProfileUnlocked(req: ProfileRequest): Promise<ProfileResult> {
     const startedMs = this.now();
     const deviceId = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? this.defaultDeviceId;
     const warmupRuns = req.warmupRuns ?? 2;
@@ -1753,12 +1960,12 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         : '',
       ' --require-npu',
     ].join('');
-    const benchCmd = deviceFlockCommand(deviceId, [
+    const benchScript = [
       this.buildCannEnvPrefix(deviceId),
       `cd ${shellQuote(remoteDir)}`,
       `${shellQuote(this.pythonBin)} ${layout.streamBenchRel} --work-dir . --frozen-dir ./frozen --so ${shellQuote(remoteSo)} --abi-version ${abiVersion} --warmup ${warmupRuns} --repeat ${repeatRuns}${benchExpectations}`,
-    ].join(' && '), req.timeoutMs);
-    const benchRes = await this.runRemoteBashSafe(benchCmd, {
+    ].join(' && ');
+    const benchRes = await this.runDeviceJob(deviceId, benchScript, {
       cwd: req.workDir,
       timeoutMs: req.timeoutMs,
       signal: req.signal,
@@ -1834,7 +2041,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       for (let index = 0; index < expectedCaseIds.length; index += 1) {
         const caseId = expectedCaseIds[index]!;
         const outDir = `./prof_out_${index}`;
-        const profCmd = deviceFlockCommand(deviceId, [
+        const profScript = [
           this.buildCannEnvPrefix(deviceId),
           `cd ${shellQuote(remoteDir)}`,
           `rm -rf ${outDir} && mkdir -p ${outDir}`,
@@ -1843,8 +2050,8 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
           `echo ${shellQuote(PROF_BEGIN_MARKER)}`,
           'if [ -n "$SUMMARY_CSV" ] && [ -f "$SUMMARY_CSV" ]; then cat "$SUMMARY_CSV"; fi',
           `echo ${shellQuote(PROF_END_MARKER)}`,
-        ].join(' && '), req.timeoutMs);
-        const profRes = await this.runRemoteBashSafe(profCmd, {
+        ].join(' && ');
+        const profRes = await this.runDeviceJob(deviceId, profScript, {
           cwd: req.workDir,
           timeoutMs: req.timeoutMs,
           signal: req.signal,
@@ -1912,7 +2119,21 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
 
     const pPeak = req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec;
     const bPeak = req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec;
-    const tBestUs = profiling.medianLatencyUs;
+    // Device-event primary measurement is the single timing authority; msprof CSV only
+    // contributes bottleneck/diagnostics fields.
+    const devicePrimaryUs = benchParsed?.medianLatencyUs;
+    const deviceTimingValid =
+      devicePrimaryUs !== undefined &&
+      Number.isFinite(devicePrimaryUs) &&
+      devicePrimaryUs > 0 &&
+      benchParsed?.validMeasurements !== false;
+    if (!deviceTimingValid && benchFailureReason === undefined) {
+      benchFailureReason = 'no valid device-event primary measurement';
+    }
+    if (deviceTimingValid) {
+      profiling = { ...profiling, medianLatencyUs: devicePrimaryUs };
+    }
+    const tBestUs = deviceTimingValid ? devicePrimaryUs : profiling.medianLatencyUs;
     const tBaseUs = req.baselineLatencyUs ?? tBestUs;
     const tFirstUs = req.firstCandidateLatencyUs ?? tBestUs;
     const roofline = computeRooflineMetrics({
@@ -1949,8 +2170,8 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       ...(Object.keys(msprofMedianByCase).length > 0 || benchParsed?.perCaseLatenciesUs
         ? {
             perCaseLatenciesUs: {
-              ...(benchParsed?.perCaseLatenciesUs ?? {}),
               ...msprofMedianByCase,
+              ...(benchParsed?.perCaseLatenciesUs ?? {}),
             },
           }
         : {}),
@@ -1959,8 +2180,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       benchParsed?.primaryShapeLatencyUs !== undefined
         ? {
             primaryShapeLatencyUs:
-              msprofMedianByCase[manifest.primaryCaseId] ??
-              benchParsed?.primaryShapeLatencyUs,
+              benchParsed?.primaryShapeLatencyUs ?? devicePrimaryUs,
           }
         : {}),
       ...(benchParsed?.geoMeanLatencyUs !== undefined
