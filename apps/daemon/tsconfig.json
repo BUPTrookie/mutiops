@@ -1,0 +1,40 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    {
+      "path": "../../packages/contracts"
+    },
+    {
+      "path": "../../packages/stage2-spi"
+    },
+    {
+      "path": "../../packages/workspace-manager"
+    },
+    {
+      "path": "../../packages/rag-engine"
+    },
+    {
+      "path": "../../packages/ascend-toolchain"
+    },
+    {
+      "path": "../../packages/agent-harness"
+    },
+    {
+      "path": "../../packages/stage1-design"
+    },
+    {
+      "path": "../../packages/stage2-strategies"
+    },
+    {
+      "path": "../../packages/stage3-verify"
+    },
+    {
+      "path": "../../packages/workflow-engine"
+    }
+  ]
+}

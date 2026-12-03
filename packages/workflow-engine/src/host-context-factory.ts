@@ -1,0 +1,702 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import {
+  BudgetExhaustedError,
+  type BudgetTracker,
+  type HttpMcpRelayServer,
+  type MeteredToolchainService,
+} from '@multiops/ascend-toolchain';
+import type {
+  AgentErrorCode,
+  FrozenSpecContract,
+  ProfilingBottleneckSummary,
+  RagSnippet,
+  RooflineMetrics,
+  Stage2DomainEvent,
+  TaskMeta,
+} from '@multiops/contracts';
+import type { LocalHybridRagEngine } from '@multiops/rag-engine';
+import type {
+  AgentHarnessInstance,
+  AgentHarnessRegistry,
+  BranchWorkspaceHandle,
+  BuildResult,
+  CandidateCommitMeta,
+  CandidateSnapshot,
+  HumanAssistanceRequest,
+  HumanAssistanceResponse,
+  InitProjectResult,
+  ProfileResult,
+  RagAntiPatternQuery,
+  ScopedMcpEndpoint,
+  ScopedMcpToolCall,
+  ScopedMcpToolResult,
+  Stage2HostContext,
+  ToolchainProfileOptions,
+  ToolchainVerifyOptions,
+  UnifiedDiffResult,
+  VerifyResult,
+} from '@multiops/stage2-spi';
+import {
+  writeFileAtomic,
+  type Stage2GitWorkspace,
+  type TaskWorkspaceManager,
+} from '@multiops/workspace-manager';
+
+/**
+ * Dependencies required to assemble a guardrailed `Stage2HostContext`.
+ */
+export interface CreateStage2HostContextDeps {
+  taskMeta: TaskMeta;
+  stageRevision: number;
+  frozenContract: FrozenSpecContract;
+  frozenDirPath: string;
+  workspaceManager: TaskWorkspaceManager;
+  gitWorkspace: Stage2GitWorkspace;
+  meteredToolchain: MeteredToolchainService;
+  ragEngine: LocalHybridRagEngine;
+  harnessRegistry: AgentHarnessRegistry;
+  budgetTracker: BudgetTracker;
+  mcpRelayServer?: HttpMcpRelayServer;
+  reworkDiagnostic?: Stage2HostContext['reworkDiagnostic'];
+  abortSignal?: AbortSignal;
+  dispatchId?: string;
+  baselineLatencyUs?: number;
+  firstCandidateLatencyUs?: number;
+  onLatencyUpdated?: (baselineLatencyUs: number, firstCandidateLatencyUs: number) => void;
+  onHumanAssistanceRequest?: (req: HumanAssistanceRequest) => Promise<HumanAssistanceResponse>;
+  emitDomainEvent?: (event: Stage2DomainEvent) => Promise<void>;
+}
+
+function combineSignals(
+  ...signals: Array<AbortSignal | undefined>
+): AbortSignal {
+  const present = signals.filter((s): s is AbortSignal => s !== undefined);
+  if (present.length === 0) {
+    return new AbortController().signal;
+  }
+  if (present.length === 1) {
+    return present[0]!;
+  }
+  return AbortSignal.any(present);
+}
+
+function mapToolErrorCode(err: unknown): AgentErrorCode {
+  if (err instanceof BudgetExhaustedError) {
+    return 'QUOTA_EXCEEDED';
+  }
+  if (err instanceof Error && err.name === 'AbortError') {
+    return 'ABORTED';
+  }
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    typeof (err as { code: unknown }).code === 'string'
+  ) {
+    const code = (err as { code: string }).code;
+    if (code === 'LOCAL_QUOTA_EXCEEDED' || code === 'GLOBAL_BUDGET_EXHAUSTED') {
+      return 'QUOTA_EXCEEDED';
+    }
+    if (code === 'RAG_NOT_ALLOWED' || code === 'DISPATCH_REVOKED') {
+      return 'PERMISSION_DENIED';
+    }
+  }
+  return 'TOOLCHAIN_RUNTIME_ERROR';
+}
+
+function countDiffLines(patch: string): { insertions: number; deletions: number } {
+  const lines = patch.split(/\r?\n/);
+  let insertions = 0;
+  let deletions = 0;
+  for (const line of lines) {
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      insertions += 1;
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      deletions += 1;
+    }
+  }
+  return { insertions, deletions };
+}
+
+function resolveHarnessByRole(
+  taskMeta: TaskMeta,
+  harnessRegistry: AgentHarnessRegistry,
+  role: string,
+): AgentHarnessInstance {
+  const taskAware = harnessRegistry as AgentHarnessRegistry & {
+    resolveForTaskRole?: (taskMeta: TaskMeta, role: string) => AgentHarnessInstance;
+  };
+  if (typeof taskAware.resolveForTaskRole === 'function') {
+    return taskAware.resolveForTaskRole(taskMeta, role);
+  }
+  const binding = taskMeta.config.roleBindings.find((b) => b.role === role);
+  if (binding) {
+    const bound = harnessRegistry.get(binding.instanceId);
+    if (bound) {
+      return bound;
+    }
+  }
+  return harnessRegistry.resolveForRole(role);
+}
+
+/**
+ * Assemble a strictly typed, guardrailed `Stage2HostContext` bridging workspace branches,
+ * metered Ascend toolchain execution with real raw-log persistence, isolated RAG ablation,
+ * budget B enforcement, heterogeneous harnesses, and human-in-the-loop callbacks.
+ */
+export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stage2HostContext {
+  const {
+    taskMeta,
+    stageRevision,
+    frozenContract,
+    frozenDirPath,
+    workspaceManager,
+    gitWorkspace,
+    meteredToolchain,
+    ragEngine,
+    harnessRegistry,
+    budgetTracker,
+  } = deps;
+
+  const taskId = taskMeta.taskId;
+  const layout = workspaceManager.getLayout(taskId);
+  const contextDispatchId =
+    deps.dispatchId ?? `s2-r${stageRevision}-${crypto.randomUUID().slice(0, 8)}`;
+
+  const branchCreatedAt = new Map<string, string>();
+  const branchWorktrees = new Map<string, string>();
+  const branchHeadRefs = new Map<string, string>();
+  const emittedCreatedBranches = new Set<string>();
+  const emittedCommitRefs = new Map<string, boolean>();
+  const pendingRollbackKeys = new Set<string>();
+
+  let candidateSeq = 0;
+  let logSeq = 0;
+  let baselineLatencyUs = deps.baselineLatencyUs;
+  let firstCandidateLatencyUs = deps.firstCandidateLatencyUs;
+
+  const abortSignal = combineSignals(budgetTracker.signal, deps.abortSignal);
+  let eventEmitQueue: Promise<void> = Promise.resolve();
+  let gitMutationQueue: Promise<void> = Promise.resolve();
+
+  const enqueueSerial = <T>(
+    getQueue: () => Promise<void>,
+    setQueue: (next: Promise<void>) => void,
+    task: () => Promise<T>,
+  ): Promise<T> => {
+    const run = getQueue().then(task, task);
+    setQueue(
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
+  };
+
+  const withGitMutationLock = <T>(task: () => Promise<T>): Promise<T> =>
+    enqueueSerial(
+      () => gitMutationQueue,
+      (next) => {
+        gitMutationQueue = next;
+      },
+      task,
+    );
+
+  const rawEmitDomainEvent =
+    deps.emitDomainEvent ??
+    (async (event: Stage2DomainEvent): Promise<void> => {
+      await workspaceManager.appendEvent(taskId, {
+        taskId,
+        stageRevision,
+        type: 'stage2.domain',
+        payload: event,
+      });
+    });
+
+  const emitDomainEvent = (event: Stage2DomainEvent): Promise<void> =>
+    enqueueSerial(
+      () => eventEmitQueue,
+      (next) => {
+        eventEmitQueue = next;
+      },
+      () => rawEmitDomainEvent(event),
+    );
+
+  const persistRawLog = async (prefix: string, branchId: string, rawLog: string): Promise<string> => {
+    logSeq += 1;
+    const safeBranch = branchId.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const dispatchDir = layout.getDispatchDir(contextDispatchId);
+    const logPath = path.join(dispatchDir, `${prefix}-${logSeq}-${safeBranch}.log`);
+    await writeFileAtomic(logPath, rawLog);
+    return logPath;
+  };
+
+  const resolveWorktree = async (branchId: string): Promise<string> => {
+    const cached = branchWorktrees.get(branchId);
+    if (cached) {
+      return cached;
+    }
+    const listed = await gitWorkspace.listBranches();
+    const found = listed.find((b) => b.branchId === branchId);
+    if (!found) {
+      throw new Error(`Stage 2 branch "${branchId}" does not exist`);
+    }
+    branchWorktrees.set(branchId, found.worktreePath);
+    return found.worktreePath;
+  };
+
+  const recordLatencySample = (medianLatencyUs: number): void => {
+    let updated = false;
+    if (baselineLatencyUs === undefined) {
+      baselineLatencyUs = medianLatencyUs;
+      updated = true;
+    }
+    if (firstCandidateLatencyUs === undefined) {
+      firstCandidateLatencyUs = medianLatencyUs;
+      updated = true;
+    }
+    if (updated && baselineLatencyUs !== undefined && firstCandidateLatencyUs !== undefined) {
+      deps.onLatencyUpdated?.(baselineLatencyUs, firstCandidateLatencyUs);
+    }
+  };
+
+  const hostContext: Stage2HostContext = {
+    taskId,
+    stageRevision,
+    frozenContract,
+    frozenDirReadOnlyPath: frozenDirPath,
+    ...(deps.reworkDiagnostic !== undefined ? { reworkDiagnostic: deps.reworkDiagnostic } : {}),
+    abortSignal,
+
+    workspace: {
+      async createBranch(branchId: string, fromCandidateRef?: string): Promise<BranchWorkspaceHandle> {
+        return withGitMutationLock(async () => {
+          budgetTracker.registerBranch(branchId);
+          const handle = await gitWorkspace.createBranch(branchId, fromCandidateRef);
+          const nowIso = new Date().toISOString();
+          branchCreatedAt.set(branchId, nowIso);
+          branchWorktrees.set(branchId, handle.worktreePath);
+          if (fromCandidateRef) {
+            branchHeadRefs.set(branchId, fromCandidateRef);
+          }
+          emittedCreatedBranches.add(branchId);
+          await emitDomainEvent({
+            kind: 'branch.created',
+            branchId,
+            ...(fromCandidateRef ? { fromCandidateRef } : {}),
+          });
+          return {
+            branchId: handle.branchId,
+            worktreePath: handle.worktreePath,
+            ...(handle.baseCandidateRef ? { baseCandidateRef: handle.baseCandidateRef } : {}),
+            ...(fromCandidateRef ? { headCandidateRef: fromCandidateRef } : {}),
+            createdAt: nowIso,
+          };
+        });
+      },
+
+      async listBranches(): Promise<BranchWorkspaceHandle[]> {
+        const branches = await gitWorkspace.listBranches();
+        return branches.map((b) => {
+          branchWorktrees.set(b.branchId, b.worktreePath);
+          const createdAt = branchCreatedAt.get(b.branchId) ?? new Date().toISOString();
+          branchCreatedAt.set(b.branchId, createdAt);
+          const headRef = branchHeadRefs.get(b.branchId);
+          return {
+            branchId: b.branchId,
+            worktreePath: b.worktreePath,
+            ...(b.baseCandidateRef ? { baseCandidateRef: b.baseCandidateRef } : {}),
+            ...(headRef ? { headCandidateRef: headRef } : {}),
+            createdAt,
+          };
+        });
+      },
+
+      async commitCandidate(
+        branchId: string,
+        meta: CandidateCommitMeta,
+      ): Promise<CandidateSnapshot> {
+        const snap = await withGitMutationLock(async () => {
+          candidateSeq += 1;
+          const candidateId = meta.candidateId ?? `cand-r${stageRevision}-${candidateSeq}`;
+          const committed = await gitWorkspace.commitCandidate(branchId, {
+            candidateId,
+            summary: meta.summary,
+            ...(meta.tags ? { tags: meta.tags } : {}),
+          });
+          branchHeadRefs.set(branchId, committed.candidateRef);
+          emittedCommitRefs.set(`${branchId}\0${committed.candidateRef}`, Boolean(meta.metrics));
+          return committed;
+        });
+        await emitDomainEvent({
+          kind: 'candidate.committed',
+          branchId,
+          candidateId: snap.candidateId,
+          candidateRef: snap.candidateRef,
+          ...(meta.metrics ? { metrics: meta.metrics } : {}),
+        });
+        return {
+          candidateId: snap.candidateId,
+          branchId: snap.branchId,
+          candidateRef: snap.candidateRef,
+          commitSha: snap.commitSha,
+          summary: snap.summary,
+          ...(meta.metrics ? { metrics: meta.metrics } : {}),
+          createdAt: snap.createdAt,
+        };
+      },
+
+      async rollbackBranch(branchId: string, toCandidateRef: string): Promise<void> {
+        await withGitMutationLock(async () => {
+          await gitWorkspace.rollbackBranch(branchId, toCandidateRef);
+          branchHeadRefs.set(branchId, toCandidateRef);
+          pendingRollbackKeys.add(`${branchId}\0${toCandidateRef}`);
+        });
+        await emitDomainEvent({
+          kind: 'branch.rolled_back',
+          branchId,
+          toCandidateRef,
+          reason: 'Rolled back branch to prior candidate snapshot',
+        });
+      },
+
+      async diffCandidates(baseRef: string, targetRef: string): Promise<UnifiedDiffResult> {
+        const diff = await gitWorkspace.diffCandidates(baseRef, targetRef);
+        const { insertions, deletions } = countDiffLines(diff.unifiedDiff);
+        return {
+          baseRef: diff.baseRef,
+          targetRef: diff.targetRef,
+          patch: diff.unifiedDiff,
+          filesChanged: diff.changedFiles,
+          insertions,
+          deletions,
+        };
+      },
+    },
+
+    toolchain: {
+      async initOperatorProject(branchId: string): Promise<InitProjectResult> {
+        const workDir = await resolveWorktree(branchId);
+        const res = await meteredToolchain.initOperatorProject({
+          workDir,
+          contract: frozenContract,
+          signal: abortSignal,
+        });
+        return {
+          ok: res.ok,
+          branchId,
+          projectPath: res.projectDir,
+          generatedFiles: res.generatedFiles,
+          ...(res.message ? { message: res.message } : {}),
+        };
+      },
+
+      async build(
+        branchId: string,
+        opts?: { clean?: boolean; timeoutMs?: number },
+      ): Promise<BuildResult> {
+        const workDir = await resolveWorktree(branchId);
+        const res = await meteredToolchain.build({
+          workDir,
+          operatorName: frozenContract.operatorName,
+          clean: opts?.clean,
+          timeoutMs: opts?.timeoutMs,
+          signal: abortSignal,
+        });
+        const rawLogRef = await persistRawLog('build', branchId, res.rawLog);
+        return {
+          ok: res.ok,
+          durationMs: res.durationMs,
+          exitCode: res.exitCode,
+          diagnostics: res.diagnostics,
+          rawLogRef,
+          ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}),
+        };
+      },
+
+      async verifyAccuracyAndMemory(
+        branchId: string,
+        opts?: ToolchainVerifyOptions,
+      ): Promise<VerifyResult> {
+        const workDir = await resolveWorktree(branchId);
+        const res = await meteredToolchain.verifyAccuracyAndMemory({
+          workDir,
+          contract: frozenContract,
+          frozenDirPath,
+          timeoutMs: opts?.timeoutMs,
+          smokeOnly: opts?.smokeOnly,
+          maxRung: opts?.maxRung,
+          skipSanitizer: opts?.skipSanitizer,
+          signal: abortSignal,
+        });
+        const rawLogRef = await persistRawLog('verify', branchId, res.rawLog);
+        return {
+          ok: res.ok,
+          accuracy: res.accuracy,
+          sanitizer: res.sanitizer,
+          ...(res.achievedRung !== undefined ? { achievedRung: res.achievedRung } : {}),
+          evalConsumed: 1,
+          durationMs: res.durationMs,
+          rawLogRef,
+        };
+      },
+
+      async benchmarkAndProfile(
+        branchId: string,
+        opts?: ToolchainProfileOptions,
+      ): Promise<ProfileResult> {
+        const workDir = await resolveWorktree(branchId);
+        const res = await meteredToolchain.benchmarkAndProfile({
+          workDir,
+          contract: frozenContract,
+          ...(frozenDirPath !== undefined ? { frozenDirPath } : {}),
+          baselineLatencyUs,
+          firstCandidateLatencyUs,
+          pPeakOpsPerSec: taskMeta.environment.pPeakOpsPerSec,
+          bPeakBytesPerSec: taskMeta.environment.bPeakBytesPerSec,
+          warmupRuns: opts?.warmupRuns,
+          repeatRuns: opts?.repeatRuns,
+          timeoutMs: opts?.timeoutMs,
+          smokeOnly: opts?.smokeOnly,
+          maxRung: opts?.maxRung,
+          skipSanitizer: opts?.skipSanitizer,
+          signal: abortSignal,
+        });
+        recordLatencySample(res.profiling.medianLatencyUs);
+        const rawLogRef = await persistRawLog('profile', branchId, res.rawLog);
+        await emitDomainEvent({
+          kind: 'profiling.collected',
+          branchId,
+          summary: res.profiling,
+          roofline: res.roofline,
+        });
+        return {
+          ok: res.ok,
+          medianLatencyUs: res.profiling.medianLatencyUs,
+          speedupVsBase: res.roofline.speedup,
+          gainVsFirst: res.roofline.gainOpt,
+          roofline: res.roofline,
+          bottleneck: res.profiling,
+          ...(res.achievedRung !== undefined ? { achievedRung: res.achievedRung } : {}),
+          evalConsumed: 1,
+          durationMs: res.durationMs,
+          rawLogRef,
+        };
+      },
+
+      async issueBranchMcpRelay(
+        branchId: string,
+        opts: { maxEvalQuota: number; allowRag: boolean },
+      ): Promise<ScopedMcpEndpoint> {
+        const worktreePath = await resolveWorktree(branchId);
+        const effectiveAllowRag = opts.allowRag && taskMeta.config.enableRag && ragEngine.enabled;
+        const dispatcher = meteredToolchain.issueBranchMcpRelay({
+          taskId,
+          branchId,
+          worktreePath,
+          contract: frozenContract,
+          maxEvalQuota: opts.maxEvalQuota,
+          allowRag: effectiveAllowRag,
+          ragPort: hostContext.rag,
+          frozenDirPath,
+          baselineLatencyUs,
+          firstCandidateLatencyUs,
+          pPeakOpsPerSec: taskMeta.environment.pPeakOpsPerSec,
+          bPeakBytesPerSec: taskMeta.environment.bPeakBytesPerSec,
+        });
+
+        const rawInvoke = dispatcher.invoke.bind(dispatcher);
+        dispatcher.invoke = async (toolName: string, args: unknown = {}): Promise<unknown> => {
+          const rawOutput = await rawInvoke(toolName, args);
+          let enrichedOutput = rawOutput;
+
+          if (
+            typeof rawOutput === 'object' &&
+            rawOutput !== null &&
+            'rawLog' in rawOutput &&
+            typeof (rawOutput as { rawLog: unknown }).rawLog === 'string'
+          ) {
+            const rawLog = (rawOutput as { rawLog: string }).rawLog;
+            const prefix =
+              toolName === 'ascend_build'
+                ? 'relay-build'
+                : toolName === 'ascend_verify'
+                  ? 'relay-verify'
+                  : toolName === 'ascend_profile'
+                    ? 'relay-profile'
+                    : 'relay-tool';
+            const rawLogRef = await persistRawLog(prefix, branchId, rawLog);
+            enrichedOutput = { ...(rawOutput as Record<string, unknown>), rawLogRef };
+          }
+
+          if (toolName === 'ascend_profile' && typeof rawOutput === 'object' && rawOutput !== null) {
+            const prof = rawOutput as {
+              profiling?: ProfilingBottleneckSummary;
+              roofline?: RooflineMetrics;
+            };
+            if (prof.profiling) {
+              recordLatencySample(prof.profiling.medianLatencyUs);
+              await emitDomainEvent({
+                kind: 'profiling.collected',
+                branchId,
+                summary: prof.profiling,
+                ...(prof.roofline ? { roofline: prof.roofline } : {}),
+              });
+            }
+          }
+
+          return enrichedOutput;
+        };
+
+        const descriptor = dispatcher.getEndpoint();
+        const mounted = deps.mcpRelayServer?.getAddress()
+          ? deps.mcpRelayServer.mountDispatcher(dispatcher)
+          : undefined;
+
+        return {
+          endpointId: descriptor.endpointId,
+          url: mounted ? mounted.url : `mcp://local-relay/${descriptor.endpointId}`,
+          bearerToken: descriptor.token,
+          branchId: descriptor.branchId,
+          allowedTools: descriptor.allowedTools,
+          maxEvalQuota: descriptor.maxEvalQuota,
+          allowRag: descriptor.allowRag,
+          async invokeTool(call: ScopedMcpToolCall): Promise<ScopedMcpToolResult> {
+            const startedMs = Date.now();
+            try {
+              const enrichedOutput = await dispatcher.invoke(call.toolName, call.arguments);
+              return {
+                ok: true,
+                output: enrichedOutput,
+                textSummary: `${call.toolName} succeeded`,
+                durationMs: Math.max(0, Date.now() - startedMs),
+              };
+            } catch (err) {
+              return {
+                ok: false,
+                errorCode: mapToolErrorCode(err),
+                errorMessage: err instanceof Error ? err.message : String(err),
+                durationMs: Math.max(0, Date.now() - startedMs),
+              };
+            }
+          },
+          async revoke(): Promise<void> {
+            if (mounted) {
+              await mounted.revoke('Dispatch completed');
+            } else {
+              dispatcher.revoke('Dispatch completed');
+            }
+          },
+        };
+      },
+    },
+
+    harnesses: {
+      resolveForRole: (role) => resolveHarnessByRole(taskMeta, harnessRegistry, role),
+    },
+
+    rag: {
+      get enabled(): boolean {
+        // Task-level enableRag ablation switch is evaluated per-context without mutating global ragEngine state.
+        return taskMeta.config.enableRag && ragEngine.enabled;
+      },
+      async queryStaticSpecs(query) {
+        if (!taskMeta.config.enableRag || !ragEngine.enabled) {
+          return [];
+        }
+        return ragEngine.queryStaticSpecs(query);
+      },
+      async queryRefactorCases(query) {
+        if (!taskMeta.config.enableRag || !ragEngine.enabled) {
+          return [];
+        }
+        return ragEngine.queryRefactorCases({
+          ...query,
+          includeAntiPatterns: query.includeAntiPatterns ?? true,
+          targetSoc: query.targetSoc ?? taskMeta.environment.npuDeviceName,
+          cannVersion: query.cannVersion ?? taskMeta.environment.cannVersion,
+        });
+      },
+      async queryAntiPatterns(
+        query: RagAntiPatternQuery & {
+          queryText?: string;
+          operatorCategory?: string;
+          includeAntiPatterns?: boolean;
+        },
+      ): Promise<RagSnippet[]> {
+        if (!taskMeta.config.enableRag || !ragEngine.enabled || query.includeAntiPatterns === false) {
+          return [];
+        }
+        return ragEngine.queryAntiPatterns({
+          ...query,
+          targetSoc: query.targetSoc ?? taskMeta.environment.npuDeviceName,
+          cannVersion: query.cannVersion ?? taskMeta.environment.cannVersion,
+        });
+      },
+      async recordAntiPattern(record) {
+        // Respect the task-level `enableRag` ablation and backfill the active hardware
+        // fingerprint when a strategy omits it.
+        if (!taskMeta.config.enableRag || !ragEngine.enabled) {
+          return;
+        }
+        await ragEngine.recordAntiPattern({
+          ...record,
+          targetSoc: record.targetSoc ?? taskMeta.environment.npuDeviceName,
+          cannVersion: record.cannVersion ?? taskMeta.environment.cannVersion,
+        });
+      },
+    },
+
+    budget: {
+      getSnapshot: () => budgetTracker.getSnapshot(),
+      hasEvalBudget: (needed?: number) => budgetTracker.hasEvalBudget(needed),
+    },
+
+    state: {
+      saveStrategyCheckpoint: (opaqueState) => workspaceManager.saveStage2State(taskId, opaqueState),
+      loadStrategyCheckpoint: <T>() => workspaceManager.loadStage2State<T>(taskId),
+      async emitEvent(event: Stage2DomainEvent): Promise<void> {
+        if (event.kind === 'branch.created') {
+          if (!event.reason && emittedCreatedBranches.has(event.branchId)) {
+            return;
+          }
+        } else if (event.kind === 'candidate.committed') {
+          const key = `${event.branchId}\0${event.candidateRef}`;
+          const alreadyHadMetrics = emittedCommitRefs.get(key);
+          if (alreadyHadMetrics !== undefined) {
+            if (alreadyHadMetrics || !event.metrics) {
+              return;
+            }
+            emittedCommitRefs.set(key, true);
+          }
+        } else if (event.kind === 'branch.rolled_back') {
+          const key = `${event.branchId}\0${event.toCandidateRef}`;
+          if (pendingRollbackKeys.delete(key)) {
+            return;
+          }
+        }
+        await emitDomainEvent(event);
+      },
+      async requestHumanAssistance(req: HumanAssistanceRequest): Promise<HumanAssistanceResponse> {
+        await emitDomainEvent({
+          kind: 'human.assistance_requested',
+          requestId: req.requestId,
+          reason: req.reason,
+          suggestedActions: req.suggestedActions,
+        });
+        if (deps.onHumanAssistanceRequest) {
+          return deps.onHumanAssistanceRequest(req);
+        }
+        return {
+          requestId: req.requestId,
+          decision: 'abort',
+          respondedAt: new Date().toISOString(),
+        };
+      },
+    },
+  };
+
+  return hostContext;
+}

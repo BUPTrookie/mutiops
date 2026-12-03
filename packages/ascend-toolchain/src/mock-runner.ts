@@ -1,0 +1,1116 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {
+  computeRooflineMetrics,
+  evaluateDoubleGolden,
+  SanitizerIssueKindSchema,
+  type AccuracyCaseResult,
+  type AccuracyPolicy,
+  type AccuracyResult,
+  type FidelityRung,
+  type FrozenSpecContract,
+  type PrimaryBottleneck,
+  type ProfilingBottleneckSummary,
+  type SanitizerIssue,
+  type SanitizerIssueKind,
+  type SanitizerResult,
+  type VerificationEvidence,
+} from '@multiops/contracts';
+import { buildCaseManifest, type ManifestCase } from './case-manifest.js';
+import type {
+  AscendToolchainPort,
+  BuildDiagnostic,
+  BuildRequest,
+  BuildResult,
+  CleanBuildGate,
+  CleanBuildVerifyRequest,
+  CleanBuildVerifyResult,
+  InitProjectRequest,
+  InitProjectResult,
+  ProfileRequest,
+  ProfileResult,
+  VerifyRequest,
+  VerifyResult,
+} from './ports.js';
+
+export const DEFAULT_ASCEND_910B_PPEAK_OPS_PER_SEC = 3.2e14;
+export const DEFAULT_ASCEND_910B_BPEAK_BYTES_PER_SEC = 1.6e12;
+
+export interface MockAscendToolchainRunnerOptions {
+  defaultPPeakOpsPerSec?: number;
+  defaultBPeakBytesPerSec?: number;
+  now?: () => number;
+}
+
+interface SourceFileEntry {
+  relPath: string;
+  content: string;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) {
+    return;
+  }
+  const reason = signal.reason;
+  if (reason instanceof Error) {
+    throw reason;
+  }
+  const err = new Error(typeof reason === 'string' && reason.length > 0 ? reason : 'Operation aborted');
+  err.name = 'AbortError';
+  throw err;
+}
+
+function toSnakeCase(name: string): string {
+  const sanitized = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase();
+  return sanitized.length > 0 ? sanitized : 'custom_op';
+}
+
+function toKernelClassName(name: string): string {
+  const parts = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .split(/[^a-zA-Z0-9]+/)
+    .filter((p) => p.length > 0);
+  if (parts.length === 0) {
+    return 'KernelCustomOp';
+  }
+  const pascal = parts
+    .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+    .join('');
+  return pascal.startsWith('Kernel') ? pascal : `Kernel${pascal}`;
+}
+
+async function fileExists(targetPath: string): Promise<boolean> {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function loadMockFrozenCases(req: {
+  workDir: string;
+  contract: FrozenSpecContract;
+  frozenDirPath?: string;
+}): Promise<ManifestCase[] | undefined> {
+  const frozenDir = req.frozenDirPath ?? path.join(req.workDir, 'frozen');
+  const casesPath = path.join(frozenDir, req.contract.frozenFiles.testCasesRelPath);
+  try {
+    const raw = JSON.parse(await fs.readFile(casesPath, 'utf8')) as unknown;
+    const manifest = buildCaseManifest(raw, req.contract);
+    return manifest.cases;
+  } catch {
+    return undefined;
+  }
+}
+
+async function computeMockArtifactSha256(workDir: string): Promise<string | undefined> {
+  const buildDir = path.join(workDir, 'build');
+  try {
+    const entries = await fs.readdir(buildDir, { withFileTypes: true });
+    const file = entries.find((entry) => entry.isFile());
+    if (file === undefined) {
+      return undefined;
+    }
+    const content = await fs.readFile(path.join(buildDir, file.name));
+    return createHash('sha256').update(content).digest('hex');
+  } catch {
+    return undefined;
+  }
+}
+
+async function collectDirFiles(
+  rootDir: string,
+  subDir: string,
+  extensions: readonly string[],
+): Promise<SourceFileEntry[]> {
+  const targetDir = path.join(rootDir, subDir);
+  if (!(await fileExists(targetDir))) {
+    return [];
+  }
+
+  const entries: SourceFileEntry[] = [];
+  const walk = async (currentDir: string): Promise<void> => {
+    const dirEntries = await fs.readdir(currentDir, { withFileTypes: true });
+    dirEntries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of dirEntries) {
+      const absPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(absPath);
+      } else if (
+        entry.isFile() &&
+        extensions.some((ext) => entry.name.toLowerCase().endsWith(ext))
+      ) {
+        const content = await fs.readFile(absPath, 'utf8');
+        const relPath = path.relative(rootDir, absPath).replace(/\\/g, '/');
+        entries.push({ relPath, content });
+      }
+    }
+  };
+
+  await walk(targetDir);
+  return entries;
+}
+
+async function copyWorkspaceCleanly(srcDir: string, destDir: string): Promise<void> {
+  await fs.rm(destDir, { recursive: true, force: true });
+  await fs.mkdir(destDir, { recursive: true });
+
+  const skipDirs = new Set(['.git', 'build', 'dist', 'node_modules', '.ccache']);
+  const copyRecursive = async (currentSrc: string, currentDest: string): Promise<void> => {
+    const entries = await fs.readdir(currentSrc, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory() && skipDirs.has(entry.name)) {
+        continue;
+      }
+      const srcPath = path.join(currentSrc, entry.name);
+      const destPath = path.join(currentDest, entry.name);
+      if (entry.isDirectory()) {
+        await fs.mkdir(destPath, { recursive: true });
+        await copyRecursive(srcPath, destPath);
+      } else if (entry.isFile()) {
+        await fs.copyFile(srcPath, destPath);
+      }
+    }
+  };
+
+  await copyRecursive(srcDir, destDir);
+}
+
+function buildSkeletonKernelSource(operatorName: string, snakeName: string): string {
+  const className = toKernelClassName(operatorName);
+  return `#include "kernel_operator.h"
+#include "../op_host/${snakeName}_tiling.h"
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 1;
+
+class ${className} {
+public:
+  __aicore__ inline ${className}() {}
+
+  __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t totalLength, uint32_t tileNum) {
+    this->blockLength = totalLength / GetBlockNum();
+    this->tileNum = tileNum;
+    this->tileLength = this->blockLength / tileNum / BUFFER_NUM;
+    xGm.SetGlobalBuffer((__gm__ half*)x + this->blockLength * GetBlockIdx(), this->blockLength);
+    yGm.SetGlobalBuffer((__gm__ half*)y + this->blockLength * GetBlockIdx(), this->blockLength);
+    zGm.SetGlobalBuffer((__gm__ half*)z + this->blockLength * GetBlockIdx(), this->blockLength);
+    pipe.InitBuffer(inQueueX, BUFFER_NUM, this->tileLength * sizeof(half));
+    pipe.InitBuffer(inQueueY, BUFFER_NUM, this->tileLength * sizeof(half));
+    pipe.InitBuffer(outQueueZ, BUFFER_NUM, this->tileLength * sizeof(half));
+  }
+
+  __aicore__ inline void Process() {
+    int32_t loopCount = this->tileNum * BUFFER_NUM;
+    for (int32_t i = 0; i < loopCount; i++) {
+      CopyIn(i);
+      Compute(i);
+      CopyOut(i);
+    }
+  }
+
+private:
+  __aicore__ inline void CopyIn(int32_t progress) {
+    LocalTensor<half> xLocal = inQueueX.AllocTensor<half>();
+    LocalTensor<half> yLocal = inQueueY.AllocTensor<half>();
+    DataCopy(xLocal, xGm[progress * this->tileLength], this->tileLength);
+    DataCopy(yLocal, yGm[progress * this->tileLength], this->tileLength);
+    inQueueX.EnQue(xLocal);
+    inQueueY.EnQue(yLocal);
+  }
+
+  __aicore__ inline void Compute(int32_t progress) {
+    LocalTensor<half> xLocal = inQueueX.DeQue<half>();
+    LocalTensor<half> yLocal = inQueueY.DeQue<half>();
+    LocalTensor<half> zLocal = outQueueZ.AllocTensor<half>();
+    Add(zLocal, xLocal, yLocal, this->tileLength);
+    outQueueZ.EnQue<half>(zLocal);
+    inQueueX.FreeTensor(xLocal);
+    inQueueY.FreeTensor(yLocal);
+  }
+
+  __aicore__ inline void CopyOut(int32_t progress) {
+    LocalTensor<half> zLocal = outQueueZ.DeQue<half>();
+    DataCopy(zGm[progress * this->tileLength], zLocal, this->tileLength);
+    outQueueZ.FreeTensor(zLocal);
+  }
+
+private:
+  TPipe pipe;
+  TQue<QuePosition::VECIN, BUFFER_NUM> inQueueX, inQueueY;
+  TQue<QuePosition::VECOUT, BUFFER_NUM> outQueueZ;
+  GlobalTensor<half> xGm, yGm, zGm;
+  uint32_t blockLength = 0;
+  uint32_t tileNum = 0;
+  uint32_t tileLength = 0;
+};
+
+extern "C" __global__ __aicore__ void ${snakeName}_custom(
+    GM_ADDR x, GM_ADDR y, GM_ADDR z, GM_ADDR workspace, GM_ADDR tiling) {
+  GET_TILING_DATA(tilingData, tiling);
+  ${className} op;
+  op.Init(x, y, z, tilingData.totalLength, tilingData.tileNum);
+  op.Process();
+}
+`;
+}
+
+function buildSkeletonTilingHeader(operatorName: string, snakeName: string): string {
+  const guard = `${snakeName.toUpperCase()}_TILING_H`;
+  const structName = `${toKernelClassName(operatorName).replace(/^Kernel/, '')}TilingData`;
+  return `#ifndef ${guard}
+#define ${guard}
+
+#include <cstdint>
+
+struct ${structName} {
+  uint32_t totalLength;
+  uint32_t tileNum;
+  uint32_t blockDim;
+  uint32_t alignedBytes;
+};
+
+#ifndef GET_TILING_DATA
+#define GET_TILING_DATA(data, ptr) \\
+  const ${structName}& data = *reinterpret_cast<const ${structName}*>(ptr)
+#endif
+
+#endif  // ${guard}
+`;
+}
+
+function buildSkeletonCMake(snakeName: string): string {
+  return `cmake_minimum_required(VERSION 3.16)
+project(${snakeName}_ascendc LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS "\${CMAKE_CURRENT_SOURCE_DIR}/op_kernel/*.cpp")
+add_library(${snakeName}_kernel OBJECT \${KERNEL_SOURCES})
+target_include_directories(${snakeName}_kernel PRIVATE "\${CMAKE_CURRENT_SOURCE_DIR}/op_host")
+`;
+}
+
+function parseBuildErrors(files: readonly SourceFileEntry[]): BuildDiagnostic[] {
+  const diagnostics: BuildDiagnostic[] = [];
+  const pattern = /\/\/\s*MOCK_BUILD_ERROR(?:\s*:\s*(.+))?/;
+
+  for (const file of files) {
+    const lines = file.content.split(/\r?\n/);
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx] ?? '';
+      const match = pattern.exec(line);
+      if (match) {
+        const msg = match[1]?.trim();
+        diagnostics.push({
+          severity: 'error',
+          file: file.relPath,
+          line: idx + 1,
+          column: Math.max(1, line.indexOf('//') + 1),
+          code: 'BISHENG-E001',
+          message: msg && msg.length > 0 ? msg : 'Simulated bisheng compilation error',
+        });
+      }
+    }
+  }
+
+  return diagnostics;
+}
+
+function parseSanitizerResult(files: readonly SourceFileEntry[]): SanitizerResult {
+  const issues: SanitizerIssue[] = [];
+  const pattern = /\/\/\s*MOCK_SANITIZER_FAIL(?:\s*:\s*(.+))?/;
+
+  for (const file of files) {
+    const lines = file.content.split(/\r?\n/);
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx] ?? '';
+      const match = pattern.exec(line);
+      if (match) {
+        const detail = match[1]?.trim();
+        let kind: SanitizerIssueKind = 'out_of_bounds';
+        let message = 'Simulated msSanitizer out-of-bounds UB/GM access violation';
+        if (detail && detail.length > 0) {
+          const maybeKind = SanitizerIssueKindSchema.safeParse(detail);
+          if (maybeKind.success) {
+            kind = maybeKind.data;
+            message = `Simulated msSanitizer ${kind} violation`;
+          } else {
+            message = detail;
+          }
+        }
+        issues.push({
+          kind,
+          message,
+          address: '0x124000800',
+          kernelName: path.basename(file.relPath, path.extname(file.relPath)),
+          sourceLocation: `${file.relPath}:${idx + 1}`,
+        });
+      }
+    }
+  }
+
+  const zeroError = issues.length === 0;
+  return {
+    passed: zeroError,
+    zeroError,
+    issueCount: issues.length,
+    issues,
+    rawSummary: zeroError
+      ? 'msSanitizer: 0 error(s) detected across GM/UB/L1 accesses'
+      : `msSanitizer: ${issues.length} memory/race error(s) detected`,
+  };
+}
+
+interface AccuracyInjectionMode {
+  fail: boolean;
+  injectNan: boolean;
+}
+
+function parseAccuracyMode(files: readonly SourceFileEntry[]): AccuracyInjectionMode {
+  const pattern = /\/\/\s*MOCK_ACCURACY_FAIL(?:\s*:\s*(.+))?/;
+  for (const file of files) {
+    const match = pattern.exec(file.content);
+    if (match) {
+      const arg = match[1]?.trim().toLowerCase() ?? '';
+      return {
+        fail: true,
+        injectNan: arg.includes('nan') || arg.includes('inf'),
+      };
+    }
+  }
+  return { fail: false, injectNan: false };
+}
+
+function buildDoubleGoldenVectors(
+  caseId: string,
+  count: number,
+  policy: AccuracyPolicy,
+  injection: AccuracyInjectionMode,
+): { golden: number[]; baseline: number[]; actual: number[] } {
+  const golden: number[] = [];
+  const baseline: number[] = [];
+  const actual: number[] = [];
+
+  for (let i = 0; i < count; i += 1) {
+    let g: number;
+    if (caseId === 'small_domain_near_zero') {
+      const sign = i % 2 === 0 ? 1 : -1;
+      g = sign * policy.tau * (0.15 + ((i % 7) * 0.1));
+    } else if (caseId === 'non_divisible_tail') {
+      g = i % 5 === 0 ? policy.tau * 0.25 : 0.75 + ((i * 0.37) % 9.5);
+    } else {
+      g = (i % 2 === 0 ? 1 : -1) * (1.0 + ((i * 0.61) % 15.0));
+    }
+
+    const absG = Math.abs(g);
+    const sign = i % 2 === 0 ? 1 : -1;
+    const baseErr =
+      absG >= policy.tau
+        ? sign * Math.max(policy.eta * 0.25, 1e-7) * absG
+        : sign * Math.min(policy.delta * 0.25, policy.epsRmse * 0.25);
+
+    let actualErr: number;
+    if (!injection.fail) {
+      actualErr = baseErr * 0.8;
+    } else if (injection.injectNan && i === 0) {
+      actualErr = Number.NaN;
+    } else {
+      actualErr =
+        absG >= policy.tau
+          ? Math.max(policy.eta * 25, policy.k * Math.abs(baseErr / absG) * 10, 0.05) * absG
+          : Math.max(policy.delta * 25, policy.epsRmse * 25, 0.05);
+    }
+
+    golden.push(g);
+    baseline.push(g + baseErr);
+    actual.push(Number.isNaN(actualErr) ? Number.NaN : g + actualErr);
+  }
+
+  return { golden, baseline, actual };
+}
+
+function evaluateCasesWithDoubleGolden(
+  policy: AccuracyPolicy,
+  injection: AccuracyInjectionMode,
+  smokeOnly = false,
+  manifestCases?: readonly ManifestCase[],
+): { accuracy: AccuracyResult; executedCaseIds: string[] } {
+  const defaultSpecs = [
+    { caseId: 'normal_domain', kind: 'normal' as const, count: 64 },
+    { caseId: 'small_domain_near_zero', kind: 'boundary' as const, count: 32 },
+    { caseId: 'non_divisible_tail', kind: 'tail' as const, count: 37 },
+  ];
+  const caseSpecs =
+    manifestCases !== undefined && manifestCases.length > 0
+      ? manifestCases.map((c) => ({
+          caseId: c.caseId,
+          kind: c.category,
+          count: c.category === 'tail' ? 37 : c.category === 'boundary' ? 32 : 64,
+        }))
+      : defaultSpecs;
+  const selectedSpecs = smokeOnly
+    ? [caseSpecs[0]!, caseSpecs[caseSpecs.length - 1]!]
+    : caseSpecs;
+
+  const cases: AccuracyCaseResult[] = [];
+  const executedCaseIds: string[] = [];
+  const failedCaseIds: string[] = [];
+  let worstMaxRelError = 0;
+  let worstMaxAbsError = 0;
+  let worstRmse = 0;
+  let worstAbsErrorBalance = 0;
+
+  for (const spec of selectedSpecs) {
+    // Reuse the mock's distribution-shaped vectors for stable synthetic evidence while
+    // binding results to the real frozen case IDs.
+    const vectorKey =
+      spec.kind === 'boundary'
+        ? 'small_domain_near_zero'
+        : spec.kind === 'tail'
+          ? 'non_divisible_tail'
+          : 'normal_domain';
+    const { golden, baseline, actual } = buildDoubleGoldenVectors(
+      vectorKey,
+      spec.count,
+      policy,
+      injection,
+    );
+    const ev = evaluateDoubleGolden(golden, baseline, actual, policy);
+    executedCaseIds.push(spec.caseId);
+
+    cases.push({
+      caseId: spec.caseId,
+      passed: ev.passed,
+      totalElements: ev.totalElements,
+      hasNanOrInf: ev.hasNanOrInf,
+      elementwiseFailCount: ev.elementwiseFailCount,
+      maxRelError: ev.maxRelError,
+      maxAbsError: ev.maxAbsError,
+      rmse: ev.rmseActual,
+      rmseBaseline: ev.rmseBaseline,
+      errorBalance: ev.errorBalance,
+    });
+
+    if (!ev.passed) {
+      failedCaseIds.push(spec.caseId);
+    }
+    if (ev.maxRelError > worstMaxRelError) {
+      worstMaxRelError = ev.maxRelError;
+    }
+    if (ev.maxAbsError > worstMaxAbsError) {
+      worstMaxAbsError = ev.maxAbsError;
+    }
+    if (ev.rmseActual > worstRmse) {
+      worstRmse = ev.rmseActual;
+    }
+    if (ev.absErrorBalance > worstAbsErrorBalance) {
+      worstAbsErrorBalance = ev.absErrorBalance;
+    }
+  }
+
+  return {
+    accuracy: {
+      passed: failedCaseIds.length === 0,
+      cases,
+      worstMaxRelError,
+      worstMaxAbsError,
+      worstRmse,
+      worstAbsErrorBalance,
+      failedCaseIds,
+      executedCaseIds,
+    },
+    executedCaseIds,
+  };
+}
+
+function clampUnit(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+function round3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+interface OptimizationSignals {
+  doubleBuffer: boolean;
+  tilingAlign: boolean;
+  pipelineOverlap: boolean;
+  archRefactor: boolean;
+  explicitLatencyUs?: number;
+}
+
+function parseOptimizationSignals(files: readonly SourceFileEntry[]): OptimizationSignals {
+  const combined = files.map((f) => f.content).join('\n');
+  const latencyMatch = /\/\/\s*MOCK_LATENCY_US\s*:\s*([0-9]+(?:\.[0-9]+)?)/.exec(combined);
+  const parsedLatency = latencyMatch?.[1] ? Number(latencyMatch[1]) : undefined;
+
+  return {
+    doubleBuffer: /\/\/\s*OPT:\s*DOUBLE_BUFFER\b/.test(combined),
+    tilingAlign: /\/\/\s*OPT:\s*TILING_ALIGN\b/.test(combined),
+    pipelineOverlap: /\/\/\s*OPT:\s*PIPELINE_OVERLAP\b/.test(combined),
+    archRefactor: /\/\/\s*OPT:\s*ARCH_REFACTOR\b/.test(combined),
+    explicitLatencyUs:
+      parsedLatency !== undefined && Number.isFinite(parsedLatency) && parsedLatency > 0
+        ? parsedLatency
+        : undefined,
+  };
+}
+
+function computeMockProfiling(
+  signals: OptimizationSignals,
+  dominantUnit: 'cube' | 'vector',
+  defaultBaseUs: number,
+): ProfilingBottleneckSummary {
+  let latencyFactor = 1.0;
+  let mteRatio = 0.65;
+  let bubbleRatio = 0.28;
+  let scalarRatio = 0.12;
+  let cubeUtil = dominantUnit === 'cube' ? 0.24 : 0.08;
+  let vectorUtil = dominantUnit === 'vector' ? 0.26 : 0.14;
+  let memoryAmplification = 2.4;
+
+  if (signals.doubleBuffer) {
+    latencyFactor *= 0.78;
+    bubbleRatio -= 0.09;
+    mteRatio -= 0.06;
+    memoryAmplification -= 0.2;
+    cubeUtil += dominantUnit === 'cube' ? 0.12 : 0.02;
+    vectorUtil += dominantUnit === 'vector' ? 0.12 : 0.03;
+  }
+  if (signals.tilingAlign) {
+    latencyFactor *= 0.72;
+    mteRatio -= 0.18;
+    memoryAmplification -= 0.75;
+    cubeUtil += dominantUnit === 'cube' ? 0.14 : 0.02;
+    vectorUtil += dominantUnit === 'vector' ? 0.16 : 0.04;
+  }
+  if (signals.pipelineOverlap) {
+    latencyFactor *= 0.75;
+    bubbleRatio -= 0.1;
+    scalarRatio -= 0.04;
+    cubeUtil += dominantUnit === 'cube' ? 0.14 : 0.03;
+    vectorUtil += dominantUnit === 'vector' ? 0.14 : 0.04;
+  }
+  if (signals.archRefactor) {
+    latencyFactor *= 0.65;
+    mteRatio -= 0.12;
+    bubbleRatio -= 0.04;
+    scalarRatio -= 0.03;
+    memoryAmplification -= 0.35;
+    cubeUtil += dominantUnit === 'cube' ? 0.18 : 0.03;
+    vectorUtil += dominantUnit === 'vector' ? 0.18 : 0.05;
+  }
+
+  const medianLatencyUs =
+    signals.explicitLatencyUs ?? Math.max(0.5, Math.round(defaultBaseUs * latencyFactor * 1000) / 1000);
+
+  mteRatio = round3(clampUnit(mteRatio));
+  bubbleRatio = round3(clampUnit(bubbleRatio));
+  scalarRatio = round3(clampUnit(scalarRatio));
+  cubeUtil = round3(clampUnit(cubeUtil));
+  vectorUtil = round3(clampUnit(vectorUtil));
+  memoryAmplification = Math.max(1.0, round3(memoryAmplification));
+
+  let primaryBottleneck: PrimaryBottleneck;
+  if (mteRatio >= 0.48) {
+    primaryBottleneck = 'memory_gm_ub';
+  } else if (bubbleRatio >= 0.18) {
+    primaryBottleneck = 'pipeline_bubble';
+  } else if (signals.archRefactor && mteRatio <= 0.35 && bubbleRatio <= 0.12) {
+    primaryBottleneck = 'balanced';
+  } else {
+    primaryBottleneck = dominantUnit === 'cube' ? 'compute_cube' : 'compute_vector';
+  }
+
+  return {
+    medianLatencyUs,
+    cubeUtil,
+    vectorUtil,
+    scalarRatio,
+    mteRatio,
+    bubbleRatio,
+    memoryAmplification,
+    primaryBottleneck,
+  };
+}
+
+/**
+ * Deterministic mock implementation of AscendToolchainPort for Windows/macOS/CI development
+ * without physical Ascend NPU hardware. Reuses real `evaluateDoubleGolden` and
+ * `computeRooflineMetrics` contracts to keep numerical and profiling gates realistic.
+ */
+export class MockAscendToolchainRunner implements AscendToolchainPort {
+  readonly kind = 'mock' as const;
+
+  private readonly defaultPPeakOpsPerSec: number;
+  private readonly defaultBPeakBytesPerSec: number;
+  private readonly now: () => number;
+  private readonly ccacheWarmDirs = new Set<string>();
+
+  constructor(options: MockAscendToolchainRunnerOptions = {}) {
+    this.defaultPPeakOpsPerSec =
+      options.defaultPPeakOpsPerSec ?? DEFAULT_ASCEND_910B_PPEAK_OPS_PER_SEC;
+    this.defaultBPeakBytesPerSec =
+      options.defaultBPeakBytesPerSec ?? DEFAULT_ASCEND_910B_BPEAK_BYTES_PER_SEC;
+    this.now = options.now ?? Date.now;
+  }
+
+  async initOperatorProject(req: InitProjectRequest): Promise<InitProjectResult> {
+    throwIfAborted(req.signal);
+    const startedMs = this.now();
+
+    const snakeName = toSnakeCase(req.contract.operatorName);
+    const kernelRelPath = `op_kernel/${snakeName}.cpp`;
+    const tilingRelPath = `op_host/${snakeName}_tiling.h`;
+    const cmakeRelPath = 'CMakeLists.txt';
+
+    const overwrite = req.overwrite ?? true;
+    const filesToWrite: Array<{ relPath: string; content: string }> = [
+      {
+        relPath: kernelRelPath,
+        content: buildSkeletonKernelSource(req.contract.operatorName, snakeName),
+      },
+      {
+        relPath: tilingRelPath,
+        content: buildSkeletonTilingHeader(req.contract.operatorName, snakeName),
+      },
+      {
+        relPath: cmakeRelPath,
+        content: buildSkeletonCMake(snakeName),
+      },
+    ];
+
+    await fs.mkdir(path.join(req.workDir, 'op_kernel'), { recursive: true });
+    await fs.mkdir(path.join(req.workDir, 'op_host'), { recursive: true });
+
+    const generatedFiles: string[] = [];
+    for (const file of filesToWrite) {
+      throwIfAborted(req.signal);
+      const absPath = path.join(req.workDir, file.relPath);
+      if (overwrite || !(await fileExists(absPath))) {
+        await fs.writeFile(absPath, file.content, 'utf8');
+      }
+      generatedFiles.push(file.relPath);
+    }
+
+    return {
+      ok: true,
+      projectDir: req.workDir,
+      operatorName: req.contract.operatorName,
+      generatedFiles,
+      kernelSourceRelPath: kernelRelPath,
+      tilingHeaderRelPath: tilingRelPath,
+      cmakeRelPath,
+      durationMs: Math.max(1, this.now() - startedMs),
+      message: `Initialized Ascend C operator skeleton for ${req.contract.operatorName}`,
+    };
+  }
+
+  async build(req: BuildRequest): Promise<BuildResult> {
+    throwIfAborted(req.signal);
+    const startedMs = this.now();
+
+    const kernelFiles = await collectDirFiles(req.workDir, 'op_kernel', ['.cpp', '.cc', '.c']);
+    const hostFiles = await collectDirFiles(req.workDir, 'op_host', ['.h', '.hpp', '.cpp']);
+    const allFiles = [...kernelFiles, ...hostFiles];
+
+    if (kernelFiles.length === 0) {
+      const diag: BuildDiagnostic = {
+        severity: 'error',
+        file: 'op_kernel',
+        code: 'BISHENG-E000',
+        message: `No Ascend C kernel sources found under ${path.join(req.workDir, 'op_kernel')}`,
+      };
+      return {
+        ok: false,
+        exitCode: 1,
+        durationMs: Math.max(1, this.now() - startedMs),
+        diagnostics: [diag],
+        rawLog: `[mock-bisheng] ERROR: ${diag.message}`,
+      };
+    }
+
+    const diagnostics = parseBuildErrors(allFiles);
+    if (diagnostics.length > 0) {
+      const logLines = diagnostics.map(
+        (d) => `${d.file}:${d.line ?? 1}:${d.column ?? 1}: error [${d.code ?? 'ERR'}]: ${d.message}`,
+      );
+      return {
+        ok: false,
+        exitCode: 1,
+        durationMs: Math.max(1, this.now() - startedMs),
+        ccacheHitRate: 0,
+        diagnostics,
+        rawLog: `[mock-bisheng] Build failed:\n${logLines.join('\n')}`,
+      };
+    }
+
+    const useCcache = req.useCcache !== false && req.clean !== true;
+    const resolvedDir = path.resolve(req.workDir);
+    const isWarm = useCcache && this.ccacheWarmDirs.has(resolvedDir);
+    const ccacheHitRate = !useCcache ? 0 : isWarm ? 0.92 : 0.15;
+    if (useCcache) {
+      this.ccacheWarmDirs.add(resolvedDir);
+    }
+
+    const buildOutDir = path.join(req.workDir, 'build');
+    await fs.mkdir(buildOutDir, { recursive: true });
+    const artifactName = `${toSnakeCase(req.operatorName ?? 'operator')}_kernel.o`;
+    const artifactPath = path.join(buildOutDir, artifactName);
+    await fs.writeFile(
+      artifactPath,
+      `MOCK_ASCEND_ARTIFACT files=${kernelFiles.map((f) => f.relPath).join(',')}\n`,
+      'utf8',
+    );
+
+    return {
+      ok: true,
+      exitCode: 0,
+      durationMs: Math.max(1, this.now() - startedMs),
+      ccacheHitRate,
+      artifactPath,
+      diagnostics: [],
+      rawLog: `[mock-bisheng] Build succeeded (${kernelFiles.length} kernel file(s), ccacheHitRate=${ccacheHitRate.toFixed(2)})`,
+    };
+  }
+
+  async verifyAccuracyAndMemory(req: VerifyRequest): Promise<VerifyResult> {
+    throwIfAborted(req.signal);
+    const startedMs = this.now();
+
+    const kernelFiles = await collectDirFiles(req.workDir, 'op_kernel', ['.cpp', '.cc', '.c']);
+    if (kernelFiles.length === 0) {
+      throw new Error(`Cannot verify accuracy: no kernel sources found in ${req.workDir}/op_kernel`);
+    }
+
+    const isSmoke = req.smokeOnly === true || req.maxRung === 'rung1_smoke';
+    const skipSanitizer = isSmoke || req.skipSanitizer === true || req.runSanitizer === false;
+    const achievedRung: FidelityRung = isSmoke ? 'rung1_smoke' : 'rung2_full_verify';
+
+    const accuracyInjection = parseAccuracyMode(kernelFiles);
+    const manifestCases = await loadMockFrozenCases(req);
+    const { accuracy, executedCaseIds } = evaluateCasesWithDoubleGolden(
+      req.contract.accuracyPolicy,
+      accuracyInjection,
+      isSmoke,
+      manifestCases,
+    );
+    const artifactSha256 = await computeMockArtifactSha256(req.workDir);
+    const sanitizer: SanitizerResult = skipSanitizer
+      ? {
+          passed: true,
+          zeroError: true,
+          issueCount: 0,
+          issues: [],
+          rawSummary: isSmoke
+            ? 'msSanitizer skipped in rung1_smoke mode'
+            : 'msSanitizer skipped by request',
+          completed: false,
+          executedCaseIds: [],
+        }
+      : {
+          ...parseSanitizerResult(kernelFiles),
+          completed: true,
+          completedSummary: 'Mock msSanitizer finished. No error detected.',
+          executedCaseIds: [...executedCaseIds],
+        };
+
+    const sanitizerOk = req.contract.accuracyPolicy.requireSanitizerZeroError
+      ? sanitizer.zeroError && sanitizer.passed
+      : sanitizer.passed;
+    const ok = accuracy.passed && sanitizerOk;
+
+    const expectedCaseIds = manifestCases?.map((c) => c.caseId) ?? executedCaseIds;
+    const verificationEvidence: VerificationEvidence = {
+      schemaVersion: '1.0',
+      accuracy: {
+        status: accuracy.passed ? 'passed' : 'failed',
+        expectedCaseIds,
+        executedCaseIds,
+        exitCode: 0,
+        device: 'mock',
+        abiVersion: 2,
+        ...(artifactSha256 !== undefined ? { artifactSha256 } : {}),
+        manifestSha256: req.contract.frozenFiles.manifestSha256,
+        toolFailure: false,
+      },
+      sanitizer: {
+        status: skipSanitizer ? 'skipped' : sanitizer.zeroError ? 'passed' : 'failed',
+        expectedCaseIds,
+        executedCaseIds: sanitizer.executedCaseIds ?? [],
+        exitCode: 0,
+        device: 'mock',
+        abiVersion: 2,
+        ...(artifactSha256 !== undefined ? { artifactSha256 } : {}),
+        toolFailure: false,
+        ...(sanitizer.completedSummary !== undefined
+          ? { completedSummary: sanitizer.completedSummary }
+          : {}),
+      },
+    };
+
+    const deviceTag = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? 'mock';
+    const rawLog =
+      `[mock-verify][NPU=${deviceTag}][rung=${achievedRung}] doubleGoldenPassed=${accuracy.passed} ` +
+      `(worstRel=${accuracy.worstMaxRelError.toExponential(2)}, worstRmse=${accuracy.worstRmse.toExponential(2)}), ` +
+      `sanitizerZeroError=${sanitizer.zeroError}`;
+
+    return {
+      ok,
+      accuracy,
+      sanitizer,
+      achievedRung,
+      durationMs: Math.max(1, this.now() - startedMs),
+      rawLog,
+      verificationEvidence,
+      failureSource: ok ? undefined : 'candidate',
+    };
+  }
+
+  async benchmarkAndProfile(req: ProfileRequest): Promise<ProfileResult> {
+    throwIfAborted(req.signal);
+    const startedMs = this.now();
+
+    const kernelFiles = await collectDirFiles(req.workDir, 'op_kernel', ['.cpp', '.cc', '.c']);
+    if (kernelFiles.length === 0) {
+      throw new Error(`Cannot profile: no kernel sources found in ${req.workDir}/op_kernel`);
+    }
+
+    const pPeak = req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec;
+    const bPeak = req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec;
+    const theoreticalFloorUs = Math.max(
+      1.0,
+      Math.max(
+        req.contract.theoreticalCost.ops / pPeak,
+        req.contract.theoreticalCost.minBytes / bPeak,
+      ) * 1e6,
+    );
+    const defaultBaseUs = Math.round(theoreticalFloorUs * 5.0 * 1000) / 1000;
+
+    const optSignals = parseOptimizationSignals(kernelFiles);
+    const profiling = computeMockProfiling(
+      optSignals,
+      req.contract.theoreticalCost.dominantUnit,
+      defaultBaseUs,
+    );
+
+    const tBaseUs = req.baselineLatencyUs ?? defaultBaseUs;
+    const tFirstUs = req.firstCandidateLatencyUs ?? defaultBaseUs;
+    const roofline = computeRooflineMetrics({
+      ops: req.contract.theoreticalCost.ops,
+      minBytes: req.contract.theoreticalCost.minBytes,
+      tBaseUs,
+      tFirstUs,
+      tBestUs: profiling.medianLatencyUs,
+      pPeakOpsPerSec: pPeak,
+      bPeakBytesPerSec: bPeak,
+    });
+
+    const warmupRuns = req.warmupRuns ?? 2;
+    const repeatRuns = req.repeatRuns ?? 5;
+    const jitterPattern = [-0.015, -0.005, 0, 0.008, 0.02];
+    const samplesUs: number[] = [];
+    for (let i = 0; i < repeatRuns; i += 1) {
+      const jitter = jitterPattern[i % jitterPattern.length] ?? 0;
+      samplesUs.push(Math.round(profiling.medianLatencyUs * (1 + jitter) * 1000) / 1000);
+    }
+
+    const deviceTag = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? 'mock';
+    const rawLog =
+      `[mock-msprof][NPU=${deviceTag}] median=${profiling.medianLatencyUs}us ` +
+      `speedup=${roofline.speedup.toFixed(3)}x etaHw=${roofline.etaHw.toFixed(3)} ` +
+      `bottleneck=${profiling.primaryBottleneck}`;
+
+    const manifestCases = await loadMockFrozenCases(req);
+    const expectedCaseIds = manifestCases?.map((c) => c.caseId) ?? [];
+    const artifactSha256 = await computeMockArtifactSha256(req.workDir);
+
+    return {
+      ok: true,
+      profiling,
+      roofline,
+      samplesUs,
+      achievedRung: 'rung3_profile',
+      warmupRuns,
+      repeatRuns,
+      durationMs: Math.max(1, this.now() - startedMs),
+      rawLog,
+      verificationEvidence: {
+        schemaVersion: '1.0',
+        profiling: {
+          status: 'passed',
+          expectedCaseIds,
+          executedCaseIds: expectedCaseIds,
+          exitCode: 0,
+          device: 'mock',
+          abiVersion: 2,
+          ...(artifactSha256 !== undefined ? { artifactSha256 } : {}),
+          toolFailure: false,
+          validMeasurements: true,
+          measuredCaseIds: expectedCaseIds,
+        },
+      },
+    };
+  }
+
+  async runCleanBuildVerification(req: CleanBuildVerifyRequest): Promise<CleanBuildVerifyResult> {
+    throwIfAborted(req.signal);
+    const startedMs = this.now();
+    const failedGates: CleanBuildGate[] = [];
+
+    const manifestVerified = await this.verifyManifest(req);
+
+    await copyWorkspaceCleanly(req.sourceDir, req.cleanDir);
+    const build = await this.build({
+      workDir: req.cleanDir,
+      operatorName: req.contract.operatorName,
+      clean: true,
+      useCcache: false,
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+    });
+
+    if (!build.ok) {
+      failedGates.push('clean_build');
+      return {
+        passed: false,
+        failedGates,
+        cleanDir: req.cleanDir,
+        manifestVerified,
+        durationMs: Math.max(1, this.now() - startedMs),
+        rawReport: `CleanBuildVerification failed at clean_build:\n${build.rawLog}`,
+        build: { ...build, failureSource: 'candidate' },
+        failureSource: 'candidate',
+      };
+    }
+
+    const verify = await this.verifyAccuracyAndMemory({
+      workDir: req.cleanDir,
+      contract: req.contract,
+      frozenDirPath: req.frozenDirPath,
+      timeoutMs: req.timeoutMs,
+      deviceEnv: req.deviceEnv,
+      signal: req.signal,
+    });
+
+    if (!verify.accuracy.passed) {
+      failedGates.push('double_golden');
+    }
+    if (!verify.sanitizer.zeroError || !verify.sanitizer.passed) {
+      failedGates.push('ms_sanitizer');
+    }
+
+    if (failedGates.length > 0) {
+      return {
+        passed: false,
+        failedGates,
+        cleanDir: req.cleanDir,
+        manifestVerified,
+        build: { ...build, failureSource: 'candidate' },
+        verify,
+        failureSource: 'candidate',
+        durationMs: Math.max(1, this.now() - startedMs),
+        rawReport: [
+          `CleanBuildVerification failed at [${failedGates.join(',')}]; skipping benchmarkAndProfile`,
+          build.rawLog,
+          verify.rawLog,
+        ].join('\n'),
+        verificationEvidence: verify.verificationEvidence,
+        ...(verify.toolFailure !== undefined ? { toolFailure: verify.toolFailure } : {}),
+      };
+    }
+
+    const profile = await this.benchmarkAndProfile({
+      workDir: req.cleanDir,
+      contract: req.contract,
+      ...(req.frozenDirPath !== undefined ? { frozenDirPath: req.frozenDirPath } : {}),
+      baselineLatencyUs: req.baselineLatencyUs,
+      firstCandidateLatencyUs: req.firstCandidateLatencyUs,
+      pPeakOpsPerSec: req.pPeakOpsPerSec,
+      bPeakBytesPerSec: req.bPeakBytesPerSec,
+      warmupRuns: req.warmupRuns,
+      repeatRuns: req.repeatRuns,
+      timeoutMs: req.timeoutMs,
+      deviceEnv: req.deviceEnv,
+      signal: req.signal,
+    });
+
+    let perfTargetMet = true;
+    if (req.contract.deliveryMode.kind === 'explicit_target') {
+      const { targetSpeedup, targetLatencyUs } = req.contract.deliveryMode;
+      const speedupOk =
+        targetSpeedup === undefined || profile.roofline.speedup >= targetSpeedup;
+      const latencyOk =
+        targetLatencyUs === undefined || profile.profiling.medianLatencyUs <= targetLatencyUs;
+      perfTargetMet = speedupOk && latencyOk;
+      if (!perfTargetMet) {
+        failedGates.push('perf_target');
+      }
+    }
+    if (!profile.ok) {
+      failedGates.push('profiling');
+    }
+
+    const passed = manifestVerified && failedGates.length === 0;
+    const rawReport = [
+      `CleanBuildVerification passed=${passed} manifestVerified=${manifestVerified} failedGates=[${failedGates.join(',')}]`,
+      build.rawLog,
+      verify.rawLog,
+      profile.rawLog,
+    ].join('\n');
+
+    return {
+      passed,
+      failedGates,
+      cleanDir: req.cleanDir,
+      manifestVerified,
+      build,
+      verify,
+      profile,
+      perfTargetMet,
+      durationMs: Math.max(1, this.now() - startedMs),
+      rawReport,
+      verificationEvidence: {
+        schemaVersion: '1.0',
+        ...(verify.verificationEvidence?.accuracy !== undefined
+          ? { accuracy: verify.verificationEvidence.accuracy }
+          : {}),
+        ...(verify.verificationEvidence?.sanitizer !== undefined
+          ? { sanitizer: verify.verificationEvidence.sanitizer }
+          : {}),
+        ...(profile.verificationEvidence?.profiling !== undefined
+          ? { profiling: profile.verificationEvidence.profiling }
+          : {}),
+      },
+    };
+  }
+
+  private async verifyManifest(req: CleanBuildVerifyRequest): Promise<boolean> {
+    if (!req.expectedManifestSha256) {
+      return true;
+    }
+
+    if (req.frozenDirPath) {
+      const manifestPath = path.join(req.frozenDirPath, 'manifest.sha256');
+      if (await fileExists(manifestPath)) {
+        const content = await fs.readFile(manifestPath, 'utf8');
+        const digest = createHash('sha256').update(content).digest('hex');
+        return (
+          digest === req.expectedManifestSha256 ||
+          content.trim() === req.expectedManifestSha256
+        );
+      }
+      return false;
+    }
+
+    return req.contract.frozenFiles.manifestSha256 === req.expectedManifestSha256;
+  }
+}

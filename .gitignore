@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+coverage/
+.turbo/
+*.log
+
+# Local review notes
+MultiOps-Wave-1-3-Review.md

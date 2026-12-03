@@ -1,0 +1,187 @@
+import type {
+  AccuracyResult,
+  FidelityRung,
+  FrozenSpecContract,
+  ProfilingBottleneckSummary,
+  RooflineMetrics,
+  SanitizerResult,
+  VerificationEvidence,
+} from '@multiops/contracts';
+
+export interface InitProjectRequest {
+  workDir: string;
+  contract: FrozenSpecContract;
+  overwrite?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface InitProjectResult {
+  ok: boolean;
+  projectDir: string;
+  operatorName: string;
+  generatedFiles: string[];
+  kernelSourceRelPath: string;
+  tilingHeaderRelPath: string;
+  cmakeRelPath: string;
+  durationMs: number;
+  message?: string;
+}
+
+export interface BuildRequest {
+  workDir: string;
+  operatorName?: string;
+  clean?: boolean;
+  useCcache?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface BuildDiagnostic {
+  severity: 'error' | 'warning' | 'note';
+  file: string;
+  line?: number;
+  column?: number;
+  code?: string;
+  message: string;
+}
+
+export interface BuildResult {
+  ok: boolean;
+  exitCode: number;
+  durationMs: number;
+  ccacheHitRate?: number;
+  artifactPath?: string;
+  diagnostics: BuildDiagnostic[];
+  rawLog: string;
+  failureSource?: 'candidate' | 'tool';
+}
+
+export interface VerifyRequest {
+  workDir: string;
+  contract: FrozenSpecContract;
+  frozenDirPath?: string;
+  timeoutMs?: number;
+  runSanitizer?: boolean;
+  smokeOnly?: boolean;
+  maxRung?: FidelityRung;
+  skipSanitizer?: boolean;
+  deviceEnv?: Readonly<Record<string, string>>;
+  signal?: AbortSignal;
+}
+
+export interface VerifyResult {
+  ok: boolean;
+  accuracy: AccuracyResult;
+  sanitizer: SanitizerResult;
+  achievedRung?: FidelityRung;
+  durationMs: number;
+  rawLog: string;
+  verificationEvidence?: VerificationEvidence;
+  /** Set when the run could not produce trustworthy evidence (tool fault, not candidate fault). */
+  toolFailure?: { reason: string };
+  failureSource?: 'candidate' | 'tool';
+}
+
+export interface ProfileRequest {
+  workDir: string;
+  contract: FrozenSpecContract;
+  frozenDirPath?: string;
+  baselineLatencyUs?: number;
+  firstCandidateLatencyUs?: number;
+  pPeakOpsPerSec?: number;
+  bPeakBytesPerSec?: number;
+  warmupRuns?: number;
+  repeatRuns?: number;
+  timeoutMs?: number;
+  smokeOnly?: boolean;
+  maxRung?: FidelityRung;
+  skipSanitizer?: boolean;
+  deviceEnv?: Readonly<Record<string, string>>;
+  signal?: AbortSignal;
+}
+
+export interface ProfileResult {
+  ok: boolean;
+  profiling: ProfilingBottleneckSummary;
+  roofline: RooflineMetrics;
+  samplesUs: number[];
+  perCaseLatenciesUs?: Record<string, number>;
+  primaryShapeLatencyUs?: number;
+  geoMeanLatencyUs?: number;
+  achievedRung?: FidelityRung;
+  warmupRuns: number;
+  repeatRuns: number;
+  durationMs: number;
+  rawLog: string;
+  verificationEvidence?: VerificationEvidence;
+  /** Set when profiling tooling failed or produced no usable measurement. */
+  toolFailure?: { reason: string };
+  failureSource?: 'candidate' | 'tool';
+}
+
+export type CleanBuildGate =
+  | 'clean_build'
+  | 'double_golden'
+  | 'ms_sanitizer'
+  | 'profiling'
+  | 'perf_target';
+
+export interface CleanBuildVerifyRequest {
+  cleanDir: string;
+  sourceDir: string;
+  contract: FrozenSpecContract;
+  frozenDirPath?: string;
+  expectedManifestSha256?: string;
+  baselineLatencyUs?: number;
+  firstCandidateLatencyUs?: number;
+  pPeakOpsPerSec?: number;
+  bPeakBytesPerSec?: number;
+  warmupRuns?: number;
+  repeatRuns?: number;
+  timeoutMs?: number;
+  deviceEnv?: Readonly<Record<string, string>>;
+  signal?: AbortSignal;
+}
+
+export interface CleanBuildVerifyResult {
+  passed: boolean;
+  failedGates: CleanBuildGate[];
+  cleanDir: string;
+  manifestVerified: boolean;
+  build: BuildResult;
+  verify?: VerifyResult;
+  profile?: ProfileResult;
+  perfTargetMet?: boolean;
+  durationMs: number;
+  rawReport: string;
+  verificationEvidence?: VerificationEvidence;
+  toolFailure?: { reason: string };
+  failureSource?: 'candidate' | 'tool';
+}
+
+/**
+ * Metadata describing a scoped per-dispatch MCP tool relay endpoint issued to a coding agent.
+ */
+export interface ScopedMcpEndpoint {
+  endpointId: string;
+  token: string;
+  taskId: string;
+  branchId: string;
+  worktreePath: string;
+  allowedTools: readonly string[];
+  maxEvalQuota: number;
+  allowRag: boolean;
+}
+
+/**
+ * Unified Ascend toolchain abstraction implemented by both MockAscendToolchainRunner
+ * (local development/tests) and RealCANNToolchainRunner (Ascend NPU Linux hosts).
+ */
+export interface AscendToolchainPort {
+  readonly kind: 'mock' | 'real-cann';
+  initOperatorProject(req: InitProjectRequest): Promise<InitProjectResult>;
+  build(req: BuildRequest): Promise<BuildResult>;
+  verifyAccuracyAndMemory(req: VerifyRequest): Promise<VerifyResult>;
+  benchmarkAndProfile(req: ProfileRequest): Promise<ProfileResult>;
+  runCleanBuildVerification(req: CleanBuildVerifyRequest): Promise<CleanBuildVerifyResult>;
+}

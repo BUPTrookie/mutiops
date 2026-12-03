@@ -1,0 +1,280 @@
+import { z } from 'zod';
+import {
+  CandidateMetricsSchema,
+  PrimaryBottleneckSchema,
+  ProfilingBottleneckSummarySchema,
+  RooflineMetricsSchema,
+} from './metrics.js';
+import { RejectionDiagnosticSchema, RunSummarySchema } from './payloads.js';
+import { BudgetUsageSchema, TaskLifecycleStateSchema } from './states.js';
+
+/**
+ * Fine-grained error codes separating transient network/timeout failures,
+ * auth/quota/context limits, and deterministic Ascend toolchain errors.
+ */
+export const AgentErrorCodeSchema = z.enum([
+  'TRANSIENT_NETWORK',
+  'REQUEST_TIMEOUT',
+  'RATE_LIMITED',
+  'PROCESS_CRASHED',
+  'RESUME_REJECTED',
+  'AUTH_FAILED',
+  'QUOTA_EXCEEDED',
+  'CONTEXT_OVERFLOW',
+  'SCHEMA_VALIDATION_FAILED',
+  'PERMISSION_DENIED',
+  'TOOLCHAIN_BUILD_ERROR',
+  'TOOLCHAIN_NPU_LEASE_TIMEOUT',
+  'TOOLCHAIN_RUNTIME_ERROR',
+  'ABORTED',
+  'UNKNOWN',
+]);
+
+export type AgentErrorCode = z.infer<typeof AgentErrorCodeSchema>;
+
+/**
+ * Capability flags advertised by an AgentHarnessInstance for graceful degradation.
+ */
+export const HarnessCapabilitiesSchema = z.object({
+  supportsSessionResume: z.boolean(),
+  supportsActiveSteering: z.boolean(),
+  supportsStructuredOutput: z.boolean(),
+  supportsMcpInjection: z.boolean(),
+  supportsToolApprovalHooks: z.boolean(),
+  maxContextTokens: z.number().int().positive().optional(),
+});
+
+export type HarnessCapabilities = z.infer<typeof HarnessCapabilitiesSchema>;
+
+/**
+ * Normalized streaming events emitted by heterogeneous Agent Harness adapters.
+ */
+export const StandardAgentEventSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('session.started'),
+    providerSessionId: z.string().min(1),
+    pid: z.number().int().positive().optional(),
+  }),
+  z.object({
+    type: z.literal('text.delta'),
+    text: z.string(),
+  }),
+  z.object({
+    type: z.literal('thinking.delta'),
+    text: z.string(),
+  }),
+  z.object({
+    type: z.literal('tool.started'),
+    callId: z.string().min(1),
+    toolName: z.string().min(1),
+    argsSummary: z.string(),
+  }),
+  z.object({
+    type: z.literal('tool.finished'),
+    callId: z.string().min(1),
+    ok: z.boolean(),
+    resultSummary: z.string(),
+    durationMs: z.number().nonnegative(),
+  }),
+  z.object({
+    type: z.literal('runtime.request'),
+    requestId: z.string().min(1),
+    kind: z.enum(['approval', 'question']),
+    payload: z.unknown(),
+  }),
+  z.object({
+    type: z.literal('usage.updated'),
+    inputTokens: z.number().int().nonnegative(),
+    outputTokens: z.number().int().nonnegative(),
+    cachedTokens: z.number().int().nonnegative().optional(),
+  }),
+  z.object({
+    type: z.literal('turn.terminal'),
+    status: z.enum(['completed', 'failed', 'interrupted', 'timeout']),
+    errorCode: AgentErrorCodeSchema.optional(),
+  }),
+]);
+
+export type StandardAgentEvent = z.infer<typeof StandardAgentEventSchema>;
+
+/**
+ * Domain observability events emitted by Stage 2 plugins to drive UI evolution trees and logs.
+ */
+export const Stage2DomainEventSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('branch.created'),
+    branchId: z.string().min(1),
+    fromCandidateRef: z.string().min(1).optional(),
+    reason: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal('candidate.committed'),
+    branchId: z.string().min(1),
+    candidateId: z.string().min(1),
+    candidateRef: z.string().min(1),
+    metrics: CandidateMetricsSchema.optional(),
+  }),
+  z.object({
+    kind: z.literal('branch.rolled_back'),
+    branchId: z.string().min(1),
+    toCandidateRef: z.string().min(1),
+    reason: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal('profiling.collected'),
+    branchId: z.string().min(1),
+    candidateRef: z.string().min(1).optional(),
+    summary: ProfilingBottleneckSummarySchema,
+    roofline: RooflineMetricsSchema.optional(),
+  }),
+  z.object({
+    kind: z.literal('outer_loop.triggered'),
+    fromBranchId: z.string().min(1),
+    toBranchId: z.string().min(1),
+    stagnationRounds: z.number().int().nonnegative(),
+    primaryBottleneck: PrimaryBottleneckSchema.optional(),
+    reason: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal('rag.hit'),
+    queryKind: z.enum(['static_specs', 'refactor_cases']),
+    hitCount: z.number().int().nonnegative(),
+    snippetIds: z.array(z.string()),
+  }),
+  z.object({
+    kind: z.literal('human.assistance_requested'),
+    requestId: z.string().min(1),
+    reason: z.string().min(1),
+    suggestedActions: z.array(z.string()),
+  }),
+  z.object({
+    kind: z.literal('dispatch.completed'),
+    dispatchId: z.string().min(1),
+    branchId: z.string().min(1),
+    summary: RunSummarySchema,
+  }),
+]);
+
+export type Stage2DomainEvent = z.infer<typeof Stage2DomainEventSchema>;
+
+export const WorkflowEventTypeSchema = z.enum([
+  'task.created',
+  'state.transitioned',
+  'spec.frozen',
+  'stage2.domain',
+  'stage2.outcome',
+  'stage3.gate_result',
+  'agent.event',
+  'budget.updated',
+  'human.steering',
+  'checkpoint.saved',
+  'error.recorded',
+  'coordinator.briefing',
+]);
+
+export type WorkflowEventType = z.infer<typeof WorkflowEventTypeSchema>;
+
+/**
+ * Classification of Coordinator Agent cross-stage briefings and Q&A replies.
+ */
+export const CoordinatorBriefingKindSchema = z.enum([
+  'milestone_report',
+  'on_demand_summary',
+  'user_qa_reply',
+  'anomaly_alert',
+]);
+
+export type CoordinatorBriefingKind = z.infer<typeof CoordinatorBriefingKindSchema>;
+
+/**
+ * Structured briefing / Q&A report emitted by the read-only Coordinator Agent
+ * (or deterministic fallback) and persisted as `coordinator.briefing` workflow events.
+ */
+export const CoordinatorBriefingSchema = z.object({
+  briefingId: z.string().min(1),
+  taskId: z.string().min(1),
+  kind: CoordinatorBriefingKindSchema,
+  triggerState: TaskLifecycleStateSchema,
+  headline: z.string().min(1),
+  summaryMarkdown: z.string().min(1),
+  highlights: z.array(z.string()).default([]),
+  risksOrBlockers: z.array(z.string()).default([]),
+  recommendedActions: z.array(z.string()).default([]),
+  userQuestion: z.string().optional(),
+  generatedBy: z.enum(['coordinator_harness', 'deterministic_fallback']),
+  presetId: z.string().min(1).optional(),
+  createdAt: z.string().datetime(),
+});
+
+export type CoordinatorBriefing = z.infer<typeof CoordinatorBriefingSchema>;
+
+/**
+ * Append-only event envelope persisted in events.jsonl with monotonically increasing seq.
+ */
+export const WorkflowEventEnvelopeSchema = z.object({
+  seq: z.number().int().positive(),
+  timestamp: z.string().datetime(),
+  taskId: z.string().min(1),
+  stageRevision: z.number().int().nonnegative(),
+  type: WorkflowEventTypeSchema,
+  payload: z.unknown(),
+});
+
+export type WorkflowEventEnvelope = z.infer<typeof WorkflowEventEnvelopeSchema>;
+
+export const BestCandidatePointerSchema = z.object({
+  candidateId: z.string().min(1),
+  branchId: z.string().min(1),
+  candidateRef: z.string().min(1),
+  metrics: CandidateMetricsSchema,
+});
+
+export type BestCandidatePointer = z.infer<typeof BestCandidatePointerSchema>;
+
+/**
+ * Atomic materialized task checkpoint persisted in checkpoint.json.
+ */
+export const TaskCheckpointSchema = z.object({
+  schemaVersion: z.literal('1.0'),
+  taskId: z.string().min(1),
+  lastSeq: z.number().int().nonnegative(),
+  stageRevision: z.number().int().nonnegative(),
+  state: TaskLifecycleStateSchema,
+  interruptedFromState: TaskLifecycleStateSchema.optional(),
+  frozenManifestSha256: z.string().min(1).optional(),
+  bestCandidate: BestCandidatePointerSchema.optional(),
+  budgetUsage: BudgetUsageSchema,
+  reworkAttempt: z.number().int().nonnegative(),
+  latestRejection: RejectionDiagnosticSchema.optional(),
+  stage2OpaqueState: z.unknown().optional(),
+  updatedAt: z.string().datetime(),
+});
+
+export type TaskCheckpoint = z.infer<typeof TaskCheckpointSchema>;
+
+export const OutboxReplayClassSchema = z.enum(['REPLAY_SAFE', 'PROCESS_BOUND']);
+
+export type OutboxReplayClass = z.infer<typeof OutboxReplayClassSchema>;
+
+export const OutboxStatusSchema = z.enum(['pending', 'in_flight', 'completed', 'failed']);
+
+export type OutboxStatus = z.infer<typeof OutboxStatusSchema>;
+
+/**
+ * Transactional outbox entry stored in outbox.jsonl for crash-safe side-effect recovery.
+ */
+export const OutboxEntrySchema = z.object({
+  entryId: z.string().min(1),
+  taskId: z.string().min(1),
+  stageRevision: z.number().int().nonnegative(),
+  dispatchId: z.string().min(1).optional(),
+  actionType: z.string().min(1),
+  replayClass: OutboxReplayClassSchema,
+  status: OutboxStatusSchema,
+  payload: z.unknown(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+  errorMessage: z.string().optional(),
+});
+
+export type OutboxEntry = z.infer<typeof OutboxEntrySchema>;

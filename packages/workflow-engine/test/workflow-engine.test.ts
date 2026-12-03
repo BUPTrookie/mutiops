@@ -1,0 +1,1187 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  BudgetExhaustedError,
+  MockAscendToolchainRunner,
+  NpuDeviceLeaseManager,
+} from '@multiops/ascend-toolchain';
+import {
+  DEFAULT_ACCURACY_POLICY_BY_DTYPE,
+  TaskCheckpointSchema,
+  type AgentRole,
+  type HarnessCapabilities,
+  type RefactorExperienceDraft,
+  type TaskCheckpoint,
+  type TaskMeta,
+  type WorkflowEventEnvelope,
+} from '@multiops/contracts';
+import { LocalHybridRagEngine } from '@multiops/rag-engine';
+import type { Stage1DesignDraft } from '@multiops/stage1-design';
+import {
+  Stage2StrategyRegistry,
+  type AgentExecutionResult,
+  type AgentHarnessInstance,
+  type AgentHarnessRegistry,
+  type AgentSessionHandle,
+  type AgentTaskEnvelope,
+  type HumanSteeringMessage,
+  type Stage2HostContext,
+  type Stage2StrategyPlugin,
+} from '@multiops/stage2-spi';
+import { LeaderSubagentDualLoopStrategy } from '@multiops/stage2-strategies';
+import {
+  makeWritableRecursive,
+  readJsonFile,
+  TaskWorkspaceManager,
+} from '@multiops/workspace-manager';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  buildOutboxEntry,
+  DurableWorkflowEngine,
+  InvalidStateTransitionError,
+  transitionState,
+  WorkflowEventHub,
+  type BudgetStopSummary,
+} from '../src/index.js';
+
+const VALID_GOLDEN_SCRIPT = `import torch
+
+def compute_golden(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    x_f64 = x.to(torch.float64)
+    w_f64 = weight.to(torch.float64)
+    rms = torch.sqrt(torch.mean(x_f64 * x_f64, dim=-1, keepdim=True) + eps)
+    return (x_f64 / rms) * w_f64
+
+def compute_baseline(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    rms = torch.sqrt(torch.mean(x.float() * x.float(), dim=-1, keepdim=True) + eps)
+    return (x.float() / rms).to(x.dtype) * weight
+`;
+
+function createStage1Draft(taskId: string, mathSpecSuffix = ''): Stage1DesignDraft {
+  return {
+    specContract: {
+      schemaVersion: '1.0',
+      taskId,
+      operatorName: 'RmsNorm',
+      operatorCategory: 'normalization',
+      mathSpec: `y = x * rsqrt(mean(x^2, axis=-1) + eps) * weight${mathSpecSuffix}`,
+      inputs: [
+        {
+          name: 'x',
+          dtype: 'FP16',
+          format: 'ND',
+          targetShapes: [
+            [128, 4096],
+            [33, 4099],
+          ],
+        },
+        {
+          name: 'weight',
+          dtype: 'FP16',
+          format: 'ND',
+          targetShapes: [[4096], [4099]],
+        },
+      ],
+      outputs: [
+        {
+          name: 'y',
+          dtype: 'FP16',
+          format: 'ND',
+          targetShapes: [
+            [128, 4096],
+            [33, 4099],
+          ],
+        },
+      ],
+      attributes: { eps: 1e-6 },
+      theoreticalCost: {
+        ops: 2.5e7,
+        minBytes: 4.0e6,
+        dominantUnit: 'vector',
+      },
+      accuracyPolicy: DEFAULT_ACCURACY_POLICY_BY_DTYPE.FP16,
+      deliveryMode: { kind: 'budget_optimal' },
+    },
+    goldenScriptContent: VALID_GOLDEN_SCRIPT,
+    testCases: {
+      randomSeed: 42,
+      cases: [
+        {
+          caseId: 'normal_128x4096',
+          category: 'normal',
+          inputShapes: { x: [128, 4096], weight: [4096] },
+          distribution: 'uniform',
+          seed: 101,
+        },
+        {
+          caseId: 'boundary_1x32',
+          category: 'boundary',
+          inputShapes: { x: [1, 32], weight: [32] },
+          distribution: 'uniform',
+          seed: 102,
+        },
+        {
+          caseId: 'tail_33x4099',
+          category: 'tail',
+          inputShapes: { x: [33, 4099], weight: [4099] },
+          distribution: 'uniform',
+          seed: 103,
+        },
+      ],
+    },
+    rationale: 'Double-golden FP16 RmsNorm specification with non-divisible tail coverage.',
+  };
+}
+
+class ScriptedMockHarness implements AgentHarnessInstance {
+  readonly instanceId: string;
+  readonly presetId = 'direct-llm-api';
+  readonly protocolDriver = 'direct-llm-api' as const;
+  readonly envelopes: AgentTaskEnvelope[] = [];
+  private readonly responder: (
+    envelope: AgentTaskEnvelope,
+  ) => AgentExecutionResult | Promise<AgentExecutionResult>;
+
+  constructor(
+    instanceId: string,
+    responder: (envelope: AgentTaskEnvelope) => AgentExecutionResult | Promise<AgentExecutionResult>,
+  ) {
+    this.instanceId = instanceId;
+    this.responder = responder;
+  }
+
+  getCapabilities(): HarnessCapabilities {
+    return {
+      supportsSessionResume: false,
+      supportsActiveSteering: false,
+      supportsStructuredOutput: true,
+      supportsMcpInjection: false,
+      supportsToolApprovalHooks: false,
+    };
+  }
+
+  async execute<TOutput = unknown>(
+    envelope: AgentTaskEnvelope,
+  ): Promise<AgentSessionHandle<TOutput>> {
+    this.envelopes.push(envelope);
+    const result = (await this.responder(envelope)) as AgentExecutionResult<TOutput>;
+    return {
+      dispatchId: envelope.dispatchId,
+      events: (async function* () {
+        yield { type: 'text.delta', text: 'executing scripted turn' };
+        yield { type: 'turn.terminal', status: result.status };
+      })(),
+      result: Promise.resolve(result),
+      abort: async () => {},
+    };
+  }
+
+  async healthCheck() {
+    return { ok: true, version: 'mock-1.0.0' };
+  }
+}
+
+function createHarnessRegistry(instances: Record<string, AgentHarnessInstance>): AgentHarnessRegistry {
+  const byId = new Map<string, AgentHarnessInstance>(Object.entries(instances));
+  return {
+    resolveForRole(role: AgentRole | (string & {})): AgentHarnessInstance {
+      const direct = byId.get(role);
+      if (direct) {
+        return direct;
+      }
+      throw new Error(`No scripted harness registered for role "${role}"`);
+    },
+    get(instanceId: string): AgentHarnessInstance | undefined {
+      return byId.get(instanceId);
+    },
+    require(instanceId: string): AgentHarnessInstance {
+      const found = byId.get(instanceId);
+      if (!found) {
+        throw new Error(`Unknown harness instance "${instanceId}"`);
+      }
+      return found;
+    },
+    list(): readonly AgentHarnessInstance[] {
+      return Array.from(byId.values());
+    },
+  };
+}
+
+function buildTaskMeta(
+  taskId: string,
+  strategyId: string,
+  overrides: {
+    maxEvals?: number;
+    maxBranchesK?: number;
+    enableRag?: boolean;
+  } = {},
+): TaskMeta {
+  return {
+    schemaVersion: '1.0',
+    taskId,
+    operatorName: 'RmsNorm',
+    requirementPrompt: 'Implement FP16 RmsNorm on Ascend 910B with tail alignment.',
+    config: {
+      stage2StrategyId: strategyId,
+      roleBindings: [
+        {
+          role: 'stage1_design',
+          instanceId: 'stage1_design',
+          presetId: 'openai-direct',
+          protocolDriver: 'direct-llm-api',
+        },
+        {
+          role: 'stage2_leader',
+          instanceId: 'stage2_leader',
+          presetId: 'openai-direct',
+          protocolDriver: 'direct-llm-api',
+        },
+        {
+          role: 'stage2_subagent',
+          instanceId: 'stage2_subagent',
+          presetId: 'openai-direct',
+          protocolDriver: 'direct-llm-api',
+        },
+        {
+          role: 'stage3_verify',
+          instanceId: 'stage3_verify',
+          presetId: 'openai-direct',
+          protocolDriver: 'direct-llm-api',
+        },
+      ],
+      budgetLimit: {
+        maxEvals: overrides.maxEvals ?? 20,
+        maxWallClockMs: 120_000,
+        maxBranchesK: overrides.maxBranchesK ?? 4,
+      },
+      deliveryMode: { kind: 'budget_optimal' },
+      enableRag: overrides.enableRag ?? true,
+      enableOuterLoop: true,
+      stagnationWindowW: 2,
+    },
+    environment: {
+      osPlatform: process.platform,
+      arch: process.arch,
+      nodeVersion: process.version,
+      cannVersion: '8.5.0-mock',
+      npuDeviceName: 'Ascend910B',
+      pPeakOpsPerSec: 3.2e14,
+      bPeakBytesPerSec: 1.6e12,
+      isMockToolchain: true,
+    },
+    createdAt: '2026-11-29T05:00:00.000Z',
+  };
+}
+
+describe('packages/workflow-engine', () => {
+  const cleanupDirs: Array<{ rootDir: string; frozenDirs: string[] }> = [];
+
+  afterEach(async () => {
+    for (const item of cleanupDirs.splice(0)) {
+      for (const frozenDir of item.frozenDirs) {
+        await makeWritableRecursive(frozenDir).catch(() => undefined);
+      }
+      await fs.rm(item.rootDir, { recursive: true, force: true });
+    }
+  });
+
+  async function createHarnessEnv(
+    strategies: Stage2StrategyPlugin<any>[],
+    options: {
+      stage1Responder?: (env: AgentTaskEnvelope) => AgentExecutionResult;
+      stage3Responder?: (env: AgentTaskEnvelope) => AgentExecutionResult;
+      stage2LeaderResponder?: (env: AgentTaskEnvelope) => AgentExecutionResult;
+      stage2SubagentResponder?: (
+        env: AgentTaskEnvelope,
+      ) => AgentExecutionResult | Promise<AgentExecutionResult>;
+    } = {},
+  ) {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-wf-'));
+    const multiopsHome = path.join(rootDir, '.multiops');
+    const ragStoreDir = path.join(multiopsHome, 'rag_store');
+
+    const workspaceManager = new TaskWorkspaceManager(multiopsHome);
+    const ragEngine = new LocalHybridRagEngine({ storeDir: ragStoreDir });
+    await ragEngine.initialize({ seedDefaultSpecs: true });
+
+    const toolchainPort = new MockAscendToolchainRunner();
+    const leaseManager = new NpuDeviceLeaseManager({ deviceIds: [0] });
+    const strategyRegistry = new Stage2StrategyRegistry(strategies);
+
+    let stage1CallCount = 0;
+    const stage1Harness = new ScriptedMockHarness(
+      'stage1_design',
+      options.stage1Responder ??
+        ((env) => {
+          stage1CallCount += 1;
+          const isRevision = env.perTurnPrompt.includes('Batch') || stage1CallCount > 1;
+          const draft = createStage1Draft(
+            'task-placeholder',
+            isRevision ? ' (revised eps=1e-5)' : '',
+          );
+          if (isRevision) {
+            draft.specContract.attributes = { eps: 1e-5 };
+          }
+          return {
+            status: 'completed',
+            outputText: JSON.stringify(draft),
+            structuredOutput: draft,
+          };
+        }),
+    );
+
+    const noopHarness = new ScriptedMockHarness('stage2_noop', () => ({
+      status: 'completed',
+      outputText: '{}',
+    }));
+
+    const stage2LeaderHarness = options.stage2LeaderResponder
+      ? new ScriptedMockHarness('stage2_leader', options.stage2LeaderResponder)
+      : noopHarness;
+    const stage2SubagentHarness = options.stage2SubagentResponder
+      ? new ScriptedMockHarness('stage2_subagent', options.stage2SubagentResponder)
+      : noopHarness;
+
+    const stage3Harness = new ScriptedMockHarness(
+      'stage3_verify',
+      options.stage3Responder ??
+        (() => ({
+          status: 'completed',
+          outputText: JSON.stringify({
+            verdict: 'pass',
+            summary: 'Clean Ascend C kernel with proper UB tiling and no high-level API bypass.',
+            violations: [],
+          }),
+          structuredOutput: {
+            verdict: 'pass',
+            summary: 'Clean Ascend C kernel with proper UB tiling and no high-level API bypass.',
+            violations: [],
+          },
+        })),
+    );
+
+    const harnessRegistry = createHarnessRegistry({
+      stage1_design: stage1Harness,
+      stage2_leader: stage2LeaderHarness,
+      stage2_subagent: stage2SubagentHarness,
+      stage3_verify: stage3Harness,
+    });
+
+    const tracker = { rootDir, frozenDirs: [] as string[] };
+    cleanupDirs.push(tracker);
+
+    const buildEngine = () =>
+      new DurableWorkflowEngine({
+        workspaceManager,
+        ragEngine,
+        toolchainPort,
+        leaseManager,
+        strategyRegistry,
+        harnessRegistry,
+        armWallClockTimer: false,
+      });
+
+    return {
+      rootDir,
+      multiopsHome,
+      ragStoreDir,
+      workspaceManager,
+      ragEngine,
+      toolchainPort,
+      leaseManager,
+      strategyRegistry,
+      harnessRegistry,
+      stage1Harness,
+      stage3Harness,
+      trackFrozenDir: (taskId: string) => {
+        tracker.frozenDirs.push(workspaceManager.getLayout(taskId).frozenDir);
+      },
+      buildEngine,
+    };
+  }
+
+  it('enforces pure FSM transitions, stageRevision increments, interruptedFromState, and Outbox classes', () => {
+    const base = TaskCheckpointSchema.parse({
+      schemaVersion: '1.0',
+      taskId: 'task-fsm-001',
+      lastSeq: 1,
+      stageRevision: 0,
+      state: 'S1_SPEC_DESIGNING',
+      budgetUsage: { evalsUsed: 0, wallClockElapsedMs: 0, branchesCreated: 0 },
+      reworkAttempt: 0,
+      updatedAt: '2026-11-29T05:00:00.000Z',
+    });
+
+    expect(() => transitionState(base, 'S7_DELIVERED')).toThrow(InvalidStateTransitionError);
+
+    const s2 = transitionState(base, 'S2_SPEC_FROZEN', { frozenManifestSha256: 'abc123' });
+    expect(s2.stageRevision).toBe(0);
+
+    const s3 = transitionState(s2, 'S3_SELF_ITERATING');
+    expect(s3.stageRevision).toBe(1);
+
+    const s4 = transitionState(s3, 'S4_INTERRUPTED');
+    expect(s4.interruptedFromState).toBe('S3_SELF_ITERATING');
+    expect(s4.stageRevision).toBe(1);
+
+    const recovered = transitionState(s4, 'S3_SELF_ITERATING');
+    expect(recovered.interruptedFromState).toBeUndefined();
+    expect(recovered.stageRevision).toBe(2);
+
+    const s6 = transitionState(recovered, 'S6_VERIFYING');
+    const s5 = transitionState(s6, 'S5_REJECTED_REWORK');
+    expect(s5.stageRevision).toBe(3);
+
+    const replaySafe = buildOutboxEntry({
+      taskId: 'task-fsm-001',
+      stageRevision: 0,
+      actionType: 'stage1.freeze',
+      replayClass: 'REPLAY_SAFE',
+    });
+    const processBound = buildOutboxEntry({
+      taskId: 'task-fsm-001',
+      stageRevision: 1,
+      dispatchId: 'disp-1',
+      actionType: 'stage2.execute',
+      replayClass: 'PROCESS_BOUND',
+      status: 'in_flight',
+    });
+    expect(replaySafe.replayClass).toBe('REPLAY_SAFE');
+    expect(processBound.replayClass).toBe('PROCESS_BOUND');
+    expect(processBound.status).toBe('in_flight');
+  });
+
+  it('executes full happy path S1 -> S2 -> S3 -> S6 -> S7 with rawLog persistence, delivery bundle, and auto RAG experience writeback', async () => {
+    const taskId = 'task-happy-001';
+    let capturedRawLogRefs: string[] = [];
+
+    const happyPlugin: Stage2StrategyPlugin = {
+      id: 'test-happy-strategy',
+      displayName: 'Test Happy Strategy',
+      version: '0.1.0',
+      capabilities: {
+        supportsReworkResume: true,
+        supportsMultiBranch: true,
+        supportsLiveSteering: false,
+        supportsCheckpointResume: true,
+        supportsRagToggle: true,
+        supportsOuterLoopToggle: true,
+      },
+      async execute(ctx) {
+        const specs = await ctx.rag.queryStaticSpecs({
+          queryText: 'UB DataCopy double buffer',
+          topK: 2,
+        });
+        expect(specs.length).toBeGreaterThan(0);
+
+        const branch = await ctx.workspace.createBranch('arch-0');
+        await ctx.toolchain.initOperatorProject('arch-0');
+        const kernelPath = path.join(branch.worktreePath, 'op_kernel', 'rms_norm.cpp');
+        const orig = await fs.readFile(kernelPath, 'utf8');
+        await fs.writeFile(kernelPath, `// OPT: DOUBLE_BUFFER\n// OPT: TILING_ALIGN\n${orig}`, 'utf8');
+
+        const buildRes = await ctx.toolchain.build('arch-0');
+        const verifyRes = await ctx.toolchain.verifyAccuracyAndMemory('arch-0');
+        const profRes = await ctx.toolchain.benchmarkAndProfile('arch-0');
+        capturedRawLogRefs = [buildRes.rawLogRef, verifyRes.rawLogRef, profRes.rawLogRef];
+
+        expect(buildRes.ok).toBe(true);
+        expect(verifyRes.ok).toBe(true);
+        expect(profRes.ok).toBe(true);
+
+        const snap = await ctx.workspace.commitCandidate('arch-0', {
+          candidateId: 'cand-happy-1',
+          summary: 'Double buffer + aligned tiling RmsNorm',
+          metrics: {
+            accuracyPassed: true,
+            sanitizerZeroError: true,
+            medianLatencyUs: profRes.medianLatencyUs,
+            speedupVsBase: profRes.speedupVsBase,
+            gainVsFirst: profRes.gainVsFirst,
+            etaHw: profRes.roofline?.etaHw,
+          },
+        });
+
+        const experienceDraft: RefactorExperienceDraft = {
+          taskId: ctx.taskId,
+          operatorName: ctx.frozenContract.operatorName,
+          operatorCategory: 'normalization',
+          inputShapeSummary: '[128,4096] FP16',
+          initialBottleneck: 'memory_gm_ub',
+          refactorAction: 'Fused RmsNorm with 32B aligned tiling and UB double buffering',
+          architectureSummary: 'Single-pass vector fused RmsNorm',
+          etaHwBefore: 0.25,
+          etaHwAfter: profRes.roofline?.etaHw ?? 0.65,
+          gainOpt: 1.5,
+          speedupVsBase: 1.5,
+          tags: ['rmsnorm', 'happy_path'],
+        };
+
+        return {
+          kind: 'candidate_ready',
+          candidateId: snap.candidateId,
+          branchId: 'arch-0',
+          candidateRef: snap.candidateRef,
+          metricsSummary: {
+            accuracyPassed: true,
+            sanitizerZeroError: true,
+            medianLatencyUs: profRes.medianLatencyUs,
+            speedupVsBase: profRes.speedupVsBase,
+            etaHw: profRes.roofline?.etaHw,
+          },
+          experienceDraft,
+        };
+      },
+    };
+
+    const env = await createHarnessEnv([happyPlugin]);
+    env.trackFrozenDir(taskId);
+    const engine = env.buildEngine();
+    const taskMeta = buildTaskMeta(taskId, 'test-happy-strategy');
+
+    const created = await engine.createTask(taskMeta);
+    expect(created.state).toBe('S1_SPEC_DESIGNING');
+
+    const draft1 = await engine.runStage1(taskId);
+    expect(draft1.draft.specContract.operatorName).toBe('RmsNorm');
+
+    const revised = await engine.reviseStage1Draft(taskId, {
+      instruction: 'Tighten eps attribute to 1e-5 for FP16 stability',
+      annotations: [
+        { target: 'specContract.attributes', comment: 'Use eps=1e-5' },
+      ],
+    });
+    expect(revised.draft.specContract.attributes['eps']).toBe(1e-5);
+
+    const frozen = await engine.confirmAndFreezeSpec(taskId);
+    expect(frozen.checkpoint.state).toBe('S2_SPEC_FROZEN');
+    expect(frozen.checkpoint.frozenManifestSha256).toBe(frozen.manifestSha256);
+
+    const finalSnap = await engine.runFromCurrentState(taskId);
+    expect(finalSnap.state).toBe('S7_DELIVERED');
+    expect(finalSnap.checkpoint.bestCandidate?.candidateId).toBe('cand-happy-1');
+    // 2 evals in Stage 2 (verify + profile) + 1 eval in Stage 3 clean-build
+    expect(finalSnap.checkpoint.budgetUsage.evalsUsed).toBe(3);
+
+    // Verify rawLog files were actually written under stage2/dispatches/<dispatchId>/
+    expect(capturedRawLogRefs.length).toBe(3);
+    for (const ref of capturedRawLogRefs) {
+      expect(ref.replaceAll('\\', '/')).toContain('stage2/dispatches/');
+      const content = await fs.readFile(ref, 'utf8');
+      expect(content.length).toBeGreaterThan(0);
+    }
+
+    // Verify Stage 3 delivery bundle was produced
+    const layout = env.workspaceManager.getLayout(taskId);
+    const reportPath = path.join(layout.deliveryDir, 'verification_report.json');
+    const report = await readJsonFile<{ taskId: string; semanticAudit: { verdict: string } }>(
+      reportPath,
+    );
+    expect(report.taskId).toBe(taskId);
+    expect(report.semanticAudit.verdict).toBe('pass');
+
+    // Verify automatic RAG refactor experience writeback on S7_DELIVERED
+    const ragHits = await env.ragEngine.queryRefactorCases({
+      queryText: 'Fused RmsNorm 32B aligned tiling UB double buffering',
+      operatorCategory: 'normalization',
+      bottleneckType: 'memory_gm_ub',
+      topK: 3,
+    });
+    expect(ragHits.length).toBeGreaterThan(0);
+    expect(ragHits[0]!.refactorAction).toContain('32B aligned tiling');
+  });
+
+  it('handles Stage 3 rejection rework closed loop S3 -> S6 -> S5 -> S3 -> S6 -> S7 with incrementing stageRevision and reworkDiagnostic', async () => {
+    const taskId = 'task-rework-001';
+    const seenDiagnostics: Array<{
+      stageRevision: number;
+      failedGates?: string[];
+    }> = [];
+
+    const reworkPlugin: Stage2StrategyPlugin = {
+      id: 'test-rework-strategy',
+      displayName: 'Test Rework Strategy',
+      version: '0.1.0',
+      capabilities: {
+        supportsReworkResume: true,
+        supportsMultiBranch: false,
+        supportsLiveSteering: false,
+        supportsCheckpointResume: true,
+        supportsRagToggle: true,
+        supportsOuterLoopToggle: false,
+      },
+      async execute(ctx) {
+        seenDiagnostics.push({
+          stageRevision: ctx.stageRevision,
+          failedGates: ctx.reworkDiagnostic?.failedGates,
+        });
+
+        const branches = await ctx.workspace.listBranches();
+        const branch =
+          branches.find((b) => b.branchId === 'arch-0') ??
+          (await ctx.workspace.createBranch('arch-0'));
+
+        const kernelPath = path.join(branch.worktreePath, 'op_kernel', 'rms_norm.cpp');
+        if (!ctx.reworkDiagnostic) {
+          await ctx.toolchain.initOperatorProject('arch-0');
+          const orig = await fs.readFile(kernelPath, 'utf8');
+          // First submission intentionally fails double_golden in Stage 3
+          await fs.writeFile(kernelPath, `// MOCK_ACCURACY_FAIL\n${orig}`, 'utf8');
+        } else {
+          const broken = await fs.readFile(kernelPath, 'utf8');
+          await fs.writeFile(
+            kernelPath,
+            broken.replace('// MOCK_ACCURACY_FAIL\n', '// OPT: DOUBLE_BUFFER\n'),
+            'utf8',
+          );
+        }
+
+        const buildRes = await ctx.toolchain.build('arch-0');
+        expect(buildRes.ok).toBe(true);
+        const snap = await ctx.workspace.commitCandidate('arch-0', {
+          candidateId: ctx.reworkDiagnostic ? 'cand-fixed' : 'cand-broken',
+          summary: ctx.reworkDiagnostic ? 'Fixed double-golden failure' : 'Initial candidate',
+        });
+
+        return {
+          kind: 'candidate_ready',
+          candidateId: snap.candidateId,
+          branchId: 'arch-0',
+          candidateRef: snap.candidateRef,
+          metricsSummary: {
+            accuracyPassed: Boolean(ctx.reworkDiagnostic),
+            sanitizerZeroError: true,
+          },
+        };
+      },
+    };
+
+    const env = await createHarnessEnv([reworkPlugin]);
+    env.trackFrozenDir(taskId);
+    const engine = env.buildEngine();
+    await engine.createTask(buildTaskMeta(taskId, 'test-rework-strategy'));
+    await engine.runStage1(taskId);
+    await engine.confirmAndFreezeSpec(taskId);
+
+    const finalSnap = await engine.runFromCurrentState(taskId);
+    expect(finalSnap.state).toBe('S7_DELIVERED');
+    expect(finalSnap.checkpoint.reworkAttempt).toBe(2);
+    expect(finalSnap.checkpoint.latestRejection).toBeUndefined();
+
+    expect(seenDiagnostics).toEqual([
+      { stageRevision: 1, failedGates: undefined },
+      { stageRevision: 3, failedGates: ['double_golden'] },
+    ]);
+
+    const transitions = finalSnap.events
+      .filter((e) => e.type === 'state.transitioned')
+      .map((e) => {
+        const p = e.payload as { from: string; to: string };
+        return `${p.from}->${p.to}`;
+      });
+    expect(transitions).toEqual([
+      'S1_SPEC_DESIGNING->S2_SPEC_FROZEN',
+      'S2_SPEC_FROZEN->S3_SELF_ITERATING',
+      'S3_SELF_ITERATING->S6_VERIFYING',
+      'S6_VERIFYING->S5_REJECTED_REWORK',
+      'S5_REJECTED_REWORK->S3_SELF_ITERATING',
+      'S3_SELF_ITERATING->S6_VERIFYING',
+      'S6_VERIFYING->S7_DELIVERED',
+    ]);
+
+    // Stage 3 rejection must automatically write an anti-pattern retrievable via RAG.
+    const antiPatternHits = await env.ragEngine.queryAntiPatterns({
+      queryText: 'RmsNorm double-golden precision drift',
+      operatorName: 'RmsNorm',
+      targetSoc: 'Ascend910B',
+      cannVersion: '8.5.0-mock',
+      topK: 5,
+    });
+    expect(antiPatternHits.length).toBeGreaterThan(0);
+    expect(antiPatternHits[0]!.content).toContain('double_golden');
+    expect(antiPatternHits[0]!.targetSoc).toBe('Ascend910B');
+    expect(antiPatternHits[0]!.cannVersion).toBe('8.5.0-mock');
+  });
+
+  it('enforces cumulative budget B across rework without resetting and trips S8_BUDGET_STOP', async () => {
+    const taskId = 'task-budget-stop-001';
+    const observedRemainingEvals: number[] = [];
+
+    const budgetReworkPlugin: Stage2StrategyPlugin = {
+      id: 'test-budget-strategy',
+      displayName: 'Test Budget Strategy',
+      version: '0.1.0',
+      capabilities: {
+        supportsReworkResume: true,
+        supportsMultiBranch: false,
+        supportsLiveSteering: false,
+        supportsCheckpointResume: true,
+        supportsRagToggle: false,
+        supportsOuterLoopToggle: false,
+      },
+      async execute(ctx) {
+        observedRemainingEvals.push(ctx.budget.getSnapshot().remainingEvals);
+
+        const branches = await ctx.workspace.listBranches();
+        const branch =
+          branches.find((b) => b.branchId === 'arch-0') ??
+          (await ctx.workspace.createBranch('arch-0'));
+
+        if (!ctx.reworkDiagnostic) {
+          await ctx.toolchain.initOperatorProject('arch-0');
+          const kernelPath = path.join(branch.worktreePath, 'op_kernel', 'rms_norm.cpp');
+          const orig = await fs.readFile(kernelPath, 'utf8');
+          await fs.writeFile(kernelPath, `// MOCK_ACCURACY_FAIL\n${orig}`, 'utf8');
+
+          // Consume 2 evals in Stage 2 (total maxEvals = 4)
+          await ctx.toolchain.verifyAccuracyAndMemory('arch-0');
+          await ctx.toolchain.benchmarkAndProfile('arch-0');
+
+          const snap = await ctx.workspace.commitCandidate('arch-0', {
+            candidateId: 'cand-budget-1',
+            summary: 'Attempt 1 candidate',
+          });
+          return {
+            kind: 'candidate_ready',
+            candidateId: snap.candidateId,
+            branchId: 'arch-0',
+            candidateRef: snap.candidateRef,
+            metricsSummary: { accuracyPassed: false, sanitizerZeroError: true },
+          };
+        }
+
+        // Rework round starts with 1 remaining eval (4 - 2 - 1 from Stage 3 = 1).
+        // Calling verify + profile consumes the remaining eval and trips BudgetExhaustedError.
+        await ctx.toolchain.verifyAccuracyAndMemory('arch-0');
+        await ctx.toolchain.benchmarkAndProfile('arch-0');
+
+        return {
+          kind: 'budget_exhausted',
+          summary: 'Unreachable after BudgetExhaustedError',
+        };
+      },
+    };
+
+    const env = await createHarnessEnv([budgetReworkPlugin]);
+    env.trackFrozenDir(taskId);
+    const engine = env.buildEngine();
+    await engine.createTask(
+      buildTaskMeta(taskId, 'test-budget-strategy', { maxEvals: 4, maxBranchesK: 2 }),
+    );
+    await engine.runStage1(taskId);
+    await engine.confirmAndFreezeSpec(taskId);
+
+    const finalSnap = await engine.runFromCurrentState(taskId);
+    expect(finalSnap.state).toBe('S8_BUDGET_STOP');
+    expect(observedRemainingEvals).toEqual([4, 1]);
+    expect(finalSnap.checkpoint.budgetUsage.evalsUsed).toBe(4);
+    expect(finalSnap.checkpoint.budgetUsage.branchesCreated).toBe(1);
+
+    const layout = env.workspaceManager.getLayout(taskId);
+    const summary = await readJsonFile<BudgetStopSummary>(
+      path.join(layout.deliveryDir, 'budget_stop_summary.json'),
+    );
+    expect(summary.state).toBe('S8_BUDGET_STOP');
+    expect(summary.budgetUsage.evalsUsed).toBe(4);
+  });
+
+  it('isolates task-level enableRag=false ablation without mutating global LocalHybridRagEngine', async () => {
+    const taskId = 'task-rag-ablation-001';
+    let ragEnabledInCtx: boolean | undefined;
+    let staticHitsInCtx = -1;
+    let refactorHitsInCtx = -1;
+    let relayAllowRag = true;
+    let relayRagResultOk = true;
+
+    const ragProbePlugin: Stage2StrategyPlugin = {
+      id: 'test-rag-probe-strategy',
+      displayName: 'Test RAG Probe Strategy',
+      version: '0.1.0',
+      capabilities: {
+        supportsReworkResume: false,
+        supportsMultiBranch: false,
+        supportsLiveSteering: false,
+        supportsCheckpointResume: false,
+        supportsRagToggle: true,
+        supportsOuterLoopToggle: false,
+      },
+      async execute(ctx) {
+        ragEnabledInCtx = ctx.rag.enabled;
+        const staticHits = await ctx.rag.queryStaticSpecs({ queryText: 'UB DataCopy', topK: 3 });
+        const refactorHits = await ctx.rag.queryRefactorCases({ queryText: 'RmsNorm', topK: 3 });
+        staticHitsInCtx = staticHits.length;
+        refactorHitsInCtx = refactorHits.length;
+
+        const branch = await ctx.workspace.createBranch('arch-0');
+        await ctx.toolchain.initOperatorProject('arch-0');
+        const relay = await ctx.toolchain.issueBranchMcpRelay('arch-0', {
+          maxEvalQuota: 3,
+          allowRag: true, // Host must still clamp this to false when taskMeta.config.enableRag === false
+        });
+        relayAllowRag = relay.allowRag;
+        const ragCall = await relay.invokeTool({
+          toolName: 'ascend_rag_query',
+          arguments: { queryText: 'UB DataCopy' },
+        });
+        relayRagResultOk = ragCall.ok;
+        await relay.revoke();
+
+        const snap = await ctx.workspace.commitCandidate('arch-0', {
+          candidateId: 'cand-no-rag',
+          summary: 'No-RAG ablation run',
+        });
+        return {
+          kind: 'candidate_ready',
+          candidateId: snap.candidateId,
+          branchId: 'arch-0',
+          candidateRef: snap.candidateRef,
+          metricsSummary: { accuracyPassed: true, sanitizerZeroError: true },
+        };
+      },
+    };
+
+    const env = await createHarnessEnv([ragProbePlugin]);
+    env.trackFrozenDir(taskId);
+    expect(env.ragEngine.enabled).toBe(true);
+
+    const engine = env.buildEngine();
+    await engine.createTask(buildTaskMeta(taskId, 'test-rag-probe-strategy', { enableRag: false }));
+    await engine.runStage1(taskId);
+    await engine.confirmAndFreezeSpec(taskId);
+    const snap = await engine.runFromCurrentState(taskId);
+
+    expect(snap.state).toBe('S7_DELIVERED');
+    expect(ragEnabledInCtx).toBe(false);
+    expect(staticHitsInCtx).toBe(0);
+    expect(refactorHitsInCtx).toBe(0);
+    expect(relayAllowRag).toBe(false);
+    expect(relayRagResultOk).toBe(false);
+    // Global ragEngine state must remain completely untouched
+    expect(env.ragEngine.enabled).toBe(true);
+  });
+
+  it('delivers live human steering via steerActiveStage2 and persists human.steering event', async () => {
+    const taskId = 'task-steer-001';
+    const receivedSteers: HumanSteeringMessage[] = [];
+    let releaseStage2!: () => void;
+    let signalStage2Started!: () => void;
+    const stage2Started = new Promise<void>((resolve) => {
+      signalStage2Started = resolve;
+    });
+    const stage2Gate = new Promise<void>((resolve) => {
+      releaseStage2 = resolve;
+    });
+
+    const steerPlugin: Stage2StrategyPlugin = {
+      id: 'test-steer-strategy',
+      displayName: 'Test Steer Strategy',
+      version: '0.1.0',
+      capabilities: {
+        supportsReworkResume: false,
+        supportsMultiBranch: false,
+        supportsLiveSteering: true,
+        supportsCheckpointResume: false,
+        supportsRagToggle: false,
+        supportsOuterLoopToggle: false,
+      },
+      async onHumanSteering(msg) {
+        receivedSteers.push(msg);
+      },
+      async execute(ctx) {
+        const branch = await ctx.workspace.createBranch('arch-0');
+        await ctx.toolchain.initOperatorProject('arch-0');
+        signalStage2Started();
+        await stage2Gate;
+
+        const snap = await ctx.workspace.commitCandidate('arch-0', {
+          candidateId: 'cand-steered',
+          summary: `Steered: ${receivedSteers[0]?.instruction ?? 'none'}`,
+        });
+        return {
+          kind: 'candidate_ready',
+          candidateId: snap.candidateId,
+          branchId: branch.branchId,
+          candidateRef: snap.candidateRef,
+          metricsSummary: { accuracyPassed: true, sanitizerZeroError: true },
+        };
+      },
+    };
+
+    const env = await createHarnessEnv([steerPlugin]);
+    env.trackFrozenDir(taskId);
+    const engine = env.buildEngine();
+    await engine.createTask(buildTaskMeta(taskId, 'test-steer-strategy'));
+    await engine.runStage1(taskId);
+    await engine.confirmAndFreezeSpec(taskId);
+
+    const runPromise = engine.runFromCurrentState(taskId);
+    await stage2Started;
+
+    const steerRes = await engine.steerActiveStage2(taskId, {
+      branchId: 'arch-0',
+      instruction: 'Prefer 32B aligned vector loads in inner loop',
+    });
+    expect(steerRes.delivered).toBe(true);
+    expect(receivedSteers).toHaveLength(1);
+    expect(receivedSteers[0]!.instruction).toContain('32B aligned');
+
+    releaseStage2();
+    const finalSnap = await runPromise;
+    expect(finalSnap.state).toBe('S7_DELIVERED');
+    expect(finalSnap.events.some((e) => e.type === 'human.steering')).toBe(true);
+  });
+
+  it('recovers crashed/interrupted Stage 2 across new DurableWorkflowEngine instance, marks PROCESS_BOUND Outbox as aborted_on_recovery, and resumes to S7_DELIVERED', async () => {
+    const taskId = 'task-crash-recovery-001';
+    let attemptIndex = 0;
+    let signalDispatchEntered!: () => void;
+    const dispatchEntered = new Promise<void>((resolve) => {
+      signalDispatchEntered = resolve;
+    });
+
+    const recoverablePlugin: Stage2StrategyPlugin = {
+      id: 'test-recoverable-strategy',
+      displayName: 'Test Recoverable Strategy',
+      version: '0.1.0',
+      capabilities: {
+        supportsReworkResume: true,
+        supportsMultiBranch: false,
+        supportsLiveSteering: false,
+        supportsCheckpointResume: true,
+        supportsRagToggle: false,
+        supportsOuterLoopToggle: false,
+      },
+      async execute(ctx) {
+        attemptIndex += 1;
+        const branches = await ctx.workspace.listBranches();
+        const branch =
+          branches.find((b) => b.branchId === 'arch-0') ??
+          (await ctx.workspace.createBranch('arch-0'));
+
+        if (attemptIndex === 1) {
+          await ctx.toolchain.initOperatorProject('arch-0');
+          await ctx.state.saveStrategyCheckpoint({ step: 'initialized' });
+          signalDispatchEntered();
+
+          // Wait until host aborts this run via interruptTask
+          await new Promise<void>((resolve) => {
+            if (ctx.abortSignal.aborted) {
+              resolve();
+              return;
+            }
+            ctx.abortSignal.addEventListener('abort', () => resolve(), { once: true });
+          });
+
+          return {
+            kind: 'interrupted',
+            checkpointSaved: true,
+          };
+        }
+
+        // Resumed execution in fresh engine2 instance
+        const saved = await ctx.state.loadStrategyCheckpoint<{ step: string }>();
+        expect(saved?.step).toBe('initialized');
+
+        const kernelPath = path.join(branch.worktreePath, 'op_kernel', 'rms_norm.cpp');
+        const orig = await fs.readFile(kernelPath, 'utf8');
+        await fs.writeFile(kernelPath, `// OPT: DOUBLE_BUFFER\n${orig}`, 'utf8');
+
+        const buildRes = await ctx.toolchain.build('arch-0');
+        expect(buildRes.ok).toBe(true);
+
+        const snap = await ctx.workspace.commitCandidate('arch-0', {
+          candidateId: 'cand-recovered-1',
+          summary: 'Recovered after crash and completed optimization',
+        });
+
+        return {
+          kind: 'candidate_ready',
+          candidateId: snap.candidateId,
+          branchId: 'arch-0',
+          candidateRef: snap.candidateRef,
+          metricsSummary: { accuracyPassed: true, sanitizerZeroError: true },
+        };
+      },
+    };
+
+    const env = await createHarnessEnv([recoverablePlugin]);
+    env.trackFrozenDir(taskId);
+
+    // Instance 1: start Stage 2 and interrupt mid-flight into S4_INTERRUPTED
+    const engine1 = env.buildEngine();
+    await engine1.createTask(buildTaskMeta(taskId, 'test-recoverable-strategy'));
+    await engine1.runStage1(taskId);
+    await engine1.confirmAndFreezeSpec(taskId);
+
+    const run1Promise = engine1.runFromCurrentState(taskId);
+    await dispatchEntered;
+    const interruptedCp = await engine1.interruptTask(taskId, 'simulated process crash');
+    const interruptedSnap = await run1Promise;
+
+    expect(interruptedCp.state).toBe('S4_INTERRUPTED');
+    expect(interruptedSnap.state).toBe('S4_INTERRUPTED');
+    expect(interruptedSnap.checkpoint.interruptedFromState).toBe('S3_SELF_ITERATING');
+    expect(
+      interruptedSnap.outbox.some(
+        (e) => e.replayClass === 'PROCESS_BOUND' && e.status === 'in_flight',
+      ),
+    ).toBe(true);
+
+    // Instance 2: brand new DurableWorkflowEngine reading persisted workspace state
+    const engine2 = env.buildEngine();
+    const recovery = await engine2.recoverInterruptedTask(taskId);
+    expect(recovery.recoveredToState).toBe('S3_SELF_ITERATING');
+    expect(recovery.checkpoint.interruptedFromState).toBeUndefined();
+    expect(recovery.abortedOutboxEntries.length).toBeGreaterThanOrEqual(1);
+    expect(recovery.abortedOutboxEntries[0]!.status).toBe('failed');
+    expect(recovery.abortedOutboxEntries[0]!.errorMessage).toContain('aborted_on_recovery');
+
+    const finalSnap = await engine2.runFromCurrentState(taskId);
+    expect(finalSnap.state).toBe('S7_DELIVERED');
+    expect(finalSnap.checkpoint.bestCandidate?.candidateId).toBe('cand-recovered-1');
+  });
+
+  it('replays historical events afterSeq and seamlessly transitions to live push without drops or duplicates', async () => {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-hub-'));
+    cleanupDirs.push({ rootDir, frozenDirs: [] });
+
+    const workspaceManager = new TaskWorkspaceManager(rootDir);
+    const taskId = 'task-hub-001';
+    const createdAt = '2026-11-29T05:00:00.000Z';
+    const meta = buildTaskMeta(taskId, 'any-strategy');
+    const cp: TaskCheckpoint = {
+      schemaVersion: '1.0',
+      taskId,
+      lastSeq: 0,
+      stageRevision: 0,
+      state: 'S1_SPEC_DESIGNING',
+      budgetUsage: { evalsUsed: 0, wallClockElapsedMs: 0, branchesCreated: 0 },
+      reworkAttempt: 0,
+      updatedAt: createdAt,
+    };
+    await workspaceManager.createTaskWorkspace(meta, cp);
+
+    const hub = new WorkflowEventHub(workspaceManager);
+    const emit = async (seqType: string) => {
+      const env = await workspaceManager.appendEvent(taskId, {
+        taskId,
+        stageRevision: 0,
+        type: 'task.created',
+        payload: { marker: seqType },
+      });
+      hub.publish(env);
+      return env;
+    };
+
+    // Persist seq 1..4 before subscribing
+    await emit('e1');
+    await emit('e2');
+    await emit('e3');
+    await emit('e4');
+
+    const received: WorkflowEventEnvelope[] = [];
+    // Simulate concurrent live publish while replay is awaiting disk I/O
+    const subPromise = hub.subscribe(taskId, 2, (ev) => {
+      received.push(ev);
+    });
+    const e5 = await emit('e5');
+    const unsubscribe = await subPromise;
+    const e6 = await emit('e6');
+
+    expect(e5.seq).toBe(5);
+    expect(e6.seq).toBe(6);
+    expect(received.map((e) => e.seq)).toEqual([3, 4, 5, 6]);
+
+    unsubscribe();
+    await emit('e7');
+    expect(received.map((e) => e.seq)).toEqual([3, 4, 5, 6]);
+  });
+
+  it('runs leader-subagent-dual-loop with parallelBranches=2, multi-fidelity and failure triage through DurableWorkflowEngine, persisting publicSnapshot.branches and rungStats', async () => {
+    const taskId = 'task-leader-parallel-001';
+
+    const stage2LeaderResponder = (env: AgentTaskEnvelope): AgentExecutionResult => {
+      const hasGlobalBest = env.perTurnPrompt.includes('## Global Best Candidate');
+      const decision = hasGlobalBest
+        ? {
+            action: 'converge',
+            reason: 'Converged on the verified best candidate after the parallel exploration wave.',
+          }
+        : {
+            action: 'dispatch_inner',
+            reason: 'Implement the initial RmsNorm kernel.',
+            taskBrief: {
+              loopKind: 'initial_impl',
+              objective: 'Implement FP16 RmsNorm with 32B-aligned UB tiling and double buffering.',
+              ragSnippets: [],
+              constraints: ['Pass double-golden accuracy and msSanitizer'],
+            },
+          };
+      return {
+        status: 'completed',
+        outputText: JSON.stringify(decision),
+        structuredOutput: decision,
+      };
+    };
+
+    const stage2SubagentResponder = async (
+      env: AgentTaskEnvelope,
+    ): Promise<AgentExecutionResult> => {
+      const kernelDir = path.join(env.workingDirectory, 'op_kernel');
+      const entries = await fs.readdir(kernelDir).catch(() => [] as string[]);
+      const kernelFile = entries.find((entry) => /\.(cpp|cc|c)$/i.test(entry));
+      if (kernelFile) {
+        const absPath = path.join(kernelDir, kernelFile);
+        const source = await fs.readFile(absPath, 'utf8');
+        if (!source.includes('// OPT: DOUBLE_BUFFER')) {
+          await fs.writeFile(absPath, `// OPT: DOUBLE_BUFFER\n${source}`, 'utf8');
+        }
+      }
+      return {
+        status: 'completed',
+        outputText: 'Applied OPT: DOUBLE_BUFFER with 32B-aligned tiling.',
+      };
+    };
+
+    const env = await createHarnessEnv([new LeaderSubagentDualLoopStrategy()], {
+      stage2LeaderResponder,
+      stage2SubagentResponder,
+    });
+    env.trackFrozenDir(taskId);
+    const engine = env.buildEngine();
+
+    const taskMeta = buildTaskMeta(taskId, 'leader-subagent-dual-loop');
+    taskMeta.config = {
+      ...taskMeta.config,
+      parallelBranches: 2,
+      enableMultiFidelity: true,
+      enableFailureTriage: true,
+      enableOuterLoop: true,
+      stagnationWindowW: 2,
+    };
+
+    await engine.createTask(taskMeta);
+    await engine.runStage1(taskId);
+    await engine.confirmAndFreezeSpec(taskId);
+
+    const finalSnap = await engine.runFromCurrentState(taskId);
+    expect(finalSnap.state).toBe('S7_DELIVERED');
+
+    const layout = env.workspaceManager.getLayout(taskId);
+    const strategyState = await readJsonFile<{
+      publicSnapshot?: {
+        branches?: Array<{ branchId: string }>;
+        rungStats?: Record<string, number>;
+      };
+    }>(path.join(layout.stage2Dir, 'strategy_state.json'));
+
+    expect(strategyState.publicSnapshot).toBeDefined();
+    expect(strategyState.publicSnapshot?.branches?.length ?? 0).toBeGreaterThanOrEqual(2);
+    expect(
+      strategyState.publicSnapshot?.branches?.some((b) => b.branchId === 'arch-1'),
+    ).toBe(true);
+    expect(strategyState.publicSnapshot?.rungStats).toBeDefined();
+    expect(strategyState.publicSnapshot?.rungStats?.rung3Passed ?? 0).toBeGreaterThan(0);
+  });
+});

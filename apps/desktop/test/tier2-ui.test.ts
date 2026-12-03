@@ -1,0 +1,313 @@
+import { describe, expect, it } from 'vitest';
+import {
+  MultiOpsRpcClient,
+  extractStage2PublicSnapshot,
+  type Stage2PublicSnapshot,
+  type TaskStage2StateResult,
+} from '../src/renderer/lib/rpc-client.js';
+import { OPERATOR_TEMPLATES, parseInitialInputsText } from '../src/renderer/lib/task-inputs.js';
+
+function makeStateResult(overrides: Record<string, unknown> = {}): TaskStage2StateResult {
+  return {
+    taskId: 'task-tier2',
+    trajectoryEvents: [],
+    ...overrides,
+  } as TaskStage2StateResult;
+}
+
+const FULL_SNAPSHOT: Stage2PublicSnapshot = {
+  strategyId: 'leader-subagent-dual-loop',
+  activeBranchId: 'arch-1',
+  branches: [
+    {
+      branchId: 'arch-0',
+      status: 'open',
+      priorityScore: 0.81,
+      bestLatencyUs: 120.5,
+      bestCandidateRef: 'cand-0',
+      stagnationCount: 0,
+    },
+    { branchId: 'arch-1', status: 'stagnated', priorityScore: 0.42, stagnationCount: 2 },
+    { branchId: 'arch-2', status: 'pruned', priorityScore: 0.1 },
+  ],
+  rungStats: {
+    rung0Attempted: 10,
+    rung0Passed: 8,
+    rung1Passed: 5,
+    rung2Passed: 4,
+    rung3Passed: 3,
+    earlyPrunedCount: 2,
+  },
+  dagNodes: [
+    {
+      id: 'M0',
+      title: 'M0: scaffold architecture',
+      status: 'kept',
+      milestoneType: 'architecture',
+      dependsOn: [],
+      outcome: 'kept',
+    },
+    {
+      id: 'M1',
+      title: 'M1: enable double buffering',
+      status: 'dead_end',
+      milestoneType: 'pipeline',
+      dependsOn: ['M0'],
+      outcome: 'dead_end',
+    },
+  ],
+  deadEnds: [
+    { direction: 'use TQue depth 4 for input', reason: 'UB overflow on 4099 tail block', round: 2 },
+  ],
+  triageHistory: [
+    {
+      round: 2,
+      branchId: 'arch-1',
+      failureClass: 'compile_error',
+      action: 'debug_resume',
+      summary: 'fixed missing kernel_operator include',
+    },
+    {
+      round: 3,
+      branchId: 'arch-0',
+      failureClass: 'near_miss_accuracy',
+      action: 'debug_resume',
+      summary: 'tightened FP32 accumulation tail mask',
+    },
+  ],
+};
+
+describe('@multiops/desktop task-inputs parseInitialInputsText', () => {
+  it('parses comma-separated mixed-precision overrides per input', () => {
+    const specs = parseInitialInputsText('x: [128, 4096] float16, w: [4096] float32', 'FP64');
+
+    expect(specs).toHaveLength(2);
+    expect(specs![0]).toMatchObject({
+      name: 'x',
+      dtype: 'FP16',
+      format: 'ND',
+      targetShapes: [[128, 4096]],
+    });
+    expect(specs![1]).toMatchObject({
+      name: 'w',
+      dtype: 'FP32',
+      format: 'ND',
+      targetShapes: [[4096]],
+    });
+  });
+
+  it('parses multi-input BF16 FlashAttention syntax', () => {
+    const specs = parseInitialInputsText(
+      'Q: [2, 8, 128, 64] bfloat16, K: [2, 8, 128, 64] bfloat16, V: [2, 8, 128, 64] bfloat16',
+      'FP16',
+    );
+
+    expect(specs).toHaveLength(3);
+    expect(specs!.map((s) => s.name)).toEqual(['Q', 'K', 'V']);
+    expect(specs!.map((s) => s.dtype)).toEqual(['BF16', 'BF16', 'BF16']);
+    expect(specs!.map((s) => s.targetShapes)).toEqual([
+      [[2, 8, 128, 64]],
+      [[2, 8, 128, 64]],
+      [[2, 8, 128, 64]],
+    ]);
+  });
+
+  it('falls back to the global default dtype and supports semicolon-separated multi-shape entries', () => {
+    const specs = parseInitialInputsText(
+      'x: [128, 4096], [33, 4099]; weight: [4096], [4099]',
+      'FP16',
+    );
+
+    expect(specs).toHaveLength(2);
+    expect(specs![0]).toMatchObject({
+      name: 'x',
+      dtype: 'FP16',
+      targetShapes: [
+        [128, 4096],
+        [33, 4099],
+      ],
+    });
+    expect(specs![1]).toMatchObject({
+      name: 'weight',
+      dtype: 'FP16',
+      targetShapes: [
+        [4096],
+        [4099],
+      ],
+    });
+  });
+
+  it('resolves integer and boolean dtype aliases', () => {
+    const specs = parseInitialInputsText(
+      'idx: [4] int32, ids: [4] int64, mask: [4] bool',
+      'FP16',
+    );
+
+    expect(specs).toHaveLength(3);
+    expect(specs!.map((s) => s.dtype)).toEqual(['INT32', 'INT64', 'BOOL']);
+  });
+
+  it('rejects empty or shape-less text gracefully', () => {
+    expect(parseInitialInputsText('', 'FP16')).toBeUndefined();
+    expect(parseInitialInputsText('x: not-a-shape', 'FP16')).toBeUndefined();
+  });
+
+  it('parses all five OPERATOR_TEMPLATES into valid non-empty TensorSpec arrays', () => {
+    expect(OPERATOR_TEMPLATES).toHaveLength(5);
+
+    for (const template of OPERATOR_TEMPLATES) {
+      const specs = parseInitialInputsText(template.shapesText, template.dtype);
+      expect(specs, template.label).toBeDefined();
+      expect(specs!.length, template.label).toBeGreaterThan(0);
+
+      for (const spec of specs!) {
+        expect(spec.name.length).toBeGreaterThan(0);
+        expect(spec.format).toBe('ND');
+        expect(spec.targetShapes.length).toBeGreaterThan(0);
+        for (const dims of spec.targetShapes) {
+          expect(dims.length).toBeGreaterThan(0);
+          for (const dim of dims) {
+            expect(Number.isInteger(dim)).toBe(true);
+            expect(dim).toBeGreaterThan(0);
+          }
+        }
+      }
+    }
+  });
+
+  it('keeps the FlashAttention preset as three BF16 inputs', () => {
+    const template = OPERATOR_TEMPLATES.find((t) => t.label === 'FlashAttention');
+    expect(template).toBeDefined();
+
+    const specs = parseInitialInputsText(template!.shapesText, template!.dtype);
+    expect(specs).toHaveLength(3);
+    expect(specs!.map((s) => s.name)).toEqual(['Q', 'K', 'V']);
+    expect(specs!.every((s) => s.dtype === 'BF16')).toBe(true);
+  });
+});
+
+describe('@multiops/desktop extractStage2PublicSnapshot', () => {
+  it('extracts the full snapshot from top-level res.publicSnapshot', () => {
+    const id = extractStage2PublicSnapshot(makeStateResult({ publicSnapshot: FULL_SNAPSHOT }));
+
+    expect(id).toEqual(FULL_SNAPSHOT);
+    expect(id!.branches).toHaveLength(3);
+    expect(id!.rungStats).toEqual(FULL_SNAPSHOT.rungStats);
+    expect(id!.dagNodes).toHaveLength(2);
+    expect(id!.deadEnds).toHaveLength(1);
+    expect(id!.triageHistory).toHaveLength(2);
+  });
+
+  it('prefers top-level publicSnapshot over nested strategyState.publicSnapshot', () => {
+    const id = extractStage2PublicSnapshot(
+      makeStateResult({
+        publicSnapshot: { strategyId: 'top-level' },
+        strategyState: { publicSnapshot: { strategyId: 'nested' } },
+      }),
+    );
+
+    expect(id).toEqual({ strategyId: 'top-level' });
+  });
+
+  it('falls back to nested res.strategyState.publicSnapshot when top-level is absent', () => {
+    const id = extractStage2PublicSnapshot(
+      makeStateResult({ strategyState: { publicSnapshot: FULL_SNAPSHOT } }),
+    );
+
+    expect(id).toEqual(FULL_SNAPSHOT);
+  });
+
+  it('returns undefined gracefully for empty or legacy strategyState payloads', () => {
+    expect(extractStage2PublicSnapshot(undefined)).toBeUndefined();
+    expect(extractStage2PublicSnapshot(null)).toBeUndefined();
+    expect(extractStage2PublicSnapshot(makeStateResult())).toBeUndefined();
+    expect(
+      extractStage2PublicSnapshot(makeStateResult({ strategyState: { phase: 'S3' } })),
+    ).toBeUndefined();
+    expect(
+      extractStage2PublicSnapshot(
+        makeStateResult({ strategyState: { publicSnapshot: {} } }),
+      ),
+    ).toBeUndefined();
+  });
+
+  it('drops malformed entries without throwing and keeps valid siblings', () => {
+    const id = extractStage2PublicSnapshot(
+      makeStateResult({
+        publicSnapshot: {
+          branches: [{ branchId: 'arch-0' }, { branchId: 'arch-1', status: 'open' }],
+          dagNodes: [{ id: 'M0' }, { id: 'M1', title: 'valid', status: 'pending' }],
+          deadEnds: [{ direction: 'no reason' }],
+          triageHistory: [
+            { round: 1, branchId: 'arch-0' },
+            {
+              round: 2,
+              branchId: 'arch-1',
+              failureClass: 'compile_error',
+              action: 'debug_resume',
+              summary: 'ok',
+            },
+          ],
+        },
+      }),
+    );
+
+    expect(id).toEqual({
+      branches: [{ branchId: 'arch-1', status: 'open' }],
+      dagNodes: [{ id: 'M1', title: 'valid', status: 'pending' }],
+      triageHistory: [
+        {
+          round: 2,
+          branchId: 'arch-1',
+          failureClass: 'compile_error',
+          action: 'debug_resume',
+          summary: 'ok',
+        },
+      ],
+    });
+  });
+});
+
+describe('@multiops/desktop MultiOpsRpcClient getStage2State', () => {
+  it('calls task.stage2.state over HTTP and extracts the returned snapshot', async () => {
+    const calls: Array<{ url: string; body: { method?: string; params?: unknown } }> = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        body: JSON.parse(String(init?.body ?? '{}')) as {
+          method?: string;
+          params?: unknown;
+        },
+      });
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: makeStateResult({
+            taskId: 'task-tier2',
+            strategyState: { publicSnapshot: FULL_SNAPSHOT },
+          }),
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      );
+    }) as typeof fetch;
+
+    const client = new MultiOpsRpcClient({
+      baseUrl: 'http://127.0.0.1:4210',
+      fetchImpl,
+      autoReconnect: false,
+    });
+
+    const res = await client.getStage2State('task-tier2');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe('http://127.0.0.1:4210/rpc');
+    expect(calls[0]!.body.method).toBe('task.stage2.state');
+    expect(calls[0]!.body.params).toEqual({ taskId: 'task-tier2' });
+
+    const snapshot = extractStage2PublicSnapshot(res);
+    expect(snapshot).toEqual(FULL_SNAPSHOT);
+  });
+});

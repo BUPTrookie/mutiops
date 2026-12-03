@@ -1,0 +1,38 @@
+export {
+  buildOutboxEntry,
+  findUnsettledProcessBoundEntries,
+  InvalidStateTransitionError,
+  projectLatestOutboxEntries,
+  settleOutboxEntry,
+  transitionState,
+  type BuildOutboxEntryParams,
+  type CheckpointTransitionPatch,
+} from './state-machine.js';
+
+export {
+  createStage2HostContext,
+  type CreateStage2HostContextDeps,
+} from './host-context-factory.js';
+
+export {
+  normalizeStage2PublicSnapshot,
+} from './stage2-public-snapshot.js';
+
+export {
+  WorkflowEventHub,
+  type WorkflowEventListener,
+} from './event-bus.js';
+
+export {
+  DurableWorkflowEngine,
+  type BudgetStopSummary,
+  type ConfirmFreezeTaskResult,
+  type DurableWorkflowEngineDeps,
+  type RecoverTaskResult,
+  type RunStage1Options,
+  type RunWorkflowOptions,
+  type SteerStage2Input,
+  type SteerStage2Result,
+  type TaskAwareHarnessRegistry,
+  type TaskSnapshot,
+} from './orchestrator.js';

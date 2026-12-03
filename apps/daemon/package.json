@@ -1,0 +1,40 @@
+{
+  "name": "@multiops/daemon",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "multiopsd": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --noEmit",
+    "clean": "node -e \"const fs=require('fs'); fs.rmSync('dist',{recursive:true,force:true}); fs.rmSync('tsconfig.tsbuildinfo',{force:true});\""
+  },
+  "dependencies": {
+    "@multiops/agent-harness": "*",
+    "@multiops/ascend-toolchain": "*",
+    "@multiops/contracts": "*",
+    "@multiops/rag-engine": "*",
+    "@multiops/stage1-design": "*",
+    "@multiops/stage2-spi": "*",
+    "@multiops/stage2-strategies": "*",
+    "@multiops/stage3-verify": "*",
+    "@multiops/workflow-engine": "*",
+    "@multiops/workspace-manager": "*",
+    "ws": "^8.23.1",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/ws": "^8.18.2"
+  }
+}

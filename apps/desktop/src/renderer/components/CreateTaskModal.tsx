@@ -1,0 +1,563 @@
+import { X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { formatStrategyDisplayName, formatStrategyShort } from '../lib/formatters';
+import type {
+  Dtype,
+  RoleHarnessBinding,
+  RuntimeProfile,
+  SystemInfoResult,
+  TaskCreateParams,
+} from '../lib/rpc-client';
+import {
+  OPERATOR_TEMPLATES,
+  parseInitialInputsText,
+  type OperatorTemplatePreset,
+} from '../lib/task-inputs';
+
+export { parseInitialInputsText };
+
+export interface CreateTaskModalProps {
+  open: boolean;
+  systemInfo?: SystemInfoResult;
+  onClose: () => void;
+  onCreate: (params: TaskCreateParams) => Promise<void>;
+}
+
+type AgentRoleKey =
+  | 'coordinator'
+  | 'stage1_design'
+  | 'stage2_leader'
+  | 'stage2_subagent'
+  | 'stage3_verify';
+
+const ROLE_LABELS: Record<AgentRoleKey, string> = {
+  coordinator: '总控汇报 (Coordinator)',
+  stage1_design: '规格设计 (Stage 1)',
+  stage2_leader: '主控决策 (Stage 2 Leader)',
+  stage2_subagent: '算子执行 (Stage 2 Subagent)',
+  stage3_verify: '验收审计 (Stage 3)',
+};
+
+const DEFAULT_FALLBACK_BINDINGS: Record<AgentRoleKey, { presetId: string; model: string }> = {
+  coordinator: { presetId: 'claude-code', model: 'claude-sonnet-4-5' },
+  stage1_design: { presetId: 'claude-code', model: 'claude-sonnet-4-5' },
+  stage2_leader: { presetId: 'direct-llm-api', model: 'gpt-4o' },
+  stage2_subagent: { presetId: 'qoder', model: 'qwen3-coder-plus' },
+  stage3_verify: { presetId: 'workbuddy', model: 'deepseek-r1' },
+};
+
+const DTYPE_OPTIONS: readonly Dtype[] = [
+  'FP16',
+  'BF16',
+  'FP32',
+  'FP64',
+  'INT8',
+  'INT32',
+  'INT64',
+  'BOOL',
+];
+
+const STRATEGY_OPTION_LABELS: Readonly<Record<string, string>> = {
+  'leader-subagent-dual-loop': 'leader-subagent-dual-loop · 双循环多分支',
+  'forge-ascend-loop': 'forge-ascend-loop · M0 DAG 架构优先',
+  'baseline-single': 'baseline-single · 单循环基线',
+};
+
+export function CreateTaskModal({
+  open,
+  systemInfo,
+  onClose,
+  onCreate,
+}: CreateTaskModalProps) {
+  const [operatorName, setOperatorName] = useState(OPERATOR_TEMPLATES[0]!.operatorName);
+  const [requirementPrompt, setRequirementPrompt] = useState(OPERATOR_TEMPLATES[0]!.requirementPrompt);
+  const [dtype, setDtype] = useState<Dtype>(OPERATOR_TEMPLATES[0]!.dtype);
+  const [shapesText, setShapesText] = useState(OPERATOR_TEMPLATES[0]!.shapesText);
+  const [stage2StrategyId, setStage2StrategyId] = useState('leader-subagent-dual-loop');
+  const [enableOuterLoop, setEnableOuterLoop] = useState(true);
+  const [enableRag, setEnableRag] = useState(true);
+  const [stagnationWindowW, setStagnationWindowW] = useState(2);
+  const [parallelBranches, setParallelBranches] = useState(1);
+  const [enableMultiFidelity, setEnableMultiFidelity] = useState(true);
+  const [enableFailureTriage, setEnableFailureTriage] = useState(true);
+  const [enableCrossBranchCrossover, setEnableCrossBranchCrossover] = useState(true);
+  const [enableM0AuditOnGreen, setEnableM0AuditOnGreen] = useState(true);
+  const [enableCompanionPackageExemption, setEnableCompanionPackageExemption] = useState(true);
+  const [maxEvals, setMaxEvals] = useState(24);
+  const [maxBranchesK, setMaxBranchesK] = useState(4);
+  const [maxWallClockSec, setMaxWallClockSec] = useState(300);
+  const [deliveryKind, setDeliveryKind] = useState<'budget_optimal' | 'explicit_target'>(
+    'budget_optimal',
+  );
+  const [targetSpeedup, setTargetSpeedup] = useState(2.5);
+  const [targetLatencyUs, setTargetLatencyUs] = useState('');
+  const [roleConfig, setRoleConfig] = useState<
+    Record<AgentRoleKey, { presetId: string; model: string }>
+  >(DEFAULT_FALLBACK_BINDINGS);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!systemInfo) return;
+    setRoleConfig((prev) => {
+      const next = { ...prev };
+      for (const binding of systemInfo.defaultRoleBindings) {
+        const r = binding.role as AgentRoleKey;
+        if (r in next) {
+          next[r] = {
+            presetId: binding.presetId ?? next[r].presetId,
+            model: binding.model ?? next[r].model,
+          };
+        }
+      }
+      return next;
+    });
+    setMaxEvals(systemInfo.defaultBudgetLimit.maxEvals);
+    setMaxBranchesK(systemInfo.defaultBudgetLimit.maxBranchesK);
+    setMaxWallClockSec(Math.round(systemInfo.defaultBudgetLimit.maxWallClockMs / 1000));
+  }, [systemInfo]);
+
+  if (!open) return null;
+
+  const presets: RuntimeProfile[] = systemInfo?.harnessPresets ?? [
+    { profileId: 'antigravity', displayName: 'Antigravity', protocolDriver: 'acp', fixedArgs: [], blockedArgs: [] },
+    { profileId: 'codex-exec', displayName: 'Codex Exec', protocolDriver: 'jsonl-cli', fixedArgs: [], blockedArgs: [] },
+    { profileId: 'claude-code', displayName: 'Claude Code', protocolDriver: 'stream-json', fixedArgs: [], blockedArgs: [] },
+    { profileId: 'qoder', displayName: 'Qoder CLI', protocolDriver: 'acp', fixedArgs: [], blockedArgs: [] },
+    { profileId: 'workbuddy', displayName: 'WorkBuddy CLI', protocolDriver: 'acp', fixedArgs: [], blockedArgs: [] },
+    { profileId: 'direct-llm-api', displayName: 'Direct LLM API', protocolDriver: 'direct-llm-api', fixedArgs: [], blockedArgs: [] },
+  ];
+
+  const strategies = systemInfo?.stage2Strategies ?? [
+    {
+      id: 'leader-subagent-dual-loop',
+      displayName: '双循环多分支',
+      version: '0.1.0',
+    },
+    {
+      id: 'forge-ascend-loop',
+      displayName: 'M0 DAG 架构优先',
+      version: '0.1.0',
+    },
+    {
+      id: 'baseline-single',
+      displayName: '单循环基线',
+      version: '0.1.0',
+    },
+  ];
+
+  const handleApplyTemplate = (tpl: OperatorTemplatePreset) => {
+    setOperatorName(tpl.operatorName);
+    setDtype(tpl.dtype);
+    setShapesText(tpl.shapesText);
+    setRequirementPrompt(tpl.requirementPrompt);
+  };
+
+  const clampedParallelBranches = Math.min(6, Math.max(1, Math.round(parallelBranches || 1)));
+  const clampedWindowW = Math.max(1, Math.round(stagnationWindowW || 2));
+  const isForgeAscend = stage2StrategyId === 'forge-ascend-loop';
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (!operatorName.trim() || !requirementPrompt.trim()) {
+      setError('请填写算子名称与数学需求描述。');
+      return;
+    }
+
+    const roleBindings: RoleHarnessBinding[] = (Object.keys(roleConfig) as AgentRoleKey[]).map(
+      (role) => {
+        const cfg = roleConfig[role];
+        const preset = presets.find((p) => p.profileId === cfg.presetId);
+        return {
+          role,
+          instanceId: `${role}-${cfg.presetId}`,
+          presetId: cfg.presetId,
+          ...(preset ? { protocolDriver: preset.protocolDriver } : {}),
+          ...(cfg.model.trim() ? { model: cfg.model.trim() } : {}),
+        };
+      },
+    );
+
+    const parsedLatency = Number(targetLatencyUs);
+    const deliveryMode =
+      deliveryKind === 'explicit_target'
+        ? {
+            kind: 'explicit_target' as const,
+            ...(targetSpeedup > 0 ? { targetSpeedup } : {}),
+            ...(targetLatencyUs.trim() && Number.isFinite(parsedLatency) && parsedLatency > 0
+              ? { targetLatencyUs: parsedLatency }
+              : {}),
+          }
+        : { kind: 'budget_optimal' as const };
+
+    const strategyOptions: Record<string, unknown> = {
+      parallelBranches: clampedParallelBranches,
+      enableMultiFidelity,
+      enableFailureTriage,
+      enableCrossBranchCrossover,
+      ...(isForgeAscend
+        ? {
+            enableM0AuditOnGreen,
+            enableCompanionPackageExemption,
+          }
+        : {}),
+    };
+
+    setSubmitting(true);
+    try {
+      await onCreate({
+        operatorName: operatorName.trim(),
+        requirementPrompt: requirementPrompt.trim(),
+        initialInputs: parseInitialInputsText(shapesText, dtype),
+        stage2StrategyId,
+        roleBindings,
+        enableOuterLoop,
+        enableRag,
+        stagnationWindowW: clampedWindowW,
+        parallelBranches: clampedParallelBranches,
+        enableMultiFidelity,
+        enableFailureTriage,
+        enableCrossBranchCrossover,
+        ...(isForgeAscend
+          ? {
+              enableM0AuditOnGreen,
+              enableCompanionPackageExemption,
+            }
+          : {}),
+        strategyOptions,
+        budgetLimit: {
+          maxEvals: Math.max(1, maxEvals),
+          maxBranchesK: Math.max(1, maxBranchesK),
+          maxWallClockMs: Math.max(10_000, maxWallClockSec * 1000),
+        },
+        deliveryMode,
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="新建任务">
+      <div className="modal-card">
+        <div className="modal-header">
+          <span style={{ fontWeight: 600, fontSize: 14, color: '#0d0d0d' }}>新建算子任务</span>
+          <button type="button" className="ghost-btn" onClick={onClose} aria-label="关闭">
+            <X size={15} />
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void handleSubmit(e)}>
+          <div className="modal-body">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span className="text-muted" style={{ fontSize: 11.5 }}>预设</span>
+              {OPERATOR_TEMPLATES.map((tpl) => {
+                const isSelected = operatorName.trim().toLowerCase() === tpl.operatorName.toLowerCase();
+                return (
+                  <button
+                    key={tpl.label}
+                    type="button"
+                    className={`chip-btn ${isSelected ? 'active' : ''}`}
+                    onClick={() => handleApplyTemplate(tpl)}
+                  >
+                    {tpl.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {error && <div className="banner-error">{error}</div>}
+
+            <div className="modal-op-grid">
+              <div>
+                <label className="form-label">算子名称</label>
+                <input
+                  className="input mono"
+                  value={operatorName}
+                  onChange={(e) => setOperatorName(e.target.value)}
+                  required
+                />
+              </div>
+              <div>
+                <label className="form-label">默认精度</label>
+                <select
+                  className="select mono"
+                  value={dtype}
+                  onChange={(e) => setDtype(e.target.value as Dtype)}
+                >
+                  {DTYPE_OPTIONS.map((dt) => (
+                    <option key={dt} value={dt}>
+                      {dt}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="form-label">输入张量 &amp; 混合精度</label>
+                <input
+                  className="input mono"
+                  value={shapesText}
+                  onChange={(e) => setShapesText(e.target.value)}
+                  placeholder="x: [128, 4096] float16, w: [4096] float32"
+                />
+              </div>
+            </div>
+            <div className="text-muted" style={{ fontSize: 11, marginTop: -10 }}>
+              支持逐输入指定 dtype（如 <code className="mono">x: [128, 4096] float16, w: [4096] float32</code>），未指定时回退全局默认精度。
+            </div>
+
+            <div>
+              <label className="form-label">数学规格与需求描述</label>
+              <textarea
+                className="textarea"
+                rows={3}
+                value={requirementPrompt}
+                onChange={(e) => setRequirementPrompt(e.target.value)}
+                required
+              />
+            </div>
+
+            <div className="modal-section">
+              <div className="modal-section-title">
+                5 角色异构 Harness 配置（{presets.length} 个预设）
+              </div>
+              <div className="role-config-grid">
+                {(Object.keys(ROLE_LABELS) as AgentRoleKey[]).map((role) => (
+                  <div key={role} className="role-config-row">
+                    <span className="role-config-label">{ROLE_LABELS[role]}</span>
+                    <select
+                      className="select mono"
+                      value={roleConfig[role].presetId}
+                      onChange={(e) =>
+                        setRoleConfig((prev) => ({
+                          ...prev,
+                          [role]: { ...prev[role], presetId: e.target.value },
+                        }))
+                      }
+                    >
+                      {presets.map((p) => (
+                        <option key={p.profileId} value={p.profileId}>
+                          {p.profileId} ({p.protocolDriver})
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      className="input mono"
+                      value={roleConfig[role].model}
+                      onChange={(e) =>
+                        setRoleConfig((prev) => ({
+                          ...prev,
+                          [role]: { ...prev[role], model: e.target.value },
+                        }))
+                      }
+                      placeholder="model id"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <details className="clean-details">
+              <summary>
+                <span>自迭代策略与高级选项</span>
+                <span className="mono text-muted" style={{ fontSize: 11 }}>
+                  {formatStrategyShort(stage2StrategyId)} · W={clampedWindowW} · {clampedParallelBranches} 卡
+                  {enableMultiFidelity ? ' · 多保真' : ''}
+                  {enableFailureTriage ? ' · 分诊' : ''}
+                  {enableCrossBranchCrossover ? ' · 交叉' : ''}
+                </span>
+              </summary>
+              <div className="clean-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div className="grid-2">
+                  <div>
+                    <label className="form-label">自迭代策略</label>
+                    <select
+                      className="select mono"
+                      value={stage2StrategyId}
+                      onChange={(e) => setStage2StrategyId(e.target.value)}
+                    >
+                      {strategies.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {STRATEGY_OPTION_LABELS[s.id] ??
+                            `${s.id} · ${formatStrategyDisplayName(s.id, s.displayName)}`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="form-label">交付模式</label>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <select
+                        className="select mono"
+                        value={deliveryKind}
+                        onChange={(e) =>
+                          setDeliveryKind(e.target.value as 'budget_optimal' | 'explicit_target')
+                        }
+                      >
+                        <option value="budget_optimal">budget_optimal</option>
+                        <option value="explicit_target">explicit_target</option>
+                      </select>
+                      {deliveryKind === 'explicit_target' && (
+                        <>
+                          <input
+                            type="number"
+                            step="0.1"
+                            className="input mono"
+                            style={{ width: 90 }}
+                            value={targetSpeedup}
+                            onChange={(e) => setTargetSpeedup(Number(e.target.value))}
+                            placeholder="加速比"
+                          />
+                          <input
+                            type="number"
+                            step="1"
+                            className="input mono"
+                            style={{ width: 100 }}
+                            value={targetLatencyUs}
+                            onChange={(e) => setTargetLatencyUs(e.target.value)}
+                            placeholder="目标 μs"
+                          />
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="modal-params-grid">
+                  <div>
+                    <label className="form-label">停滞窗口 W</label>
+                    <input
+                      type="number"
+                      min={1}
+                      className="input mono"
+                      value={stagnationWindowW}
+                      onChange={(e) => setStagnationWindowW(Number(e.target.value))}
+                    />
+                  </div>
+                  <div>
+                    <label className="form-label">并行分支数 (1–6)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={6}
+                      className="input mono"
+                      value={parallelBranches}
+                      onChange={(e) => setParallelBranches(Number(e.target.value))}
+                    />
+                  </div>
+                  <div>
+                    <label className="form-label">评测上限</label>
+                    <input
+                      type="number"
+                      min={1}
+                      className="input mono"
+                      value={maxEvals}
+                      onChange={(e) => setMaxEvals(Number(e.target.value))}
+                    />
+                  </div>
+                  <div>
+                    <label className="form-label">分支 K_max</label>
+                    <input
+                      type="number"
+                      min={1}
+                      className="input mono"
+                      value={maxBranchesK}
+                      onChange={(e) => setMaxBranchesK(Number(e.target.value))}
+                    />
+                  </div>
+                  <div>
+                    <label className="form-label">超时 (s)</label>
+                    <input
+                      type="number"
+                      min={10}
+                      className="input mono"
+                      value={maxWallClockSec}
+                      onChange={(e) => setMaxWallClockSec(Number(e.target.value))}
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: '8px 16px', flexWrap: 'wrap', fontSize: 12 }}>
+                  <label className="modal-check-label">
+                    <input
+                      type="checkbox"
+                      checked={enableMultiFidelity}
+                      onChange={(e) => setEnableMultiFidelity(e.target.checked)}
+                    />
+                    多保真早停
+                  </label>
+                  <label className="modal-check-label">
+                    <input
+                      type="checkbox"
+                      checked={enableFailureTriage}
+                      onChange={(e) => setEnableFailureTriage(e.target.checked)}
+                    />
+                    DRDebug 连续修错分诊
+                  </label>
+                  <label className="modal-check-label">
+                    <input
+                      type="checkbox"
+                      checked={enableCrossBranchCrossover}
+                      onChange={(e) => setEnableCrossBranchCrossover(e.target.checked)}
+                    />
+                    跨分支经验交叉
+                  </label>
+                  <label className="modal-check-label">
+                    <input
+                      type="checkbox"
+                      checked={enableOuterLoop}
+                      onChange={(e) => setEnableOuterLoop(e.target.checked)}
+                    />
+                    外循环重构 (Outer Loop)
+                  </label>
+                  <label className="modal-check-label">
+                    <input
+                      type="checkbox"
+                      checked={enableRag}
+                      onChange={(e) => setEnableRag(e.target.checked)}
+                    />
+                    本地混合 RAG
+                  </label>
+                  {isForgeAscend && (
+                    <>
+                      <label className="modal-check-label">
+                        <input
+                          type="checkbox"
+                          checked={enableM0AuditOnGreen}
+                          onChange={(e) => setEnableM0AuditOnGreen(e.target.checked)}
+                        />
+                        M0 绿灯架构审计 (enableM0AuditOnGreen)
+                      </label>
+                      <label className="modal-check-label">
+                        <input
+                          type="checkbox"
+                          checked={enableCompanionPackageExemption}
+                          onChange={(e) => setEnableCompanionPackageExemption(e.target.checked)}
+                        />
+                        伴生工程豁免 (enableCompanionPackageExemption)
+                      </label>
+                    </>
+                  )}
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div className="modal-footer">
+            <button type="button" className="btn" onClick={onClose} disabled={submitting}>
+              取消
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={submitting}>
+              {submitting ? '创建中...' : '创建任务'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

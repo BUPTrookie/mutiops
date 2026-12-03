@@ -1,0 +1,523 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  DefaultAgentHarnessRegistry,
+  HarnessSessionRegistry,
+} from '@multiops/agent-harness';
+import {
+  NpuDeviceLeaseManager,
+  type AscendToolchainPort,
+} from '@multiops/ascend-toolchain';
+import {
+  BudgetLimitSchema,
+  DeliveryModeSchema,
+  TaskMetaSchema,
+  TensorSpecSchema,
+  type BudgetLimit,
+  type PrimaryBottleneck,
+  type RoleHarnessBinding,
+  type TaskLifecycleState,
+  type TaskMeta,
+} from '@multiops/contracts';
+import { createEmbeddingProviderFromEnv, LocalHybridRagEngine } from '@multiops/rag-engine';
+import { Stage1ConfirmOverridesSchema } from '@multiops/stage1-design';
+import type { AgentHarnessRegistry } from '@multiops/stage2-spi';
+import { createDefaultStage2Registry } from '@multiops/stage2-strategies';
+import { DurableWorkflowEngine } from '@multiops/workflow-engine';
+import {
+  TaskWorkspaceManager,
+  writeFileAtomic,
+  writeJsonAtomic,
+} from '@multiops/workspace-manager';
+import { z } from 'zod';
+import {
+  buildEnvironmentFingerprint,
+  createToolchainPortFromConfig,
+  DEFAULT_BUDGET_LIMIT,
+  DEFAULT_ROLE_BINDINGS,
+  getDefaultDaemonConfig,
+  type CannOptions,
+  type SshCannOptions,
+  type ToolchainMode,
+} from './config.js';
+import { createDemoHarnessRegistry } from './demo-harness.js';
+
+export const BenchmarkTaskSpecSchema = z.object({
+  taskId: z.string().min(1).optional(),
+  operatorName: z.string().min(1),
+  requirementPrompt: z.string().min(1).optional(),
+  initialInputs: z.array(TensorSpecSchema).optional(),
+  deliveryMode: DeliveryModeSchema.optional(),
+  budgetLimit: BudgetLimitSchema.optional(),
+  stagnationWindowW: z.number().int().positive().optional(),
+  strategyOptions: z.record(z.unknown()).optional(),
+  stage1Overrides: Stage1ConfirmOverridesSchema.optional(),
+});
+
+export type BenchmarkTaskSpec = z.infer<typeof BenchmarkTaskSpecSchema>;
+
+export const BenchmarkSuiteObjectSchema = z.object({
+  suiteName: z.string().min(1).default('MultiOps-Benchmark-Suite'),
+  description: z.string().optional(),
+  tasks: z.array(BenchmarkTaskSpecSchema).min(1),
+});
+
+export type BenchmarkSuite = z.infer<typeof BenchmarkSuiteObjectSchema>;
+
+export const BenchmarkSuiteFileSchema = z.union([
+  BenchmarkSuiteObjectSchema,
+  z.array(BenchmarkTaskSpecSchema).min(1),
+]);
+
+export interface RunBenchmarkSuiteOptions {
+  suitePath?: string;
+  suite?: BenchmarkSuite | readonly BenchmarkTaskSpec[];
+  outPath?: string;
+  markdownOutPath?: string;
+  homeDir?: string;
+  strategyId?: string;
+  enableOuterLoop?: boolean;
+  enableRag?: boolean;
+  budgetLimit?: BudgetLimit;
+  stagnationWindowW?: number;
+  concurrency?: number;
+  toolchainMode?: ToolchainMode;
+  cannOptions?: CannOptions;
+  sshCannOptions?: SshCannOptions;
+  npuDeviceIds?: number[];
+  demoMode?: boolean;
+  roleBindings?: readonly RoleHarnessBinding[];
+  harnessRegistry?: AgentHarnessRegistry;
+  strategyOptions?: Record<string, unknown>;
+  runId?: string;
+}
+
+export interface BenchmarkTaskResult {
+  taskId: string;
+  operatorName: string;
+  finalState: TaskLifecycleState | 'ERROR';
+  deliveredCorrectly: boolean;
+  accuracyPassed: boolean;
+  sanitizerZeroError: boolean;
+  wallClockMs: number;
+  evalsUsed: number;
+  branchesCreated: number;
+  reworkAttempt: number;
+  medianLatencyUs?: number;
+  speedupVsBase?: number;
+  gainVsFirst?: number;
+  etaHw?: number;
+  primaryBottleneck?: PrimaryBottleneck;
+  errorMessage?: string;
+}
+
+export interface BenchmarkAggregateMetrics {
+  totalTasks: number;
+  deliveredCount: number;
+  deliveryRate: number;
+  medianLatencyUs?: number;
+  medianWallClockMs: number;
+  meanSpeedup?: number;
+  medianSpeedup?: number;
+  meanGainOpt?: number;
+  medianGainOpt?: number;
+  meanEtaHw?: number;
+  medianEtaHw?: number;
+  totalEvalsUsed: number;
+}
+
+export interface BenchmarkReport {
+  schemaVersion: '1.0';
+  runId: string;
+  suiteName: string;
+  generatedAt: string;
+  config: {
+    strategyId: string;
+    enableOuterLoop: boolean;
+    enableRag: boolean;
+    demoMode: boolean;
+    toolchainMode: ToolchainMode;
+    stagnationWindowW: number;
+    budgetLimit: BudgetLimit;
+    concurrency: number;
+  };
+  aggregate: BenchmarkAggregateMetrics;
+  results: BenchmarkTaskResult[];
+  jsonReportPath?: string;
+  markdownReportPath?: string;
+}
+
+function computeMedian(values: readonly number[]): number | undefined {
+  if (values.length === 0) {
+    return undefined;
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) {
+    return sorted[mid]!;
+  }
+  return (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+function computeMean(values: readonly number[]): number | undefined {
+  if (values.length === 0) {
+    return undefined;
+  }
+  const sum = values.reduce((acc, v) => acc + v, 0);
+  return sum / values.length;
+}
+
+function formatNum(value: number | undefined, decimals = 3): string {
+  if (value === undefined || !Number.isFinite(value)) {
+    return 'n/a';
+  }
+  return value.toFixed(decimals);
+}
+
+function sanitizeSlug(raw: string): string {
+  const cleaned = raw
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .toLowerCase();
+  return cleaned.length > 0 ? cleaned.slice(0, 24) : 'op';
+}
+
+function normalizeSuite(raw: BenchmarkSuite | readonly BenchmarkTaskSpec[]): BenchmarkSuite {
+  const parsed = BenchmarkSuiteFileSchema.parse(raw);
+  if (Array.isArray(parsed)) {
+    return {
+      suiteName: 'NPUKernelBench-Custom',
+      tasks: parsed,
+    };
+  }
+  return parsed as BenchmarkSuite;
+}
+
+/**
+ * Render a `BenchmarkReport` into a structured Table-4.4 style Markdown summary.
+ */
+export function formatBenchmarkMarkdownReport(report: BenchmarkReport): string {
+  const { aggregate, config } = report;
+  const pct = (aggregate.deliveryRate * 100).toFixed(1);
+
+  const lines: string[] = [
+    `# MultiOps Benchmark Report — ${report.suiteName}`,
+    '',
+    `- **Run ID**: \`${report.runId}\``,
+    `- **Generated At**: ${report.generatedAt}`,
+    `- **Strategy**: \`${config.strategyId}\``,
+    `- **Ablation Flags**: \`enableOuterLoop=${config.enableOuterLoop}\`, \`enableRag=${config.enableRag}\`, \`stagnationWindowW=${config.stagnationWindowW}\``,
+    `- **Runtime**: \`toolchainMode=${config.toolchainMode}\`, \`demoMode=${config.demoMode}\`, \`concurrency=${config.concurrency}\``,
+    `- **Budget Limit**: \`maxEvals=${config.budgetLimit.maxEvals}\`, \`maxBranchesK=${config.budgetLimit.maxBranchesK}\`, \`maxWallClockMs=${config.budgetLimit.maxWallClockMs}\``,
+    '',
+    '## Summary Metrics (Table 4.4)',
+    '',
+    '| Metric | Value |',
+    '| :--- | :--- |',
+    `| Correct Delivery Rate | ${aggregate.deliveredCount}/${aggregate.totalTasks} (${pct}%) |`,
+    `| Median Kernel Latency (us) | ${formatNum(aggregate.medianLatencyUs, 3)} |`,
+    `| Median Task Wall-Clock (ms) | ${formatNum(aggregate.medianWallClockMs, 1)} |`,
+    `| Mean / Median Speedup | ${formatNum(aggregate.meanSpeedup, 3)}x / ${formatNum(aggregate.medianSpeedup, 3)}x |`,
+    `| Mean / Median Gain_opt | ${formatNum(aggregate.meanGainOpt, 3)}x / ${formatNum(aggregate.medianGainOpt, 3)}x |`,
+    `| Mean / Median Roofline η_hw | ${formatNum(aggregate.meanEtaHw, 4)} / ${formatNum(aggregate.medianEtaHw, 4)} |`,
+    `| Total Evals Consumed | ${aggregate.totalEvalsUsed} |`,
+    '',
+    '## Per-Operator Results',
+    '',
+    '| Task ID | Operator | Final State | Delivered | Latency (us) | Speedup | Gain_opt | η_hw | Bottleneck | Evals | Branches |',
+    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
+  ];
+
+  for (const r of report.results) {
+    lines.push(
+      `| ${r.taskId} | ${r.operatorName} | ${r.finalState} | ${r.deliveredCorrectly ? 'PASS' : 'FAIL'} | ${formatNum(r.medianLatencyUs, 3)} | ${formatNum(r.speedupVsBase, 3)} | ${formatNum(r.gainVsFirst, 3)} | ${formatNum(r.etaHw, 4)} | ${r.primaryBottleneck ?? 'n/a'} | ${r.evalsUsed} | ${r.branchesCreated} |`,
+    );
+  }
+
+  lines.push('');
+  return lines.join('\n');
+}
+
+function resolveMarkdownPath(jsonOutPath: string, explicitMdPath?: string): string {
+  if (explicitMdPath) {
+    return path.resolve(explicitMdPath);
+  }
+  if (jsonOutPath.toLowerCase().endsWith('.json')) {
+    return `${jsonOutPath.slice(0, -5)}.md`;
+  }
+  return `${jsonOutPath}.md`;
+}
+
+/**
+ * Execute a batch operator benchmark suite across Stage 1 -> Stage 2 -> Stage 3,
+ * aggregate Table 4.4 metrics (delivery rate, median latency, Speedup, Gain_opt, eta_hw),
+ * and optionally persist JSON + Markdown reports.
+ */
+export async function runBenchmarkSuite(
+  opts: RunBenchmarkSuiteOptions,
+): Promise<BenchmarkReport> {
+  let suite: BenchmarkSuite;
+  if (opts.suite) {
+    suite = normalizeSuite(opts.suite);
+  } else if (opts.suitePath) {
+    const rawText = await fs.readFile(path.resolve(opts.suitePath), 'utf8');
+    suite = normalizeSuite(JSON.parse(rawText) as BenchmarkSuite | BenchmarkTaskSpec[]);
+  } else {
+    throw new Error('runBenchmarkSuite requires either `suitePath` or `suite`');
+  }
+
+  const runId = opts.runId ?? `bench-${crypto.randomUUID().slice(0, 8)}`;
+  const homeDir = opts.homeDir
+    ? path.resolve(opts.homeDir)
+    : path.join(os.tmpdir(), 'multiops-benchmarks', runId);
+
+  const strategyId = opts.strategyId ?? 'leader-subagent-dual-loop';
+  const enableOuterLoop = opts.enableOuterLoop ?? true;
+  const enableRag = opts.enableRag ?? true;
+  const stagnationWindowW = opts.stagnationWindowW ?? 2;
+  const budgetLimit = opts.budgetLimit ?? { ...DEFAULT_BUDGET_LIMIT };
+  const concurrency = Math.max(1, opts.concurrency ?? 1);
+  const toolchainMode = opts.toolchainMode ?? 'mock';
+  const demoMode = opts.demoMode ?? false;
+  const npuDeviceIds = opts.npuDeviceIds ?? [0];
+  const roleBindings = opts.roleBindings ?? DEFAULT_ROLE_BINDINGS;
+
+  const daemonConfig = getDefaultDaemonConfig({
+    homeDir,
+    toolchainMode,
+    cannOptions: opts.cannOptions,
+    sshCannOptions: opts.sshCannOptions,
+    npuDeviceIds,
+    demoMode,
+    defaultBudgetLimit: budgetLimit,
+    defaultRoleBindings: [...roleBindings],
+  });
+
+  const workspaceManager = new TaskWorkspaceManager(homeDir);
+  const ragEngine = new LocalHybridRagEngine({
+    storeDir: path.join(homeDir, 'rag_store'),
+    enabled: enableRag,
+    embeddingProvider: createEmbeddingProviderFromEnv(),
+  });
+  await ragEngine.initialize({ seedDefaultSpecs: true });
+
+  const toolchainPort: AscendToolchainPort = createToolchainPortFromConfig(daemonConfig);
+
+  const leaseManager = new NpuDeviceLeaseManager({ deviceIds: npuDeviceIds });
+  const strategyRegistry = createDefaultStage2Registry();
+  const sessionRegistry = new HarnessSessionRegistry();
+
+  const harnessRegistry: AgentHarnessRegistry =
+    opts.harnessRegistry ??
+    (demoMode
+      ? createDemoHarnessRegistry({
+          stepDelayMs: 0,
+          simulateStage3Rework: false,
+          sessionRegistry,
+          roleBindings,
+        })
+      : new DefaultAgentHarnessRegistry(roleBindings));
+
+  const environment = buildEnvironmentFingerprint(daemonConfig);
+  const engine = new DurableWorkflowEngine({
+    workspaceManager,
+    ragEngine,
+    toolchainPort,
+    leaseManager,
+    strategyRegistry,
+    harnessRegistry,
+    environmentDefaults: environment,
+    armWallClockTimer: false,
+  });
+
+  const results: BenchmarkTaskResult[] = new Array(suite.tasks.length);
+  let nextIndex = 0;
+
+  const runSingleTask = async (spec: BenchmarkTaskSpec, idx: number): Promise<BenchmarkTaskResult> => {
+    const taskId = spec.taskId
+      ? `${runId}-${spec.taskId}`
+      : `${runId}-${idx + 1}-${sanitizeSlug(spec.operatorName)}`;
+    const startedMs = Date.now();
+
+    const taskMeta: TaskMeta = TaskMetaSchema.parse({
+      schemaVersion: '1.0',
+      taskId,
+      operatorName: spec.operatorName,
+      requirementPrompt:
+        spec.requirementPrompt ??
+        `Implement and optimize ${spec.operatorName} operator on Ascend NPU with double-golden verification.`,
+      ...(spec.initialInputs ? { initialInputs: spec.initialInputs } : {}),
+      config: {
+        stage2StrategyId: strategyId,
+        roleBindings: [...roleBindings],
+        budgetLimit: spec.budgetLimit ?? budgetLimit,
+        deliveryMode: spec.deliveryMode ?? { kind: 'budget_optimal' },
+        enableRag,
+        enableOuterLoop,
+        stagnationWindowW: spec.stagnationWindowW ?? stagnationWindowW,
+        ...(spec.strategyOptions || opts.strategyOptions
+          ? {
+              strategyOptions: {
+                ...(opts.strategyOptions ?? {}),
+                ...(spec.strategyOptions ?? {}),
+              },
+            }
+          : {}),
+      },
+      environment,
+      createdAt: new Date().toISOString(),
+    });
+
+    try {
+      await engine.createTask(taskMeta);
+      await engine.runStage1(taskId);
+      await engine.confirmAndFreezeSpec(taskId, spec.stage1Overrides);
+      const snap = await engine.runFromCurrentState(taskId);
+      const wallClockMs = Math.max(1, Date.now() - startedMs);
+
+      const bestMetrics = snap.checkpoint.bestCandidate?.metrics;
+      const deliveredCorrectly =
+        snap.state === 'S7_DELIVERED' &&
+        Boolean(bestMetrics?.accuracyPassed) &&
+        Boolean(bestMetrics?.sanitizerZeroError);
+
+      return {
+        taskId,
+        operatorName: spec.operatorName,
+        finalState: snap.state,
+        deliveredCorrectly,
+        accuracyPassed: Boolean(bestMetrics?.accuracyPassed),
+        sanitizerZeroError: Boolean(bestMetrics?.sanitizerZeroError),
+        wallClockMs,
+        evalsUsed: snap.checkpoint.budgetUsage.evalsUsed,
+        branchesCreated: snap.checkpoint.budgetUsage.branchesCreated,
+        reworkAttempt: snap.checkpoint.reworkAttempt,
+        ...(bestMetrics?.medianLatencyUs !== undefined
+          ? { medianLatencyUs: bestMetrics.medianLatencyUs }
+          : {}),
+        ...(bestMetrics?.speedupVsBase !== undefined
+          ? { speedupVsBase: bestMetrics.speedupVsBase }
+          : {}),
+        ...(bestMetrics?.gainVsFirst !== undefined
+          ? { gainVsFirst: bestMetrics.gainVsFirst }
+          : {}),
+        ...(bestMetrics?.etaHw !== undefined ? { etaHw: bestMetrics.etaHw } : {}),
+        ...(bestMetrics?.profiling?.primaryBottleneck !== undefined
+          ? { primaryBottleneck: bestMetrics.profiling.primaryBottleneck }
+          : {}),
+      };
+    } catch (err) {
+      return {
+        taskId,
+        operatorName: spec.operatorName,
+        finalState: 'ERROR',
+        deliveredCorrectly: false,
+        accuracyPassed: false,
+        sanitizerZeroError: false,
+        wallClockMs: Math.max(1, Date.now() - startedMs),
+        evalsUsed: 0,
+        branchesCreated: 0,
+        reworkAttempt: 0,
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+
+  const workerCount = Math.min(concurrency, suite.tasks.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        if (idx >= suite.tasks.length) {
+          return;
+        }
+        results[idx] = await runSingleTask(suite.tasks[idx]!, idx);
+      }
+    }),
+  );
+
+  const deliveredCount = results.filter((r) => r.deliveredCorrectly).length;
+  const latencies = results
+    .map((r) => r.medianLatencyUs)
+    .filter((v): v is number => v !== undefined && Number.isFinite(v));
+  const speedups = results
+    .map((r) => r.speedupVsBase)
+    .filter((v): v is number => v !== undefined && Number.isFinite(v));
+  const gains = results
+    .map((r) => r.gainVsFirst)
+    .filter((v): v is number => v !== undefined && Number.isFinite(v));
+  const etas = results
+    .map((r) => r.etaHw)
+    .filter((v): v is number => v !== undefined && Number.isFinite(v));
+  const wallClocks = results.map((r) => r.wallClockMs);
+
+  const aggregate: BenchmarkAggregateMetrics = {
+    totalTasks: results.length,
+    deliveredCount,
+    deliveryRate: results.length > 0 ? deliveredCount / results.length : 0,
+    ...(latencies.length > 0 ? { medianLatencyUs: computeMedian(latencies) } : {}),
+    medianWallClockMs: computeMedian(wallClocks) ?? 0,
+    ...(speedups.length > 0
+      ? {
+          meanSpeedup: computeMean(speedups),
+          medianSpeedup: computeMedian(speedups),
+        }
+      : {}),
+    ...(gains.length > 0
+      ? {
+          meanGainOpt: computeMean(gains),
+          medianGainOpt: computeMedian(gains),
+        }
+      : {}),
+    ...(etas.length > 0
+      ? {
+          meanEtaHw: computeMean(etas),
+          medianEtaHw: computeMedian(etas),
+        }
+      : {}),
+    totalEvalsUsed: results.reduce((sum, r) => sum + r.evalsUsed, 0),
+  };
+
+  const report: BenchmarkReport = {
+    schemaVersion: '1.0',
+    runId,
+    suiteName: suite.suiteName,
+    generatedAt: new Date().toISOString(),
+    config: {
+      strategyId,
+      enableOuterLoop,
+      enableRag,
+      demoMode,
+      toolchainMode,
+      stagnationWindowW,
+      budgetLimit,
+      concurrency,
+    },
+    aggregate,
+    results,
+  };
+
+  if (opts.outPath) {
+    const jsonOutPath = path.resolve(opts.outPath);
+    const mdOutPath = resolveMarkdownPath(jsonOutPath, opts.markdownOutPath);
+    report.jsonReportPath = jsonOutPath;
+    report.markdownReportPath = mdOutPath;
+
+    await fs.mkdir(path.dirname(jsonOutPath), { recursive: true });
+    await writeJsonAtomic(jsonOutPath, report);
+
+    await fs.mkdir(path.dirname(mdOutPath), { recursive: true });
+    await writeFileAtomic(mdOutPath, formatBenchmarkMarkdownReport(report));
+  } else if (opts.markdownOutPath) {
+    const mdOutPath = path.resolve(opts.markdownOutPath);
+    report.markdownReportPath = mdOutPath;
+    await fs.mkdir(path.dirname(mdOutPath), { recursive: true });
+    await writeFileAtomic(mdOutPath, formatBenchmarkMarkdownReport(report));
+  }
+
+  return report;
+}

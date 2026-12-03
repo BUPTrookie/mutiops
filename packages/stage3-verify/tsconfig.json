@@ -1,0 +1,22 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    {
+      "path": "../contracts"
+    },
+    {
+      "path": "../stage2-spi"
+    },
+    {
+      "path": "../workspace-manager"
+    },
+    {
+      "path": "../ascend-toolchain"
+    }
+  ]
+}

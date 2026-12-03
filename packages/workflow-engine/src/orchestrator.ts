@@ -1,0 +1,1798 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {
+  BudgetExhaustedError,
+  BudgetTracker,
+  MeteredToolchainService,
+  type AscendToolchainPort,
+  type HttpMcpRelayServer,
+  type NpuDeviceLeaseManager,
+} from '@multiops/ascend-toolchain';
+import {
+  isTerminalState,
+  RefactorExperienceDraftSchema,
+  TaskCheckpointSchema,
+  TaskMetaSchema,
+  type BudgetLimit,
+  type BudgetSnapshot,
+  type BudgetUsage,
+  type EnvironmentFingerprint,
+  type OutboxEntry,
+  type RefactorExperienceDraft,
+  type RejectionDiagnostic,
+  type StandardAgentEvent,
+  type TaskCheckpoint,
+  type TaskLifecycleState,
+  type TaskMeta,
+  type WorkflowEventEnvelope,
+  type WorkflowEventType,
+} from '@multiops/contracts';
+import type { LocalHybridRagEngine } from '@multiops/rag-engine';
+import {
+  DesignStageRunner,
+  DRAFT_FILENAME,
+  Stage1DesignDraftSchema,
+  type DesignDraftResult,
+  type DesignStageRunnerOptions,
+  type Stage1ConfirmOverrides,
+  type Stage1DesignDraft,
+  type Stage1HumanFeedback,
+  type Stage1RagPort,
+} from '@multiops/stage1-design';
+import {
+  Stage2OutcomeSchema,
+  type AgentHarnessInstance,
+  type AgentHarnessRegistry,
+  type HumanAssistanceRequest,
+  type HumanAssistanceResponse,
+  type HumanSteeringAnnotation,
+  type HumanSteeringMessage,
+  type Stage2Outcome,
+  type Stage2StrategyPlugin,
+  type Stage2StrategyRegistry,
+} from '@multiops/stage2-spi';
+import {
+  Stage3VerificationRunner,
+  type Stage3RagPort,
+  type Stage3VerificationResult,
+} from '@multiops/stage3-verify';
+import {
+  loadFrozenSpec,
+  readJsonFile,
+  Stage2GitWorkspace,
+  writeJsonAtomic,
+  type FreezeSpecResult,
+  type TaskWorkspaceManager,
+} from '@multiops/workspace-manager';
+import { WorkflowEventHub, type WorkflowEventListener } from './event-bus.js';
+import { createStage2HostContext } from './host-context-factory.js';
+import {
+  buildOutboxEntry,
+  findUnsettledProcessBoundEntries,
+  InvalidStateTransitionError,
+  projectLatestOutboxEntries,
+  settleOutboxEntry,
+  transitionState,
+} from './state-machine.js';
+
+const HOST_LATENCY_FILENAME = 'host_latency.json';
+const BUDGET_STOP_SUMMARY_FILENAME = 'budget_stop_summary.json';
+
+interface HostLatencyState {
+  baselineLatencyUs?: number;
+  firstCandidateLatencyUs?: number;
+}
+
+interface PendingStage2CheckpointPayload {
+  pendingCandidateId: string;
+  pendingBranchId: string;
+  pendingCandidateRef: string;
+  pendingExperienceDraft?: RefactorExperienceDraft;
+}
+
+interface ActiveTaskExecution {
+  taskId: string;
+  abortController: AbortController;
+  activeStrategy?: Stage2StrategyPlugin<unknown>;
+  budgetTracker?: BudgetTracker;
+  interruptReason?: string;
+  completionPromise: Promise<void>;
+}
+
+export interface DurableWorkflowEngineDeps {
+  workspaceManager: TaskWorkspaceManager;
+  ragEngine: LocalHybridRagEngine;
+  toolchainPort: AscendToolchainPort;
+  leaseManager: NpuDeviceLeaseManager;
+  strategyRegistry: Stage2StrategyRegistry;
+  harnessRegistry: AgentHarnessRegistry;
+  mcpRelayServer?: HttpMcpRelayServer;
+  onHumanAssistanceRequest?: (req: HumanAssistanceRequest) => Promise<HumanAssistanceResponse>;
+  environmentDefaults?: Partial<EnvironmentFingerprint>;
+  eventHub?: WorkflowEventHub;
+  designRunnerOptions?: DesignStageRunnerOptions;
+  auditOnDeterministicFailure?: boolean;
+  armWallClockTimer?: boolean;
+  now?: () => number;
+}
+
+export interface RunStage1Options {
+  timeoutMs?: number;
+  maxAutoRepairRounds?: number;
+  readOnlyPaths?: string[];
+  modelOverride?: string;
+  signal?: AbortSignal;
+}
+
+export interface RunWorkflowOptions {
+  warmupRuns?: number;
+  repeatRuns?: number;
+  buildTimeoutMs?: number;
+  auditTimeoutMs?: number;
+  auditModelOverride?: string;
+  signal?: AbortSignal;
+}
+
+export interface SteerStage2Input {
+  instruction: string;
+  branchId?: string;
+  annotations?: HumanSteeringAnnotation[];
+  messageId?: string;
+  createdAt?: string;
+}
+
+export interface SteerStage2Result {
+  delivered: boolean;
+  message: HumanSteeringMessage;
+  event: WorkflowEventEnvelope;
+}
+
+export interface RecoverTaskResult {
+  checkpoint: TaskCheckpoint;
+  recoveredToState: TaskLifecycleState;
+  abortedOutboxEntries: OutboxEntry[];
+}
+
+export interface TaskSnapshot {
+  taskId: string;
+  state: TaskLifecycleState;
+  stageRevision: number;
+  taskMeta: TaskMeta;
+  checkpoint: TaskCheckpoint;
+  outbox: OutboxEntry[];
+  events: WorkflowEventEnvelope[];
+  isActive: boolean;
+}
+
+export interface ConfirmFreezeTaskResult extends FreezeSpecResult {
+  checkpoint: TaskCheckpoint;
+}
+
+export interface BudgetStopSummary {
+  schemaVersion: '1.0';
+  taskId: string;
+  operatorName: string;
+  state: 'S8_BUDGET_STOP';
+  deliveryMode: TaskMeta['config']['deliveryMode'];
+  budgetLimit: BudgetLimit;
+  budgetUsage: BudgetUsage;
+  bestCandidateRef?: string;
+  bestCandidate?: TaskCheckpoint['bestCandidate'];
+  latestRejection?: RejectionDiagnostic;
+  summary: string;
+  archivedAt: string;
+}
+
+function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
+  return typeof err === 'object' && err !== null && 'code' in err;
+}
+
+export interface TaskAwareHarnessRegistry extends AgentHarnessRegistry {
+  resolveForTaskRole?(taskMeta: TaskMeta, role: string): AgentHarnessInstance;
+}
+
+function resolveHarnessForRole(
+  taskMeta: TaskMeta,
+  harnessRegistry: AgentHarnessRegistry,
+  role: string,
+): AgentHarnessInstance {
+  const taskAware = harnessRegistry as TaskAwareHarnessRegistry;
+  if (typeof taskAware.resolveForTaskRole === 'function') {
+    return taskAware.resolveForTaskRole(taskMeta, role);
+  }
+  const binding = taskMeta.config.roleBindings.find((b) => b.role === role);
+  if (binding) {
+    const instance = harnessRegistry.get(binding.instanceId);
+    if (instance) {
+      return instance;
+    }
+  }
+  return harnessRegistry.resolveForRole(role);
+}
+
+function toBudgetUsage(snapshot: BudgetSnapshot): BudgetUsage {
+  return {
+    evalsUsed: snapshot.usedEvals,
+    wallClockElapsedMs: snapshot.elapsedWallClockMs,
+    branchesCreated: snapshot.branchesCreated,
+  };
+}
+
+function parsePendingStage2Payload(raw: unknown): PendingStage2CheckpointPayload | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj['pendingCandidateRef'] !== 'string' || obj['pendingCandidateRef'].length === 0) {
+    return undefined;
+  }
+  const parsedDraft =
+    obj['pendingExperienceDraft'] !== undefined
+      ? RefactorExperienceDraftSchema.safeParse(obj['pendingExperienceDraft'])
+      : undefined;
+
+  return {
+    pendingCandidateId:
+      typeof obj['pendingCandidateId'] === 'string' && obj['pendingCandidateId'].length > 0
+        ? obj['pendingCandidateId']
+        : 'candidate',
+    pendingBranchId:
+      typeof obj['pendingBranchId'] === 'string' && obj['pendingBranchId'].length > 0
+        ? obj['pendingBranchId']
+        : 'arch-0',
+    pendingCandidateRef: obj['pendingCandidateRef'],
+    ...(parsedDraft?.success ? { pendingExperienceDraft: parsedDraft.data } : {}),
+  };
+}
+
+/**
+ * Durable L2 workflow orchestrator managing the S1-S8 lifecycle, transactional Outbox,
+ * atomic checkpoints, cumulative budget B enforcement, incremental event streaming,
+ * and crash recovery.
+ */
+export class DurableWorkflowEngine {
+  readonly workspaceManager: TaskWorkspaceManager;
+  readonly ragEngine: LocalHybridRagEngine;
+  readonly toolchainPort: AscendToolchainPort;
+  readonly leaseManager: NpuDeviceLeaseManager;
+  readonly strategyRegistry: Stage2StrategyRegistry;
+  readonly harnessRegistry: AgentHarnessRegistry;
+  readonly eventHub: WorkflowEventHub;
+
+  private readonly mcpRelayServer?: HttpMcpRelayServer;
+  private readonly onHumanAssistanceRequest?: (
+    req: HumanAssistanceRequest,
+  ) => Promise<HumanAssistanceResponse>;
+  private readonly environmentDefaults?: Partial<EnvironmentFingerprint>;
+  private readonly designRunner: DesignStageRunner;
+  private readonly stage1RagBase?: Stage1RagPort;
+  private readonly auditOnDeterministicFailure: boolean;
+  private readonly armWallClockTimer: boolean;
+  private readonly now: () => number;
+
+  private readonly activeTasks = new Map<string, ActiveTaskExecution>();
+
+  constructor(deps: DurableWorkflowEngineDeps) {
+    this.workspaceManager = deps.workspaceManager;
+    this.ragEngine = deps.ragEngine;
+    this.toolchainPort = deps.toolchainPort;
+    this.leaseManager = deps.leaseManager;
+    this.strategyRegistry = deps.strategyRegistry;
+    this.harnessRegistry = deps.harnessRegistry;
+    this.mcpRelayServer = deps.mcpRelayServer;
+    this.onHumanAssistanceRequest = deps.onHumanAssistanceRequest;
+    this.environmentDefaults = deps.environmentDefaults;
+    this.eventHub = deps.eventHub ?? new WorkflowEventHub(deps.workspaceManager);
+    // Preserve an explicitly injected Stage 1 RAG port; otherwise adapt the shared RAG engine.
+    this.stage1RagBase =
+      deps.designRunnerOptions?.ragEngine ?? this.createGlobalStage1RagPort();
+    this.designRunner = new DesignStageRunner({
+      ...deps.designRunnerOptions,
+      ragEngine: this.stage1RagBase,
+    });
+    this.auditOnDeterministicFailure = deps.auditOnDeterministicFailure ?? false;
+    this.armWallClockTimer = deps.armWallClockTimer ?? false;
+    this.now = deps.now ?? Date.now;
+  }
+
+  /**
+   * Initialize task workspace directories, initial `S1_SPEC_DESIGNING` checkpoint,
+   * and emit the `task.created` event.
+   */
+  async createTask(taskMetaInput: TaskMeta | Record<string, unknown>): Promise<TaskSnapshot> {
+    const taskMeta = TaskMetaSchema.parse(taskMetaInput);
+    const initialCheckpoint = TaskCheckpointSchema.parse({
+      schemaVersion: '1.0',
+      taskId: taskMeta.taskId,
+      lastSeq: 0,
+      stageRevision: 0,
+      state: 'S1_SPEC_DESIGNING',
+      budgetUsage: {
+        evalsUsed: 0,
+        wallClockElapsedMs: 0,
+        branchesCreated: 0,
+      },
+      reworkAttempt: 0,
+      updatedAt: taskMeta.createdAt,
+    });
+
+    await this.workspaceManager.createTaskWorkspace(taskMeta, initialCheckpoint);
+
+    const createdEvent = await this.emitEvent(taskMeta.taskId, 0, 'task.created', {
+      taskId: taskMeta.taskId,
+      operatorName: taskMeta.operatorName,
+      state: 'S1_SPEC_DESIGNING',
+      stage2StrategyId: taskMeta.config.stage2StrategyId,
+    });
+
+    const updatedCheckpoint = TaskCheckpointSchema.parse({
+      ...initialCheckpoint,
+      lastSeq: createdEvent.seq,
+      updatedAt: createdEvent.timestamp,
+    });
+    await this.workspaceManager.saveCheckpoint(taskMeta.taskId, updatedCheckpoint);
+
+    return this.getTaskSnapshot(taskMeta.taskId);
+  }
+
+  /**
+   * Execute Stage 1 specification design in `S1_SPEC_DESIGNING`, streaming agent events
+   * and persisting `stage1/draft.json` for human review.
+   */
+  async runStage1(taskId: string, opts: RunStage1Options = {}): Promise<DesignDraftResult> {
+    return this.withActiveTask(taskId, opts.signal, async (active) => {
+      const taskMeta = await this.workspaceManager.loadTaskMeta(taskId);
+      const checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+
+      if (checkpoint.state !== 'S1_SPEC_DESIGNING') {
+        throw new InvalidStateTransitionError(checkpoint.state, 'S1_SPEC_DESIGNING', taskId);
+      }
+
+      const layout = this.workspaceManager.getLayout(taskId);
+      const harness = resolveHarnessForRole(taskMeta, this.harnessRegistry, 'stage1_design');
+      const eventQueue = this.createSerialEventQueue(taskId, checkpoint.stageRevision);
+
+      try {
+        const result = await this.designRunner.generateDraft({
+          taskMeta,
+          stage1Dir: layout.stage1Dir,
+          harness,
+          abortSignal: active.abortController.signal,
+          timeoutMs: opts.timeoutMs,
+          maxAutoRepairRounds: opts.maxAutoRepairRounds,
+          readOnlyPaths: opts.readOnlyPaths,
+          modelOverride: opts.modelOverride,
+          ragEngine: this.createStage1RagPort(taskMeta),
+          onEvent: (agentEvent: StandardAgentEvent) => {
+            eventQueue.enqueue('agent.event', { role: 'stage1_design', event: agentEvent });
+          },
+        });
+        await eventQueue.flush();
+        await this.syncCheckpointSeq(taskId);
+        return result;
+      } catch (err) {
+        await eventQueue.flush().catch(() => undefined);
+        if (active.interruptReason !== undefined) {
+          await this.persistInterruptedState(taskId, active.interruptReason);
+        } else {
+          await this.emitEvent(taskId, checkpoint.stageRevision, 'error.recorded', {
+            stage: 'stage1',
+            message: err instanceof Error ? err.message : String(err),
+          });
+          await this.syncCheckpointSeq(taskId);
+        }
+        throw err;
+      }
+    });
+  }
+
+  /**
+   * Revise an existing Stage 1 draft using human Batch annotations or free-form feedback.
+   */
+  async reviseStage1Draft(
+    taskId: string,
+    feedback: Stage1HumanFeedback | string,
+    opts: RunStage1Options = {},
+  ): Promise<DesignDraftResult> {
+    return this.withActiveTask(taskId, opts.signal, async (active) => {
+      const taskMeta = await this.workspaceManager.loadTaskMeta(taskId);
+      const checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+
+      if (checkpoint.state !== 'S1_SPEC_DESIGNING') {
+        throw new InvalidStateTransitionError(checkpoint.state, 'S1_SPEC_DESIGNING', taskId);
+      }
+
+      const layout = this.workspaceManager.getLayout(taskId);
+      const currentDraft: Stage1DesignDraft = await readJsonFile(
+        path.join(layout.stage1Dir, DRAFT_FILENAME),
+        Stage1DesignDraftSchema,
+      );
+      const harness = resolveHarnessForRole(taskMeta, this.harnessRegistry, 'stage1_design');
+      const eventQueue = this.createSerialEventQueue(taskId, checkpoint.stageRevision);
+
+      try {
+        const result = await this.designRunner.reviseDraft({
+          taskMeta,
+          currentDraft,
+          humanFeedback: feedback,
+          stage1Dir: layout.stage1Dir,
+          harness,
+          abortSignal: active.abortController.signal,
+          timeoutMs: opts.timeoutMs,
+          maxAutoRepairRounds: opts.maxAutoRepairRounds,
+          readOnlyPaths: opts.readOnlyPaths,
+          modelOverride: opts.modelOverride,
+          ragEngine: this.createStage1RagPort(taskMeta),
+          onEvent: (agentEvent: StandardAgentEvent) => {
+            eventQueue.enqueue('agent.event', { role: 'stage1_design', event: agentEvent });
+          },
+        });
+        await eventQueue.flush();
+        await this.syncCheckpointSeq(taskId);
+        return result;
+      } catch (err) {
+        await eventQueue.flush().catch(() => undefined);
+        if (active.interruptReason !== undefined) {
+          await this.persistInterruptedState(taskId, active.interruptReason);
+        }
+        throw err;
+      }
+    });
+  }
+
+  /**
+   * Confirm and freeze Stage 1 draft into read-only `frozen/` with SHA-256 manifest,
+   * and atomically advance `S1_SPEC_DESIGNING -> S2_SPEC_FROZEN`.
+   */
+  async confirmAndFreezeSpec(
+    taskId: string,
+    overrides?: Stage1ConfirmOverrides,
+  ): Promise<ConfirmFreezeTaskResult> {
+    if (this.activeTasks.has(taskId)) {
+      throw new Error(`Task "${taskId}" already has an active execution in progress`);
+    }
+
+    const checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+    if (checkpoint.state !== 'S1_SPEC_DESIGNING') {
+      throw new InvalidStateTransitionError(checkpoint.state, 'S2_SPEC_FROZEN', taskId);
+    }
+
+    const layout = this.workspaceManager.getLayout(taskId);
+    const draft = await readJsonFile(
+      path.join(layout.stage1Dir, DRAFT_FILENAME),
+      Stage1DesignDraftSchema,
+    );
+
+    const freezeResult = await this.designRunner.confirmAndFreeze({
+      frozenDir: layout.frozenDir,
+      draft,
+      taskId,
+      overrides,
+    });
+
+    const freezeOutbox = buildOutboxEntry({
+      taskId,
+      stageRevision: checkpoint.stageRevision,
+      actionType: 'stage1.freeze_spec',
+      replayClass: 'REPLAY_SAFE',
+      status: 'completed',
+      payload: {
+        manifestSha256: freezeResult.manifestSha256,
+        frozenDir: layout.frozenDir,
+      },
+    });
+    await this.workspaceManager.appendOutbox(taskId, freezeOutbox);
+
+    const frozenEvent = await this.emitEvent(taskId, checkpoint.stageRevision, 'spec.frozen', {
+      manifestSha256: freezeResult.manifestSha256,
+      frozenDir: layout.frozenDir,
+    });
+
+    const nextCheckpoint = await this.commitStateTransition(
+      checkpoint,
+      'S2_SPEC_FROZEN',
+      {
+        frozenManifestSha256: freezeResult.manifestSha256,
+        lastSeq: frozenEvent.seq,
+      },
+      { reason: 'Stage 1 specification confirmed and frozen' },
+    );
+
+    return {
+      ...freezeResult,
+      checkpoint: nextCheckpoint,
+    };
+  }
+
+  /**
+   * Drive the persistent S2 -> S3 -> S6 -> (S5 -> S3 | S7 | S8) workflow loop from the
+   * task's current checkpoint state until reaching a terminal or interrupted state.
+   */
+  async runFromCurrentState(
+    taskId: string,
+    opts: RunWorkflowOptions = {},
+  ): Promise<TaskSnapshot> {
+    await this.withActiveTask(taskId, opts.signal, async (active) => {
+      const taskMeta = await this.workspaceManager.loadTaskMeta(taskId);
+      let checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+
+      if (checkpoint.state === 'S1_SPEC_DESIGNING') {
+        throw new Error(
+          `Task "${taskId}" is still in S1_SPEC_DESIGNING; run Stage 1 and confirmAndFreezeSpec() first`,
+        );
+      }
+
+      while (!isTerminalState(checkpoint.state) && checkpoint.state !== 'S4_INTERRUPTED') {
+        if (active.interruptReason !== undefined || active.abortController.signal.aborted) {
+          checkpoint = await this.persistInterruptedState(
+            taskId,
+            active.interruptReason ?? 'Workflow execution interrupted',
+          );
+          break;
+        }
+
+        if (checkpoint.state === 'S2_SPEC_FROZEN') {
+          checkpoint = await this.commitStateTransition(checkpoint, 'S3_SELF_ITERATING', undefined, {
+            reason: 'Starting Stage 2 optimization loop from frozen specification',
+          });
+          continue;
+        }
+
+        if (checkpoint.state === 'S3_SELF_ITERATING') {
+          checkpoint = await this.executeStage2Iteration(taskMeta, checkpoint, active);
+          continue;
+        }
+
+        if (checkpoint.state === 'S6_VERIFYING') {
+          checkpoint = await this.executeStage3Verification(taskMeta, checkpoint, active, opts);
+          continue;
+        }
+
+        if (checkpoint.state === 'S5_REJECTED_REWORK') {
+          checkpoint = await this.handleRejectedRework(taskMeta, checkpoint);
+          continue;
+        }
+      }
+    });
+
+    return this.getTaskSnapshot(taskId);
+  }
+
+  /**
+   * Forward a live human steering instruction into an active Stage 2 strategy (if supported)
+   * and persist the `human.steering` event.
+   */
+  async steerActiveStage2(
+    taskId: string,
+    input: SteerStage2Input | HumanSteeringMessage | string,
+  ): Promise<SteerStage2Result> {
+    const checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+    const normalized: HumanSteeringMessage =
+      typeof input === 'string'
+        ? {
+            messageId: `steer-${crypto.randomUUID().slice(0, 8)}`,
+            taskId,
+            instruction: input,
+            createdAt: new Date().toISOString(),
+          }
+        : {
+            messageId: input.messageId ?? `steer-${crypto.randomUUID().slice(0, 8)}`,
+            taskId,
+            ...(input.branchId !== undefined ? { branchId: input.branchId } : {}),
+            instruction: input.instruction,
+            ...(input.annotations !== undefined ? { annotations: input.annotations } : {}),
+            createdAt: input.createdAt ?? new Date().toISOString(),
+          };
+
+    const event = await this.emitEvent(taskId, checkpoint.stageRevision, 'human.steering', normalized);
+    await this.syncCheckpointSeq(taskId, event.seq);
+
+    const active = this.activeTasks.get(taskId);
+    let delivered = false;
+    if (
+      active?.activeStrategy &&
+      active.activeStrategy.capabilities.supportsLiveSteering &&
+      typeof active.activeStrategy.onHumanSteering === 'function'
+    ) {
+      await active.activeStrategy.onHumanSteering(normalized);
+      delivered = true;
+    }
+
+    return {
+      delivered,
+      message: normalized,
+      event,
+    };
+  }
+
+  /**
+   * Gracefully interrupt an executing or idle task, aborting in-flight controllers
+   * and persisting `S4_INTERRUPTED` with `interruptedFromState`.
+   */
+  async interruptTask(taskId: string, reason = 'Interrupted by user'): Promise<TaskCheckpoint> {
+    const active = this.activeTasks.get(taskId);
+    if (active) {
+      active.interruptReason = reason;
+      if (active.activeStrategy?.onAbort) {
+        await active.activeStrategy
+          .onAbort({
+            code: 'user_paused',
+            message: reason,
+            budgetSnapshot: active.budgetTracker?.getSnapshot(),
+          })
+          .catch(() => undefined);
+      }
+      if (!active.abortController.signal.aborted) {
+        active.abortController.abort(new Error(reason));
+      }
+      await active.completionPromise.catch(() => undefined);
+      return this.workspaceManager.loadCheckpoint(taskId);
+    }
+
+    const checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+    if (checkpoint.state === 'S4_INTERRUPTED' || isTerminalState(checkpoint.state)) {
+      return checkpoint;
+    }
+    return this.commitStateTransition(checkpoint, 'S4_INTERRUPTED', undefined, { reason });
+  }
+
+  /**
+   * Recover an interrupted or crashed task from disk (`checkpoint.json` + `outbox.jsonl`),
+   * settling any leftover `PROCESS_BOUND` outbox entries as `aborted_on_recovery` and
+   * restoring the workflow state from `interruptedFromState` (`S1` / `S3` / `S6`).
+   */
+  async recoverInterruptedTask(taskId: string): Promise<RecoverTaskResult> {
+    if (this.activeTasks.has(taskId)) {
+      throw new Error(`Cannot recover task "${taskId}" while it is actively executing`);
+    }
+
+    const checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+    if (isTerminalState(checkpoint.state)) {
+      throw new InvalidStateTransitionError(checkpoint.state, checkpoint.state, taskId);
+    }
+
+    const outboxEntries = await this.workspaceManager.readOutbox(taskId);
+    const unsettled = findUnsettledProcessBoundEntries(outboxEntries);
+    const abortedOutboxEntries: OutboxEntry[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const entry of unsettled) {
+      const settled = settleOutboxEntry(
+        entry,
+        'failed',
+        `aborted_on_recovery: ${entry.actionType} interrupted before settlement`,
+        nowIso,
+      );
+      await this.workspaceManager.appendOutbox(taskId, settled);
+      abortedOutboxEntries.push(settled);
+    }
+
+    if (checkpoint.state === 'S4_INTERRUPTED') {
+      const targetState = checkpoint.interruptedFromState;
+      if (!targetState) {
+        throw new Error(
+          `Task "${taskId}" is in S4_INTERRUPTED without interruptedFromState; cannot recover`,
+        );
+      }
+
+      const recovered = await this.commitStateTransition(
+        checkpoint,
+        targetState,
+        { clearInterruptedFromState: true },
+        {
+          recovered: true,
+          abortedOutboxEntryIds: abortedOutboxEntries.map((e) => e.entryId),
+          reason: `Recovered from S4_INTERRUPTED to ${targetState}`,
+        },
+      );
+
+      return {
+        checkpoint: recovered,
+        recoveredToState: targetState,
+        abortedOutboxEntries,
+      };
+    }
+
+    // Handle unclean process termination where checkpoint remained in S1/S3/S6 with unsettled outbox.
+    const recoveryEvent = await this.emitEvent(taskId, checkpoint.stageRevision, 'checkpoint.saved', {
+      recovered: true,
+      state: checkpoint.state,
+      abortedOutboxEntryIds: abortedOutboxEntries.map((e) => e.entryId),
+    });
+    const updated = TaskCheckpointSchema.parse({
+      ...checkpoint,
+      lastSeq: recoveryEvent.seq,
+      updatedAt: recoveryEvent.timestamp,
+    });
+    await this.workspaceManager.saveCheckpoint(taskId, updated);
+
+    return {
+      checkpoint: updated,
+      recoveredToState: updated.state,
+      abortedOutboxEntries,
+    };
+  }
+
+  /**
+   * Return the materialized task snapshot including metadata, checkpoint, projected outbox, and events.
+   */
+  async getTaskSnapshot(taskId: string): Promise<TaskSnapshot> {
+    const [taskMeta, checkpoint, rawOutbox, events] = await Promise.all([
+      this.workspaceManager.loadTaskMeta(taskId),
+      this.workspaceManager.loadCheckpoint(taskId),
+      this.workspaceManager.readOutbox(taskId),
+      this.workspaceManager.readEvents(taskId),
+    ]);
+
+    return {
+      taskId,
+      state: checkpoint.state,
+      stageRevision: checkpoint.stageRevision,
+      taskMeta,
+      checkpoint,
+      outbox: projectLatestOutboxEntries(rawOutbox),
+      events,
+      isActive: this.activeTasks.has(taskId),
+    };
+  }
+
+  /**
+   * Subscribe to task workflow events starting strictly after `afterSeq`, replaying persisted
+   * history from `events.jsonl` seamlessly into live push.
+   */
+  subscribe(
+    taskId: string,
+    afterSeq: number,
+    listener: WorkflowEventListener,
+  ): Promise<() => void> {
+    return this.eventHub.subscribe(taskId, afterSeq, listener);
+  }
+
+  /**
+   * Adapt the shared `LocalHybridRagEngine` into the duck-typed `Stage1RagPort` contract.
+   * Task-level `enableRag` gating is applied by the task-scoped wrapper, while this base
+   * port simply mirrors the global engine state.
+   */
+  private createGlobalStage1RagPort(): Stage1RagPort {
+    const engine = this.ragEngine;
+    return {
+      get enabled(): boolean {
+        return engine.enabled;
+      },
+      isEnabled: () => engine.enabled,
+      async queryStaticSpecs(query) {
+        return engine.queryStaticSpecs(query);
+      },
+      async queryAntiPatterns(query) {
+        return engine.queryAntiPatterns(query);
+      },
+    };
+  }
+
+  /**
+   * Build a task-scoped Stage 1 RAG port that strictly honors `taskMeta.config.enableRag`
+   * and backfills `targetSoc` / `cannVersion` for anti-pattern recall.
+   */
+  private createStage1RagPort(taskMeta: TaskMeta): Stage1RagPort | undefined {
+    const base = this.stage1RagBase;
+    if (!base) {
+      return undefined;
+    }
+    const targetSoc = taskMeta.environment.npuDeviceName;
+    const cannVersion = taskMeta.environment.cannVersion;
+    const isActive = (): boolean => {
+      if (!taskMeta.config.enableRag) {
+        return false;
+      }
+      if (typeof base.isEnabled === 'function') {
+        return base.isEnabled();
+      }
+      return base.enabled !== false;
+    };
+    return {
+      get enabled(): boolean {
+        return isActive();
+      },
+      isEnabled: isActive,
+      async queryStaticSpecs(query) {
+        if (!isActive()) {
+          return [];
+        }
+        return base.queryStaticSpecs(query);
+      },
+      async queryAntiPatterns(query) {
+        if (!isActive()) {
+          return [];
+        }
+        if (!base.queryAntiPatterns) {
+          return [];
+        }
+        return base.queryAntiPatterns({
+          ...query,
+          targetSoc: query.targetSoc ?? targetSoc,
+          cannVersion: query.cannVersion ?? cannVersion,
+        });
+      },
+    };
+  }
+
+  /**
+   * Build a task-scoped Stage 3 RAG port honoring task ablation and backfilling hardware
+   * fingerprints on anti-pattern reads/writes.
+   */
+  private createStage3RagPort(
+    taskMeta: TaskMeta,
+    environment: EnvironmentFingerprint,
+  ): Stage3RagPort {
+    const engine = this.ragEngine;
+    const targetSoc = environment.npuDeviceName;
+    const cannVersion = environment.cannVersion;
+    const isActive = (): boolean => taskMeta.config.enableRag && engine.enabled;
+    return {
+      get enabled(): boolean {
+        return isActive();
+      },
+      isEnabled: isActive,
+      async queryStaticSpecs(query) {
+        if (!isActive()) {
+          return [];
+        }
+        return engine.queryStaticSpecs(query);
+      },
+      async queryAntiPatterns(query) {
+        if (!isActive()) {
+          return [];
+        }
+        const hits = await engine.queryAntiPatterns({
+          ...query,
+          targetSoc: query.targetSoc ?? targetSoc,
+          cannVersion: query.cannVersion ?? cannVersion,
+        });
+        // Stage 3 audit anti-pattern retrieval is meant to surface cross-task cheating traps.
+        // Exclude rejection artifacts recorded by prior Stage 3 attempts of this same pipeline
+        // so a previously rejected marker (e.g. `high_level_api_bypass`) cannot self-poison the
+        // prompt for a later clean candidate.
+        return hits.filter((hit) => !(hit.tags ?? []).includes('stage3_rejection'));
+      },
+      async recordAntiPattern(draft) {
+        if (!isActive()) {
+          return undefined;
+        }
+        return engine.recordAntiPattern({
+          ...draft,
+          targetSoc: draft.targetSoc ?? targetSoc,
+          cannVersion: draft.cannVersion ?? cannVersion,
+        });
+      },
+    };
+  }
+
+  private async executeStage2Iteration(
+    taskMeta: TaskMeta,
+    checkpoint: TaskCheckpoint,
+    active: ActiveTaskExecution,
+  ): Promise<TaskCheckpoint> {
+    const taskId = taskMeta.taskId;
+    const layout = this.workspaceManager.getLayout(taskId);
+    const gitWorkspace = new Stage2GitWorkspace(layout.stage2RepoDir, layout.stage2BranchesDir);
+    await gitWorkspace.initRepo();
+
+    const existingBranches = await gitWorkspace.listBranches();
+    const { tracker: budgetTracker, cleanupTimer } = this.createRestoredBudgetTracker(
+      taskMeta.config.budgetLimit,
+      checkpoint.budgetUsage,
+      existingBranches.map((b) => b.branchId),
+    );
+    active.budgetTracker = budgetTracker;
+
+    // Check if budget was already exhausted before launching a new Stage 2 execution.
+    const initialBudget = budgetTracker.getSnapshot();
+    if (initialBudget.exhausted) {
+      cleanupTimer();
+      budgetTracker.dispose();
+      active.budgetTracker = undefined;
+      return this.transitionToBudgetStop(
+        taskMeta,
+        checkpoint,
+        initialBudget,
+        'Budget exhausted prior to Stage 2 execution',
+      );
+    }
+
+    const dispatchId = `s2-${taskId}-rev${checkpoint.stageRevision}-${crypto.randomUUID().slice(0, 8)}`;
+    const outboxEntry = buildOutboxEntry({
+      taskId,
+      stageRevision: checkpoint.stageRevision,
+      dispatchId,
+      actionType: 'stage2.execute',
+      replayClass: 'PROCESS_BOUND',
+      status: 'in_flight',
+      payload: {
+        strategyId: taskMeta.config.stage2StrategyId,
+        reworkAttempt: checkpoint.reworkAttempt,
+      },
+    });
+    await this.workspaceManager.appendOutbox(taskId, outboxEntry);
+
+    const strategy = this.strategyRegistry.require(taskMeta.config.stage2StrategyId);
+    const config = taskMeta.config;
+    const maxBranchesK = config.budgetLimit.maxBranchesK;
+    const rawStrategyConfig: Record<string, unknown> = {
+      enableRag: config.enableRag,
+      enableOuterLoop: config.enableOuterLoop,
+      stagnationWindowW: config.stagnationWindowW,
+      // Forge-Ascend accepts `plateauWindowW`; mirror the task-level stagnation window
+      // unless `strategyOptions` overrides it below.
+      plateauWindowW: config.stagnationWindowW,
+      maxBranchesK,
+      hardwarePeakOps: taskMeta.environment.pPeakOpsPerSec,
+      hardwarePeakBytes: taskMeta.environment.bPeakBytesPerSec,
+      ...(config.parallelBranches !== undefined
+        ? { parallelBranches: config.parallelBranches }
+        : {}),
+      // Optional ablation flag: only opt into multi-fidelity when the task explicitly
+      // requests it; otherwise keep the legacy single-fidelity Stage 2 evaluation path.
+      ...(config.enableMultiFidelity !== undefined
+        ? { enableMultiFidelity: config.enableMultiFidelity }
+        : { enableMultiFidelity: false }),
+      ...(config.enableFailureTriage !== undefined
+        ? { enableFailureTriage: config.enableFailureTriage }
+        : {}),
+      ...(config.enableCrossBranchCrossover !== undefined
+        ? { enableCrossBranchCrossover: config.enableCrossBranchCrossover }
+        : {}),
+      ...(config.maxDebugRetries !== undefined ? { maxDebugRetries: config.maxDebugRetries } : {}),
+      ...(config.enableM0AuditOnGreen !== undefined
+        ? { enableM0AuditOnGreen: config.enableM0AuditOnGreen }
+        : {}),
+      ...(config.enableCompanionPackageExemption !== undefined
+        ? { enableCompanionPackageExemption: config.enableCompanionPackageExemption }
+        : {}),
+      ...(config.strategyOptions ?? {}),
+    };
+    // Clamp explicit or strategy-provided parallelism to the hardware/budget branch ceiling.
+    const requestedParallelBranches = rawStrategyConfig['parallelBranches'];
+    if (typeof requestedParallelBranches === 'number') {
+      rawStrategyConfig['parallelBranches'] = Math.max(
+        1,
+        Math.min(requestedParallelBranches, maxBranchesK),
+      );
+    }
+    const validatedConfig = strategy.configSchema
+      ? this.strategyRegistry.validateConfig(taskMeta.config.stage2StrategyId, rawStrategyConfig)
+      : rawStrategyConfig;
+
+    const frozenContract = await loadFrozenSpec(
+      layout.frozenDir,
+      checkpoint.frozenManifestSha256 !== undefined
+        ? { expectedManifestSha256: checkpoint.frozenManifestSha256 }
+        : undefined,
+    );
+
+    const latencyState = await this.loadHostLatencyState(taskId);
+    const meteredToolchain = new MeteredToolchainService({
+      port: this.toolchainPort,
+      leaseManager: this.leaseManager,
+      budget: budgetTracker,
+      defaultPPeakOpsPerSec: taskMeta.environment.pPeakOpsPerSec,
+      defaultBPeakBytesPerSec: taskMeta.environment.bPeakBytesPerSec,
+      ragQuery: async (args) => {
+        if (!taskMeta.config.enableRag || !this.ragEngine.enabled) {
+          return [];
+        }
+        const kind = args.kind ?? args.collection ?? 'static_specs';
+        const targetSoc = args.targetSoc ?? taskMeta.environment.npuDeviceName;
+        const cannVersion = args.cannVersion ?? taskMeta.environment.cannVersion;
+        if (kind === 'refactor_cases') {
+          return this.ragEngine.queryRefactorCases({
+            queryText: args.queryText,
+            operatorCategory: args.operatorCategory,
+            topK: args.topK,
+            includeAntiPatterns: args.includeAntiPatterns ?? true,
+            targetSoc,
+            cannVersion,
+          });
+        }
+        if (kind === 'anti_patterns') {
+          return this.ragEngine.queryAntiPatterns({
+            queryText: args.queryText,
+            operatorCategory: args.operatorCategory,
+            includeAntiPatterns: args.includeAntiPatterns ?? true,
+            targetSoc,
+            cannVersion,
+            topK: args.topK,
+          });
+        }
+        return this.ragEngine.queryStaticSpecs({
+          queryText: args.queryText,
+          operatorCategory: args.operatorCategory,
+          topK: args.topK,
+        });
+      },
+    });
+
+    const hostContext = createStage2HostContext({
+      taskMeta,
+      stageRevision: checkpoint.stageRevision,
+      frozenContract,
+      frozenDirPath: layout.frozenDir,
+      workspaceManager: this.workspaceManager,
+      gitWorkspace,
+      meteredToolchain,
+      ragEngine: this.ragEngine,
+      harnessRegistry: this.harnessRegistry,
+      budgetTracker,
+      mcpRelayServer: this.mcpRelayServer,
+      reworkDiagnostic: checkpoint.latestRejection,
+      abortSignal: active.abortController.signal,
+      dispatchId,
+      baselineLatencyUs: latencyState.baselineLatencyUs,
+      firstCandidateLatencyUs: latencyState.firstCandidateLatencyUs,
+      onLatencyUpdated: (baseUs, firstUs) => {
+        void this.saveHostLatencyState(taskId, {
+          baselineLatencyUs: baseUs,
+          firstCandidateLatencyUs: firstUs,
+        }).catch(() => undefined);
+      },
+      onHumanAssistanceRequest: this.onHumanAssistanceRequest,
+      emitDomainEvent: async (domainEvent) => {
+        const env = await this.emitEvent(
+          taskId,
+          checkpoint.stageRevision,
+          'stage2.domain',
+          domainEvent,
+        );
+        await this.syncCheckpointSeq(taskId, env.seq);
+      },
+    });
+
+    active.activeStrategy = strategy as Stage2StrategyPlugin<unknown>;
+
+    const onBudgetAbort = () => {
+      if (strategy.onAbort) {
+        void strategy
+          .onAbort({
+            code: 'budget_exhausted',
+            message: 'Hard budget ceiling B reached',
+            budgetSnapshot: budgetTracker.getSnapshot(),
+          })
+          .catch(() => undefined);
+      }
+    };
+    budgetTracker.signal.addEventListener('abort', onBudgetAbort, { once: true });
+
+    let outcome: Stage2Outcome;
+    try {
+      const rawOutcome = await strategy.execute(hostContext, validatedConfig);
+      outcome = Stage2OutcomeSchema.parse(rawOutcome);
+    } catch (err) {
+      const budgetSnapshot = budgetTracker.getSnapshot();
+      const updatedBudget = toBudgetUsage(budgetSnapshot);
+
+      if (active.interruptReason !== undefined || active.abortController.signal.aborted) {
+        // Leave PROCESS_BOUND outbox entry in_flight so recoverInterruptedTask settles it as aborted_on_recovery.
+        return this.commitStateTransition(
+          checkpoint,
+          'S4_INTERRUPTED',
+          { budgetUsage: updatedBudget },
+          { reason: active.interruptReason ?? 'Stage 2 interrupted' },
+        );
+      }
+
+      if (err instanceof BudgetExhaustedError || budgetSnapshot.exhausted) {
+        await this.workspaceManager.appendOutbox(
+          taskId,
+          settleOutboxEntry(outboxEntry, 'completed'),
+        );
+        return this.transitionToBudgetStop(
+          taskMeta,
+          { ...checkpoint, budgetUsage: updatedBudget },
+          budgetSnapshot,
+          err instanceof Error ? err.message : 'Budget exhausted during Stage 2',
+        );
+      }
+
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      await this.workspaceManager.appendOutbox(
+        taskId,
+        settleOutboxEntry(outboxEntry, 'failed', errorMessage),
+      );
+      await this.emitEvent(taskId, checkpoint.stageRevision, 'error.recorded', {
+        stage: 'stage2',
+        errorCode: 'STAGE2_EXCEPTION',
+        message: errorMessage,
+      });
+      return this.commitStateTransition(
+        checkpoint,
+        'S4_INTERRUPTED',
+        { budgetUsage: updatedBudget },
+        { reason: errorMessage },
+      );
+    } finally {
+      budgetTracker.signal.removeEventListener('abort', onBudgetAbort);
+      active.activeStrategy = undefined;
+      active.budgetTracker = undefined;
+      meteredToolchain.revokeAllRelays('Stage 2 iteration ended');
+      cleanupTimer();
+      budgetTracker.dispose();
+    }
+
+    const finalBudget = budgetTracker.getSnapshot();
+    const budgetUsage = toBudgetUsage(finalBudget);
+    const outcomeEvent = await this.emitEvent(
+      taskId,
+      checkpoint.stageRevision,
+      'stage2.outcome',
+      outcome,
+    );
+    const budgetEvent = await this.emitEvent(
+      taskId,
+      checkpoint.stageRevision,
+      'budget.updated',
+      finalBudget,
+    );
+
+    const checkpointWithBudget: TaskCheckpoint = {
+      ...checkpoint,
+      lastSeq: budgetEvent.seq ?? outcomeEvent.seq,
+      budgetUsage,
+    };
+
+    switch (outcome.kind) {
+      case 'candidate_ready': {
+        await this.workspaceManager.appendOutbox(
+          taskId,
+          settleOutboxEntry(outboxEntry, 'completed'),
+        );
+        const pendingPayload: PendingStage2CheckpointPayload = {
+          pendingCandidateId: outcome.candidateId,
+          pendingBranchId: outcome.branchId,
+          pendingCandidateRef: outcome.candidateRef,
+          ...(outcome.experienceDraft !== undefined
+            ? { pendingExperienceDraft: outcome.experienceDraft }
+            : {}),
+        };
+        return this.commitStateTransition(
+          checkpointWithBudget,
+          'S6_VERIFYING',
+          {
+            bestCandidate: {
+              candidateId: outcome.candidateId,
+              branchId: outcome.branchId,
+              candidateRef: outcome.candidateRef,
+              metrics: outcome.metricsSummary,
+            },
+            stage2OpaqueState: pendingPayload,
+          },
+          {
+            candidateId: outcome.candidateId,
+            branchId: outcome.branchId,
+            candidateRef: outcome.candidateRef,
+          },
+        );
+      }
+
+      case 'budget_exhausted': {
+        await this.workspaceManager.appendOutbox(
+          taskId,
+          settleOutboxEntry(outboxEntry, 'completed'),
+        );
+        return this.transitionToBudgetStop(
+          taskMeta,
+          checkpointWithBudget,
+          finalBudget,
+          outcome.summary,
+          outcome.bestCandidateRef,
+        );
+      }
+
+      case 'blocked_needs_human': {
+        // Leave PROCESS_BOUND outbox entry unsettled until recoverInterruptedTask runs.
+        return this.commitStateTransition(
+          checkpointWithBudget,
+          'S4_INTERRUPTED',
+          undefined,
+          {
+            reason: outcome.reason,
+            suggestedActions: outcome.suggestedActions,
+          },
+        );
+      }
+
+      case 'interrupted': {
+        // Leave PROCESS_BOUND outbox entry unsettled until recoverInterruptedTask settles it.
+        return this.commitStateTransition(
+          checkpointWithBudget,
+          'S4_INTERRUPTED',
+          undefined,
+          {
+            reason: active.interruptReason ?? 'Stage 2 interrupted',
+            checkpointSaved: outcome.checkpointSaved,
+          },
+        );
+      }
+
+      case 'failed': {
+        await this.workspaceManager.appendOutbox(
+          taskId,
+          settleOutboxEntry(outboxEntry, 'failed', `${outcome.errorCode}: ${outcome.message}`),
+        );
+        await this.emitEvent(taskId, checkpoint.stageRevision, 'error.recorded', {
+          stage: 'stage2',
+          errorCode: outcome.errorCode,
+          retryable: outcome.retryable,
+          message: outcome.message,
+        });
+        return this.commitStateTransition(
+          checkpointWithBudget,
+          'S4_INTERRUPTED',
+          undefined,
+          {
+            errorCode: outcome.errorCode,
+            message: outcome.message,
+          },
+        );
+      }
+    }
+  }
+
+  private async executeStage3Verification(
+    taskMeta: TaskMeta,
+    checkpoint: TaskCheckpoint,
+    active: ActiveTaskExecution,
+    opts: RunWorkflowOptions,
+  ): Promise<TaskCheckpoint> {
+    const taskId = taskMeta.taskId;
+    const layout = this.workspaceManager.getLayout(taskId);
+    const pending = parsePendingStage2Payload(checkpoint.stage2OpaqueState);
+    const candidateRef = pending?.pendingCandidateRef ?? checkpoint.bestCandidate?.candidateRef;
+
+    if (!candidateRef) {
+      await this.emitEvent(taskId, checkpoint.stageRevision, 'error.recorded', {
+        stage: 'stage3',
+        message: 'No pendingCandidateRef or bestCandidate found for Stage 3 verification',
+      });
+      return this.commitStateTransition(checkpoint, 'S4_INTERRUPTED', undefined, {
+        reason: 'Missing candidateRef in S6_VERIFYING checkpoint',
+      });
+    }
+
+    const attempt = checkpoint.reworkAttempt + 1;
+    // Clean up any leftover directories from an interrupted verification attempt before retrying.
+    await fs.rm(path.join(layout.stage3Dir, `clean-source-${attempt}`), {
+      recursive: true,
+      force: true,
+    });
+    await fs.rm(path.join(layout.stage3Dir, `clean-build-${attempt}`), {
+      recursive: true,
+      force: true,
+    });
+
+    const gitWorkspace = new Stage2GitWorkspace(layout.stage2RepoDir, layout.stage2BranchesDir);
+    const existingBranches = await gitWorkspace.listBranches();
+    const { tracker: budgetTracker, cleanupTimer } = this.createRestoredBudgetTracker(
+      taskMeta.config.budgetLimit,
+      checkpoint.budgetUsage,
+      existingBranches.map((b) => b.branchId),
+    );
+    active.budgetTracker = budgetTracker;
+
+    const outboxEntry = buildOutboxEntry({
+      taskId,
+      stageRevision: checkpoint.stageRevision,
+      actionType: 'stage3.verify_candidate',
+      replayClass: 'PROCESS_BOUND',
+      status: 'in_flight',
+      payload: {
+        attempt,
+        candidateRef,
+      },
+    });
+    await this.workspaceManager.appendOutbox(taskId, outboxEntry);
+
+    const meteredToolchain = new MeteredToolchainService({
+      port: this.toolchainPort,
+      leaseManager: this.leaseManager,
+      budget: budgetTracker,
+      defaultPPeakOpsPerSec: taskMeta.environment.pPeakOpsPerSec,
+      defaultBPeakBytesPerSec: taskMeta.environment.bPeakBytesPerSec,
+    });
+
+    const latencyState = await this.loadHostLatencyState(taskId);
+    const environment: EnvironmentFingerprint = {
+      ...taskMeta.environment,
+      ...(this.environmentDefaults ?? {}),
+    };
+    const stage3RagPort = this.createStage3RagPort(taskMeta, environment);
+    const stage3RagEnabled = taskMeta.config.enableRag && this.ragEngine.enabled;
+
+    const stage3Runner = new Stage3VerificationRunner({
+      gitWorkspace,
+      meteredToolchain,
+      harnesses: {
+        resolveForRole: (role) => resolveHarnessForRole(taskMeta, this.harnessRegistry, role),
+      },
+      auditOnDeterministicFailure: this.auditOnDeterministicFailure,
+      ragPort: stage3RagPort,
+      enableRag: stage3RagEnabled,
+    });
+
+    let verifyResult: Stage3VerificationResult;
+    try {
+      verifyResult = await stage3Runner.verifyCandidate({
+        candidateRef,
+        attempt,
+        frozenDir: layout.frozenDir,
+        stage3Dir: layout.stage3Dir,
+        deliveryDir: layout.deliveryDir,
+        expectedManifestSha256: checkpoint.frozenManifestSha256,
+        environment,
+        baselineLatencyUs: latencyState.baselineLatencyUs,
+        firstCandidateLatencyUs: latencyState.firstCandidateLatencyUs,
+        pPeakOpsPerSec: environment.pPeakOpsPerSec,
+        bPeakBytesPerSec: environment.bPeakBytesPerSec,
+        warmupRuns: opts.warmupRuns,
+        repeatRuns: opts.repeatRuns,
+        buildTimeoutMs: opts.buildTimeoutMs,
+        auditTimeoutMs: opts.auditTimeoutMs,
+        auditModelOverride: opts.auditModelOverride,
+        ragPort: stage3RagPort,
+        enableRag: stage3RagEnabled,
+        signal: active.abortController.signal,
+      });
+    } catch (err) {
+      const budgetSnapshot = budgetTracker.getSnapshot();
+      const updatedBudget = toBudgetUsage(budgetSnapshot);
+
+      if (active.interruptReason !== undefined || active.abortController.signal.aborted) {
+        return this.commitStateTransition(
+          checkpoint,
+          'S4_INTERRUPTED',
+          { budgetUsage: updatedBudget },
+          { reason: active.interruptReason ?? 'Stage 3 verification interrupted' },
+        );
+      }
+
+      if (err instanceof BudgetExhaustedError || budgetSnapshot.exhausted) {
+        await this.workspaceManager.appendOutbox(
+          taskId,
+          settleOutboxEntry(outboxEntry, 'completed'),
+        );
+        return this.transitionToBudgetStop(
+          taskMeta,
+          { ...checkpoint, budgetUsage: updatedBudget },
+          budgetSnapshot,
+          err instanceof Error ? err.message : 'Budget exhausted during Stage 3 verification',
+          candidateRef,
+        );
+      }
+
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      await this.workspaceManager.appendOutbox(
+        taskId,
+        settleOutboxEntry(outboxEntry, 'failed', errorMessage),
+      );
+      await this.emitEvent(taskId, checkpoint.stageRevision, 'error.recorded', {
+        stage: 'stage3',
+        message: errorMessage,
+      });
+      return this.commitStateTransition(
+        checkpoint,
+        'S4_INTERRUPTED',
+        { budgetUsage: updatedBudget },
+        { reason: errorMessage },
+      );
+    } finally {
+      active.budgetTracker = undefined;
+      cleanupTimer();
+      budgetTracker.dispose();
+    }
+
+    const finalBudget = budgetTracker.getSnapshot();
+    const budgetUsage = toBudgetUsage(finalBudget);
+    await this.workspaceManager.appendOutbox(
+      taskId,
+      settleOutboxEntry(outboxEntry, 'completed'),
+    );
+
+    const budgetEvent = await this.emitEvent(
+      taskId,
+      checkpoint.stageRevision,
+      'budget.updated',
+      finalBudget,
+    );
+
+    if (verifyResult.passed) {
+      const gateEvent = await this.emitEvent(
+        taskId,
+        checkpoint.stageRevision,
+        'stage3.gate_result',
+        {
+          passed: true,
+          attempt: verifyResult.attempt,
+          candidateRef: verifyResult.candidateRef,
+          reportPath: verifyResult.reportPath,
+          metrics: verifyResult.metrics,
+        },
+      );
+
+      if (pending?.pendingExperienceDraft && stage3RagEnabled) {
+        await this.ragEngine.recordRefactorExperience({
+          ...pending.pendingExperienceDraft,
+          targetSoc: pending.pendingExperienceDraft.targetSoc ?? environment.npuDeviceName,
+          cannVersion:
+            pending.pendingExperienceDraft.cannVersion ?? environment.cannVersion,
+        });
+      }
+
+      return this.commitStateTransition(
+        {
+          ...checkpoint,
+          lastSeq: gateEvent.seq ?? budgetEvent.seq,
+          budgetUsage,
+        },
+        'S7_DELIVERED',
+        {
+          bestCandidate: {
+            candidateId: pending?.pendingCandidateId ?? checkpoint.bestCandidate?.candidateId ?? 'delivered',
+            branchId: pending?.pendingBranchId ?? checkpoint.bestCandidate?.branchId ?? 'arch-0',
+            candidateRef: verifyResult.candidateRef,
+            metrics: verifyResult.metrics,
+          },
+          reworkAttempt: attempt,
+          clearLatestRejection: true,
+          clearStage2OpaqueState: true,
+        },
+        {
+          attempt: verifyResult.attempt,
+          candidateRef: verifyResult.candidateRef,
+          reportPath: verifyResult.reportPath,
+        },
+      );
+    }
+
+    const gateEvent = await this.emitEvent(
+      taskId,
+      checkpoint.stageRevision,
+      'stage3.gate_result',
+      {
+        passed: false,
+        attempt: verifyResult.attempt,
+        candidateRef: verifyResult.candidateRef,
+        rejectionPath: verifyResult.rejectionPath,
+        rejectionDiagnostic: verifyResult.rejectionDiagnostic,
+      },
+    );
+
+    return this.commitStateTransition(
+      {
+        ...checkpoint,
+        lastSeq: gateEvent.seq ?? budgetEvent.seq,
+        budgetUsage,
+      },
+      'S5_REJECTED_REWORK',
+      {
+        reworkAttempt: attempt,
+        latestRejection: verifyResult.rejectionDiagnostic,
+        clearStage2OpaqueState: true,
+      },
+      {
+        attempt: verifyResult.attempt,
+        failedGates: verifyResult.rejectionDiagnostic.failedGates,
+      },
+    );
+  }
+
+  private async handleRejectedRework(
+    taskMeta: TaskMeta,
+    checkpoint: TaskCheckpoint,
+  ): Promise<TaskCheckpoint> {
+    const layout = this.workspaceManager.getLayout(taskMeta.taskId);
+    const gitWorkspace = new Stage2GitWorkspace(layout.stage2RepoDir, layout.stage2BranchesDir);
+    const existingBranches = await gitWorkspace.listBranches().catch(() => []);
+    const { tracker: budgetTracker, cleanupTimer } = this.createRestoredBudgetTracker(
+      taskMeta.config.budgetLimit,
+      checkpoint.budgetUsage,
+      existingBranches.map((b) => b.branchId),
+      false,
+    );
+
+    try {
+      const budgetSnapshot = budgetTracker.getSnapshot();
+      if (budgetTracker.hasEvalBudget(1)) {
+        return await this.commitStateTransition(checkpoint, 'S3_SELF_ITERATING', undefined, {
+          reason: `Rework attempt ${checkpoint.reworkAttempt} scheduled with remaining budget`,
+          remainingEvals: budgetSnapshot.remainingEvals,
+        });
+      }
+
+      return await this.transitionToBudgetStop(
+        taskMeta,
+        checkpoint,
+        budgetSnapshot,
+        `Budget B exhausted after Stage 3 rejection (attempt ${checkpoint.reworkAttempt})`,
+      );
+    } finally {
+      cleanupTimer();
+      budgetTracker.dispose();
+    }
+  }
+
+  private async transitionToBudgetStop(
+    taskMeta: TaskMeta,
+    checkpoint: TaskCheckpoint,
+    budgetSnapshot: BudgetSnapshot,
+    summaryText: string,
+    bestCandidateRefOverride?: string,
+  ): Promise<TaskCheckpoint> {
+    const layout = this.workspaceManager.getLayout(taskMeta.taskId);
+    const resolvedBestRef = bestCandidateRefOverride ?? checkpoint.bestCandidate?.candidateRef;
+
+    const summaryDoc: BudgetStopSummary = {
+      schemaVersion: '1.0',
+      taskId: taskMeta.taskId,
+      operatorName: taskMeta.operatorName,
+      state: 'S8_BUDGET_STOP',
+      deliveryMode: taskMeta.config.deliveryMode,
+      budgetLimit: taskMeta.config.budgetLimit,
+      budgetUsage: toBudgetUsage(budgetSnapshot),
+      ...(resolvedBestRef !== undefined ? { bestCandidateRef: resolvedBestRef } : {}),
+      ...(checkpoint.bestCandidate !== undefined ? { bestCandidate: checkpoint.bestCandidate } : {}),
+      ...(checkpoint.latestRejection !== undefined
+        ? { latestRejection: checkpoint.latestRejection }
+        : {}),
+      summary: summaryText,
+      archivedAt: new Date().toISOString(),
+    };
+
+    await fs.mkdir(layout.deliveryDir, { recursive: true });
+    await writeJsonAtomic(path.join(layout.deliveryDir, BUDGET_STOP_SUMMARY_FILENAME), summaryDoc);
+
+    // For budget_optimal mode, export best-known candidate source snapshot for post-mortem / fallback delivery.
+    if (taskMeta.config.deliveryMode.kind === 'budget_optimal' && resolvedBestRef) {
+      const bestEffortDir = path.join(layout.deliveryDir, 'best_effort_source');
+      await fs.rm(bestEffortDir, { recursive: true, force: true });
+      const gitWorkspace = new Stage2GitWorkspace(layout.stage2RepoDir, layout.stage2BranchesDir);
+      await gitWorkspace
+        .checkoutCandidateToCleanDir(resolvedBestRef, bestEffortDir)
+        .catch(() => undefined);
+    }
+
+    return this.commitStateTransition(
+      {
+        ...checkpoint,
+        budgetUsage: toBudgetUsage(budgetSnapshot),
+      },
+      'S8_BUDGET_STOP',
+      undefined,
+      {
+        reason: summaryText,
+        deliveryMode: taskMeta.config.deliveryMode,
+        bestCandidateRef: resolvedBestRef,
+      },
+    );
+  }
+
+  private async commitStateTransition(
+    checkpoint: TaskCheckpoint,
+    nextState: TaskLifecycleState,
+    patch: Parameters<typeof transitionState>[2] = {},
+    eventMeta: Record<string, unknown> = {},
+  ): Promise<TaskCheckpoint> {
+    const prevState = checkpoint.state;
+    const transitioned = transitionState(checkpoint, nextState, patch);
+    const event = await this.emitEvent(
+      transitioned.taskId,
+      transitioned.stageRevision,
+      'state.transitioned',
+      {
+        from: prevState,
+        to: transitioned.state,
+        stageRevision: transitioned.stageRevision,
+        ...eventMeta,
+      },
+    );
+    const persisted = TaskCheckpointSchema.parse({
+      ...transitioned,
+      lastSeq: event.seq,
+      updatedAt: event.timestamp,
+    });
+    await this.workspaceManager.saveCheckpoint(persisted.taskId, persisted);
+    return persisted;
+  }
+
+  private async persistInterruptedState(
+    taskId: string,
+    reason: string,
+  ): Promise<TaskCheckpoint> {
+    const checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+    if (checkpoint.state === 'S4_INTERRUPTED' || isTerminalState(checkpoint.state)) {
+      return checkpoint;
+    }
+    return this.commitStateTransition(checkpoint, 'S4_INTERRUPTED', undefined, { reason });
+  }
+
+  private async emitEvent(
+    taskId: string,
+    stageRevision: number,
+    type: WorkflowEventType,
+    payload: unknown,
+  ): Promise<WorkflowEventEnvelope> {
+    const envelope = await this.workspaceManager.appendEvent(taskId, {
+      taskId,
+      stageRevision,
+      type,
+      payload,
+    });
+    this.eventHub.publish(envelope);
+    return envelope;
+  }
+
+  private async syncCheckpointSeq(taskId: string, explicitSeq?: number): Promise<void> {
+    const checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+    let latestSeq = explicitSeq;
+    if (latestSeq === undefined) {
+      const events = await this.workspaceManager.readEvents(taskId, checkpoint.lastSeq);
+      latestSeq = events.reduce((max, item) => (item.seq > max ? item.seq : max), checkpoint.lastSeq);
+    }
+    if (latestSeq > checkpoint.lastSeq) {
+      await this.workspaceManager.saveCheckpoint(
+        taskId,
+        TaskCheckpointSchema.parse({
+          ...checkpoint,
+          lastSeq: latestSeq,
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+    }
+  }
+
+  private createSerialEventQueue(taskId: string, stageRevision: number) {
+    let queue: Promise<void> = Promise.resolve();
+    return {
+      enqueue: (type: WorkflowEventType, payload: unknown): void => {
+        queue = queue
+          .then(async () => {
+            await this.emitEvent(taskId, stageRevision, type, payload);
+          })
+          .catch(() => undefined);
+      },
+      flush: (): Promise<void> => queue,
+    };
+  }
+
+  private createRestoredBudgetTracker(
+    limit: BudgetLimit,
+    usage: BudgetUsage,
+    existingBranchIds: readonly string[],
+    armTimer = this.armWallClockTimer,
+  ): { tracker: BudgetTracker; cleanupTimer: () => void } {
+    const baseNow = this.now;
+    let firstNowCall = true;
+    const trackerNow = (): number => {
+      if (firstNowCall) {
+        firstNowCall = false;
+        return baseNow() - usage.wallClockElapsedMs;
+      }
+      return baseNow();
+    };
+
+    const tracker = new BudgetTracker(limit, {
+      now: trackerNow,
+      armWallClockTimer: false,
+    });
+
+    for (let i = 0; i < existingBranchIds.length && i < limit.maxBranchesK; i += 1) {
+      try {
+        tracker.registerBranch(existingBranchIds[i]!);
+      } catch {
+        break;
+      }
+    }
+    for (let i = existingBranchIds.length; i < usage.branchesCreated && i < limit.maxBranchesK; i += 1) {
+      try {
+        tracker.registerBranch(`__restored_branch_${i}`);
+      } catch {
+        break;
+      }
+    }
+
+    if (usage.evalsUsed > 0) {
+      const restoreCount = Math.min(usage.evalsUsed, limit.maxEvals);
+      try {
+        tracker.consumeEval(restoreCount, 'restore-from-checkpoint');
+      } catch (err) {
+        if (!(err instanceof BudgetExhaustedError)) {
+          throw err;
+        }
+      }
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (armTimer) {
+      const remainingMs = Math.max(0, limit.maxWallClockMs - usage.wallClockElapsedMs);
+      timer = setTimeout(() => {
+        tracker.getSnapshot();
+      }, remainingMs);
+      if (typeof timer === 'object' && 'unref' in timer) {
+        timer.unref();
+      }
+    }
+
+    return {
+      tracker,
+      cleanupTimer: () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      },
+    };
+  }
+
+  private async loadHostLatencyState(taskId: string): Promise<HostLatencyState> {
+    const layout = this.workspaceManager.getLayout(taskId);
+    const filePath = path.join(layout.stage2Dir, HOST_LATENCY_FILENAME);
+    try {
+      return await readJsonFile<HostLatencyState>(filePath);
+    } catch (err) {
+      if (isErrnoException(err) && err.code === 'ENOENT') {
+        return {};
+      }
+      throw err;
+    }
+  }
+
+  private async saveHostLatencyState(taskId: string, state: HostLatencyState): Promise<void> {
+    const layout = this.workspaceManager.getLayout(taskId);
+    const filePath = path.join(layout.stage2Dir, HOST_LATENCY_FILENAME);
+    await writeJsonAtomic(filePath, state);
+  }
+
+  private async withActiveTask<T>(
+    taskId: string,
+    externalSignal: AbortSignal | undefined,
+    fn: (active: ActiveTaskExecution) => Promise<T>,
+  ): Promise<T> {
+    if (this.activeTasks.has(taskId)) {
+      throw new Error(`Task "${taskId}" already has an active execution in progress`);
+    }
+
+    const abortController = new AbortController();
+    const onExternalAbort = () => {
+      if (!abortController.signal.aborted) {
+        abortController.abort(externalSignal?.reason);
+      }
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        abortController.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    let resolveCompletion!: () => void;
+    const completionPromise = new Promise<void>((resolve) => {
+      resolveCompletion = resolve;
+    });
+
+    const active: ActiveTaskExecution = {
+      taskId,
+      abortController,
+      completionPromise,
+    };
+    this.activeTasks.set(taskId, active);
+
+    try {
+      return await fn(active);
+    } finally {
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+      this.activeTasks.delete(taskId);
+      resolveCompletion();
+    }
+  }
+}

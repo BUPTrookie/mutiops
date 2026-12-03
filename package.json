@@ -1,0 +1,29 @@
+{
+  "name": "multiops-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc -b && npm -w @multiops/desktop run build",
+    "typecheck": "tsc -b && npm -w @multiops/desktop run typecheck",
+    "test": "vitest run",
+    "dev:daemon:demo": "node apps/daemon/dist/cli.js serve --demo --port 4210",
+    "dev:daemon:a5": "node apps/daemon/dist/cli.js serve --toolchain ssh-cann --ssh-target user@ascend-host.example --npu-devices 0 --home ~/.multiops",
+    "dev:desktop": "npm -w @multiops/desktop run dev",
+    "dev:electron": "npm -w @multiops/desktop run build:main && npm -w @multiops/desktop run electron:dev",
+    "electron:install-binary": "node node_modules/electron/install.js",
+    "clean": "node -e \"const fs=require('fs'),p=require('path'); for (const d of ['packages','apps']) { if (!fs.existsSync(d)) continue; for (const e of fs.readdirSync(d)) { for (const t of ['dist','tsconfig.tsbuildinfo']) { fs.rmSync(p.join(d,e,t),{recursive:true,force:true}); } } } fs.rmSync('tsconfig.tsbuildinfo',{force:true});\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
+  }
+}

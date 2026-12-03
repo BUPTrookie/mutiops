@@ -1,0 +1,31 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    {
+      "path": "../contracts"
+    },
+    {
+      "path": "../stage2-spi"
+    },
+    {
+      "path": "../workspace-manager"
+    },
+    {
+      "path": "../rag-engine"
+    },
+    {
+      "path": "../ascend-toolchain"
+    },
+    {
+      "path": "../stage1-design"
+    },
+    {
+      "path": "../stage3-verify"
+    }
+  ]
+}

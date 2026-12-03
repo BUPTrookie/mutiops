@@ -1,0 +1,2123 @@
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {
+  computeRooflineMetrics,
+  type AccuracyResult,
+  type FidelityRung,
+  type FrozenSpecContract,
+  type SanitizerResult,
+  type VerificationEvidence,
+} from '@multiops/contracts';
+import { z } from 'zod';
+import {
+  extractExecutedCaseIds,
+  extractMarkedJsonPayload,
+  hasValidMsprofMeasurement,
+  parseBishengDiagnostics,
+  parseDoubleGoldenJsonOutput,
+  parseMsprofSummary,
+  parseMsSanitizerReport,
+} from './cann-parsers.js';
+import { buildCaseManifest, diffExecutedCaseIds, selectSanitizerCaseIds, type CaseManifest } from './case-manifest.js';
+import {
+  assembleRunnerDriver,
+  computeDriverHarnessSha256,
+  RUNNER_DRIVER_GENERATOR_VERSION,
+  computeRunnerDriverBuildKey,
+  computeSourceSetSha256,
+  readBuildMeta,
+  runnerDriverLayout,
+  writeBuildMeta,
+  writeRunnerDriverArtifacts,
+  type RunnerDriverLayout,
+} from './runner-driver.js';
+import {
+  buildA5BenchMain,
+  buildA5DoubleGoldenScript,
+  buildA5KernelSource,
+  buildA5MultiOpsAbiHeader,
+  buildA5StreamSyncBenchScript,
+} from './generic-a5-harness.js';
+import type {
+  AscendToolchainPort,
+  BuildDiagnostic,
+  BuildRequest,
+  BuildResult,
+  CleanBuildGate,
+  CleanBuildVerifyRequest,
+  CleanBuildVerifyResult,
+  InitProjectRequest,
+  InitProjectResult,
+  ProfileRequest,
+  ProfileResult,
+  VerifyRequest,
+  VerifyResult,
+} from './ports.js';
+
+export const DEFAULT_ASCEND_950_PPEAK_OPS_PER_SEC = 8.0e14;
+export const DEFAULT_ASCEND_950_BPEAK_BYTES_PER_SEC = 3.2e12;
+export const DEFAULT_A5_REMOTE_WORK_ROOT = '/tmp/multiops_a5_runs';
+export const DEFAULT_A5_CANN_ENV_SCRIPT =
+  '/usr/local/Ascend/ascend-toolkit/set_env.sh';
+export const DEFAULT_A5_PYTHON_BIN = 'python3';
+export const DEFAULT_A5_NPU_ARCH = 'dav-3510';
+export const DEFAULT_A5_SOC_VERSION = 'Ascend950DT_9582';
+
+const PROF_BEGIN_MARKER = '__MULTIOPS_PROF_BEGIN__';
+const PROF_END_MARKER = '__MULTIOPS_PROF_END__';
+
+export interface SshExecRequest {
+  command: string;
+  args: string[];
+  cwd: string;
+  stdin?: Buffer | string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface SshExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  stdoutBuffer?: Buffer;
+  durationMs: number;
+  timedOut?: boolean;
+}
+
+export type SshCommandExecutor = (req: SshExecRequest) => Promise<SshExecResult>;
+
+export interface SshRemoteCannRunnerOptions {
+  sshTarget: string;
+  remoteWorkRoot?: string;
+  cannEnvScript?: string;
+  pythonBin?: string;
+  npuArch?: string;
+  socVersion?: string;
+  defaultDeviceId?: string;
+  defaultPPeakOpsPerSec?: number;
+  defaultBPeakBytesPerSec?: number;
+  sshBin?: string;
+  tarBin?: string;
+  sshOptions?: readonly string[];
+  commandExecutor?: SshCommandExecutor;
+  /** Explicit trusted declaration that this project is a known legacy RmsNorm ABI v1 project. */
+  legacyAbiV1?: boolean;
+  /** Optional sandbox/restricted-user prefix for candidate-native execution. */
+  workerIsolationCommand?: readonly string[];
+  now?: () => number;
+}
+
+const BenchmarkOutputSchema = z.object({
+  warmupRuns: z.number().int().nonnegative(),
+  repeatRuns: z.number().int().positive(),
+  samplesUs: z.array(z.number().positive()).min(1),
+  medianLatencyUs: z.number().positive(),
+  perCaseLatenciesUs: z.record(z.number().positive()).optional(),
+  primaryShapeLatencyUs: z.number().positive().optional(),
+  geoMeanLatencyUs: z.number().positive().optional(),
+  executedCaseIds: z.array(z.string()).optional(),
+  validMeasurements: z.boolean().optional(),
+  abiVersion: z.number().int().optional(),
+  device: z.string().optional(),
+  soSha256: z.string().optional(),
+  manifestSha256: z.string().optional(),
+});
+
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error && reason.name === 'AbortError') {
+    return reason;
+  }
+  const message =
+    typeof reason === 'string' && reason.length > 0
+      ? reason
+      : reason instanceof Error
+        ? reason.message
+        : 'Operation aborted';
+  const err = new Error(message, reason !== undefined ? { cause: reason } : undefined);
+  err.name = 'AbortError';
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
+}
+
+function killProcessTree(pid: number | undefined): void {
+  if (pid === undefined || pid <= 0) {
+    return;
+  }
+  if (process.platform === 'win32') {
+    try {
+      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.unref();
+    } catch {
+      // Ignore cleanup errors
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // Already exited
+    }
+  }
+}
+
+/**
+ * Default local command executor supporting binary stdin/stdout for `tar -cf -` over `ssh`.
+ */
+export const defaultSshCommandExecutor: SshCommandExecutor = (req) => {
+  throwIfAborted(req.signal);
+  const startedMs = Date.now();
+
+  return new Promise<SshExecResult>((resolve, reject) => {
+    const child = spawn(req.command, req.args, {
+      cwd: req.cwd,
+      stdio: [req.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = undefined;
+      }
+      if (req.signal) {
+        req.signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) {
+        return;
+      }
+      aborted = true;
+      killProcessTree(child.pid);
+      cleanup();
+      settled = true;
+      reject(createAbortError(req.signal?.reason));
+    };
+
+    if (req.signal) {
+      req.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (req.timeoutMs !== undefined && req.timeoutMs > 0) {
+      timeoutHandle = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        timedOut = true;
+        killProcessTree(child.pid);
+      }, req.timeoutMs);
+      if (typeof timeoutHandle === 'object' && 'unref' in timeoutHandle) {
+        timeoutHandle.unref();
+      }
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+    });
+
+    child.stdin?.on('error', () => {
+      // Handled by process close/error
+    });
+    if (req.stdin !== undefined && child.stdin) {
+      child.stdin.end(req.stdin);
+    }
+
+    child.on('error', (err) => {
+      if (settled) {
+        return;
+      }
+      cleanup();
+      settled = true;
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      if (settled || aborted) {
+        return;
+      }
+      cleanup();
+      settled = true;
+      const stdoutBuffer = Buffer.concat(stdoutChunks);
+      const stdout = stdoutBuffer.toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      resolve({
+        exitCode: code ?? (timedOut ? 124 : 1),
+        stdout,
+        stderr: timedOut ? `${stderr}\n[timeout] Command exceeded ${req.timeoutMs}ms`.trim() : stderr,
+        stdoutBuffer,
+        durationMs: Math.max(1, Date.now() - startedMs),
+        timedOut,
+      });
+    });
+  });
+};
+
+function toSnakeCase(name: string): string {
+  const sanitized = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase();
+  return sanitized.length > 0 ? sanitized : 'custom_op';
+}
+
+function toKernelClassName(name: string): string {
+  const parts = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .split(/[^a-zA-Z0-9]+/)
+    .filter((p) => p.length > 0);
+  if (parts.length === 0) {
+    return 'KernelCustomOp';
+  }
+  const pascal = parts.map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join('');
+  return pascal.startsWith('Kernel') ? pascal : `Kernel${pascal}`;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+async function fileExists(targetPath: string): Promise<boolean> {
+  try {
+    await fs.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function copyWorkspaceCleanly(srcDir: string, destDir: string): Promise<void> {
+  await fs.rm(destDir, { recursive: true, force: true });
+  await fs.mkdir(destDir, { recursive: true });
+
+  const skipDirs = new Set([
+    '.git',
+    'build',
+    'build_san',
+    'prof_out',
+    'dist',
+    'node_modules',
+    '.ccache',
+    '.multiops-runner',
+  ]);
+
+  const copyRecursive = async (currentSrc: string, currentDest: string): Promise<void> => {
+    const entries = await fs.readdir(currentSrc, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory() && skipDirs.has(entry.name)) {
+        continue;
+      }
+      const srcPath = path.join(currentSrc, entry.name);
+      const destPath = path.join(currentDest, entry.name);
+      if (entry.isDirectory()) {
+        await fs.mkdir(destPath, { recursive: true });
+        await copyRecursive(srcPath, destPath);
+      } else if (entry.isFile()) {
+        await fs.copyFile(srcPath, destPath);
+      }
+    }
+  };
+
+  await copyRecursive(srcDir, destDir);
+}
+
+function extractMarkedBlock(stdout: string, beginMarker: string, endMarker: string): string {
+  const beginIdx = stdout.lastIndexOf(beginMarker);
+  if (beginIdx === -1) {
+    return '';
+  }
+  const afterBegin = beginIdx + beginMarker.length;
+  const endIdx = stdout.indexOf(endMarker, afterBegin);
+  if (endIdx === -1) {
+    return '';
+  }
+  return stdout.slice(afterBegin, endIdx).trim();
+}
+
+function buildA5CMakeLists(snakeName: string, npuArch: string): string {
+  return `cmake_minimum_required(VERSION 3.16)
+find_package(ASC REQUIRED)
+project(${snakeName}_ascendc LANGUAGES ASC CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(SOC_VERSION "\${SOC_VERSION}" CACHE STRING "Ascend SoC version")
+
+option(ENABLE_SANITIZER "Enable Ascend msSanitizer instrumentation" OFF)
+
+set(ASCEND_HOME_PATH $ENV{ASCEND_HOME_PATH})
+if(NOT ASCEND_HOME_PATH)
+  message(FATAL_ERROR "ASCEND_HOME_PATH is not set. Source CANN set_env.sh first.")
+endif()
+
+add_compile_options($<$<COMPILE_LANGUAGE:ASC>:--npu-arch=${npuArch}>)
+add_compile_options(
+  $<$<COMPILE_LANGUAGE:ASC>:-Wno-macro-redefined>
+  $<$<COMPILE_LANGUAGE:ASC>:-Wno-ignored-attributes>
+  $<$<COMPILE_LANGUAGE:ASC>:-Wno-unused-value>
+)
+add_link_options($<$<COMPILE_LANGUAGE:ASC>:-Wno-unused-command-line-argument>)
+
+if(ENABLE_SANITIZER)
+  add_compile_options("SHELL:$<$<COMPILE_LANGUAGE:ASC>:-g --cce-enable-sanitizer>")
+  add_link_options("SHELL:$<$<COMPILE_LANGUAGE:ASC>:--cce-enable-sanitizer --npu-arch=${npuArch}>")
+endif()
+
+link_directories(\${ASCEND_HOME_PATH}/lib64)
+set(MULTIOPS_ASCEND_LIBS
+  ascendc_runtime runtime profapi mmpa ascend_dump c_sec error_manager ascendcl
+  tiling_api nnopbase platform dl
+)
+if(EXISTS \${ASCEND_HOME_PATH}/lib64/libascendalog.so)
+  list(APPEND MULTIOPS_ASCEND_LIBS ascendalog)
+endif()
+if(EXISTS \${ASCEND_HOME_PATH}/lib64/libunified_dlog.so)
+  list(APPEND MULTIOPS_ASCEND_LIBS unified_dlog)
+endif()
+
+file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS "\${CMAKE_CURRENT_SOURCE_DIR}/op_kernel/*.cpp")
+set_source_files_properties(\${KERNEL_SOURCES} PROPERTIES LANGUAGE ASC)
+
+add_library(multiops_op SHARED \${KERNEL_SOURCES})
+set_target_properties(multiops_op PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  OUTPUT_NAME multiops_op
+)
+target_include_directories(multiops_op PRIVATE
+  "\${CMAKE_CURRENT_SOURCE_DIR}/op_host"
+  "\${ASCEND_HOME_PATH}/include"
+)
+target_link_libraries(multiops_op PRIVATE \${MULTIOPS_ASCEND_LIBS})
+
+add_executable(multiops_bench op_host/bench_main.cpp)
+target_include_directories(multiops_bench PRIVATE
+  "\${CMAKE_CURRENT_SOURCE_DIR}/op_host"
+  "\${ASCEND_HOME_PATH}/include"
+)
+target_link_libraries(multiops_bench PRIVATE multiops_op \${MULTIOPS_ASCEND_LIBS})
+`;
+}
+
+function buildA5TilingHeader(operatorName: string, snakeName: string): string {
+  const guard = `${snakeName.toUpperCase()}_TILING_H`;
+  const structName = `${toKernelClassName(operatorName).replace(/^Kernel/, '')}TilingData`;
+  return `#ifndef ${guard}
+#define ${guard}
+
+#include <cstdint>
+
+struct ${structName} {
+  uint32_t rows;
+  uint32_t cols;
+  uint32_t alignedCols;
+  uint32_t blockDim;
+  float eps;
+};
+
+#endif  // ${guard}
+`;
+}
+
+async function readFrozenCaseManifest(
+  contract: FrozenSpecContract,
+  frozenDir: string,
+  workDir: string,
+  explicitOnly = false,
+): Promise<CaseManifest | undefined> {
+  const rel = contract.frozenFiles.testCasesRelPath;
+  const candidateDirs = explicitOnly ? [frozenDir] : [frozenDir, path.join(workDir, 'frozen')];
+  for (const candidateDir of candidateDirs) {
+    const casesPath = path.join(candidateDir, rel);
+    try {
+      const raw = JSON.parse(await fs.readFile(casesPath, 'utf8')) as unknown;
+      return buildCaseManifest(raw, contract);
+    } catch {
+      // Try the next location
+    }
+  }
+  return undefined;
+}
+
+async function sha256OfFile(filePath: string | undefined): Promise<string | undefined> {
+  if (filePath === undefined) {
+    return undefined;
+  }
+  try {
+    const content = await fs.readFile(filePath);
+    return createHash('sha256').update(content).digest('hex');
+  } catch {
+    return undefined;
+  }
+}
+
+function emptyAccuracyResult(reason: string): AccuracyResult {
+  return {
+    passed: false,
+    cases: [],
+    worstMaxRelError: 0,
+    worstMaxAbsError: 0,
+    worstRmse: 0,
+    worstAbsErrorBalance: 0,
+    failedCaseIds: [],
+    executedCaseIds: [],
+    toolFailure: true,
+    error: reason,
+  };
+}
+
+function buildSanitizerCMakeLists(npuArch: string, headerDir: string): string {
+  return `cmake_minimum_required(VERSION 3.16)
+find_package(ASC REQUIRED)
+project(multiops_stage3_sanitizer LANGUAGES ASC CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(SOC_VERSION "\${SOC_VERSION}" CACHE STRING "Ascend SoC version")
+
+set(ASCEND_HOME_PATH $ENV{ASCEND_HOME_PATH})
+if(NOT ASCEND_HOME_PATH)
+  message(FATAL_ERROR "ASCEND_HOME_PATH is not set. Source CANN set_env.sh first.")
+endif()
+
+add_compile_options($<$<COMPILE_LANGUAGE:ASC>:--npu-arch=${npuArch}>)
+add_compile_options("SHELL:$<$<COMPILE_LANGUAGE:ASC>:-g --cce-enable-sanitizer>")
+add_link_options("SHELL:$<$<COMPILE_LANGUAGE:ASC>:--cce-enable-sanitizer --npu-arch=${npuArch}>")
+
+link_directories(\${ASCEND_HOME_PATH}/lib64)
+set(MULTIOPS_ASCEND_LIBS
+  ascendc_runtime runtime profapi mmpa ascend_dump c_sec error_manager ascendcl
+  tiling_api nnopbase platform dl
+)
+
+file(GLOB CANDIDATE_KERNELS CONFIGURE_DEPENDS "\${CMAKE_CURRENT_SOURCE_DIR}/../../op_kernel/*.cpp")
+set_source_files_properties(\${CANDIDATE_KERNELS} PROPERTIES LANGUAGE ASC)
+
+add_library(multiops_op SHARED \${CANDIDATE_KERNELS})
+set_target_properties(multiops_op PROPERTIES POSITION_INDEPENDENT_CODE ON OUTPUT_NAME multiops_op)
+target_include_directories(multiops_op PRIVATE
+  "\${CMAKE_CURRENT_SOURCE_DIR}"
+  "\${CMAKE_CURRENT_SOURCE_DIR}/../../op_host"
+  "\${ASCEND_HOME_PATH}/include"
+)
+target_link_libraries(multiops_op PRIVATE \${MULTIOPS_ASCEND_LIBS})
+
+add_executable(multiops_bench "\${CMAKE_CURRENT_SOURCE_DIR}/bench_main.cpp")
+target_include_directories(multiops_bench PRIVATE "\${CMAKE_CURRENT_SOURCE_DIR}" "\${ASCEND_HOME_PATH}/include")
+target_link_libraries(multiops_bench PRIVATE multiops_op \${MULTIOPS_ASCEND_LIBS})
+`;
+}
+
+/**
+ * Remote SSH-backed Ascend A5 (`Ascend950DT` / `dav-3510` / CANN 9.3.0) toolchain runner
+ * implementing `AscendToolchainPort` (`kind = 'real-cann'`).
+ */
+export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
+  readonly kind = 'real-cann' as const;
+
+  readonly sshTarget: string;
+  readonly remoteWorkRoot: string;
+  readonly cannEnvScript: string;
+  readonly pythonBin: string;
+  readonly npuArch: string;
+  readonly socVersion: string;
+  readonly defaultDeviceId: string;
+  readonly sshBin: string;
+  readonly tarBin: string;
+  readonly sshOptions: readonly string[];
+
+  private readonly defaultPPeakOpsPerSec: number;
+  private readonly defaultBPeakBytesPerSec: number;
+  private readonly commandExecutor: SshCommandExecutor;
+  private readonly legacyAbiV1: boolean;
+  private readonly workerIsolationCommand: readonly string[];
+  private readonly now: () => number;
+
+  constructor(options: SshRemoteCannRunnerOptions) {
+    this.sshTarget = options.sshTarget;
+    this.remoteWorkRoot = (options.remoteWorkRoot ?? DEFAULT_A5_REMOTE_WORK_ROOT).replace(/\/+$/, '');
+    this.cannEnvScript = options.cannEnvScript ?? DEFAULT_A5_CANN_ENV_SCRIPT;
+    this.pythonBin = options.pythonBin ?? DEFAULT_A5_PYTHON_BIN;
+    this.npuArch = options.npuArch ?? DEFAULT_A5_NPU_ARCH;
+    this.socVersion = options.socVersion ?? DEFAULT_A5_SOC_VERSION;
+    this.defaultDeviceId = options.defaultDeviceId ?? '0';
+    this.sshBin = options.sshBin ?? 'ssh';
+    this.tarBin = options.tarBin ?? 'tar';
+    this.sshOptions = options.sshOptions ?? [
+      '-o',
+      'BatchMode=yes',
+      '-o',
+      'ConnectTimeout=15',
+    ];
+    this.defaultPPeakOpsPerSec =
+      options.defaultPPeakOpsPerSec ?? DEFAULT_ASCEND_950_PPEAK_OPS_PER_SEC;
+    this.defaultBPeakBytesPerSec =
+      options.defaultBPeakBytesPerSec ?? DEFAULT_ASCEND_950_BPEAK_BYTES_PER_SEC;
+    this.commandExecutor = options.commandExecutor ?? defaultSshCommandExecutor;
+    this.legacyAbiV1 = options.legacyAbiV1 === true;
+    this.workerIsolationCommand = options.workerIsolationCommand ?? [];
+    this.now = options.now ?? Date.now;
+  }
+
+  /**
+   * Map a local working directory deterministically onto an isolated subdirectory under `remoteWorkRoot`.
+   */
+  getRemoteWorkDir(localWorkDir: string): string {
+    const resolved = path.resolve(localWorkDir);
+    const base = path.basename(resolved).replace(/[^a-zA-Z0-9._-]/g, '_') || 'work';
+    const hash = createHash('sha256').update(resolved).digest('hex').slice(0, 10);
+    return `${this.remoteWorkRoot}/${base}-${hash}`;
+  }
+
+  private async runRemoteBash(
+    script: string,
+    opts: {
+      cwd: string;
+      stdin?: Buffer | string;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      /** Run candidate-native code under the configured restricted identity/container. */
+      isolate?: boolean;
+    },
+  ): Promise<SshExecResult> {
+    const inner = `bash -lc ${shellQuote(script)}`;
+    const isolated =
+      opts.isolate === true && this.workerIsolationCommand.length > 0
+        ? `${this.workerIsolationCommand.map((part) => shellQuote(part)).join(' ')} ${inner}`
+        : inner;
+    return this.commandExecutor({
+      command: this.sshBin,
+      args: [...this.sshOptions, this.sshTarget, isolated],
+      cwd: opts.cwd,
+      stdin: opts.stdin,
+      timeoutMs: opts.timeoutMs,
+      signal: opts.signal,
+    });
+  }
+
+  /**
+   * Convert a non-abort executor rejection (e.g. ssh binary missing, spawn failure) into a
+   * structured non-zero result so the verifier can classify it as a tooling failure instead
+   * of aborting the workflow. User cancellation (`AbortError`) is always preserved.
+   */
+  private async runRemoteBashSafe(
+    script: string,
+    opts: {
+      cwd: string;
+      stdin?: Buffer | string;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      isolate?: boolean;
+    },
+  ): Promise<SshExecResult> {
+    try {
+      return await this.runRemoteBash(script, opts);
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw err;
+      }
+      if (opts.signal?.aborted) {
+        throw createAbortError(opts.signal.reason);
+      }
+      return {
+        exitCode: 127,
+        stdout: '',
+        stderr: `[ssh-executor error] ${err instanceof Error ? err.message : String(err)}`,
+        durationMs: 1,
+      };
+    }
+  }
+
+  private async syncDirectoryToRemote(
+    localDir: string,
+    remoteDir: string,
+    opts: {
+      cleanRemote?: boolean;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<void> {
+    const excludeArgs = [
+      '--exclude=.git',
+      '--exclude=build',
+      '--exclude=build_san',
+      '--exclude=prof_out',
+      '--exclude=dist',
+      '--exclude=node_modules',
+      '--exclude=.ccache',
+    ];
+    const tarRes = await this.commandExecutor({
+      command: this.tarBin,
+      args: [...excludeArgs, '-cf', '-', '-C', localDir, '.'],
+      cwd: localDir,
+      timeoutMs: opts.timeoutMs,
+      signal: opts.signal,
+    });
+    if (tarRes.exitCode !== 0) {
+      throw new Error(
+        `Local tar failed for ${localDir} (exit=${tarRes.exitCode}): ${tarRes.stderr || tarRes.stdout}`,
+      );
+    }
+
+    const payload = tarRes.stdoutBuffer ?? Buffer.from(tarRes.stdout, 'binary');
+    const qRemote = shellQuote(remoteDir);
+    const prepCmd = opts.cleanRemote
+      ? `(chmod -R u+rwx ${qRemote} 2>/dev/null || true) && rm -rf ${qRemote} && mkdir -p ${qRemote} && tar -xf - -C ${qRemote}`
+      : `mkdir -p ${qRemote} && (chmod -R u+rwx ${qRemote}/frozen 2>/dev/null || true) && tar -xf - -C ${qRemote}`;
+
+    const sshRes = await this.commandExecutor({
+      command: this.sshBin,
+      args: [...this.sshOptions, this.sshTarget, prepCmd],
+      cwd: localDir,
+      stdin: payload,
+      timeoutMs: opts.timeoutMs,
+      signal: opts.signal,
+    });
+    if (sshRes.exitCode !== 0) {
+      throw new Error(
+        `SSH tarball sync failed to ${remoteDir} (exit=${sshRes.exitCode}): ${sshRes.stderr || sshRes.stdout}`,
+      );
+    }
+  }
+
+  private buildCannEnvPrefix(deviceId?: string): string {
+    const dev = deviceId ?? this.defaultDeviceId;
+    return [
+      `source ${shellQuote(this.cannEnvScript)}`,
+      `export ASCEND_RT_VISIBLE_DEVICES=${shellQuote(dev)}`,
+    ].join(' && ');
+  }
+
+  async initOperatorProject(req: InitProjectRequest): Promise<InitProjectResult> {
+    throwIfAborted(req.signal);
+    const startedMs = this.now();
+
+    const snakeName = toSnakeCase(req.contract.operatorName);
+    const kernelRelPath = `op_kernel/${snakeName}_kernel.cpp`;
+    const tilingRelPath = `op_host/${snakeName}_tiling.h`;
+    const abiHeaderRelPath = 'op_host/multiops_abi.h';
+    const benchRelPath = 'op_host/bench_main.cpp';
+    const cmakeRelPath = 'CMakeLists.txt';
+    const verifyScriptRelPath = 'python/verify_double_golden.py';
+
+    const filesToWrite: Array<{ relPath: string; content: string }> = [
+      { relPath: cmakeRelPath, content: buildA5CMakeLists(snakeName, this.npuArch) },
+      { relPath: abiHeaderRelPath, content: buildA5MultiOpsAbiHeader() },
+      { relPath: tilingRelPath, content: buildA5TilingHeader(req.contract.operatorName, snakeName) },
+      { relPath: kernelRelPath, content: buildA5KernelSource(req.contract, snakeName) },
+      { relPath: benchRelPath, content: buildA5BenchMain(req.contract) },
+      { relPath: verifyScriptRelPath, content: buildA5DoubleGoldenScript(req.contract) },
+    ];
+
+    await fs.mkdir(path.join(req.workDir, 'op_kernel'), { recursive: true });
+    await fs.mkdir(path.join(req.workDir, 'op_host'), { recursive: true });
+    await fs.mkdir(path.join(req.workDir, 'python'), { recursive: true });
+
+    const overwrite = req.overwrite ?? true;
+    const generatedFiles: string[] = [];
+    for (const file of filesToWrite) {
+      throwIfAborted(req.signal);
+      const absPath = path.join(req.workDir, file.relPath);
+      if (overwrite || !(await fileExists(absPath))) {
+        await fs.writeFile(absPath, file.content, 'utf8');
+      }
+      generatedFiles.push(file.relPath);
+    }
+
+    return {
+      ok: true,
+      projectDir: req.workDir,
+      operatorName: req.contract.operatorName,
+      generatedFiles,
+      kernelSourceRelPath: kernelRelPath,
+      tilingHeaderRelPath: tilingRelPath,
+      cmakeRelPath,
+      durationMs: Math.max(1, this.now() - startedMs),
+      message: `Initialized A5 (${this.npuArch} / ${this.socVersion}) Ascend C project for ${req.contract.operatorName}`,
+    };
+  }
+
+  async build(req: BuildRequest): Promise<BuildResult> {
+    throwIfAborted(req.signal);
+    const startedMs = this.now();
+    const remoteDir = this.getRemoteWorkDir(req.workDir);
+
+    await this.syncDirectoryToRemote(req.workDir, remoteDir, {
+      cleanRemote: req.clean === true,
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+    });
+
+    const cleanStep = req.clean ? 'rm -rf build && ' : '';
+    const buildCmd = [
+      this.buildCannEnvPrefix(this.defaultDeviceId),
+      `cd ${shellQuote(remoteDir)}`,
+      `${cleanStep}cmake -S . -B build -DSOC_VERSION=${shellQuote(this.socVersion)}`,
+      'cmake --build build -j',
+    ].join(' && ');
+
+    const res = await this.runRemoteBash(buildCmd, {
+      cwd: req.workDir,
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+      isolate: true,
+    });
+
+    const diagnostics: BuildDiagnostic[] = parseBishengDiagnostics(res.stderr, res.stdout);
+    const hasErrorDiag = diagnostics.some((d) => d.severity === 'error');
+    let ok = res.exitCode === 0 && !hasErrorDiag;
+
+    let artifactPath: string | undefined;
+    let pullLog = '';
+    if (ok) {
+      const remoteArtifactPath = `${remoteDir}/build/libmultiops_op.so`;
+      try {
+        const pullRes = await this.runRemoteBash(
+          `if [ -f ${shellQuote(remoteArtifactPath)} ]; then cat ${shellQuote(remoteArtifactPath)}; else exit 42; fi`,
+          {
+            cwd: req.workDir,
+            timeoutMs: req.timeoutMs,
+            signal: req.signal,
+          },
+        );
+        const buf =
+          pullRes.stdoutBuffer ??
+          (pullRes.stdout.length > 0 ? Buffer.from(pullRes.stdout, 'latin1') : undefined);
+        if (
+          pullRes.exitCode === 0 &&
+          buf &&
+          buf.length >= 4 &&
+          buf[0] === 0x7f &&
+          buf[1] === 0x45 &&
+          buf[2] === 0x4c &&
+          buf[3] === 0x46
+        ) {
+          const localBuildDir = path.join(req.workDir, 'build');
+          const localArtifactPath = path.join(localBuildDir, 'libmultiops_op.so');
+          await fs.mkdir(localBuildDir, { recursive: true });
+          await fs.writeFile(localArtifactPath, buf);
+          artifactPath = localArtifactPath;
+        } else {
+          ok = false;
+          const detail =
+            pullRes.exitCode !== 0
+              ? `remote pull exited with code ${pullRes.exitCode}: ${pullRes.stderr || 'missing remote artifact'}`.trim()
+              : `pulled payload is not a valid ELF shared library (${buf?.length ?? 0} bytes)`;
+          pullLog = `[ssh-artifact-pull error] Failed to pull libmultiops_op.so from ${remoteArtifactPath}: ${detail}`;
+          diagnostics.push({
+            severity: 'error',
+            file: 'build/libmultiops_op.so',
+            code: 'ARTIFACT_PULL_FAILED',
+            message: `Failed to pull compiled libmultiops_op.so to local workspace: ${detail}`,
+          });
+        }
+      } catch (err) {
+        ok = false;
+        const msg = err instanceof Error ? err.message : String(err);
+        pullLog = `[ssh-artifact-pull error] Failed to pull libmultiops_op.so: ${msg}`;
+        diagnostics.push({
+          severity: 'error',
+          file: 'build/libmultiops_op.so',
+          code: 'ARTIFACT_PULL_FAILED',
+          message: `Failed to pull compiled libmultiops_op.so to local workspace: ${msg}`,
+        });
+      }
+    }
+
+    const rawLog = [
+      `[ssh-build target=${this.sshTarget} remoteDir=${remoteDir} arch=${this.npuArch} exit=${res.exitCode}]`,
+      res.stdout,
+      res.stderr,
+      pullLog,
+    ]
+      .filter((s) => s.length > 0)
+      .join('\n');
+
+    return {
+      ok,
+      exitCode: ok ? res.exitCode : (res.exitCode !== 0 ? res.exitCode : 1),
+      durationMs: Math.max(1, this.now() - startedMs),
+      ccacheHitRate: 0,
+      ...(artifactPath ? { artifactPath } : {}),
+      diagnostics,
+      rawLog,
+    };
+  }
+
+  private async probeRemoteAbi(
+    remoteSoPath: string,
+    req: {
+      remoteCwd: string;
+      localCwd: string;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<{ ok: true; abiVersion: 1 | 2 } | { ok: false; reason: string }> {
+    const probe =
+      `import ctypes,json,sys\n` +
+      `lib=ctypes.CDLL(sys.argv[1])\n` +
+      `v=int(lib.multiops_abi_version()) if hasattr(lib,'multiops_abi_version') else 0\n` +
+      `print('__MULTIOPS_ABI__'+json.dumps({'v':v}))\n`;
+    // The remote shell must only see remote paths; the local spawn cwd is separate.
+    const cmd = [
+      this.buildCannEnvPrefix(),
+      `cd ${shellQuote(req.remoteCwd)}`,
+      `${shellQuote(this.pythonBin)} -c ${shellQuote(probe)} ${shellQuote(remoteSoPath)}`,
+    ].join(' && ');
+    const res = await this.runRemoteBashSafe(cmd, {
+      cwd: req.localCwd,
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+      isolate: true,
+    });
+    const match = /__MULTIOPS_ABI__(\{[^\n]*\})/.exec(res.stdout);
+    if (res.exitCode !== 0 || !match) {
+      return {
+        ok: false,
+        reason: `ABI probe failed (exit=${res.exitCode}): ${(res.stderr || res.stdout).slice(0, 400)}`,
+      };
+    }
+    try {
+      const parsed = JSON.parse(match[1]!) as { v?: number };
+      if (parsed.v === 0) {
+        // A missing symbol is only acceptable for an explicitly declared legacy project.
+        return this.legacyAbiV1
+          ? { ok: true, abiVersion: 1 }
+          : {
+              ok: false,
+              reason:
+                'library exports no multiops_abi_version and the project is not declared as a legacy RmsNorm v1 project',
+            };
+      }
+      if (parsed.v !== 1 && parsed.v !== 2) {
+        return { ok: false, reason: `unknown ABI version ${String(parsed.v)}; explicit v1/v2 required` };
+      }
+      return { ok: true, abiVersion: parsed.v };
+    } catch (err) {
+      return { ok: false, reason: `ABI probe JSON invalid: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
+  private async buildRunnerDriver(params: {
+    workDir: string;
+    sourceDir: string;
+    contract: FrozenSpecContract;
+    manifest: CaseManifest;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    warmupRuns: number;
+    repeatRuns: number;
+    manifestSha256?: string;
+  }): Promise<
+    | { ok: true; layout: RunnerDriverLayout; abiVersion: 1 | 2 }
+    | { ok: false; reason: string; layout: RunnerDriverLayout; source: 'candidate' | 'tool' }
+  > {
+    const remoteDir = this.getRemoteWorkDir(params.workDir);
+    const sourceSha256 = await computeSourceSetSha256(params.sourceDir);
+    const manifestSha256 =
+      params.manifestSha256 ??
+      (await sha256OfFile(path.join(params.workDir, 'frozen', 'manifest.sha256')));
+    const cacheLayout = runnerDriverLayout(params.workDir);
+    const toolchainSignature = [
+      this.socVersion,
+      this.npuArch,
+      this.cannEnvScript,
+      this.pythonBin,
+      this.legacyAbiV1 ? 'legacy-v1' : 'auto-abi',
+    ].join('|');
+    const buildKey = computeRunnerDriverBuildKey({
+      sourceSha256,
+      manifestSha256,
+      generatorVersion: RUNNER_DRIVER_GENERATOR_VERSION,
+      toolchainSignature,
+    });
+    const existing = await readBuildMeta(params.workDir, buildKey);
+    if (existing !== undefined) {
+      const cacheLayout = runnerDriverLayout(params.workDir);
+      await writeRunnerDriverArtifacts(cacheLayout, params.contract, params.manifest, existing.abiVersion, {
+        warmupRuns: params.warmupRuns,
+        repeatRuns: params.repeatRuns,
+      });
+      const currentHarness = await computeDriverHarnessSha256(cacheLayout);
+      if (currentHarness === existing.harnessSha256) {
+        return { ok: true, layout: cacheLayout, abiVersion: existing.abiVersion };
+      }
+    }
+    const layout = await assembleRunnerDriver({
+      workDir: params.workDir,
+      sourceDir: params.sourceDir,
+      contract: params.contract,
+      manifest: params.manifest,
+      npuArch: this.npuArch,
+    });
+    const remoteDriver = `${remoteDir}/${layout.relRoot}`;
+    const sync = async (): Promise<void> => {
+      await this.syncDirectoryToRemote(layout.absRoot, remoteDriver, {
+        cleanRemote: true,
+        timeoutMs: params.timeoutMs,
+        signal: params.signal,
+      });
+    };
+    await sync();
+
+    const buildDriver = async (
+      buildDir: string,
+      sanitizer: boolean,
+      target?: string,
+    ): Promise<{ res: SshExecResult; phase: 'configure' | 'build' }> => {
+      const configure = await this.runRemoteBashSafe(
+        [
+          this.buildCannEnvPrefix(),
+          `cd ${shellQuote(remoteDir)}`,
+          `cmake -S ${shellQuote(layout.relRoot)} -B ${shellQuote(buildDir)} -DSOC_VERSION=${shellQuote(this.socVersion)}${sanitizer ? ' -DENABLE_SANITIZER=ON' : ''}`,
+        ].join(' && '),
+        { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal, isolate: true },
+      );
+      if (configure.exitCode !== 0) {
+        return { res: configure, phase: 'configure' };
+      }
+      const build = await this.runRemoteBashSafe(
+        [
+          this.buildCannEnvPrefix(),
+          `cd ${shellQuote(remoteDir)}`,
+          `cmake --build ${shellQuote(buildDir)} -j${target !== undefined ? ` --target ${target}` : ''}`,
+        ].join(' && '),
+        { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal, isolate: true },
+      );
+      return { res: build, phase: 'build' };
+    };
+    const classifyBuildFailure = (
+      outcome: { res: SshExecResult; phase: 'configure' | 'build' },
+    ): 'candidate' | 'tool' => {
+      const { res, phase } = outcome;
+      if (
+        phase === 'configure' ||
+        res.timedOut === true ||
+        res.exitCode === 124 ||
+        res.exitCode === 127 ||
+        res.exitCode === 255
+      ) {
+        return 'tool';
+      }
+      const output = `${res.stderr}\n${res.stdout}`;
+      // Missing SDK headers, CMake/linker dependency failures and similar environment
+      // problems are tool faults; only a diagnostic at a candidate source line is the
+      // candidate's own defect.
+      const missingHeader = /fatal error:\s*['"]([^'"]+)['"]\s*(?:file not found|No such file)/i.exec(
+        output,
+      );
+      if (
+        /fatal error:.*No such file or directory/i.test(output) ||
+        (missingHeader !== null && /^(?:kernel_operator|acl\/|aclnn|tikcpp|ascend)/i.test(missingHeader[1]!))
+      ) {
+        return 'tool';
+      }
+      const hasCandidateSourceError =
+        /(?:^|\n)\s*[^\n:]*\/(?:op_kernel|op_host)\/[^\s:]+:\d+(?::\d+)?:?\s*(?:fatal\s+)?error\b/i.test(
+          output,
+        ) ||
+        /(?:^|\n)\s*(?:\.\/)?(?:op_kernel|op_host)\/[^\s:]+:\d+(?::\d+)?:?\s*(?:fatal\s+)?error\b/i.test(
+          output,
+        );
+      return hasCandidateSourceError ? 'candidate' : 'tool';
+    };
+
+    // Phase 1: build only the shared library so a legacy v1 library without
+    // multiops_abi_version never fails to link against a v2 bench_main.
+    const normalBuild = await buildDriver(`${layout.relRoot}/build`, false, 'multiops_op');
+    if (normalBuild.res.exitCode !== 0) {
+      return {
+        ok: false,
+        layout,
+        source: classifyBuildFailure(normalBuild),
+        reason: `runner-owned clean build failed (${normalBuild.phase}, exit=${normalBuild.res.exitCode}): ${(normalBuild.res.stderr || normalBuild.res.stdout).slice(0, 800)}`,
+      };
+    }
+
+    const probe = await this.probeRemoteAbi(`${remoteDriver}/build/libmultiops_op.so`, {
+      remoteCwd: remoteDir,
+      localCwd: params.workDir,
+      timeoutMs: params.timeoutMs,
+      signal: params.signal,
+    });
+    if (!probe.ok) {
+      return { ok: false, layout, source: 'tool', reason: probe.reason };
+    }
+
+    try {
+      await writeRunnerDriverArtifacts(layout, params.contract, params.manifest, probe.abiVersion, {
+        warmupRuns: params.warmupRuns,
+        repeatRuns: params.repeatRuns,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        layout,
+        source: 'tool',
+        reason: `legacy ABI v1 contract is not supported (ABI ${probe.abiVersion}): ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    await sync();
+    // Phase 3: build both the shared library and the ABI-specific host harness.
+    const harnessBuild = await buildDriver(`${layout.relRoot}/build`, false);
+    if (harnessBuild.res.exitCode !== 0) {
+      return {
+        ok: false,
+        layout,
+        source: classifyBuildFailure(harnessBuild),
+        reason: `ABI ${probe.abiVersion} host harness build failed (exit=${harnessBuild.res.exitCode}): ${(harnessBuild.res.stderr || harnessBuild.res.stdout).slice(0, 800)}`,
+      };
+    }
+
+    const sanBuild = await buildDriver(`${layout.relRoot}/build_san`, true);
+    if (sanBuild.res.exitCode !== 0) {
+      return {
+        ok: false,
+        layout,
+        source: 'tool',
+        reason: `runner-owned sanitizer build failed (exit=${sanBuild.res.exitCode}): ${(sanBuild.res.stderr || sanBuild.res.stdout).slice(0, 800)}`,
+      };
+    }
+
+    const pull = async (remotePath: string, localRel: string): Promise<void> => {
+      const localPath = path.join(params.workDir, localRel);
+      await fs.mkdir(path.dirname(localPath), { recursive: true });
+      const res = await this.runRemoteBashSafe(
+        `if [ -f ${shellQuote(remotePath)} ]; then cat ${shellQuote(remotePath)}; else exit 42; fi`,
+        { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal },
+      );
+      if (res.exitCode !== 0) {
+        throw new Error(`failed to pull ${remotePath}: ${res.stderr || 'missing'}`);
+      }
+      const buf = res.stdoutBuffer ?? Buffer.from(res.stdout, 'latin1');
+      await fs.writeFile(localPath, buf);
+    };
+    try {
+      await pull(`${remoteDriver}/build/libmultiops_op.so`, layout.soRel);
+      await pull(`${remoteDriver}/build_san/libmultiops_op.so`, layout.sanSoRel);
+    } catch (err) {
+      return {
+        ok: false,
+        layout,
+        source: 'tool',
+        reason: `failed to retrieve runner-built artifacts: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    const normalSoSha = await sha256OfFile(path.join(params.workDir, layout.soRel));
+    const sanSoSha = await sha256OfFile(path.join(params.workDir, layout.sanSoRel));
+    if (normalSoSha === undefined || sanSoSha === undefined) {
+      return {
+        ok: false,
+        layout,
+        source: 'tool',
+        reason: 'runner-built artifacts could not be registered with a SHA-256 fingerprint',
+      };
+    }
+    const finalHarnessSha256 = (await computeDriverHarnessSha256(layout)) ?? '';
+    const finalBuildKey = computeRunnerDriverBuildKey({
+      sourceSha256,
+      manifestSha256,
+      generatorVersion: RUNNER_DRIVER_GENERATOR_VERSION,
+      toolchainSignature,
+    });
+    await writeBuildMeta(params.workDir, {
+      buildKey: finalBuildKey,
+      sourceSha256: sourceSha256 ?? '',
+      manifestSha256: manifestSha256 ?? '',
+      harnessSha256: finalHarnessSha256,
+      abiVersion: probe.abiVersion,
+      soSha256: normalSoSha,
+      sanitizerSoSha256: sanSoSha,
+      builtAt: new Date().toISOString(),
+    });
+    return { ok: true, layout, abiVersion: probe.abiVersion };
+  }
+
+  private async loadFrozenManifest(
+    frozenDir: string,
+    workDir: string,
+    contract: FrozenSpecContract,
+    explicitOnly = false,
+  ): Promise<{ ok: true; manifest: CaseManifest } | { ok: false; reason: string }> {
+    const manifest = await readFrozenCaseManifest(contract, frozenDir, workDir, explicitOnly);
+    return manifest !== undefined
+      ? { ok: true, manifest }
+      : {
+          ok: false,
+          reason:
+            'frozen verification manifest is missing or does not satisfy the ABI admission rules (ND layout, rank<=8, positive dimensions, supported dtype, no overflow)',
+        };
+  }
+
+  async verifyAccuracyAndMemory(req: VerifyRequest): Promise<VerifyResult> {
+    throwIfAborted(req.signal);
+    const startedMs = this.now();
+    const deviceId = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? this.defaultDeviceId;
+
+    const isSmoke = req.smokeOnly === true || req.maxRung === 'rung1_smoke';
+    const skipSanitizer = isSmoke || req.skipSanitizer === true || req.runSanitizer === false;
+    const achievedRung: FidelityRung = isSmoke ? 'rung1_smoke' : 'rung2_full_verify';
+    const localFrozen = req.frozenDirPath ?? path.join(req.workDir, 'frozen');
+
+    const loaded = await this.loadFrozenManifest(
+      localFrozen,
+      req.workDir,
+      req.contract,
+      req.frozenDirPath !== undefined,
+    );
+    if (!loaded.ok) {
+      return {
+        ok: false,
+        accuracy: { ...emptyAccuracyResult(loaded.reason), abiVersion: undefined },
+        sanitizer: {
+          passed: false,
+          zeroError: false,
+          issueCount: 1,
+          issues: [{ kind: 'other', message: loaded.reason }],
+          rawSummary: loaded.reason,
+          completed: false,
+          executedCaseIds: [],
+        },
+        achievedRung,
+        durationMs: Math.max(1, this.now() - startedMs),
+        rawLog: `[manifest-admission] ${loaded.reason}`,
+        verificationEvidence: {
+          schemaVersion: '1.0',
+          accuracy: {
+            status: 'unavailable',
+            expectedCaseIds: [],
+            executedCaseIds: [],
+            exitCode: 1,
+            toolFailure: true,
+            failureReason: loaded.reason,
+          },
+        },
+        toolFailure: { reason: loaded.reason },
+        failureSource: 'tool',
+      };
+    }
+    const manifest = loaded.manifest;
+    const expectedCaseIds = manifest.cases.map((c) => c.caseId);
+
+    const built = await this.buildRunnerDriver({
+      workDir: req.workDir,
+      sourceDir: req.workDir,
+      contract: req.contract,
+      manifest,
+      manifestSha256: await sha256OfFile(path.join(req.frozenDirPath ?? path.join(req.workDir, 'frozen'), 'manifest.sha256')),
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+      warmupRuns: 2,
+      repeatRuns: 5,
+    });
+    if (!built.ok) {
+      return {
+        ok: false,
+        accuracy: emptyAccuracyResult(built.reason),
+        sanitizer: {
+          passed: false,
+          zeroError: false,
+          issueCount: 1,
+          issues: [{ kind: 'other', message: built.reason }],
+          rawSummary: built.reason,
+          completed: false,
+          executedCaseIds: [],
+        },
+        achievedRung,
+        durationMs: Math.max(1, this.now() - startedMs),
+        rawLog: `[runner-owned-build] ${built.reason}`,
+        toolFailure: { reason: built.reason },
+        failureSource: 'tool',
+      };
+    }
+    const { layout, abiVersion } = built;
+    const remoteDir = this.getRemoteWorkDir(req.workDir);
+    const remoteSo = `${remoteDir}/${layout.soRel}`;
+
+    await this.syncDirectoryToRemote(req.workDir, remoteDir, {
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+    });
+    if (
+      (await fileExists(localFrozen)) &&
+      path.resolve(localFrozen) !== path.resolve(path.join(req.workDir, 'frozen'))
+    ) {
+      await this.syncDirectoryToRemote(localFrozen, `${remoteDir}/frozen`, {
+        cleanRemote: true,
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+      });
+    }
+
+    const expectedSoSha256 = await sha256OfFile(path.join(req.workDir, layout.soRel));
+    const expectedManifestSha256 = await sha256OfFile(
+      path.join(localFrozen, 'manifest.sha256'),
+    );
+    const expectationFlags = [
+      expectedSoSha256 !== undefined ? ` --expect-so-sha256 ${expectedSoSha256}` : '',
+      expectedManifestSha256 !== undefined
+        ? ` --expect-frozen-sha256 ${expectedManifestSha256}`
+        : '',
+      ' --require-npu',
+    ].join('');
+    const verifyFlags = isSmoke ? ' --smoke-only --max-cases 2' : '';
+    const goldenCmd = [
+      this.buildCannEnvPrefix(deviceId),
+      `cd ${shellQuote(remoteDir)}`,
+      `${shellQuote(this.pythonBin)} ${layout.verifierRel} --work-dir . --frozen-dir ./frozen --worker-script ${layout.workerRel} --so ${shellQuote(remoteSo)} --abi-version ${abiVersion} --isolation-command ${shellQuote(JSON.stringify(this.workerIsolationCommand))}${expectationFlags}${verifyFlags}`,
+    ].join(' && ');
+    // The trusted verifier parent runs outside the candidate domain and only the worker
+    // subprocess is launched through the isolation command.
+    const pyRes = await this.runRemoteBashSafe(goldenCmd, {
+      cwd: req.workDir,
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+    });
+    throwIfAborted(req.signal);
+
+    let accuracy: AccuracyResult;
+    let accuracyToolFailure = false;
+    let accuracyFailureReason: string | undefined;
+    let executedCaseIds = extractExecutedCaseIds(pyRes.stdout);
+    if (pyRes.exitCode !== 0) {
+      accuracyToolFailure = true;
+      accuracyFailureReason = `Double-golden driver exited with code ${pyRes.exitCode}`;
+      accuracy = { ...emptyAccuracyResult(accuracyFailureReason), executedCaseIds };
+    } else {
+      try {
+        accuracy = parseDoubleGoldenJsonOutput(pyRes.stdout);
+      } catch (err) {
+        accuracyToolFailure = true;
+        accuracyFailureReason = `Double-golden driver emitted no valid JSON: ${
+          err instanceof Error ? err.message : String(err)
+        }`;
+        accuracy = { ...emptyAccuracyResult(accuracyFailureReason), executedCaseIds };
+      }
+    }
+    if (executedCaseIds.length === 0) {
+      executedCaseIds = accuracy.executedCaseIds ?? accuracy.cases.map((c) => c.caseId);
+    }
+    if (accuracy.toolFailure === true) {
+      accuracyToolFailure = true;
+      accuracyFailureReason = accuracy.error ?? accuracyFailureReason;
+    }
+    // The child reports the artifact and frozen manifest it actually used; the parent
+    // independently re-hashes both and refuses any mismatch.
+    const identityMissing =
+      accuracy.soSha256 === undefined ||
+      accuracy.manifestSha256 === undefined ||
+      accuracy.abiVersion === undefined ||
+      accuracy.device === undefined;
+    if (!accuracyToolFailure && identityMissing) {
+      accuracyToolFailure = true;
+      accuracyFailureReason =
+        'verifier did not report its actual loaded artifact SHA-256, ABI version and device';
+      accuracy = { ...accuracy, passed: false, toolFailure: true, error: accuracyFailureReason };
+    }
+    const artifactMismatch =
+      (expectedSoSha256 !== undefined &&
+        accuracy.soSha256 !== undefined &&
+        accuracy.soSha256 !== expectedSoSha256) ||
+      (expectedManifestSha256 !== undefined &&
+        accuracy.manifestSha256 !== undefined &&
+        accuracy.manifestSha256 !== expectedManifestSha256);
+    const childAbiMismatch =
+      accuracy.abiVersion !== undefined && accuracy.abiVersion !== abiVersion;
+    const cpuFallback = accuracy.device === 'cpu';
+    if (!accuracyToolFailure && (artifactMismatch || childAbiMismatch || cpuFallback)) {
+      accuracyToolFailure = true;
+      accuracyFailureReason = artifactMismatch
+        ? 'verifier reported a different artifact/frozen manifest SHA-256 than the runner bound'
+        : childAbiMismatch
+          ? 'verifier reported a different ABI version than the runner probed'
+          : 'verifier fell back to CPU; real-device verification requires NPU';
+      accuracy = { ...accuracy, passed: false, toolFailure: true, error: accuracyFailureReason };
+    }
+    // Result rows must match the claimed execution one-for-one; a non-empty executed list
+    // with zero accuracy rows is a tooling defect.
+    const rowIds = accuracy.cases.map((c) => c.caseId);
+    const rowDiff = diffExecutedCaseIds(executedCaseIds, rowIds);
+    if (!accuracyToolFailure && (!rowDiff.ok || rowIds.length === 0)) {
+      accuracyToolFailure = true;
+      accuracyFailureReason = `accuracy result rows do not match executed case IDs (rows=${rowIds.length}, executed=${executedCaseIds.length})`;
+      accuracy = { ...accuracy, passed: false, toolFailure: true, error: accuracyFailureReason };
+    }
+    const caseDiff =
+      !isSmoke && expectedCaseIds.length > 0
+        ? diffExecutedCaseIds(expectedCaseIds, executedCaseIds)
+        : { ok: true, missing: [], unexpected: [], duplicates: [] };
+    if (!caseDiff.ok && !accuracyToolFailure) {
+      accuracyToolFailure = true;
+      accuracyFailureReason = [
+        caseDiff.missing.length > 0 ? `missing cases [${caseDiff.missing.join(',')}]` : '',
+        caseDiff.unexpected.length > 0 ? `unexpected cases [${caseDiff.unexpected.join(',')}]` : '',
+        caseDiff.duplicates.length > 0 ? `duplicate cases [${caseDiff.duplicates.join(',')}]` : '',
+        executedCaseIds.length === 0 ? 'no cases executed' : '',
+      ]
+        .filter((part) => part.length > 0)
+        .join('; ');
+      accuracy = {
+        ...accuracy,
+        passed: false,
+        toolFailure: true,
+        error: accuracyFailureReason,
+        executedCaseIds,
+      };
+    }
+
+    let sanitizer: SanitizerResult;
+    let sanLog = '';
+    let sanExitCode = 0;
+    let sanitizerFailureReason: string | undefined;
+    let sanitizerToolFailure = false;
+    if (skipSanitizer) {
+      sanitizer = {
+        passed: true,
+        zeroError: true,
+        issueCount: 0,
+        issues: [],
+        rawSummary: isSmoke
+          ? 'msSanitizer skipped in rung1_smoke mode'
+          : 'msSanitizer skipped by request',
+        completed: false,
+        executedCaseIds: [],
+      };
+      sanExitCode = 0;
+    } else {
+      const remoteSanSo = `${remoteDir}/${layout.sanSoRel}`;
+      const sanCmd = [
+        this.buildCannEnvPrefix(deviceId),
+        `cd ${shellQuote(remoteDir)}`,
+        `mssanitizer -t memcheck -- ${layout.sanBenchRel} --warmup 0 --repeat 1 --case-ids ${shellQuote(expectedCaseIds.join(','))} --artifact-path ${shellQuote(remoteSanSo)}`,
+      ].join(' && ');
+      const sanRes = await this.runRemoteBashSafe(sanCmd, {
+        cwd: req.workDir,
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+        isolate: true,
+      });
+      throwIfAborted(req.signal);
+      sanExitCode = sanRes.exitCode;
+      const sanCombined = `${sanRes.stdout}\n${sanRes.stderr}`;
+      sanLog = `[ssh-mssanitizer NPU=${deviceId} exit=${sanRes.exitCode}]\n${sanCombined}`;
+      const parsedSan = parseMsSanitizerReport(sanCombined);
+      const parsedCases = extractExecutedCaseIds(sanCombined);
+      const artifactLine = /multiops_bench ok .*?abi=(\d+)\s+artifact=(\S+)/.exec(sanCombined);
+      if (artifactLine === null) {
+        sanitizerToolFailure = true;
+        sanitizerFailureReason = 'sanitizer binary did not report its loaded artifact path and ABI';
+      } else if (Number(artifactLine[1]) !== abiVersion || artifactLine[2] !== remoteSanSo) {
+        sanitizerToolFailure = true;
+        sanitizerFailureReason = `sanitizer binary reported ABI=${artifactLine[1]} artifact=${artifactLine[2]}, expected ABI ${abiVersion} ${remoteSanSo}`;
+      } else {
+        const remoteSha = await this.runRemoteBashSafe(
+          `sha256sum ${shellQuote(remoteSanSo)} 2>/dev/null | awk '{print $1}'`,
+          { cwd: req.workDir, timeoutMs: req.timeoutMs, signal: req.signal },
+        );
+        const actualSha = remoteSha.stdout.trim();
+        const expectedSanSha = await sha256OfFile(path.join(req.workDir, layout.sanSoRel));
+        if (expectedSanSha === undefined || actualSha !== expectedSanSha) {
+          sanitizerToolFailure = true;
+          sanitizerFailureReason = `sanitizer loaded artifact SHA-256 ${actualSha || 'unknown'} does not match the runner-built sanitizer library`;
+        }
+      }
+      sanitizer = {
+        ...parsedSan,
+        ...(parsedCases.length > 0 ? { executedCaseIds: parsedCases } : {}),
+      };
+      const completed = parsedSan.completed === true;
+      const completedSummary = parsedSan.completedSummary;
+      const sanCovers = expectedCaseIds.every((id) => parsedCases.includes(id));
+      if (!completed) {
+        sanitizerToolFailure = true;
+        sanitizerFailureReason = 'msSanitizer produced no recognized completion summary';
+      } else if (sanExitCode !== 0 && parsedSan.issues.length === 0) {
+        sanitizerToolFailure = true;
+        sanitizerFailureReason = `msSanitizer exited with code ${sanExitCode} without a diagnostic`;
+      } else if (!sanCovers) {
+        sanitizerToolFailure = true;
+        sanitizerFailureReason = `msSanitizer did not execute the full frozen case set (executed=${parsedCases.join(',') || 'none'})`;
+      }
+      if (sanitizerFailureReason !== undefined) {
+        sanitizer = {
+          ...sanitizer,
+          passed: false,
+          zeroError: false,
+          issueCount:
+            sanitizer.issueCount > 0
+              ? sanitizer.issueCount
+              : sanitizerToolFailure
+                ? Math.max(1, sanitizer.issueCount)
+                : sanitizer.issueCount,
+          issues:
+            sanitizer.issues.length > 0
+              ? sanitizer.issues
+              : [
+                  {
+                    kind: 'other',
+                    message: `${sanitizerFailureReason}: ${sanRes.stderr || sanRes.stdout}`.trim(),
+                  },
+                ],
+          rawSummary: sanitizerFailureReason,
+          ...(completedSummary !== undefined ? { completedSummary } : {}),
+        };
+      }
+    }
+
+    const sanitizerOk = req.contract.accuracyPolicy.requireSanitizerZeroError
+      ? sanitizer.zeroError && sanitizer.passed
+      : sanitizer.passed;
+    const ok = accuracy.passed && sanitizerOk && !accuracyToolFailure;
+
+    const artifactSha256 = await sha256OfFile(path.join(req.workDir, layout.soRel));
+    const sourceSha256 = await computeSourceSetSha256(req.workDir);
+    const sanArtifactSha256 = await sha256OfFile(path.join(req.workDir, layout.sanSoRel));
+    const anyToolFailure = accuracyToolFailure || sanitizerToolFailure;
+    const verificationEvidence: VerificationEvidence = {
+      schemaVersion: '1.0',
+      accuracy: {
+        status: accuracyToolFailure ? 'unavailable' : accuracy.passed ? 'passed' : 'failed',
+        expectedCaseIds,
+        executedCaseIds,
+        passed: accuracy.passed,
+        failedCaseIds: accuracy.failedCaseIds,
+        exitCode: pyRes.exitCode,
+        device: deviceId,
+        abiVersion,
+        ...(artifactSha256 !== undefined ? { artifactSha256 } : {}),
+
+        ...(sourceSha256 !== undefined ? { sourceSha256 } : {}),
+        manifestSha256: req.contract.frozenFiles.manifestSha256,
+        toolFailure: accuracyToolFailure,
+        ...(accuracyFailureReason !== undefined ? { failureReason: accuracyFailureReason } : {}),
+      },
+      sanitizer: {
+        status: skipSanitizer
+          ? 'skipped'
+          : sanitizerToolFailure
+            ? 'unavailable'
+            : sanitizer.zeroError
+              ? 'passed'
+              : 'failed',
+        expectedCaseIds,
+        executedCaseIds: sanitizer.executedCaseIds ?? [],
+        exitCode: sanExitCode,
+        device: deviceId,
+        abiVersion,
+        ...(sanArtifactSha256 !== undefined ? { artifactSha256: sanArtifactSha256 } : {}),
+        manifestSha256: req.contract.frozenFiles.manifestSha256,
+        toolFailure: sanitizerToolFailure,
+        ...(sanitizerFailureReason !== undefined ? { failureReason: sanitizerFailureReason } : {}),
+        ...(sanitizer.completedSummary !== undefined
+          ? { completedSummary: sanitizer.completedSummary }
+          : {}),
+      },
+    };
+
+    const rawLog = [
+      `[ssh-double-golden NPU=${deviceId} rung=${achievedRung} abi=${abiVersion} exit=${pyRes.exitCode}]`,
+      pyRes.stdout,
+      pyRes.stderr,
+      sanLog,
+    ]
+      .filter((s) => s.length > 0)
+      .join('\n');
+
+    return {
+      ok,
+      accuracy,
+      sanitizer,
+      achievedRung,
+      durationMs: Math.max(1, this.now() - startedMs),
+      rawLog,
+      verificationEvidence,
+      failureSource: anyToolFailure ? 'tool' : ok ? undefined : 'candidate',
+      ...(anyToolFailure
+        ? { toolFailure: { reason: accuracyFailureReason ?? sanitizerFailureReason ?? 'verification tool failure' } }
+        : {}),
+    };
+  }
+
+  async benchmarkAndProfile(req: ProfileRequest): Promise<ProfileResult> {
+    throwIfAborted(req.signal);
+    const startedMs = this.now();
+    const deviceId = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? this.defaultDeviceId;
+    const warmupRuns = req.warmupRuns ?? 2;
+    const repeatRuns = req.repeatRuns ?? 5;
+    const localFrozen = req.frozenDirPath ?? path.join(req.workDir, 'frozen');
+
+    const fallbackProfile = (reason: string, exitCode: number): ProfileResult => ({
+      ok: false,
+      profiling: parseMsprofSummary('', 1),
+      roofline: computeRooflineMetrics({
+        ops: req.contract.theoreticalCost.ops,
+        minBytes: req.contract.theoreticalCost.minBytes,
+        tBaseUs: 1,
+        tFirstUs: 1,
+        tBestUs: 1,
+        pPeakOpsPerSec: req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec,
+        bPeakBytesPerSec: req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec,
+      }),
+      samplesUs: [1],
+      achievedRung: 'rung3_profile',
+      warmupRuns,
+      repeatRuns,
+      durationMs: Math.max(1, this.now() - startedMs),
+      rawLog: `[runner-owned-profile] ${reason}`,
+      failureSource: 'tool',
+      verificationEvidence: {
+        schemaVersion: '1.0',
+        profiling: {
+          status: 'unavailable',
+          expectedCaseIds: [],
+          executedCaseIds: [],
+          exitCode,
+          device: deviceId,
+          toolFailure: true,
+          failureReason: reason,
+          validMeasurements: false,
+          measuredCaseIds: [],
+        },
+      },
+      toolFailure: { reason },
+    });
+
+    const loaded = await this.loadFrozenManifest(
+      localFrozen,
+      req.workDir,
+      req.contract,
+      req.frozenDirPath !== undefined,
+    );
+    if (!loaded.ok) {
+      return fallbackProfile(loaded.reason, 1);
+    }
+    const manifest = loaded.manifest;
+    const expectedCaseIds = manifest.cases.map((c) => c.caseId);
+
+    const built = await this.buildRunnerDriver({
+      workDir: req.workDir,
+      sourceDir: req.workDir,
+      contract: req.contract,
+      manifest,
+      manifestSha256: await sha256OfFile(path.join(req.frozenDirPath ?? path.join(req.workDir, 'frozen'), 'manifest.sha256')),
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+      warmupRuns,
+      repeatRuns,
+    });
+    if (!built.ok) {
+      return fallbackProfile(built.reason, 1);
+    }
+    const { layout, abiVersion } = built;
+    const remoteDir = this.getRemoteWorkDir(req.workDir);
+    const remoteSo = `${remoteDir}/${layout.soRel}`;
+
+    await this.syncDirectoryToRemote(req.workDir, remoteDir, {
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+    });
+    if (
+      (await fileExists(localFrozen)) &&
+      path.resolve(localFrozen) !== path.resolve(path.join(req.workDir, 'frozen'))
+    ) {
+      // Upload the exact immutable task-level frozen copy used for reference.
+      await this.syncDirectoryToRemote(localFrozen, `${remoteDir}/frozen`, {
+        cleanRemote: true,
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+      });
+    }
+
+    const expectedSoSha256 = await sha256OfFile(path.join(req.workDir, layout.soRel));
+    const expectedManifestSha256 = await sha256OfFile(
+      path.join(localFrozen, 'manifest.sha256'),
+    );
+    const benchExpectations = [
+      expectedSoSha256 !== undefined ? ` --expect-so-sha256 ${expectedSoSha256}` : '',
+      expectedManifestSha256 !== undefined
+        ? ` --expect-frozen-sha256 ${expectedManifestSha256}`
+        : '',
+      ' --require-npu',
+    ].join('');
+    const benchCmd = [
+      this.buildCannEnvPrefix(deviceId),
+      `cd ${shellQuote(remoteDir)}`,
+      `${shellQuote(this.pythonBin)} ${layout.streamBenchRel} --work-dir . --frozen-dir ./frozen --so ${shellQuote(remoteSo)} --abi-version ${abiVersion} --warmup ${warmupRuns} --repeat ${repeatRuns}${benchExpectations}`,
+    ].join(' && ');
+    const benchRes = await this.runRemoteBashSafe(benchCmd, {
+      cwd: req.workDir,
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+      isolate: true,
+    });
+    throwIfAborted(req.signal);
+
+    const artifactSha256 = await sha256OfFile(path.join(req.workDir, layout.soRel));
+    const sourceSha256 = await computeSourceSetSha256(req.workDir);
+    let benchParsed: z.infer<typeof BenchmarkOutputSchema> | undefined;
+    let benchFailureReason: string | undefined;
+    let executedCaseIds = extractExecutedCaseIds(benchRes.stdout);
+    if (benchRes.exitCode !== 0) {
+      benchFailureReason = `Stream-sync benchmark exited with code ${benchRes.exitCode}`;
+    } else {
+      try {
+        benchParsed = BenchmarkOutputSchema.parse(extractMarkedJsonPayload(benchRes.stdout));
+        executedCaseIds =
+          benchParsed.executedCaseIds ?? Object.keys(benchParsed.perCaseLatenciesUs ?? {});
+        const benchIdentityMissing =
+          benchParsed.soSha256 === undefined ||
+          benchParsed.manifestSha256 === undefined ||
+          benchParsed.abiVersion === undefined ||
+          benchParsed.device === undefined;
+        const benchArtifactMismatch =
+          (expectedSoSha256 !== undefined &&
+            benchParsed.soSha256 !== undefined &&
+            benchParsed.soSha256 !== expectedSoSha256) ||
+          (expectedManifestSha256 !== undefined &&
+            benchParsed.manifestSha256 !== undefined &&
+            benchParsed.manifestSha256 !== expectedManifestSha256);
+        if (benchIdentityMissing) {
+          benchFailureReason =
+            'benchmark did not report its actual loaded artifact SHA-256, ABI version and device';
+        } else if (benchArtifactMismatch) {
+          benchFailureReason =
+            'benchmark reported a different artifact/frozen manifest SHA-256 than the runner bound';
+        } else if (benchParsed.abiVersion !== undefined && benchParsed.abiVersion !== abiVersion) {
+          benchFailureReason = 'benchmark reported a different ABI version than the runner probed';
+        } else if (benchParsed.device === 'cpu') {
+          benchFailureReason = 'benchmark fell back to CPU; real-device profiling requires NPU';
+        }
+      } catch (err) {
+        benchFailureReason = `Stream-sync benchmark emitted no valid JSON: ${
+          err instanceof Error ? err.message : String(err)
+        }`;
+      }
+    }
+
+    const fallbackMedianUs =
+      benchParsed?.medianLatencyUs ??
+      (req.baselineLatencyUs !== undefined && req.baselineLatencyUs > 0 ? req.baselineLatencyUs : 1);
+
+    let profiling = parseMsprofSummary('', fallbackMedianUs);
+    let rawProfCsv = '';
+    let profExitCode = 0;
+    let msprofFailureReason: string | undefined;
+    const profExecutedCaseIds: string[] = [];
+    const msprofMedianByCase: Record<string, number> = {};
+    if (benchFailureReason === undefined) {
+      // The profile binary must load exactly the runner-built artifact.
+      const remoteSha = await this.runRemoteBashSafe(
+        `sha256sum ${shellQuote(remoteSo)} 2>/dev/null | awk '{print $1}'`,
+        { cwd: req.workDir, timeoutMs: req.timeoutMs, signal: req.signal },
+      );
+      const expectedNormalSha = await sha256OfFile(path.join(req.workDir, layout.soRel));
+      if (expectedNormalSha === undefined || remoteSha.stdout.trim() !== expectedNormalSha) {
+        msprofFailureReason = 'profiled artifact SHA-256 does not match the runner-built library';
+      }
+    }
+    if (benchFailureReason === undefined && msprofFailureReason === undefined) {
+      // Profile every frozen case individually so each measured ID has its own valid CSV.
+      for (let index = 0; index < expectedCaseIds.length; index += 1) {
+        const caseId = expectedCaseIds[index]!;
+        const outDir = `./prof_out_${index}`;
+        const profCmd = [
+          this.buildCannEnvPrefix(deviceId),
+          `cd ${shellQuote(remoteDir)}`,
+          `rm -rf ${outDir} && mkdir -p ${outDir}`,
+          `msprof --output=${outDir} --ai-core=on --aic-metrics=PipeUtilization --task-time=on --export=on --summary-format=csv ${layout.benchRel} --warmup ${warmupRuns} --repeat ${repeatRuns} --case-ids ${shellQuote(caseId)} --artifact-path ${shellQuote(remoteSo)}`,
+          `SUMMARY_CSV="$(find ${outDir} -type f -name 'op_summary*.csv' | sort | head -n 1)"`,
+          `echo ${shellQuote(PROF_BEGIN_MARKER)}`,
+          'if [ -n "$SUMMARY_CSV" ] && [ -f "$SUMMARY_CSV" ]; then cat "$SUMMARY_CSV"; fi',
+          `echo ${shellQuote(PROF_END_MARKER)}`,
+        ].join(' && ');
+        const profRes = await this.runRemoteBashSafe(profCmd, {
+          cwd: req.workDir,
+          timeoutMs: req.timeoutMs,
+          signal: req.signal,
+          isolate: true,
+        });
+        throwIfAborted(req.signal);
+        profExitCode = profRes.exitCode;
+        const caseCsv = extractMarkedBlock(profRes.stdout, PROF_BEGIN_MARKER, PROF_END_MARKER);
+        const profileArtifact = /multiops_bench ok .*?abi=(\d+)\s+artifact=(\S+)/.exec(
+          profRes.stdout,
+        );
+        if (profRes.exitCode !== 0) {
+          msprofFailureReason = `msprof exited with code ${profRes.exitCode} for case ${caseId}`;
+          break;
+        }
+        if (profileArtifact === null) {
+          msprofFailureReason = `profile binary did not report its loaded artifact for case ${caseId}`;
+          break;
+        }
+        if (
+          Number(profileArtifact[1]) !== abiVersion ||
+          profileArtifact[2] !== remoteSo
+        ) {
+          msprofFailureReason = `profile binary reported ABI=${profileArtifact[1]} artifact=${profileArtifact[2]} for case ${caseId}`;
+          break;
+        }
+        const completion = /multiops_bench ok \((\d+) cases?: ([^)]*)\)/.exec(profRes.stdout);
+        const completedIds =
+          completion === null
+            ? []
+            : completion[2]!.split(',').map((id) => id.trim()).filter((id) => id.length > 0);
+        if (
+          completion === null ||
+          Number(completion[1]) !== 1 ||
+          completedIds.length !== 1 ||
+          completedIds[0] !== caseId
+        ) {
+          msprofFailureReason = `profile run for case ${caseId} actually completed [${
+            completedIds.join(',') || 'none'
+          }]`;
+          break;
+        }
+        if (!hasValidMsprofMeasurement(caseCsv)) {
+          msprofFailureReason = `msprof produced no valid op_summary measurement for case ${caseId}`;
+          break;
+        }
+        profExecutedCaseIds.push(caseId);
+        const caseProfiling = parseMsprofSummary(caseCsv, fallbackMedianUs);
+        msprofMedianByCase[caseId] = caseProfiling.medianLatencyUs;
+        rawProfCsv = rawProfCsv.length > 0 ? `${rawProfCsv}\n${caseCsv}` : caseCsv;
+        // perf_target is evaluated against the manifest's explicit primary case.
+        if (caseId === manifest.primaryCaseId) {
+          profiling = caseProfiling;
+        }
+      }
+    }
+
+    const measuredCaseIds = profExecutedCaseIds;
+    if (msprofFailureReason === undefined) {
+      const coverageOk = expectedCaseIds.every((id) => measuredCaseIds.includes(id));
+      if (!coverageOk) {
+        msprofFailureReason = `profiling did not measure every frozen case (measured=${measuredCaseIds.join(',') || 'none'})`;
+      }
+    }
+
+    const pPeak = req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec;
+    const bPeak = req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec;
+    const tBestUs = profiling.medianLatencyUs;
+    const tBaseUs = req.baselineLatencyUs ?? tBestUs;
+    const tFirstUs = req.firstCandidateLatencyUs ?? tBestUs;
+    const roofline = computeRooflineMetrics({
+      ops: req.contract.theoreticalCost.ops,
+      minBytes: req.contract.theoreticalCost.minBytes,
+      tBaseUs,
+      tFirstUs,
+      tBestUs,
+      pPeakOpsPerSec: pPeak,
+      bPeakBytesPerSec: bPeak,
+    });
+
+    const ok =
+      benchFailureReason === undefined &&
+      msprofFailureReason === undefined &&
+      benchParsed !== undefined;
+    const failureReason = benchFailureReason ?? msprofFailureReason;
+
+    const rawLog = [
+      `[ssh-stream-sync-bench NPU=${deviceId} abi=${abiVersion} exit=${benchRes.exitCode}]`,
+      benchRes.stdout,
+      benchRes.stderr,
+      `[ssh-msprof NPU=${deviceId} exit=${profExitCode}]`,
+      rawProfCsv,
+    ]
+      .filter((s) => s.length > 0)
+      .join('\n');
+
+    return {
+      ok,
+      profiling,
+      roofline,
+      samplesUs: benchParsed?.samplesUs ?? [tBestUs],
+      ...(Object.keys(msprofMedianByCase).length > 0 || benchParsed?.perCaseLatenciesUs
+        ? {
+            perCaseLatenciesUs: {
+              ...(benchParsed?.perCaseLatenciesUs ?? {}),
+              ...msprofMedianByCase,
+            },
+          }
+        : {}),
+      ...(msprofMedianByCase[manifest.primaryCaseId] !== undefined ||
+      benchParsed?.primaryShapeLatencyUs !== undefined
+        ? {
+            primaryShapeLatencyUs:
+              msprofMedianByCase[manifest.primaryCaseId] ??
+              benchParsed?.primaryShapeLatencyUs,
+          }
+        : {}),
+      ...(benchParsed?.geoMeanLatencyUs !== undefined
+        ? { geoMeanLatencyUs: benchParsed.geoMeanLatencyUs }
+        : {}),
+      achievedRung: 'rung3_profile',
+      warmupRuns: benchParsed?.warmupRuns ?? warmupRuns,
+      repeatRuns: benchParsed?.repeatRuns ?? repeatRuns,
+      durationMs: Math.max(1, this.now() - startedMs),
+      rawLog,
+      failureSource: ok ? undefined : 'tool',
+      verificationEvidence: {
+        schemaVersion: '1.0',
+        profiling: {
+          status: ok ? 'passed' : 'unavailable',
+          expectedCaseIds,
+          executedCaseIds: measuredCaseIds,
+          exitCode: profExitCode,
+          device: deviceId,
+          abiVersion,
+          ...(artifactSha256 !== undefined ? { artifactSha256 } : {}),
+
+          ...(sourceSha256 !== undefined ? { sourceSha256 } : {}),
+          manifestSha256: req.contract.frozenFiles.manifestSha256,
+          toolFailure: !ok,
+          ...(failureReason !== undefined ? { failureReason } : {}),
+          validMeasurements: ok,
+          measuredCaseIds,
+        },
+      },
+      ...(!ok ? { toolFailure: { reason: failureReason ?? 'profiling unavailable' } } : {}),
+    };
+  }
+
+  async runCleanBuildVerification(req: CleanBuildVerifyRequest): Promise<CleanBuildVerifyResult> {
+    throwIfAborted(req.signal);
+    const startedMs = this.now();
+    const failedGates: CleanBuildGate[] = [];
+    const manifestVerified = await this.verifyManifest(req);
+
+    await copyWorkspaceCleanly(req.sourceDir, req.cleanDir);
+    if (req.frozenDirPath && (await fileExists(req.frozenDirPath))) {
+      await copyWorkspaceCleanly(req.frozenDirPath, path.join(req.cleanDir, 'frozen'));
+    }
+
+    const loaded = await this.loadFrozenManifest(
+      path.join(req.cleanDir, 'frozen'),
+      req.cleanDir,
+      req.contract,
+      true,
+    );
+    if (!loaded.ok) {
+      return {
+        passed: false,
+        failedGates: ['clean_build'],
+        cleanDir: req.cleanDir,
+        manifestVerified,
+        build: {
+          ok: false,
+          exitCode: 1,
+          durationMs: 0,
+          diagnostics: [],
+          rawLog: `manifest admission failed: ${loaded.reason}`,
+        },
+        durationMs: Math.max(1, this.now() - startedMs),
+        rawReport: `CleanBuildVerification failed at [clean_build]: ${loaded.reason}`,
+        toolFailure: { reason: loaded.reason },
+        failureSource: 'tool',
+      };
+    }
+    const manifest = loaded.manifest;
+
+    // Runner-owned build: candidate CMakeLists.txt and multiops_bench are never executed.
+    const built = await this.buildRunnerDriver({
+      workDir: req.cleanDir,
+      sourceDir: req.cleanDir,
+      contract: req.contract,
+      manifest,
+      manifestSha256: await sha256OfFile(path.join(req.frozenDirPath ?? path.join(req.cleanDir, 'frozen'), 'manifest.sha256')),
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+      warmupRuns: req.warmupRuns ?? 2,
+      repeatRuns: req.repeatRuns ?? 5,
+    });
+    if (!built.ok) {
+      failedGates.push('clean_build');
+      const build: BuildResult = {
+        ok: false,
+        exitCode: 1,
+        durationMs: 0,
+        diagnostics: [],
+        rawLog: built.reason,
+      };
+      return {
+        passed: false,
+        failedGates,
+        cleanDir: req.cleanDir,
+        manifestVerified,
+        build,
+        durationMs: Math.max(1, this.now() - startedMs),
+        rawReport: `CleanBuildVerification failed at clean_build:\n${built.reason}`,
+        failureSource: built.source,
+      };
+    }
+    const build: BuildResult = {
+      ok: true,
+      exitCode: 0,
+      durationMs: 0,
+      artifactPath: path.join(req.cleanDir, built.layout.soRel),
+      ccacheHitRate: 0,
+      diagnostics: [],
+      rawLog: `[runner-owned-build] abi=${built.abiVersion} so=${built.layout.soRel}`,
+    };
+
+    const verify = await this.verifyAccuracyAndMemory({
+      workDir: req.cleanDir,
+      contract: req.contract,
+      frozenDirPath: path.join(req.cleanDir, 'frozen'),
+      timeoutMs: req.timeoutMs,
+      deviceEnv: req.deviceEnv,
+      signal: req.signal,
+    });
+
+    if (!verify.accuracy.passed) {
+      failedGates.push('double_golden');
+    }
+    if (!verify.sanitizer.zeroError || !verify.sanitizer.passed) {
+      failedGates.push('ms_sanitizer');
+    }
+
+    if (failedGates.length > 0) {
+      return {
+        passed: false,
+        failedGates,
+        cleanDir: req.cleanDir,
+        manifestVerified,
+        build,
+        verify,
+        durationMs: Math.max(1, this.now() - startedMs),
+        rawReport: [
+          `CleanBuildVerification failed at [${failedGates.join(',')}]; short-circuiting benchmarkAndProfile`,
+          build.rawLog,
+          verify.rawLog,
+        ].join('\n'),
+        verificationEvidence: verify.verificationEvidence,
+        failureSource: verify.failureSource ?? (verify.toolFailure !== undefined ? 'tool' : 'candidate'),
+        ...(verify.toolFailure !== undefined ? { toolFailure: verify.toolFailure } : {}),
+      };
+    }
+
+    const profile = await this.benchmarkAndProfile({
+      workDir: req.cleanDir,
+      contract: req.contract,
+      frozenDirPath: path.join(req.cleanDir, 'frozen'),
+      baselineLatencyUs: req.baselineLatencyUs,
+      firstCandidateLatencyUs: req.firstCandidateLatencyUs,
+      pPeakOpsPerSec: req.pPeakOpsPerSec,
+      bPeakBytesPerSec: req.bPeakBytesPerSec,
+      warmupRuns: req.warmupRuns,
+      repeatRuns: req.repeatRuns,
+      timeoutMs: req.timeoutMs,
+      deviceEnv: req.deviceEnv,
+      signal: req.signal,
+    });
+
+    let perfTargetMet = true;
+    const validProfile = profile.ok && profile.toolFailure === undefined;
+    if (req.contract.deliveryMode.kind === 'explicit_target') {
+      if (validProfile) {
+        const { targetSpeedup, targetLatencyUs } = req.contract.deliveryMode;
+        const speedupOk =
+          targetSpeedup === undefined || profile.roofline.speedup >= targetSpeedup;
+        const latencyOk =
+          targetLatencyUs === undefined || profile.profiling.medianLatencyUs <= targetLatencyUs;
+        perfTargetMet = speedupOk && latencyOk;
+        if (!perfTargetMet) {
+          failedGates.push('perf_target');
+        }
+      } else {
+        // No valid measurement: never evaluate or report a target verdict; the profiling
+        // gate below rejects the delivery.
+        perfTargetMet = false;
+      }
+    }
+    if (!validProfile) {
+      failedGates.push('profiling');
+    }
+
+    const passed = manifestVerified && failedGates.length === 0;
+    const rawReport = [
+      `CleanBuildVerification passed=${passed} manifestVerified=${manifestVerified} failedGates=[${failedGates.join(',')}]`,
+      build.rawLog,
+      verify.rawLog,
+      profile.rawLog,
+    ].join('\n');
+
+    return {
+      passed,
+      failedGates,
+      cleanDir: req.cleanDir,
+      manifestVerified,
+      build,
+      verify,
+      profile,
+      perfTargetMet,
+      durationMs: Math.max(1, this.now() - startedMs),
+      rawReport,
+      ...(verify.toolFailure !== undefined || profile.toolFailure !== undefined
+        ? { failureSource: 'tool' as const }
+        : {}),
+      verificationEvidence: {
+        schemaVersion: '1.0',
+        ...(verify.verificationEvidence?.accuracy !== undefined
+          ? { accuracy: verify.verificationEvidence.accuracy }
+          : {}),
+        ...(verify.verificationEvidence?.sanitizer !== undefined
+          ? { sanitizer: verify.verificationEvidence.sanitizer }
+          : {}),
+        ...(profile.verificationEvidence?.profiling !== undefined
+          ? { profiling: profile.verificationEvidence.profiling }
+          : {}),
+      },
+      ...(verify.toolFailure !== undefined
+        ? { toolFailure: verify.toolFailure }
+        : profile.toolFailure !== undefined
+          ? { toolFailure: profile.toolFailure }
+          : {}),
+    };
+  }
+
+  private async verifyManifest(req: CleanBuildVerifyRequest): Promise<boolean> {
+    if (!req.expectedManifestSha256) {
+      return true;
+    }
+
+    if (req.frozenDirPath) {
+      const manifestPath = path.join(req.frozenDirPath, 'manifest.sha256');
+      if (await fileExists(manifestPath)) {
+        const content = await fs.readFile(manifestPath, 'utf8');
+        const digest = createHash('sha256').update(content).digest('hex');
+        return (
+          digest === req.expectedManifestSha256 ||
+          content.trim() === req.expectedManifestSha256
+        );
+      }
+      return false;
+    }
+
+    return req.contract.frozenFiles.manifestSha256 === req.expectedManifestSha256;
+  }
+}
