@@ -3325,6 +3325,20 @@ def _call_ref(fn, tensors, attrs: dict):
     return fn(*tensors)
 
 
+def _require_high_precision_golden(golden_list):
+    for index, tensor in enumerate(golden_list):
+        if (
+            isinstance(tensor, torch.Tensor)
+            and tensor.is_floating_point()
+            and tensor.dtype not in (torch.float32, torch.float64)
+        ):
+            raise RuntimeError(
+                f"compute_golden returned low-precision output[{index}] dtype={tensor.dtype}; "
+                "upcast inputs inside compute_golden to torch.float64 and return "
+                "torch.float64/torch.float32 (the contract inputs are passed in their original dtype)"
+            )
+
+
 def _resolve_ref_fns(golden_mod):
     golden_fn = getattr(golden_mod, "compute_golden", None) or getattr(golden_mod, "golden_reference", None)
     if golden_fn is None:
@@ -3458,8 +3472,8 @@ def main():
                 for spec in case_spec["inputs"]
             ]
 
-            golden_inputs = [t.to(torch.float64) if t.is_floating_point() else t for t in cpu_inputs]
-            golden_list = _normalize_tensor_outputs(_call_ref(golden_fn, golden_inputs, case_attrs))
+            golden_list = _normalize_tensor_outputs(_call_ref(golden_fn, cpu_inputs, case_attrs))
+            _require_high_precision_golden(golden_list)
             baseline_device_inputs = (
                 [t.to(device) for t in cpu_inputs] if not use_worker else cpu_inputs
             )

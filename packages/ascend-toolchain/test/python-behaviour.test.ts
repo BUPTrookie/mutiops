@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -163,5 +163,127 @@ print("MANIFEST_ENTRIES_OK")
     );
     const out = execFileSync('python', [script], { stdio: 'pipe' }).toString('utf8');
     expect(out).toContain('MANIFEST_ENTRIES_OK');
+  }, 60_000);
+});
+
+describe('golden dtype contract and high-precision guard', () => {
+  function softmaxContract(): FrozenSpecContract {
+    return {
+      schemaVersion: '1.0',
+      taskId: 'softmax-contract',
+      operatorName: 'Softmax',
+      operatorCategory: 'reduction',
+      mathSpec: 'softmax over the last axis',
+      inputs: [{ name: 'x', dtype: 'FP16', format: 'ND', targetShapes: [[4, 8]] }],
+      outputs: [{ name: 'y', dtype: 'FP16', format: 'ND', targetShapes: [[4, 8]] }],
+      attributes: { axis: -1 },
+      theoreticalCost: { ops: 64, minBytes: 128, dominantUnit: 'vector' },
+      accuracyPolicy: DEFAULT_ACCURACY_POLICY_BY_DTYPE.FP16,
+      deliveryMode: { kind: 'budget_optimal' },
+      frozenFiles: {
+        goldenScriptRelPath: 'golden_reference.py',
+        testCasesRelPath: 'test_cases.json',
+        manifestSha256: 'x',
+      },
+    };
+  }
+
+  const BASELINE = `def compute_baseline(x, axis=-1):
+    xf = x.float()
+    shifted = xf - xf.max(dim=axis, keepdim=True).values
+    exp = torch.exp(shifted)
+    return (exp / exp.sum(dim=axis, keepdim=True)).to(x.dtype)
+`;
+  const STRICT_GOLDEN = `def compute_golden(x, axis=-1):
+    if x.dtype != torch.float16:
+        raise TypeError(f"expected FP16 contract input, got {x.dtype}")
+    xf = x.to(torch.float64)
+    shifted = xf - xf.max(dim=axis, keepdim=True).values
+    exp = torch.exp(shifted)
+    return exp / exp.sum(dim=axis, keepdim=True)
+`;
+  const THROWING_GOLDEN = `def compute_golden(x, axis=-1):
+    raise RuntimeError("deliberate golden explosion")
+`;
+  const LOW_PRECISION_GOLDEN = `def compute_golden(x, axis=-1):
+    return x.to(torch.float16)
+`;
+
+  async function runGeneratedVerifier(goldenBody: string): Promise<{
+    status: number | null;
+    report?: { toolFailure?: boolean; passed?: boolean; error?: string };
+  }> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-py-golden-dtype-'));
+    tempDirs.push(dir);
+    const contract = softmaxContract();
+    await fs.writeFile(path.join(dir, 'golden_reference.py'), `import torch
+${goldenBody}
+${BASELINE}`, 'utf8');
+    const verifyPath = path.join(dir, 'verify_double_golden.py');
+    await fs.writeFile(verifyPath, buildA5DoubleGoldenScript(contract), 'utf8');
+    const goldenPath = path.join(dir, 'golden_reference.py');
+    const runPath = path.join(dir, 'run_verifier.py');
+    await fs.writeFile(
+      runPath,
+      `import importlib.util, json, sys, torch
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+verifier = load("verifier", r"${verifyPath.replaceAll(String.fromCharCode(92), '/')}")
+golden = load("golden", r"${goldenPath.replaceAll(String.fromCharCode(92), '/')}")
+captured = []
+original_emit = verifier._emit
+def emit(report):
+    captured.append(report)
+    original_emit(report)
+verifier._emit = emit
+verifier._verify_frozen_manifest_entries = lambda *args, **kwargs: None
+verifier._load_golden_module = lambda path: golden
+
+def fake_candidate(*tensors, output_specs=None, attrs=None):
+    outputs = golden.compute_golden(*tensors)
+    if not isinstance(outputs, (tuple, list)):
+        outputs = [outputs]
+    actual = [tensor.to(dtype) for tensor, (_shape, dtype) in zip(outputs, output_specs or [])]
+    return actual[0] if len(actual) == 1 else tuple(actual)
+
+verifier._load_candidate_runner = lambda *args, **kwargs: (fake_candidate, 2)
+sys.argv = ["verify", "--work-dir", r"${dir.replaceAll(String.fromCharCode(92), '/')}", "--frozen-dir", r"${dir.replaceAll(String.fromCharCode(92), '/')}", "--abi-version", "2"]
+try:
+    verifier.main()
+except SystemExit:
+    pass
+print("CAPTURED=" + json.dumps(captured[-1] if captured else None))
+`,
+      'utf8',
+    );
+    const result = spawnSync('python', [runPath], { encoding: 'utf8', timeout: 60_000 });
+    const match = /CAPTURED=(.*)$/m.exec(result.stdout);
+    return {
+      status: result.status,
+      ...(match?.[1] ? { report: JSON.parse(match[1]) as { toolFailure?: boolean; passed?: boolean; error?: string } } : {}),
+    };
+  }
+
+  it('passes original-dtype CPU inputs to a strict golden that upcasts internally', async () => {
+    const result = await runGeneratedVerifier(STRICT_GOLDEN);
+    expect(result.report?.toolFailure).toBe(false);
+    expect(result.report?.passed).toBe(true);
+  }, 60_000);
+
+  it('reports toolFailure when compute_golden throws', async () => {
+    const result = await runGeneratedVerifier(THROWING_GOLDEN);
+    expect(result.report?.toolFailure).toBe(true);
+    expect(result.report?.error).toContain('deliberate golden explosion');
+  }, 60_000);
+
+  it('rejects a low-precision floating golden output instead of silently passing', async () => {
+    const result = await runGeneratedVerifier(LOW_PRECISION_GOLDEN);
+    expect(result.report?.toolFailure).toBe(true);
+    expect(result.report?.error).toContain('low-precision');
   }, 60_000);
 });

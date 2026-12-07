@@ -115,6 +115,7 @@ ${formatDtypePolicyTable()}
     - \`def ${goldenFn}(...):\` — high-precision FP64/FP32 reference implementation producing \`G\`.
     - \`def ${baselineFn}(...):\` — same-precision target-dtype reference implementation producing \`B\` (e.g., PyTorch in target dtype).
   - Both functions MUST accept PyTorch \`torch.Tensor\` arguments (plus optional \`eps\` parameter if applicable) and return a \`torch.Tensor\` using PyTorch ops (so they run seamlessly on CPU or NPU tensors without calling \`.numpy()\`).
+  - The verifier calls \`${goldenFn}\` with CPU tensors in their **original contract dtypes** (e.g. FP16/BF16), without pre-upcasting. \`${goldenFn}\` MUST upcast internally to \`torch.float64\` for CPU computation and return a high-precision \`torch.float64\` or \`torch.float32\` tensor. Returning FP16/BF16 from the floating operator golden function is rejected as a tool failure.
 
 ## 4. Roofline Static Cost Derivation Rules (Eq. 4-3)
 - Derive \`theoreticalCost\` analytically from \`mathSpec\` and representative \`targetShapes\` (no runtime profiling):
