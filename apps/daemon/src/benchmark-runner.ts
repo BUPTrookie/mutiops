@@ -396,7 +396,7 @@ export async function runBenchmarkSuite(
   const strategyRegistry = createDefaultStage2Registry();
   const stage2InputFor = (spec: BenchmarkTaskSpec) => {
     const taskBudget = spec.budgetLimit ?? budgetLimit;
-    const stagnationWindowW = spec.stagnationWindowW ?? globalStagnationWindowW;
+    const stagnationWindowW = globalStagnationWindowW ?? spec.stagnationWindowW;
     return {
       strategyOptions: {
         ...(opts.strategyOptions ?? {}),
@@ -537,7 +537,7 @@ export async function runBenchmarkSuite(
           enableOuterLoop: effectiveFlag('enableOuterLoop', globalEnableOuterLoop ?? true),
           stagnationWindowW: effectiveNumber(
             'stagnationWindowW',
-            spec.stagnationWindowW ?? globalStagnationWindowW ?? 2,
+            globalStagnationWindowW ?? spec.stagnationWindowW ?? 2,
           ),
           strategyOptions: resolvedEffective,
         },

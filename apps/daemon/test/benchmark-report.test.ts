@@ -403,6 +403,62 @@ describe('benchmark report evidence', () => {
     expect(fiveJson.config.stagnationWindowW).toBe(3);
   }, 180_000);
 
+  it('lets an explicit global stagnation window override a task-level value', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-bench-window-precedence-'));
+    dirs.push(root);
+    const run = async (label: string, globals: { stagnationWindowW?: number }) => {
+      const home = path.join(root, `${label}-home`);
+      const report = await runBenchmarkSuite({
+        suite: {
+          suiteName: `window-precedence-${label}`,
+          tasks: [
+            {
+              taskId: `bench-window-${label}`,
+              operatorName: 'RmsNorm',
+              requirementPrompt: 'Implement RmsNorm.',
+              stagnationWindowW: 9,
+              strategyOptions: { enableRag: false },
+            },
+          ],
+        },
+        outPath: path.join(root, `${label}.json`),
+        homeDir: home,
+        toolchainMode: 'mock',
+        demoMode: true,
+        concurrency: 1,
+        budgetLimit: { maxEvals: 6, maxWallClockMs: 60_000, maxBranchesK: 2 },
+        ...globals,
+      });
+      const result = report.results[0]!;
+      expect(result.finalState).toBe('S7_DELIVERED');
+      expect(result.requestedConfig?.['stagnationWindowW']).toBe(
+        globals.stagnationWindowW ?? 9,
+      );
+      expect(result.effectiveConfig?.['stagnationWindowW']).toBe(
+        globals.stagnationWindowW ?? 9,
+      );
+      expect(report.config.stagnationWindowW).toBe(globals.stagnationWindowW ?? 9);
+      const json = JSON.parse(await fs.readFile(path.join(root, `${label}.json`), 'utf8')) as {
+        config: { stagnationWindowW: number | string };
+      };
+      expect(json.config.stagnationWindowW).toBe(globals.stagnationWindowW ?? 9);
+      const markdown = await fs.readFile(report.markdownReportPath!, 'utf8');
+      expect(markdown).toContain(
+        `stagnationWindowW=${globals.stagnationWindowW ?? 9}`,
+      );
+      const taskJson = JSON.parse(
+        await fs.readFile(
+          path.join(home, 'tasks', result.taskId, 'task.json'),
+          'utf8',
+        ),
+      ) as { config: { stagnationWindowW: number } };
+      expect(taskJson.config.stagnationWindowW).toBe(globals.stagnationWindowW ?? 9);
+    };
+
+    await run('global-wins', { stagnationWindowW: 7 });
+    await run('task-only', {});
+  }, 120_000);
+
   it('isolates an invalid task config as an ERROR row and keeps valid tasks running', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-bench-strict-'));
     dirs.push(root);
