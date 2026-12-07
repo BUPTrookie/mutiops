@@ -19,6 +19,7 @@ import {
   type BudgetLimit,
   type PrimaryBottleneck,
   type RoleHarnessBinding,
+  type RuntimeProfile,
   type TaskCheckpoint,
   type TaskLifecycleState,
   type TaskMeta,
@@ -92,6 +93,7 @@ export interface RunBenchmarkSuiteOptions {
   npuDeviceIds?: number[];
   demoMode?: boolean;
   roleBindings?: readonly RoleHarnessBinding[];
+  customProfiles?: readonly RuntimeProfile[];
   harnessRegistry?: AgentHarnessRegistry;
   strategyOptions?: Record<string, unknown>;
   runId?: string;
@@ -381,6 +383,7 @@ export async function runBenchmarkSuite(
   const demoMode = opts.demoMode ?? false;
   const npuDeviceIds = opts.npuDeviceIds ?? [0];
   const roleBindings = opts.roleBindings ?? DEFAULT_ROLE_BINDINGS;
+  const customProfiles = opts.customProfiles;
 
   const daemonConfig = getDefaultDaemonConfig({
     homeDir,
@@ -472,8 +475,11 @@ export async function runBenchmarkSuite(
           simulateStage3Rework: false,
           sessionRegistry,
           roleBindings,
+          ...(customProfiles !== undefined ? { customProfiles } : {}),
         })
-      : new DefaultAgentHarnessRegistry(roleBindings));
+      : new DefaultAgentHarnessRegistry(roleBindings, {
+          ...(customProfiles !== undefined ? { customProfiles } : {}),
+        }));
 
   const environment = buildEnvironmentFingerprint(daemonConfig);
   const engine = new DurableWorkflowEngine({

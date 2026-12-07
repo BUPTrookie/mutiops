@@ -33,6 +33,7 @@ import {
 import { describe, expect, it } from 'vitest';
 import {
   analyzeStagnation,
+  buildSubagentTurnPrompt,
   classifyFailure,
   computeBranchPriority,
   createDefaultStage2Registry,
@@ -41,6 +42,7 @@ import {
   LeaderDecisionSchema,
   LeaderSubagentConfigSchema,
   LeaderSubagentDualLoopStrategy,
+  runSubagentBrief,
   SingleHarnessBaselineStrategy,
   type LeaderDecision,
   type LeaderStrategyCheckpoint,
@@ -1997,5 +1999,102 @@ describe('resolveStage2Config', () => {
         'strict',
       ),
     ).toThrow(/Unsupported Stage 2 option "wrongOpt"/);
+  });
+});
+
+describe('tool/infrastructure failure separation', () => {
+  it('baseline verify tool failure yields retryable tool_error without rollback or anti-pattern', async () => {
+    const strategy = new SingleHarnessBaselineStrategy();
+    const host = createScriptedHost({
+      totalEvals: 10,
+      subagentHandler: async () => ({ outputText: 'Edited kernel' }),
+      verifyHandler: async () => ({
+        ...makeDefaultVerifyResult(false),
+        failureSource: 'tool',
+        toolFailure: { phase: 'verify', reason: 'ssh: connect to host: Connection timed out' },
+      }),
+    });
+    const outcome = await strategy.execute(
+      host.context,
+      strategy.configSchema.parse({ maxRounds: 2, localEvalQuotaPerRound: 2 }),
+    );
+    expect(outcome).toMatchObject({
+      kind: 'failed',
+      errorCode: 'TOOLCHAIN_TOOL_ERROR',
+      retryable: true,
+    });
+    expect(host.rollbacks).toHaveLength(0);
+    expect(host.recordedAntiPatterns).toHaveLength(0);
+    expect(host.profileCallsWithOpts).toHaveLength(0);
+    expect(
+      host.emittedEvents.some((e) => e.kind === 'branch.rolled_back'),
+    ).toBe(false);
+  });
+
+  it('subagent build tool failure emits tool_error and preserves the working tree', async () => {
+    const host = createScriptedHost({
+      subagentHandler: async () => ({ outputText: 'Edited kernel' }),
+      buildHandler: async () => ({
+        ok: false,
+        durationMs: 10,
+        exitCode: 255,
+        diagnostics: [],
+        rawLogRef: 'stage2/logs/build-tool.log',
+        failureSource: 'tool',
+        toolFailure: { phase: 'build', reason: 'ssh connection reset' },
+      }),
+    });
+    const branch = await host.context.workspace.createBranch('arch-tool', undefined);
+    const brief = {
+      briefId: 'brief-tool',
+      branchId: branch.branchId,
+      loopKind: 'initial_impl' as const,
+      objective: 'Implement RmsNorm',
+      ragSnippets: [],
+      constraints: [],
+      maxLocalEvalBudget: 2,
+    };
+    const result = await runSubagentBrief(
+      host.context,
+      brief,
+      LeaderSubagentConfigSchema.parse({ maxRounds: 1 }),
+      { round: 1, branchWorkspace: branch, pendingSteering: [] },
+    );
+    expect(result.summary.outcome).toBe('tool_error');
+    expect(result.summary.toolFailure).toEqual({
+      phase: 'build',
+      reason: 'ssh connection reset',
+    });
+    expect(result.summary.evalsConsumed).toBe(0);
+    expect(result.deadEndRecorded).toBeUndefined();
+    expect(host.rollbacks).toHaveLength(0);
+    expect(host.recordedAntiPatterns).toHaveLength(0);
+    expect(host.getBudget().usedEvals).toBe(0);
+  });
+});
+
+describe('subagent prompt without injectable MCP', () => {
+  it('hands A5 evaluation to the host and omits MCP quota/tool claims', () => {
+    const prompt = buildSubagentTurnPrompt(
+      {
+        briefId: 'brief-no-mcp',
+        branchId: 'arch-0',
+        loopKind: 'initial_impl',
+        objective: 'Implement Softmax',
+        ragSnippets: [],
+        constraints: [],
+        maxLocalEvalBudget: 3,
+      },
+      {
+        round: 1,
+        worktreePath: '/tmp/branch',
+        operatorName: 'Softmax',
+        pendingSteering: [],
+        hasInjectableMcp: false,
+      },
+    );
+    expect(prompt).not.toContain('Local MCP Eval Budget');
+    expect(prompt).toContain('The host will run the authoritative A5 remote build');
+    expect(prompt).toContain('Skip local CANN/MCP probing');
   });
 });

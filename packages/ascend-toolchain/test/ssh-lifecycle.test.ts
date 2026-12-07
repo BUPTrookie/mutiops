@@ -226,3 +226,60 @@ describe('SSH lifecycle binary transport', () => {
     expect(await fs.readFile(path.join(workDir, 'build', 'libmultiops_op.so'))).toEqual(old);
   });
 });
+
+describe('SSH pre-connection retry bounds', () => {
+  async function retryWorkDir(): Promise<string> {
+    const workDir = await tempDir('multiops-ssh-retry-bound-');
+    await fs.mkdir(path.join(workDir, 'op_kernel'), { recursive: true });
+    await fs.writeFile(path.join(workDir, 'op_kernel', 'k.cpp'), '// k\n', 'utf8');
+    return workDir;
+  }
+
+  const preconnect = {
+    exitCode: 255,
+    stdout: '',
+    stderr: 'ssh: connect to host fake-a5 port 22: Connection timed out',
+    durationMs: 1,
+  };
+
+  it('exhausts retries within the remaining deadline and preserves the original error', async () => {
+    const workDir = await retryWorkDir();
+    let sshAttempts = 0;
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@fake-a5',
+      commandExecutor: async (req) => {
+        if (req.command === 'tar') {
+          return { exitCode: 0, stdout: '', stdoutBuffer: TAR, stderr: '', durationMs: 1 };
+        }
+        sshAttempts += 1;
+        return preconnect;
+      },
+    });
+    const result = await runner.build({ workDir, timeoutMs: 2_500 });
+    expect(result.ok).toBe(false);
+    expect(result.failureSource).toBe('tool');
+    expect(result.rawLog).toContain('Connection timed out');
+    expect(sshAttempts).toBe(2); // 1s retry fits, 2s retry exceeds the remaining deadline
+  }, 15_000);
+
+  it('aborts during backoff without starting another SSH attempt', async () => {
+    const workDir = await retryWorkDir();
+    const controller = new AbortController();
+    let sshAttempts = 0;
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@fake-a5',
+      commandExecutor: async (req) => {
+        if (req.command === 'tar') {
+          return { exitCode: 0, stdout: '', stdoutBuffer: TAR, stderr: '', durationMs: 1 };
+        }
+        sshAttempts += 1;
+        setTimeout(() => controller.abort('cancel during retry'), 100);
+        return preconnect;
+      },
+    });
+    await expect(
+      runner.build({ workDir, timeoutMs: 10_000, signal: controller.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(sshAttempts).toBe(1);
+  }, 15_000);
+});

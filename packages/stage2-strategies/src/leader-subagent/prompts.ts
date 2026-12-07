@@ -72,11 +72,12 @@ export function historyToAscendTrace(
       h.summary.changeSummary.includes('[companion exemption') ||
       (pkg !== undefined && pkg.k < pkg.n && h.summary.outcome === 'promoted');
 
-    const verdict: AscendRoundTraceEntry['verdict'] = isIntermediateExemption
-      ? 'NEUTRAL'
-      : h.summary.outcome === 'promoted'
-        ? 'KEEP'
-        : 'REVERT';
+    const verdict: AscendRoundTraceEntry['verdict'] =
+      isIntermediateExemption || h.summary.outcome === 'tool_error'
+        ? 'NEUTRAL'
+        : h.summary.outcome === 'promoted'
+          ? 'KEEP'
+          : 'REVERT';
 
     const metrics: CandidateMetrics | undefined =
       h.summary.metrics || h.summary.profilingFeatures
@@ -303,7 +304,7 @@ export function buildSubagentStaticBrief(
     `# Stage 2 Subagent Execution Brief`,
     `You are executing an isolated Ascend C engineering task on branch \`${brief.branchId}\`.`,
     `Do NOT run web searches or browse external documentation; rely strictly on the local worktree files, Ascend C CANN headers, and the provided RAG snippets.`,
-    `Use scoped MCP tools (\`ascend_build\`, \`ascend_verify\`, \`ascend_profile\`) sparingly within maxLocalEvalBudget=${brief.maxLocalEvalBudget} (never pass \`clean: true\` to \`ascend_build\`; the host deterministically runs the full build, accuracy/msSanitizer verify, and msprof benchmark right after you return).`,
+    `When scoped MCP tools are exposed, use them sparingly; the host remains the authoritative evaluator and runs the full build, accuracy/msSanitizer verify, and msprof benchmark after you return.`,
     `If splitting a coupled refactor across multiple turns, declare \`part k of n\` explicitly (intermediate steps \`k < n\` are exempt from latency-regression rollback, while accuracy and msSanitizer failures still hard-rollback).`,
     `Never modify files in the read-only frozen directory (${ctx.frozenDirReadOnlyPath}).`,
     formatFrozenContractMarkdown(ctx.frozenContract, ctx.frozenDirReadOnlyPath),
@@ -344,6 +345,7 @@ export function buildSubagentTurnPrompt(
     antiPatterns?: readonly RagSnippet[];
     crossoverHints?: readonly string[];
     constantOutputWarning?: boolean;
+    hasInjectableMcp?: boolean;
   },
 ): string {
   const snakeOp = options.operatorName ? toSnakeCaseOp(options.operatorName) : undefined;
@@ -362,7 +364,9 @@ export function buildSubagentTurnPrompt(
     `- Loop Kind: ${brief.loopKind}`,
     `- Base Candidate Ref: ${brief.baseCandidateRef ?? 'none (fresh branch)'}`,
     `- Objective: ${brief.objective}`,
-    `- Local MCP Eval Budget: ${brief.maxLocalEvalBudget}`,
+    ...(options.hasInjectableMcp === false
+      ? []
+      : [`- Local MCP Eval Budget: ${brief.maxLocalEvalBudget}`]),
   ];
 
   if (brief.architecturePlan) {
@@ -409,9 +413,15 @@ export function buildSubagentTurnPrompt(
     sections.push(`## Human Live Steering\n${formatSteeringMessages(options.pendingSteering)}`);
   }
 
-  sections.push(
-    `## Deliverable\nEdit the Ascend C kernel files cleanly inside your branch worktree (${options.worktreePath ?? 'current working directory'}), optionally run ONE fast \`ascend_build({ clean: false })\` sanity check via MCP (consumes 0 eval budget; never pass \`clean: true\`, do NOT run web searches, and do NOT burn multiple slow MCP rounds—the host automatically runs authoritative \`build -> verifyAccuracyAndMemory -> benchmarkAndProfile\` immediately after your turn returns), and return a concise summary of changes made. Never modify \`frozen/\` or \`python/verify_double_golden.py\` and never hardcode test shapes.`,
-  );
+  if (options.hasInjectableMcp === false) {
+    sections.push(
+      `## Deliverable\nEdit the Ascend C kernel source inside your branch worktree (${options.worktreePath ?? 'current working directory'}) while preserving the frozen contract, then return a concise summary of changes. The host will run the authoritative A5 remote build, double-golden accuracy, msSanitizer and device timing immediately after your turn. Skip local CANN/MCP probing and additional simulation scripts. Never modify \`frozen/\` or \`python/verify_double_golden.py\` and never hardcode test shapes.`,
+    );
+  } else {
+    sections.push(
+      `## Deliverable\nEdit the Ascend C kernel files cleanly inside your branch worktree (${options.worktreePath ?? 'current working directory'}), optionally run ONE fast \`ascend_build({ clean: false })\` sanity check via MCP (consumes 0 eval budget; never pass \`clean: true\`, do NOT run web searches, and do NOT burn multiple slow MCP rounds—the host automatically runs authoritative \`build -> verifyAccuracyAndMemory -> benchmarkAndProfile\` immediately after your turn returns), and return a concise summary of changes made. Never modify \`frozen/\` or \`python/verify_double_golden.py\` and never hardcode test shapes.`,
+    );
+  }
 
   return sections.join('\n\n');
 }

@@ -67,6 +67,19 @@ export interface ScopedMcpEndpoint {
 }
 
 /**
+ * Only real HTTP(S) relay endpoints can be injected into child CLI/ACP runtimes.
+ * `mcp://local-relay/...` is an in-process descriptor used by demo/tests/host invokeTool.
+ */
+export function isInjectableHttpMcpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Unified task input envelope passed into Layer 2 heterogeneous agent harness adapters.
  */
 export interface AgentTaskEnvelope {

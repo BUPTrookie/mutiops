@@ -268,13 +268,16 @@ export function buildForgeSubagentBrief(
     branchId: string;
     maxLocalEvalBudget: number;
     ragSnippets: readonly RagKnowledgeSnippet[];
+    hasInjectableMcp?: boolean;
   },
 ): string {
   const sections = [
     `# Forge-Ascend Subagent Execution Brief`,
     [
       `You are executing an isolated Ascend C engineering step on branch \`${options.branchId}\`.`,
-      `Use scoped MCP tools (\`ascend_build\`, \`ascend_verify\`, \`ascend_profile\`) within maxLocalEvalBudget=${options.maxLocalEvalBudget}.`,
+      options.hasInjectableMcp === false
+        ? `When MCP tools are not injected, edit the Ascend C source and return a concise summary; the host runs build, accuracy/msSanitizer and profiling.`
+        : `Use scoped MCP tools (\`ascend_build\`, \`ascend_verify\`, \`ascend_profile\`) within maxLocalEvalBudget=${options.maxLocalEvalBudget}.`,
       `Never modify files under \`${ctx.frozenDirReadOnlyPath}\` or \`frozen/\` and never hardcode input shapes.`,
     ].join('\n'),
     [
@@ -316,6 +319,7 @@ export function buildForgeSubagentTurnPrompt(
     antiPatterns?: readonly RagSnippet[];
     deadEndDirections?: readonly DeadEndDirection[];
     constantOutputWarning?: boolean;
+    hasInjectableMcp?: boolean;
   },
 ): string {
   const batchLines = options.decisionBatch.map(
@@ -338,7 +342,9 @@ export function buildForgeSubagentTurnPrompt(
       filesDescription,
       `- Base Candidate Ref: ${options.baseCandidateRef ?? 'none (pre-green initialization)'}`,
       `- Lineage Green: ${options.lineageGreen}`,
-      `- Local MCP Eval Budget: ${options.maxLocalEvalBudget}`,
+      ...(options.hasInjectableMcp === false
+        ? []
+        : [`- Local MCP Eval Budget: ${options.maxLocalEvalBudget}`]),
     ].join('\n'),
     `## Assigned Decision Batch\n${batchLines.join('\n')}`,
   ];
@@ -395,7 +401,9 @@ export function buildForgeSubagentTurnPrompt(
   }
 
   sections.push(
-    `## Deliverable\nImplement the assigned decision batch in \`${options.worktreePath}\`, verify via scoped MCP tools if needed, and return an objective structural change summary (plus any \`[PLACEHOLDER: ...]\`, \`[RESTORED: ...]\`, or \`part k of n\` markers).`,
+    options.hasInjectableMcp === false
+      ? `## Deliverable\nImplement the assigned decision batch in \`${options.worktreePath}\`, preserving the frozen contract, and return an objective structural change summary. The host runs the authoritative A5 build, accuracy/msSanitizer and profiling after your turn; skip local CANN/MCP probes.`
+      : `## Deliverable\nImplement the assigned decision batch in \`${options.worktreePath}\`, verify via scoped MCP tools if needed, and return an objective structural change summary (plus any \`[PLACEHOLDER: ...]\`, \`[RESTORED: ...]\`, or \`part k of n\` markers).`,
   );
 
   return sections.join('\n\n');

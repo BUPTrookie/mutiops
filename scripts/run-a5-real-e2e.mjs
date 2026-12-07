@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   BenchmarkSuiteFileSchema,
+  loadDaemonConfig,
   runBenchmarkSuite,
 } from '@multiops/daemon';
 
@@ -15,7 +16,7 @@ const TOOLCHAIN_MODE = (process.env.MULTIOPS_A5_TOOLCHAIN ?? 'ssh-cann')
   .toLowerCase();
 
 function parseArgs(argv) {
-  const opts = { suite: undefined, out: undefined, dryRun: false, help: false };
+  const opts = { suite: undefined, out: undefined, config: undefined, dryRun: false, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === '--dry-run') opts.dryRun = true;
@@ -24,6 +25,8 @@ function parseArgs(argv) {
     else if (token.startsWith('--suite=')) opts.suite = token.slice('--suite='.length);
     else if (token === '--out') opts.out = argv[++i];
     else if (token.startsWith('--out=')) opts.out = token.slice('--out='.length);
+    else if (token === '--config') opts.config = argv[++i];
+    else if (token.startsWith('--config=')) opts.config = token.slice('--config='.length);
     else throw new Error(`Unknown argument: ${token}`);
   }
   return opts;
@@ -60,6 +63,47 @@ async function main() {
   const suite = await loadSuite(opts.suite);
   const tasks = Array.isArray(suite) ? suite : suite.tasks;
 
+  let daemonConfig;
+  if (opts.config !== undefined) {
+    const configPath = path.resolve(opts.config);
+    // An explicitly requested config file must exist; do not silently fall back.
+    await fs.access(configPath);
+    daemonConfig = await loadDaemonConfig(configPath);
+  }
+
+  const configuredSsh = daemonConfig?.sshCannOptions;
+  const resolvedSshTarget = SSH_TARGET || configuredSsh?.sshTarget || '';
+  const envOr = (name, fallback) => {
+    const value = (process.env[name] ?? '').trim();
+    return value.length > 0 ? value : fallback;
+  };
+  const effectiveSshOptions =
+    TOOLCHAIN_MODE === 'ssh-cann'
+      ? {
+          ...(configuredSsh ?? {}),
+          sshTarget: resolvedSshTarget,
+          remoteWorkRoot:
+            envOr('MULTIOPS_A5_REMOTE_WORK_ROOT', undefined) ?? configuredSsh?.remoteWorkRoot,
+          cannEnvScript:
+            envOr('MULTIOPS_A5_CANN_ENV_SCRIPT', undefined) ?? configuredSsh?.cannEnvScript,
+          pythonBin: envOr('MULTIOPS_A5_PYTHON_BIN', undefined) ?? configuredSsh?.pythonBin,
+          npuArch:
+            envOr('MULTIOPS_A5_NPU_ARCH', undefined) ?? configuredSsh?.npuArch ?? 'dav-3510',
+          socVersion:
+            envOr('MULTIOPS_A5_SOC_VERSION', undefined) ??
+            configuredSsh?.socVersion ??
+            'Ascend950DT_9582',
+          defaultDeviceId: String(NPU_DEVICE_ID),
+        }
+      : undefined;
+  const prunedSshOptions =
+    effectiveSshOptions !== undefined
+      ? Object.fromEntries(
+          Object.entries(effectiveSshOptions).filter(([, value]) => value !== undefined),
+        )
+      : undefined;
+
+
   if (opts.dryRun) {
     const outPath = path.resolve(opts.out);
     const plan = {
@@ -69,7 +113,16 @@ async function main() {
       sourcePath: path.resolve(opts.suite),
       taskCount: tasks.length,
       tasks,
-      sshTargetProvided: SSH_TARGET.length > 0,
+      sshTargetProvided: (SSH_TARGET || daemonConfig?.sshCannOptions?.sshTarget || '').length > 0,
+      configPath: opts.config !== undefined ? path.resolve(opts.config) : undefined,
+      roleBindings:
+        daemonConfig?.defaultRoleBindings.map((binding) => ({
+          role: binding.role,
+          instanceId: binding.instanceId,
+          presetId: binding.presetId,
+        })) ?? undefined,
+      customProfileCount: daemonConfig?.customProfiles.length ?? 0,
+      sshCannOptions: prunedSshOptions ?? undefined,
       externalConnections: 0,
       generatedAt: new Date().toISOString(),
     };
@@ -79,10 +132,11 @@ async function main() {
     return;
   }
 
-  if (SSH_TARGET.length === 0 && TOOLCHAIN_MODE === 'ssh-cann') {
-    throw new Error('MULTIOPS_SSH_TARGET is required for real A5 execution');
+  if (resolvedSshTarget.length === 0 && TOOLCHAIN_MODE === 'ssh-cann') {
+    throw new Error(
+      'ssh-cann requires MULTIOPS_SSH_TARGET or sshCannOptions.sshTarget in --config',
+    );
   }
-
   const runId = `run-${new Date().toISOString().replace(/[:.]/g, '-')}`;
   const runHome = path.join(REAL_A5_HOME, 'a5-e2e', runId);
   await fs.mkdir(runHome, { recursive: true });
@@ -103,16 +157,13 @@ async function main() {
         : {}),
     concurrency: 1,
     npuDeviceIds: [NPU_DEVICE_ID],
-    ...(TOOLCHAIN_MODE === 'ssh-cann'
+    ...(daemonConfig !== undefined
       ? {
-          sshCannOptions: {
-            sshTarget: SSH_TARGET,
-            defaultDeviceId: String(NPU_DEVICE_ID),
-            npuArch: process.env.MULTIOPS_A5_NPU_ARCH ?? 'dav-3510',
-            socVersion: process.env.MULTIOPS_A5_SOC_VERSION ?? 'Ascend950DT_9582',
-          },
+          roleBindings: daemonConfig.defaultRoleBindings,
+          customProfiles: daemonConfig.customProfiles,
         }
       : {}),
+    ...(prunedSshOptions !== undefined ? { sshCannOptions: prunedSshOptions } : {}),
   });
 
   const failed = report.results.filter(

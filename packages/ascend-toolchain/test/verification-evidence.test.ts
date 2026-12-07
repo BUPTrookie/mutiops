@@ -68,14 +68,13 @@ function effectiveAbi(options: FixtureOptions): number {
 }
 
 function extractArtifactPath(command: string): string {
-  const suffix = 'libmultiops_op.so';
-  const end = command.lastIndexOf(suffix);
+  const end = command.lastIndexOf('libmultiops_op.so');
   if (end < 0) return '';
   const marker = command.lastIndexOf('--artifact-path', end);
   if (marker < 0) return '';
-  const raw = command.slice(marker + '--artifact-path'.length, end + suffix.length).trim();
-  const pathStart = raw.search(/[A-Za-z]:[\\/]|\//);
-  return pathStart >= 0 ? raw.slice(pathStart) : '';
+  const raw = command.slice(marker + '--artifact-path'.length);
+  const match = /([A-Za-z]:[\\/][^'"\s]*?libmultiops_op\.so|\/[^'"\s]*?libmultiops_op\.so)/.exec(raw);
+  return match?.[1] ?? '';
 }
 function makeAccuracy(executed: readonly string[], passed = true): AccuracyResult {
   return {
@@ -170,6 +169,24 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
     const cmd = req.args.at(-1) ?? '';
     sshCommands.push(cmd);
 
+    if (cmd.includes('__MULTIOPS_CACHE_SHA__')) {
+      return {
+        exitCode: 0,
+        stdout: `__MULTIOPS_CACHE_SHA__so=${ELF_SHA} san=${ELF_SHA}\n__MULTIOPS_CACHE_FILES__ready\n`,
+        stderr: '',
+        durationMs: 1,
+      };
+    }
+    if (cmd.includes('__MULTIOPS_ARTIFACT_SHA__')) {
+      return {
+        exitCode: 0,
+        stdout: '',
+        stdoutBuffer: ELF_BYTES,
+        stderr: `__MULTIOPS_ARTIFACT_SHA__${ELF_SHA}\n`,
+        durationMs: 1,
+      };
+    }
+
     // ABI probe emitted by the runner's python one-liner.
     if (cmd.includes('__MULTIOPS_ABI__')) {
       // The remote shell must cd into the remote workspace, never a Windows local path.
@@ -213,7 +230,12 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
       const elf = ELF_BYTES;
       return { exitCode: 0, stdout: elf.toString('latin1'), stderr: '', stdoutBuffer: elf, durationMs: 1 };
     }
-    if (cmd.includes('sha256sum')) {
+    if (
+      cmd.includes('sha256sum') &&
+      !cmd.includes('mssanitizer') &&
+      !cmd.includes('msprof') &&
+      !cmd.includes('verify_double_golden')
+    ) {
       let sha = ELF_SHA;
       if (cmd.includes('build_san')) {
         sanShaCalls += 1;
@@ -275,7 +297,13 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
       } else if (custom !== undefined) {
         stdout = custom;
       }
-      return { exitCode: options.accuracyExit ?? 0, stdout, stderr: '', durationMs: 2 };
+      return {
+        exitCode: options.accuracyExit ?? 0,
+        stdout,
+        stderr: `__MULTIOPS_SAN_PRE_SHA__${options.sanPreflightShaOverride ?? ELF_SHA}
+`,
+        durationMs: 2,
+      };
     }
     if (cmd.includes('mssanitizer')) {
       const sanitizerExecuted = options.sanitizerExecuted ?? executed;
@@ -285,7 +313,7 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
         stdout:
           options.sanitizerStdout ??
           `[mssanitizer] Sanitizer finished. No error detected.\nmultiops_bench ok (${sanitizerExecuted.length} cases: ${sanitizerExecuted.join(',')}) abi=${effectiveAbi(options)} artifact=${sanPath}`,
-        stderr: '',
+        stderr: `__MULTIOPS_SAN_PRE_SHA__${options.sanPreflightShaOverride ?? ELF_SHA}\n__MULTIOPS_SAN_POST_SHA__${ELF_SHA}\n__MULTIOPS_SAN_RC__${options.sanitizerExit ?? 0}\n`,
         durationMs: 2,
       };
     }
@@ -764,16 +792,21 @@ describe('runner-owned execution & provenance (recheck #1/#2/#5/#6)', () => {
     expect(fx.sshCommands.some((c) => c.includes('--abi-version 1'))).toBe(true);
     // Phase 1 builds only the shared library; the ABI probe happens before the v1 harness
     // is generated and the full build runs, so a v1-only library never fails linking.
-    const firstBuildIndex = fx.sshCommands.findIndex(
-      (c) => c.includes('cmake --build') && c.includes('.multiops-runner/driver'),
+    // The first SSH phase performs configure + library-only build + ABI probe together.
+    const phase1Index = fx.sshCommands.findIndex(
+      (c) => c.includes('cmake --build') && c.includes('--target multiops_op'),
     );
-    const probeIndex = fx.sshCommands.findIndex((c) => c.includes('__MULTIOPS_ABI__'));
+    expect(phase1Index).toBeGreaterThanOrEqual(0);
+    expect(fx.sshCommands[phase1Index]).toContain('.multiops-runner/driver');
+    expect(fx.sshCommands[phase1Index]).toContain('__MULTIOPS_ABI__');
     const laterBuildIndex = fx.sshCommands.findIndex(
-      (c, i) => i > firstBuildIndex && c.includes('cmake --build') && c.includes('.multiops-runner/driver'),
+      (c, i) =>
+        i > phase1Index &&
+        c.includes('cmake --build') &&
+        c.includes('.multiops-runner/driver') &&
+        !c.includes('--target multiops_op'),
     );
-    expect(fx.sshCommands[firstBuildIndex]).toContain('--target multiops_op');
-    expect(firstBuildIndex).toBeLessThan(probeIndex);
-    expect(probeIndex).toBeLessThan(laterBuildIndex);
+    expect(laterBuildIndex).toBeGreaterThan(phase1Index);
   });
 
   it('rejects an unknown ABI version before any verification command', async () => {
@@ -823,10 +856,10 @@ describe('single immutable build & candidate isolation (recheck #3)', () => {
       expectedManifestSha256: 'manifest-fixture',
     });
     expect(result.passed).toBe(true);
-    // Two-phase normal build (library-only, then ABI harness) plus one sanitizer build;
+    // One phase builds library+probe; one phase builds normal and sanitizer harnesses.
     // verify/profile reuse the cache.
     const buildCommands = fx.sshCommands.filter((c) => c.includes('cmake --build'));
-    expect(buildCommands).toHaveLength(3);
+    expect(buildCommands).toHaveLength(2);
     const driverRoot = path.join(cleanDir, '.multiops-runner', 'driver');
     await expect(fs.access(path.join(driverRoot, 'build', 'libmultiops_op.so'))).resolves.toBeUndefined();
     await expect(fs.access(path.join(driverRoot, 'build_san', 'libmultiops_op.so'))).resolves.toBeUndefined();
@@ -865,7 +898,8 @@ describe('single immutable build & candidate isolation (recheck #3)', () => {
     // The trusted verifier parent stays outside the wrapper and only passes the isolation
     // command down to its candidate worker.
     const verifierCommand = fx.sshCommands.find((c) => c.includes('verify_double_golden.py'))!;
-    expect(verifierCommand.startsWith("bash -lc 'flock -w")).toBe(true);
+    expect(verifierCommand).toContain('__MULTIOPS_REMOTE_STARTED__');
+    expect(verifierCommand).toContain('flock -w');
     expect(verifierCommand).toContain('source');
     expect(verifierCommand).not.toContain("'runuser' '-u' 'multiops-worker' '--' 'bash");
     expect(verifierCommand).toContain('--isolation-command');
@@ -1205,6 +1239,117 @@ describe('Stage 2 MCP profile forwards the task frozen directory (recheck #5)', 
     expect(res.ok).toBe(true);
     expect(seen).toEqual([frozenDir]);
     budget.dispose();
+  }, 30_000);
+});
+
+describe('SSH handshake budgets', () => {
+  it('keeps cold and warm verify/profile call counts within the planned budget', async () => {
+    const fx = await setupFixture();
+    let result = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+    });
+    expect(result.ok).toBe(true);
+    expect(fx.sshCommands).toHaveLength(9); // cold full verify + sanitizer
+    fx.sshCommands.length = 0;
+
+    result = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+    });
+    expect(result.ok).toBe(true);
+    expect(fx.sshCommands).toHaveLength(4); // warm full verify + sanitizer
+    fx.sshCommands.length = 0;
+
+    result = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+      smokeOnly: true,
+      maxRung: 'rung1_smoke',
+    });
+    expect(result.ok).toBe(true);
+    expect(fx.sshCommands).toHaveLength(3); // warm smoke
+    fx.sshCommands.length = 0;
+
+    const profile = await fx.runner.benchmarkAndProfile({
+      workDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+    });
+    expect(profile.ok).toBe(true);
+    expect(fx.sshCommands).toHaveLength(5); // 3 + one msprof per two frozen cases
+    fx.sshCommands.length = 0;
+
+    const cold = await setupFixture();
+    const smoke = await cold.runner.verifyAccuracyAndMemory({
+      workDir: cold.workDir,
+      contract: makeContract(),
+      frozenDirPath: cold.frozenDir,
+      smokeOnly: true,
+      maxRung: 'rung1_smoke',
+    });
+    expect(smoke.ok).toBe(true);
+    expect(cold.sshCommands).toHaveLength(8); // cold smoke
+    cold.sshCommands.length = 0;
+    const coldProfileFx = await setupFixture();
+    const coldProfile = await coldProfileFx.runner.benchmarkAndProfile({
+      workDir: coldProfileFx.workDir,
+      contract: makeContract(),
+      frozenDirPath: coldProfileFx.frozenDir,
+    });
+    expect(coldProfile.ok).toBe(true);
+    expect(coldProfileFx.sshCommands).toHaveLength(10); // cold profile: 8 + one msprof per two cases
+  });
+});
+
+describe('SSH pre-connection retry', () => {
+  it('retries only clear pre-connection failures and preserves started-device semantics', async () => {
+    const workDir = await createTempDir('multiops-ssh-retry-');
+    await fs.mkdir(path.join(workDir, 'op_kernel'), { recursive: true });
+    await fs.writeFile(path.join(workDir, 'op_kernel', 'k.cpp'), '// k\n', 'utf8');
+    const ELF = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x01]);
+    const sha = createHash('sha256').update(ELF).digest('hex');
+    let attempts = 0;
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@fake-a5',
+      commandExecutor: async (req) => {
+        if (req.command === 'tar') {
+          return {
+            exitCode: 0,
+            stdout: '',
+            stderr: '',
+            stdoutBuffer: Buffer.from('tar'),
+            durationMs: 1,
+          };
+        }
+        attempts += 1;
+        if (attempts <= 2) {
+          return {
+            exitCode: 255,
+            stdout: '',
+            stderr: 'ssh: connect to host fake-a5 port 22: Connection timed out',
+            durationMs: 1,
+          };
+        }
+        const cmd = req.args.at(-1) ?? '';
+        if (cmd.includes('__MULTIOPS_ARTIFACT_SHA__')) {
+          return {
+            exitCode: 0,
+            stdout: '',
+            stdoutBuffer: ELF,
+            stderr: `__MULTIOPS_ARTIFACT_SHA__${sha}\n`,
+            durationMs: 1,
+          };
+        }
+        return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 };
+      },
+    });
+    const build = await runner.build({ workDir, timeoutMs: 10_000 });
+    expect(build.ok).toBe(true);
+    expect(attempts).toBeGreaterThanOrEqual(4); // two retries + successful upload/build/pull
   }, 30_000);
 });
 

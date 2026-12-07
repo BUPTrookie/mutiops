@@ -89,6 +89,7 @@ export const RunSummaryOutcomeSchema = z.enum([
   'reverted_perf_regression',
   'build_failed',
   'budget_reached',
+  'tool_error',
 ]);
 
 export type RunSummaryOutcome = z.infer<typeof RunSummaryOutcomeSchema>;
@@ -114,6 +115,13 @@ export const RunSummaryAntiPatternSchema = z.object({
 
 export type RunSummaryAntiPattern = z.infer<typeof RunSummaryAntiPatternSchema>;
 
+export const RunSummaryToolFailureSchema = z.object({
+  phase: z.enum(['build', 'verify', 'profile']),
+  reason: z.string().min(1),
+});
+
+export type RunSummaryToolFailure = z.infer<typeof RunSummaryToolFailureSchema>;
+
 /**
  * Payload 3: Stage 2 Subagent -> Leader distilled run summary (keeps raw logs out of Leader context).
  */
@@ -129,6 +137,7 @@ export const RunSummarySchema = z.object({
   antiPatternLearned: RunSummaryAntiPatternSchema.optional(),
   failureClass: FailureClassSchema.optional(),
   triageAction: TriageActionSchema.optional(),
+  toolFailure: RunSummaryToolFailureSchema.optional(),
   achievedRung: FidelityRungSchema.optional(),
   evalsConsumed: z.number().int().nonnegative(),
   rawLogRef: z.string().min(1),

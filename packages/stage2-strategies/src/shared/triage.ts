@@ -36,6 +36,14 @@ export interface DecideTriageActionInput {
   canOuterRefactor?: boolean;
 }
 
+/** True when a host toolchain result is an infrastructure/tool fault, not a candidate fault. */
+export function isToolFailure(result?: {
+  failureSource?: 'candidate' | 'tool';
+  toolFailure?: { reason: string };
+}): boolean {
+  return result?.failureSource === 'tool' || result?.toolFailure !== undefined;
+}
+
 const RECOVERABLE_DEBUG_FAILURES: ReadonlySet<FailureClass> = new Set<FailureClass>([
   'compile_error',
   'near_miss_accuracy',

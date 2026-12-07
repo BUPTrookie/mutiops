@@ -11,12 +11,13 @@ import {
   type TaskBrief,
   type TriageAction,
 } from '@multiops/contracts';
-import type {
-  AgentSessionHandle,
-  BranchWorkspaceHandle,
-  CandidateSnapshot,
-  HumanSteeringMessage,
-  Stage2HostContext,
+import {
+  isInjectableHttpMcpUrl,
+  type AgentSessionHandle,
+  type BranchWorkspaceHandle,
+  type CandidateSnapshot,
+  type HumanSteeringMessage,
+  type Stage2HostContext,
 } from '@multiops/stage2-spi';
 import { detectConstantOutputError, extractPackageProgress } from '../forge-ascend/dag.js';
 import {
@@ -37,6 +38,7 @@ import {
   classifyFailure,
   decideTriageAction,
   formatTriageFeedback,
+  isToolFailure,
 } from '../shared/triage.js';
 import type { LeaderSubagentConfig } from './config.js';
 import type { RoundHistoryEntry } from './leader-policy.js';
@@ -138,6 +140,28 @@ function resolvePackageProgress(
  * 4. Runs DRDebug failure classification & triage (`debug_resume` preserves worktree edits; exhausted retries
  *    rollback, record dead-end, and persist anti-patterns for all failure classes including `compile_error`).
  */
+function toolErrorSummary(params: {
+  brief: TaskBrief;
+  dispatchId: string;
+  phase: 'build' | 'verify' | 'profile';
+  reason: string;
+  achievedRung?: FidelityRung;
+  evalsConsumed: number;
+  rawLogRef: string;
+}): RunSummary {
+  return RunSummarySchema.parse({
+    briefId: params.brief.briefId,
+    dispatchId: params.dispatchId,
+    branchId: params.brief.branchId,
+    outcome: 'tool_error',
+    changeSummary: `Host tool failure during ${params.phase}: ${params.reason}. Current candidate edits are preserved and host evaluation is pending.`,
+    toolFailure: { phase: params.phase, reason: params.reason },
+    ...(params.achievedRung !== undefined ? { achievedRung: params.achievedRung } : {}),
+    evalsConsumed: params.evalsConsumed,
+    rawLogRef: params.rawLogRef,
+  });
+}
+
 export async function runSubagentBrief(
   ctx: Stage2HostContext,
   brief: TaskBrief,
@@ -154,6 +178,7 @@ export async function runSubagentBrief(
     maxEvalQuota: brief.maxLocalEvalBudget,
     allowRag: config.enableRag && ctx.rag.enabled,
   });
+  const hasInjectableMcp = isInjectableHttpMcpUrl(mcpRelay.url);
 
   const priorTrace = options.recentHistory ? historyToAscendTrace(options.recentHistory) : [];
   const priorConstantOutputFlag = detectConstantOutputError(priorTrace, 3);
@@ -186,6 +211,7 @@ export async function runSubagentBrief(
           antiPatterns: options.antiPatterns,
           crossoverHints: options.crossoverHints,
           constantOutputWarning: priorConstantOutputFlag,
+          hasInjectableMcp,
         }),
         mcpEndpoints: [mcpRelay],
         timeoutMs: config.subagentTimeoutMs,
@@ -333,6 +359,24 @@ export async function runSubagentBrief(
 
   if (evalResult.stage === 'build_failed') {
     const buildRes = evalResult.buildRes;
+    if (isToolFailure(buildRes)) {
+      const summary = toolErrorSummary({
+        brief,
+        dispatchId,
+        phase: 'build',
+        reason: buildRes.toolFailure?.reason ?? 'host build tooling failure',
+        achievedRung: evalResult.achievedRung,
+        evalsConsumed: totalEvalsConsumed,
+        rawLogRef: buildRes.rawLogRef,
+      });
+      await ctx.state.emitEvent({
+        kind: 'dispatch.completed',
+        dispatchId,
+        branchId: brief.branchId,
+        summary,
+      });
+      return { summary, interrupted: false, achievedRung: evalResult.achievedRung };
+    }
     const buildSummary = summarizeBuildFailure(buildRes);
     const failureClass = classifyFailure({ build: buildRes }) ?? 'compile_error';
     const triageAction = decideTriageAction({
@@ -470,6 +514,24 @@ export async function runSubagentBrief(
 
   if (evalResult.stage === 'verify_failed') {
     const { buildRes, verifyRes, achievedRung } = evalResult;
+    if (isToolFailure(verifyRes)) {
+      const summary = toolErrorSummary({
+        brief,
+        dispatchId,
+        phase: 'verify',
+        reason: verifyRes.toolFailure?.reason ?? 'host verification tooling failure',
+        achievedRung,
+        evalsConsumed: totalEvalsConsumed,
+        rawLogRef: verifyRes.rawLogRef,
+      });
+      await ctx.state.emitEvent({
+        kind: 'dispatch.completed',
+        dispatchId,
+        branchId: brief.branchId,
+        summary,
+      });
+      return { summary, interrupted: false, achievedRung };
+    }
     const failure = summarizeVerifyFailure(verifyRes);
     const failureClass =
       classifyFailure({ build: buildRes, verify: verifyRes }) ?? 'systematic_accuracy';
@@ -681,6 +743,25 @@ export async function runSubagentBrief(
   }
 
   const { buildRes, verifyRes, profileRes, achievedRung } = evalResult;
+
+  if (isToolFailure(profileRes)) {
+    const summary = toolErrorSummary({
+      brief,
+      dispatchId,
+      phase: 'profile',
+      reason: profileRes.toolFailure?.reason ?? 'host profiling tooling failure',
+      achievedRung,
+      evalsConsumed: totalEvalsConsumed,
+      rawLogRef: profileRes.rawLogRef,
+    });
+    await ctx.state.emitEvent({
+      kind: 'dispatch.completed',
+      dispatchId,
+      branchId: brief.branchId,
+      summary,
+    });
+    return { summary, interrupted: false, achievedRung };
+  }
 
   await ctx.state.emitEvent({
     kind: 'profiling.collected',

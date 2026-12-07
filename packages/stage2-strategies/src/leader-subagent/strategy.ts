@@ -713,6 +713,8 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
 
       let interruptedInWave = false;
       let fatalInWave: { errorCode: string; retryable: boolean; message: string } | undefined;
+      let toolFailureInWave: string | undefined;
+      let successfulInWave = false;
 
       // Fix the baseline in plan order over the whole wave, never by completion order.
       let waveBaseline:
@@ -781,6 +783,23 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
           fatalInWave = subagentOutcome.fatalFailure;
           continue;
         }
+
+        if (subagentOutcome.summary.outcome === 'tool_error') {
+          toolFailureInWave ??=
+            subagentOutcome.summary.toolFailure?.reason ??
+            subagentOutcome.summary.changeSummary;
+          this.applySubagentOutcome(
+            ctx,
+            state,
+            item.branch,
+            item.brief,
+            item.roundNum,
+            subagentOutcome,
+            config,
+          );
+          continue;
+        }
+        successfulInWave = true;
 
         const adjustedOutcome =
           waveBaseline !== undefined &&
@@ -864,6 +883,16 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
       if (interruptedInWave) {
         await this.saveCheckpoint(ctx, state);
         return { kind: 'interrupted', checkpointSaved: true };
+      }
+
+      if (toolFailureInWave !== undefined && !successfulInWave && fatalInWave === undefined) {
+        await this.saveCheckpoint(ctx, state);
+        return {
+          kind: 'failed',
+          errorCode: 'TOOLCHAIN_TOOL_ERROR',
+          retryable: true,
+          message: `Host tool failure: ${toolFailureInWave}. Current candidates are preserved; host evaluation is pending.`,
+        };
       }
 
       if (fatalInWave) {
@@ -999,6 +1028,11 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
       loopKind: targetBrief.loopKind,
       summary: subagentOutcome.summary,
     });
+
+    if (subagentOutcome.summary.outcome === 'tool_error') {
+      state.lastFeedback = subagentOutcome.summary.changeSummary;
+      return;
+    }
 
     if (!state.initialBottleneck && subagentOutcome.summary.profilingFeatures) {
       state.initialBottleneck = subagentOutcome.summary.profilingFeatures.primaryBottleneck;

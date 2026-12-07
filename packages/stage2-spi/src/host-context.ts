@@ -111,6 +111,8 @@ export interface BuildResult {
   diagnostics: BuildDiagnostic[];
   rawLogRef: string;
   artifactPath?: string;
+  failureSource?: 'candidate' | 'tool';
+  toolFailure?: { phase: 'build' | 'verify' | 'profile'; reason: string };
 }
 
 /**
@@ -124,6 +126,8 @@ export interface VerifyResult {
   evalConsumed: number;
   durationMs: number;
   rawLogRef: string;
+  failureSource?: 'candidate' | 'tool';
+  toolFailure?: { phase: 'build' | 'verify' | 'profile'; reason: string };
 }
 
 export interface VerifyWithFidelityResult {
@@ -141,7 +145,8 @@ export interface ProfileResult {
   ok: boolean;
   medianLatencyUs: number;
   timing?: import('@multiops/contracts').TimingEvidence;
-  toolFailure?: { reason: string };
+  toolFailure?: { phase: 'build' | 'verify' | 'profile'; reason: string };
+  failureSource?: 'candidate' | 'tool';
   speedupVsBase?: number;
   gainVsFirst?: number;
   roofline?: RooflineMetrics;

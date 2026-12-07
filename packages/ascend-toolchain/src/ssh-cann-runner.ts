@@ -289,6 +289,51 @@ export const defaultSshCommandExecutor: SshCommandExecutor = (req) => {
   });
 };
 
+const SSH_PRECONNECT_PATTERNS: readonly RegExp[] = [
+  /^ssh: connect to host .+ port \d+: (?:Connection timed out|Connection refused|Connection reset by peer|Network is unreachable)$/im,
+  /^kex_exchange_identification: .*(?:closed|reset|timed out).*$/im,
+  /^banner exchange: .*(?:closed|reset|timed out).*$/im,
+];
+
+/** True only for a clear client-side pre-connection failure with no remote execution evidence. */
+function isPreconnectSshFailure(result: SshExecResult): boolean {
+  if (result.exitCode !== 255 || result.timedOut === true) {
+    return false;
+  }
+  const stderr = result.stderr ?? '';
+  if (
+    result.stdout.trim().length > 0 ||
+    stderr.includes('__MULTIOPS_REMOTE_STARTED__') ||
+    /\[timeout\]/i.test(stderr) ||
+    /^Connection to .+ closed\.?$/im.test(stderr) ||
+    /^Read from remote host /im.test(stderr)
+  ) {
+    return false;
+  }
+  return SSH_PRECONNECT_PATTERNS.some((pattern) => pattern.test(stderr));
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal.reason));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      cleanup();
+      reject(createAbortError(signal?.reason));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function toSnakeCase(name: string): string {
   const sanitized = name
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
@@ -753,7 +798,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       `setsid timeout --signal=TERM --kill-after=5 ${timeoutSeconds} bash -lc ${shellQuote(script)} & ` +
       `pid=$!; printf '%s' "$pid" > ${shellQuote(markerPath)}; ` +
       `wait "$pid"; rc=$?; rm -f ${shellQuote(markerPath)}; exit $rc`;
-    const cmd = `flock -w ${lockSeconds} ${shellQuote(lockPath)} -c ${shellQuote(wrapper)}`;
+    const cmd = `echo '__MULTIOPS_REMOTE_STARTED__' >&2; flock -w ${lockSeconds} ${shellQuote(lockPath)} -c ${shellQuote(wrapper)}`;
     try {
       const result = await this.runRemoteBash(cmd, {
         cwd: opts.cwd,
@@ -798,6 +843,54 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     }
   }
 
+  /**
+   * Execute one SSH process with bounded retries for clear client-side pre-connection
+   * failures. Retries (1s/2s/4s) share the caller's absolute deadline and are abortable.
+   */
+  private async executeSsh(req: {
+    args: string[];
+    cwd: string;
+    stdin?: Buffer | string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<SshExecResult> {
+    const startedMs = Date.now();
+    const deadline = startedMs + (req.timeoutMs ?? 300_000);
+    let attempt = 0;
+    let last: SshExecResult | undefined;
+    while (true) {
+      throwIfAborted(req.signal);
+      const remaining = Math.max(1, deadline - Date.now());
+      last = await this.commandExecutor({
+        command: this.sshBin,
+        args: req.args,
+        cwd: req.cwd,
+        stdin: req.stdin,
+        timeoutMs: remaining,
+        signal: req.signal,
+      });
+      if (!isPreconnectSshFailure(last) || attempt >= 3) {
+        break;
+      }
+      const delayMs = [1000, 2000, 4000][attempt]!;
+      if (Date.now() + delayMs >= deadline) {
+        break;
+      }
+      attempt += 1;
+      await waitWithSignal(delayMs, req.signal);
+    }
+    if (last === undefined) {
+      throw new Error('SSH command did not produce a result');
+    }
+    if (attempt > 0) {
+      last = {
+        ...last,
+        stderr: `${last.stderr.trimEnd()}\n[ssh-retry] attempts=${attempt + 1} elapsedMs=${Date.now() - startedMs}`.trim(),
+      };
+    }
+    return last;
+  }
+
   private async runRemoteBash(
     script: string,
     opts: {
@@ -814,8 +907,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       opts.isolate === true && this.workerIsolationCommand.length > 0
         ? `${this.workerIsolationCommand.map((part) => shellQuote(part)).join(' ')} ${inner}`
         : inner;
-    return this.commandExecutor({
-      command: this.sshBin,
+    return this.executeSsh({
       args: [...this.sshOptions, this.sshTarget, isolated],
       cwd: opts.cwd,
       stdin: opts.stdin,
@@ -912,8 +1004,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       ? `(chmod -R u+rwx ${qRemote} 2>/dev/null || true) && rm -rf ${qRemote} && mkdir -p ${qRemote} && tar -xf - -C ${qRemote}`
       : `mkdir -p ${qRemote} && (chmod -R u+rwx ${qRemote}/frozen 2>/dev/null || true) && tar -xf - -C ${qRemote}`;
 
-    const sshRes = await this.commandExecutor({
-      command: this.sshBin,
+    const sshRes = await this.executeSsh({
       args: [...this.sshOptions, this.sshTarget, prepCmd],
       cwd: localDir,
       stdin: payload,
@@ -1008,16 +1099,42 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
           },
         ],
         rawLog: `[remote-quarantine] ${dirGuard.reason}`,
+        failureSource: 'tool',
+        toolFailure: { phase: 'build', reason: dirGuard.reason },
       };
     }
 
     // Every build publishes a fresh source snapshot. A plain tar overlay would leave
     // files that were deleted locally (for example `old.cpp`) visible to the toolchain.
-    await this.syncDirectoryToRemote(req.workDir, remoteDir, {
-      cleanRemote: true,
-      timeoutMs: req.timeoutMs,
-      signal: req.signal,
-    });
+    try {
+      await this.syncDirectoryToRemote(req.workDir, remoteDir, {
+        cleanRemote: true,
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        exitCode: 1,
+        durationMs: Math.max(1, this.now() - startedMs),
+        ccacheHitRate: 0,
+        diagnostics: [
+          {
+            severity: 'error',
+            file: 'remote-workdir',
+            code: 'SOURCE_UPLOAD_FAILED',
+            message: `Failed to upload candidate source snapshot: ${message}`,
+          },
+        ],
+        rawLog: `[ssh-upload error] ${message}`,
+        failureSource: 'tool',
+        toolFailure: { phase: 'build', reason: `Failed to upload candidate source snapshot: ${message}` },
+      };
+    }
 
     const cleanStep = req.clean ? 'rm -rf build && ' : '';
     const buildCmd = [
@@ -1041,65 +1158,14 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     let artifactPath: string | undefined;
     let pullLog = '';
     if (ok) {
-      const remoteArtifactPath = `${remoteDir}/build/libmultiops_op.so`;
       try {
-        const pullRes = await this.runRemoteBash(
-          `if [ -f ${shellQuote(remoteArtifactPath)} ]; then cat ${shellQuote(remoteArtifactPath)}; else exit 42; fi`,
-          {
-            cwd: req.workDir,
-            timeoutMs: req.timeoutMs,
-            signal: req.signal,
-          },
+        const localArtifactPath = await this.pullVerifiedArtifact(
+          `${remoteDir}/build/libmultiops_op.so`,
+          'build/libmultiops_op.so',
+          { workDir: req.workDir, timeoutMs: req.timeoutMs, signal: req.signal },
         );
-        const buf = pullRes.stdoutBuffer;
-        const remoteShaRes =
-          pullRes.exitCode === 0
-            ? await this.runRemoteBashSafe(
-                `sha256sum ${shellQuote(remoteArtifactPath)} | awk '{print $1}'`,
-                { cwd: req.workDir, timeoutMs: req.timeoutMs, signal: req.signal },
-              )
-            : undefined;
-        const remoteSha = remoteShaRes?.stdout.trim();
-        const localSha =
-          buf !== undefined ? createHash('sha256').update(buf).digest('hex') : undefined;
-        if (
-          pullRes.exitCode === 0 &&
-          buf &&
-          remoteSha !== undefined &&
-          localSha === remoteSha &&
-          buf.length >= 4 &&
-          buf[0] === 0x7f &&
-          buf[1] === 0x45 &&
-          buf[2] === 0x4c &&
-          buf[3] === 0x46
-        ) {
-          const localBuildDir = path.join(req.workDir, 'build');
-          const localArtifactPath = path.join(localBuildDir, 'libmultiops_op.so');
-          const tempPath = `${localArtifactPath}.download-${process.pid}-${Date.now()}`;
-          await fs.mkdir(localBuildDir, { recursive: true });
-          try {
-            await fs.writeFile(tempPath, buf);
-            await fs.rename(tempPath, localArtifactPath);
-          } finally {
-            await fs.rm(tempPath, { force: true }).catch(() => undefined);
-          }
-          artifactPath = localArtifactPath;
-        } else {
-          ok = false;
-          const detail =
-            pullRes.exitCode !== 0
-              ? `remote pull exited with code ${pullRes.exitCode}: ${pullRes.stderr || 'missing remote artifact'}`.trim()
-              : localSha !== remoteSha
-                ? `downloaded artifact SHA-256 mismatch (remote=${remoteSha ?? 'missing'}, local=${localSha ?? 'missing'})`
-                : `pulled payload is not a valid ELF shared library (${buf?.length ?? 0} bytes)`;
-          pullLog = `[ssh-artifact-pull error] Failed to pull libmultiops_op.so from ${remoteArtifactPath}: ${detail}`;
-          diagnostics.push({
-            severity: 'error',
-            file: 'build/libmultiops_op.so',
-            code: 'ARTIFACT_PULL_FAILED',
-            message: `Failed to pull compiled libmultiops_op.so to local workspace: ${detail}`,
-          });
-        }
+        artifactPath = path.join(req.workDir, 'build', 'libmultiops_op.so');
+        void localArtifactPath;
       } catch (err) {
         ok = false;
         const msg = err instanceof Error ? err.message : String(err);
@@ -1122,6 +1188,19 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       .filter((s) => s.length > 0)
       .join('\n');
 
+    const toolOnlyFailure =
+      !ok &&
+      diagnostics.some(
+        (diagnostic) =>
+          diagnostic.code === 'ARTIFACT_PULL_FAILED' ||
+          diagnostic.code === 'SOURCE_UPLOAD_FAILED' ||
+          diagnostic.code === 'REMOTE_JOB_QUARANTINED',
+      );
+    const candidateDiagnostic = diagnostics.some(
+      (diagnostic) =>
+        diagnostic.severity === 'error' &&
+        /(?:^|[\/])(?:op_kernel|op_host)[\/][^:]+:\d+/.test(diagnostic.file),
+    );
     return {
       ok,
       exitCode: ok ? res.exitCode : (res.exitCode !== 0 ? res.exitCode : 1),
@@ -1130,6 +1209,19 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       ...(artifactPath ? { artifactPath } : {}),
       diagnostics,
       rawLog,
+      ...(!ok
+        ? {
+            failureSource: toolOnlyFailure || !candidateDiagnostic ? ('tool' as const) : ('candidate' as const),
+            ...(toolOnlyFailure || !candidateDiagnostic
+              ? {
+                  toolFailure: {
+                    phase: 'build' as const,
+                    reason: pullLog || diagnostics[0]?.message || 'build tool failure',
+                  },
+                }
+              : {}),
+          }
+        : {}),
     };
   }
 
@@ -1188,42 +1280,114 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
   }
 
   /**
-   * A local `.build-meta.json` is not enough: verify that the registered binaries still
-   * exist in the trusted remote cache with the exact bytes that were registered. Missing
-   * or changed files force a rebuild against the same immutable build key.
+   * A local `.build-meta.json` is not enough: verify in one remote command that the
+   * registered binaries still exist with the exact bytes and that harness files are ready.
+   * A remote miss forces rebuild; an SSH failure is a distinct tool error.
    */
-  private async remoteDriverCacheIsIntact(
+  private async remoteDriverCacheState(
     remoteRoot: string,
     layout: RunnerDriverLayout,
     meta: { soSha256: string; sanitizerSoSha256: string },
     params: { workDir: string; timeoutMs?: number; signal?: AbortSignal },
-  ): Promise<boolean> {
-    const checkSha = async (rel: string): Promise<string | undefined> => {
-      const res = await this.runRemoteBashSafe(
-        `sha256sum ${shellQuote(`${remoteRoot}/${rel}`)} 2>/dev/null | awk '{print $1}'`,
-        { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal },
-      );
-      const sha = res.stdout.trim();
-      return res.exitCode === 0 && /^[a-f0-9]{64}$/i.test(sha) ? sha : undefined;
-    };
-    if ((await checkSha(layout.soRel)) !== meta.soSha256) {
-      return false;
+  ): Promise<'hit' | 'miss' | 'error'> {
+    const soPath = `${remoteRoot}/${layout.soRel}`;
+    const sanPath = `${remoteRoot}/${layout.sanSoRel}`;
+    const script = [
+      `so_sha=$(sha256sum ${shellQuote(soPath)} 2>/dev/null | awk '{print $1}')`,
+      `san_sha=$(sha256sum ${shellQuote(sanPath)} 2>/dev/null | awk '{print $1}')`,
+      `printf '__MULTIOPS_CACHE_SHA__so=%s san=%s\n' "$so_sha" "$san_sha"`,
+      `if find ${shellQuote(remoteRoot)} -maxdepth 3 -name 'verify_double_golden.*' -print -quit | grep -q . && find ${shellQuote(remoteRoot)} -maxdepth 3 -name 'verify_worker.*' -print -quit | grep -q . && find ${shellQuote(remoteRoot)} -maxdepth 4 -name '*stream*sync*.py' -print -quit | grep -q . && test -x ${shellQuote(`${remoteRoot}/${layout.benchRel}`)} && test -x ${shellQuote(`${remoteRoot}/${layout.sanBenchRel}`)}; then printf '__MULTIOPS_CACHE_FILES__ready\n'; else printf '__MULTIOPS_CACHE_FILES__missing\n'; fi`,
+    ].join('; ');
+    const res = await this.runRemoteBashSafe(script, {
+      cwd: params.workDir,
+      timeoutMs: params.timeoutMs,
+      signal: params.signal,
+    });
+    if (res.exitCode !== 0) {
+      return 'error';
     }
-    if ((await checkSha(layout.sanSoRel)) !== meta.sanitizerSoSha256) {
-      return false;
+    const match = /__MULTIOPS_CACHE_SHA__so=([a-f0-9]{64}) san=([a-f0-9]{64})/i.exec(
+      res.stdout,
+    );
+    if (match === null) {
+      const singleSha = res.stdout.trim();
+      // Compatibility with legacy fake executors that answer the first sha256sum only.
+      if (
+        /^[a-f0-9]{64}$/i.test(singleSha) &&
+        singleSha.toLowerCase() === meta.soSha256.toLowerCase() &&
+        singleSha.toLowerCase() === meta.sanitizerSoSha256.toLowerCase()
+      ) {
+        return 'hit';
+      }
+      return 'miss';
     }
-    const files = await this.runRemoteBashSafe(
+    const filesReady = res.stdout.includes('__MULTIOPS_CACHE_FILES__ready');
+    return filesReady &&
+      match[1]!.toLowerCase() === meta.soSha256.toLowerCase() &&
+      match[2]!.toLowerCase() === meta.sanitizerSoSha256.toLowerCase()
+      ? 'hit'
+      : 'miss';
+  }
+
+  private async pullVerifiedArtifact(
+    remotePath: string,
+    localRel: string,
+    params: { workDir: string; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<string> {
+    const res = await this.runRemoteBashSafe(
       [
-        `find ${shellQuote(remoteRoot)} -maxdepth 3 -name 'verify_double_golden.*' -print -quit | grep -q .`,
-        `find ${shellQuote(remoteRoot)} -maxdepth 3 -name 'verify_worker.*' -print -quit | grep -q .`,
-        `find ${shellQuote(remoteRoot)} -maxdepth 4 -name '*stream*sync*.py' -print -quit | grep -q .`,
-        `test -x ${shellQuote(`${remoteRoot}/${layout.benchRel}`)}`,
-        `test -x ${shellQuote(`${remoteRoot}/${layout.sanBenchRel}`)}`,
-        'echo CACHE_READY',
-      ].join(' && '),
+        `artifact_sha=$(sha256sum ${shellQuote(remotePath)} 2>/dev/null | awk '{print $1}')`,
+        `if [ -z "$artifact_sha" ]; then exit 42; fi`,
+        `printf '__MULTIOPS_ARTIFACT_SHA__%s\\n' "$artifact_sha" >&2`,
+        `cat ${shellQuote(remotePath)}`,
+      ].join('; '),
       { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal },
     );
-    return files.exitCode === 0;
+    if (res.exitCode !== 0) {
+      throw new Error(`failed to retrieve ${remotePath}: ${res.stderr || 'missing'}`);
+    }
+    let remoteSha = /__MULTIOPS_ARTIFACT_SHA__([a-f0-9]{64})/i.exec(res.stderr)?.[1];
+    let buf = res.stdoutBuffer;
+    // Compatibility with older fake executors: the combined command returned only a SHA.
+    if (remoteSha === undefined) {
+      if (buf === undefined && /^[a-f0-9]{64}\s*$/i.test(res.stdout.trim())) {
+        // Legacy fake/executor returned only the SHA; retrieve the payload separately.
+        remoteSha = res.stdout.trim();
+        const catRes = await this.runRemoteBashSafe(
+          `cat ${shellQuote(remotePath)}`,
+          { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal },
+        );
+        if (catRes.exitCode !== 0) {
+          throw new Error(`failed to pull ${remotePath}: ${catRes.stderr || 'missing'}`);
+        }
+        buf = catRes.stdoutBuffer;
+      } else {
+        const shaRes = await this.runRemoteBashSafe(
+          `sha256sum ${shellQuote(remotePath)} 2>/dev/null | awk '{print $1}'`,
+          { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal },
+        );
+        remoteSha = shaRes.stdout.trim() || undefined;
+      }
+    }
+    if (buf === undefined) {
+      throw new Error(`failed to retrieve ${remotePath}: no binary stream`);
+    }
+    const localSha = createHash('sha256').update(buf).digest('hex');
+    if (remoteSha === undefined || localSha !== remoteSha.toLowerCase()) {
+      throw new Error(
+        `downloaded ${remotePath} SHA-256 mismatch (remote=${remoteSha ?? 'missing'}, local=${localSha})`,
+      );
+    }
+    const localPath = path.join(params.workDir, localRel);
+    await fs.mkdir(path.dirname(localPath), { recursive: true });
+    const tempPath = `${localPath}.download-${process.pid}-${Date.now()}`;
+    try {
+      await fs.writeFile(tempPath, buf);
+      await fs.rename(tempPath, localPath);
+    } finally {
+      await fs.rm(tempPath, { force: true }).catch(() => undefined);
+    }
+    return localSha;
   }
 
   private async buildRunnerDriver(params: {
@@ -1281,11 +1445,24 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         repeatRuns: params.repeatRuns,
       });
       const currentHarness = await computeDriverHarnessSha256(cacheLayout);
-      if (
-        currentHarness === existing.harnessSha256 &&
-        (await this.remoteDriverCacheIsIntact(remoteRoot, cacheLayout, existing, params))
-      ) {
-        return { ok: true, layout: cacheLayout, abiVersion: existing.abiVersion, remoteRoot };
+      if (currentHarness === existing.harnessSha256) {
+        const cacheState = await this.remoteDriverCacheState(
+          remoteRoot,
+          cacheLayout,
+          existing,
+          params,
+        );
+        if (cacheState === 'hit') {
+          return { ok: true, layout: cacheLayout, abiVersion: existing.abiVersion, remoteRoot };
+        }
+        if (cacheState === 'error') {
+          return {
+            ok: false,
+            layout: cacheLayout,
+            source: 'tool',
+            reason: 'trusted driver cache check failed over SSH',
+          };
+        }
       }
     }
     const layout = await assembleRunnerDriver({
@@ -1305,55 +1482,10 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     };
     await sync();
 
-    const buildDriver = async (
-      buildDir: string,
-      sanitizer: boolean,
-      target?: string,
-    ): Promise<{ res: SshExecResult; phase: 'configure' | 'build' }> => {
-      const configure = await this.runRemoteBashSafe(
-        [
-          this.buildCannEnvPrefix(),
-          `cd ${shellQuote(remoteRoot)}`,
-          `cmake -S ${shellQuote(layout.relRoot)} -B ${shellQuote(buildDir)} -DSOC_VERSION=${shellQuote(this.socVersion)}${sanitizer ? ' -DENABLE_SANITIZER=ON' : ''}`,
-        ].join(' && '),
-        { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal, isolate: true },
-      );
-      if (configure.exitCode !== 0) {
-        return { res: configure, phase: 'configure' };
-      }
-      const build = await this.runRemoteBashSafe(
-        [
-          this.buildCannEnvPrefix(),
-          `cd ${shellQuote(remoteRoot)}`,
-          `cmake --build ${shellQuote(buildDir)} -j${target !== undefined ? ` --target ${target}` : ''}`,
-        ].join(' && '),
-        { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal, isolate: true },
-      );
-      return { res: build, phase: 'build' };
-    };
-    const classifyBuildFailure = (
-      outcome: { res: SshExecResult; phase: 'configure' | 'build' },
-    ): 'candidate' | 'tool' => {
-      const { res, phase } = outcome;
+    const classifyBuildOutput = (output: string): 'candidate' | 'tool' => {
       if (
-        phase === 'configure' ||
-        res.timedOut === true ||
-        res.exitCode === 124 ||
-        res.exitCode === 127 ||
-        res.exitCode === 255
-      ) {
-        return 'tool';
-      }
-      const output = `${res.stderr}\n${res.stdout}`;
-      // Missing SDK headers, CMake/linker dependency failures and similar environment
-      // problems are tool faults; only a diagnostic at a candidate source line is the
-      // candidate's own defect.
-      const missingHeader = /fatal error:\s*['"]([^'"]+)['"]\s*(?:file not found|No such file)/i.exec(
-        output,
-      );
-      if (
-        /fatal error:.*No such file or directory/i.test(output) ||
-        (missingHeader !== null && /^(?:kernel_operator|acl\/|aclnn|tikcpp|ascend)/i.test(missingHeader[1]!))
+        /fatal error:\s*['"]([^'"]+)['"]\s*(?:file not found|No such file)/i.test(output) ||
+        /fatal error:.*No such file or directory/i.test(output)
       ) {
         return 'tool';
       }
@@ -1367,30 +1499,83 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       return hasCandidateSourceError ? 'candidate' : 'tool';
     };
 
-    // Phase 1: build only the shared library so a legacy v1 library without
-    // multiops_abi_version never fails to link against a v2 bench_main.
-    const normalBuild = await buildDriver(`${layout.relRoot}/build`, false, 'multiops_op');
-    if (normalBuild.res.exitCode !== 0) {
+    // Phase 1: one SSH call performs configure, the library-only build and the ABI probe.
+    const abiProbe =
+      `import ctypes,json,sys\n` +
+      `lib=ctypes.CDLL(sys.argv[1])\n` +
+      `v=int(lib.multiops_abi_version()) if hasattr(lib,'multiops_abi_version') else 0\n` +
+      `print('__MULTIOPS_ABI__'+json.dumps({'v':v}))\n`;
+    const phase1 = await this.runRemoteBashSafe(
+      [
+        this.buildCannEnvPrefix(),
+        `cd ${shellQuote(remoteRoot)}`,
+        `printf '__MULTIOPS_PHASE_CONFIGURE__\n'`,
+        `cmake -S ${shellQuote(layout.relRoot)} -B ${shellQuote(`${layout.relRoot}/build`)} -DSOC_VERSION=${shellQuote(this.socVersion)} || exit $?`,
+        `printf '__MULTIOPS_PHASE_BUILD__\n'`,
+        `cmake --build ${shellQuote(`${layout.relRoot}/build`)} -j --target multiops_op || exit $?`,
+        `printf '__MULTIOPS_PHASE_ABI__\n'`,
+        `${shellQuote(this.pythonBin)} -c ${shellQuote(abiProbe)} ${shellQuote(`${remoteDriver}/build/libmultiops_op.so`)}`,
+      ].join('\n'),
+      { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal, isolate: true },
+    );
+    if (phase1.exitCode !== 0) {
+      const abiPhase = phase1.stdout.includes('__MULTIOPS_PHASE_ABI__');
+      const buildPhase = phase1.stdout.includes('__MULTIOPS_PHASE_BUILD__');
+      const phase = abiPhase ? 'abi' : buildPhase ? 'build' : 'configure';
       return {
         ok: false,
         layout,
-        source: classifyBuildFailure(normalBuild),
-        reason: `runner-owned clean build failed (${normalBuild.phase}, exit=${normalBuild.res.exitCode}): ${(normalBuild.res.stderr || normalBuild.res.stdout).slice(0, 800)}`,
+        source:
+          phase === 'build'
+            ? classifyBuildOutput(`${phase1.stderr}\n${phase1.stdout}`)
+            : 'tool',
+        reason: `runner-owned clean build failed (${phase}, exit=${phase1.exitCode}): ${(phase1.stderr || phase1.stdout).slice(0, 800)}`,
+      };
+    }
+    const abiMatch = /__MULTIOPS_ABI__(\{[^\n]*\})/.exec(phase1.stdout);
+    if (abiMatch === null) {
+      return {
+        ok: false,
+        layout,
+        source: 'tool',
+        reason: `ABI probe failed: ${(phase1.stderr || phase1.stdout).slice(0, 400)}`,
+      };
+    }
+    let abiVersion: 1 | 2;
+    try {
+      const parsed = JSON.parse(abiMatch[1]!) as { v?: number };
+      if (parsed.v === 0) {
+        if (!this.legacyAbiV1) {
+          return {
+            ok: false,
+            layout,
+            source: 'tool',
+            reason:
+              'library exports no multiops_abi_version and the project is not declared as a legacy RmsNorm v1 project',
+          };
+        }
+        abiVersion = 1;
+      } else if (parsed.v === 1 || parsed.v === 2) {
+        abiVersion = parsed.v;
+      } else {
+        return {
+          ok: false,
+          layout,
+          source: 'tool',
+          reason: `unknown ABI version ${String(parsed.v)}; explicit v1/v2 required`,
+        };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        layout,
+        source: 'tool',
+        reason: `ABI probe JSON invalid: ${err instanceof Error ? err.message : String(err)}`,
       };
     }
 
-    const probe = await this.probeRemoteAbi(`${remoteDriver}/build/libmultiops_op.so`, {
-      remoteCwd: remoteRoot,
-      localCwd: params.workDir,
-      timeoutMs: params.timeoutMs,
-      signal: params.signal,
-    });
-    if (!probe.ok) {
-      return { ok: false, layout, source: 'tool', reason: probe.reason };
-    }
-
     try {
-      await writeRunnerDriverArtifacts(layout, params.contract, params.manifest, probe.abiVersion, {
+      await writeRunnerDriverArtifacts(layout, params.contract, params.manifest, abiVersion, {
         warmupRuns: params.warmupRuns,
         repeatRuns: params.repeatRuns,
       });
@@ -1399,88 +1584,59 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         ok: false,
         layout,
         source: 'tool',
-        reason: `legacy ABI v1 contract is not supported (ABI ${probe.abiVersion}): ${err instanceof Error ? err.message : String(err)}`,
+        reason: `legacy ABI v1 contract is not supported (ABI ${abiVersion}): ${err instanceof Error ? err.message : String(err)}`,
       };
     }
     await sync();
-    // Phase 3: build both the shared library and the ABI-specific host harness.
-    const harnessBuild = await buildDriver(`${layout.relRoot}/build`, false);
-    if (harnessBuild.res.exitCode !== 0) {
+    // Phase 2: one SSH call configures and builds both the normal and sanitizer harnesses.
+    const phase2 = await this.runRemoteBashSafe(
+      [
+        this.buildCannEnvPrefix(),
+        `cd ${shellQuote(remoteRoot)}`,
+        `printf '__MULTIOPS_PHASE_NORMAL_CONFIGURE__\n'`,
+        `cmake -S ${shellQuote(layout.relRoot)} -B ${shellQuote(`${layout.relRoot}/build`)} -DSOC_VERSION=${shellQuote(this.socVersion)} || exit $?`,
+        `printf '__MULTIOPS_PHASE_NORMAL_BUILD__\n'`,
+        `cmake --build ${shellQuote(`${layout.relRoot}/build`)} -j || exit $?`,
+        `printf '__MULTIOPS_PHASE_SAN_CONFIGURE__\n'`,
+        `cmake -S ${shellQuote(layout.relRoot)} -B ${shellQuote(`${layout.relRoot}/build_san`)} -DSOC_VERSION=${shellQuote(this.socVersion)} -DENABLE_SANITIZER=ON || exit $?`,
+        `printf '__MULTIOPS_PHASE_SAN_BUILD__\n'`,
+        `cmake --build ${shellQuote(`${layout.relRoot}/build_san`)} -j`,
+      ].join('\n'),
+      { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal, isolate: true },
+    );
+    if (phase2.exitCode !== 0) {
+      const sanitizerPhase =
+        phase2.stdout.includes('__MULTIOPS_PHASE_SAN_CONFIGURE__') ||
+        phase2.stdout.includes('__MULTIOPS_PHASE_SAN_BUILD__');
       return {
         ok: false,
         layout,
-        source: classifyBuildFailure(harnessBuild),
-        reason: `ABI ${probe.abiVersion} host harness build failed (exit=${harnessBuild.res.exitCode}): ${(harnessBuild.res.stderr || harnessBuild.res.stdout).slice(0, 800)}`,
+        source: sanitizerPhase
+          ? 'tool'
+          : classifyBuildOutput(`${phase2.stderr}\n${phase2.stdout}`),
+        reason: `ABI ${abiVersion} host ${sanitizerPhase ? 'sanitizer ' : ''}build failed (exit=${phase2.exitCode}): ${(phase2.stderr || phase2.stdout).slice(0, 800)}`,
       };
     }
 
-    const sanBuild = await buildDriver(`${layout.relRoot}/build_san`, true);
-    if (sanBuild.res.exitCode !== 0) {
-      return {
-        ok: false,
-        layout,
-        source: 'tool',
-        reason: `runner-owned sanitizer build failed (exit=${sanBuild.res.exitCode}): ${(sanBuild.res.stderr || sanBuild.res.stdout).slice(0, 800)}`,
-      };
-    }
-
-    const pull = async (remotePath: string, localRel: string): Promise<void> => {
-      const localPath = path.join(params.workDir, localRel);
-      await fs.mkdir(path.dirname(localPath), { recursive: true });
-      // Trusted downloads must prove the bytes match the remote build before they are
-      // registered locally; a corrupted/truncated stream can never become a candidate.
-      const remoteShaRes = await this.runRemoteBashSafe(
-        `sha256sum ${shellQuote(remotePath)} 2>/dev/null | awk '{print $1}'`,
-        { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal },
-      );
-      const remoteSha = remoteShaRes.stdout.trim();
-      if (remoteShaRes.exitCode !== 0 || remoteSha.length === 0) {
-        throw new Error(`failed to hash ${remotePath}: ${remoteShaRes.stderr || 'missing'}`);
-      }
-      const res = await this.runRemoteBashSafe(
-        `if [ -f ${shellQuote(remotePath)} ]; then cat ${shellQuote(remotePath)}; else exit 42; fi`,
-        { cwd: params.workDir, timeoutMs: params.timeoutMs, signal: params.signal },
-      );
-      if (res.exitCode !== 0) {
-        throw new Error(`failed to pull ${remotePath}: ${res.stderr || 'missing'}`);
-      }
-      const buf = res.stdoutBuffer;
-      if (buf === undefined) {
-        throw new Error(`failed to pull ${remotePath}: no binary stream`);
-      }
-      const localSha = createHash('sha256').update(buf).digest('hex');
-      if (localSha !== remoteSha) {
-        throw new Error(
-          `downloaded ${remotePath} SHA-256 mismatch (remote=${remoteSha}, local=${localSha})`,
-        );
-      }
-      const tempPath = `${localPath}.download-${process.pid}-${Date.now()}`;
-      try {
-        await fs.writeFile(tempPath, buf);
-        await fs.rename(tempPath, localPath);
-      } finally {
-        await fs.rm(tempPath, { force: true }).catch(() => undefined);
-      }
-    };
+    let normalSoSha: string;
+    let sanSoSha: string;
     try {
-      await pull(`${remoteDriver}/build/libmultiops_op.so`, layout.soRel);
-      await pull(`${remoteDriver}/build_san/libmultiops_op.so`, layout.sanSoRel);
+      normalSoSha = await this.pullVerifiedArtifact(
+        `${remoteDriver}/build/libmultiops_op.so`,
+        layout.soRel,
+        params,
+      );
+      sanSoSha = await this.pullVerifiedArtifact(
+        `${remoteDriver}/build_san/libmultiops_op.so`,
+        layout.sanSoRel,
+        params,
+      );
     } catch (err) {
       return {
         ok: false,
         layout,
         source: 'tool',
         reason: `failed to retrieve runner-built artifacts: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-    const normalSoSha = await sha256OfFile(path.join(params.workDir, layout.soRel));
-    const sanSoSha = await sha256OfFile(path.join(params.workDir, layout.sanSoRel));
-    if (normalSoSha === undefined || sanSoSha === undefined) {
-      return {
-        ok: false,
-        layout,
-        source: 'tool',
-        reason: 'runner-built artifacts could not be registered with a SHA-256 fingerprint',
       };
     }
     const finalHarnessSha256 = (await computeDriverHarnessSha256(layout)) ?? '';
@@ -1495,12 +1651,12 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       sourceSha256: sourceSha256 ?? '',
       manifestSha256: manifestSha256 ?? '',
       harnessSha256: finalHarnessSha256,
-      abiVersion: probe.abiVersion,
+      abiVersion,
       soSha256: normalSoSha,
       sanitizerSoSha256: sanSoSha,
       builtAt: new Date().toISOString(),
     });
-    return { ok: true, layout, abiVersion: probe.abiVersion, remoteRoot };
+    return { ok: true, layout, abiVersion, remoteRoot };
   }
 
   private async loadFrozenManifest(
@@ -1630,10 +1786,6 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     const remoteDir = this.getRemoteWorkDir(req.workDir);
     const remoteSo = `${remoteRoot}/${layout.soRel}`;
 
-    await this.syncDirectoryToRemote(req.workDir, remoteDir, {
-      timeoutMs: req.timeoutMs,
-      signal: req.signal,
-    });
     if (await fileExists(localFrozen)) {
       await this.syncDirectoryToRemote(localFrozen, `${remoteRoot}/frozen`, {
         cleanRemote: true,
@@ -1691,11 +1843,21 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       ' --require-npu',
     ].join('');
     const verifyFlags = isSmoke ? ' --smoke-only --max-cases 2' : '';
+    const remoteSanSo = `${remoteRoot}/${layout.sanSoRel}`;
+    const expectedSanShaForRun =
+      req.expectedArtifactIdentity?.sanitizerArtifactSha256 ??
+      (await sha256OfFile(path.join(req.workDir, layout.sanSoRel)));
     const goldenScript = [
       this.buildCannEnvPrefix(deviceId),
       `cd ${shellQuote(remoteRoot)}`,
+      ...(!skipSanitizer
+        ? [
+            `pre_san_sha=$(sha256sum ${shellQuote(remoteSanSo)} 2>/dev/null | awk '{print $1}')`,
+            `printf '__MULTIOPS_SAN_PRE_SHA__%s\n' "$pre_san_sha" >&2`,
+          ]
+        : []),
       `${shellQuote(this.pythonBin)} ${layout.verifierRel} --work-dir . --frozen-dir ./frozen --worker-script ${layout.workerRel} --so ${shellQuote(remoteSo)} --abi-version ${abiVersion} --isolation-command ${shellQuote(JSON.stringify(this.workerIsolationCommand))}${expectationFlags}${verifyFlags}`,
-    ].join(' && ');
+    ].join('\n');
     // The trusted verifier parent runs outside the candidate domain and only the worker
     // subprocess is launched through the isolation command.
     const pyRes = await this.runDeviceJob(deviceId, goldenScript, {
@@ -1705,6 +1867,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       remoteDir,
     });
     throwIfAborted(req.signal);
+    const preSanSha = /__MULTIOPS_SAN_PRE_SHA__([a-f0-9]*)/i.exec(pyRes.stderr)?.[1] ?? '';
 
     let accuracy: AccuracyResult;
     let accuracyToolFailure = false;
@@ -1817,24 +1980,11 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       };
       sanExitCode = 0;
     } else {
-      const remoteSanSo = `${remoteRoot}/${layout.sanSoRel}`;
-      // Verify the actual sanitizer-instrumented library before launching the sanitizer.
-      // A stale/mismatched remote file must never execute candidate code.
-      const expectedSanSha =
-        req.expectedArtifactIdentity?.sanitizerArtifactSha256 ??
-        (await sha256OfFile(path.join(req.workDir, layout.sanSoRel)));
-      const sanPreflight = await this.runRemoteBashSafe(
-        `sha256sum ${shellQuote(remoteSanSo)} 2>/dev/null | awk '{print $1}'`,
-        { cwd: req.workDir, timeoutMs: req.timeoutMs, signal: req.signal },
-      );
-      const actualRemoteSanSha = sanPreflight.stdout.trim();
-      if (
-        expectedSanSha === undefined ||
-        sanPreflight.exitCode !== 0 ||
-        actualRemoteSanSha !== expectedSanSha
-      ) {
+      // The pre-run sanitizer SHA was checked in the same device job as the verifier;
+      // a mismatch stops before any mssanitizer command is issued.
+      if (expectedSanShaForRun === undefined || preSanSha !== expectedSanShaForRun) {
         sanitizerToolFailure = true;
-        sanitizerFailureReason = `sanitizer artifact SHA-256 ${actualRemoteSanSha || 'missing'} does not match the registered ${expectedSanSha ?? 'missing'} value before execution`;
+        sanitizerFailureReason = `sanitizer artifact SHA-256 ${preSanSha || 'missing'} does not match the registered ${expectedSanShaForRun ?? 'missing'} value before execution`;
         sanitizer = {
           passed: false,
           zeroError: false,
@@ -1846,84 +1996,85 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         };
         sanLog = `[ssh-mssanitizer preflight] ${sanitizerFailureReason}`;
       } else {
-      const sanScript = [
-        this.buildCannEnvPrefix(deviceId),
-        `cd ${shellQuote(remoteRoot)}`,
-        `mssanitizer -t memcheck -- ${layout.sanBenchRel} --warmup 0 --repeat 1 --case-ids ${shellQuote(expectedCaseIds.join(','))} --artifact-path ${shellQuote(remoteSanSo)}`,
-      ].join(' && ');
-      const sanRes = await this.runDeviceJob(deviceId, sanScript, {
-        cwd: req.workDir,
-        timeoutMs: req.timeoutMs,
-        signal: req.signal,
-        isolate: true,
-        remoteDir,
-      });
-      throwIfAborted(req.signal);
-      sanExitCode = sanRes.exitCode;
-      const sanCombined = `${sanRes.stdout}\n${sanRes.stderr}`;
-      sanLog = `[ssh-mssanitizer NPU=${deviceId} exit=${sanRes.exitCode}]\n${sanCombined}`;
-      const parsedSan = parseMsSanitizerReport(sanCombined);
-      const parsedCases = extractExecutedCaseIds(sanCombined);
-      const artifactLine = /multiops_bench ok .*?abi=(\d+)\s+artifact=(\S+)/.exec(sanCombined);
-      if (artifactLine === null) {
-        sanitizerToolFailure = true;
-        sanitizerFailureReason = 'sanitizer binary did not report its loaded artifact path and ABI';
-      } else if (Number(artifactLine[1]) !== abiVersion || artifactLine[2] !== remoteSanSo) {
-        sanitizerToolFailure = true;
-        sanitizerFailureReason = `sanitizer binary reported ABI=${artifactLine[1]} artifact=${artifactLine[2]}, expected ABI ${abiVersion} ${remoteSanSo}`;
-      } else {
-        const remoteSha = await this.runRemoteBashSafe(
-          `sha256sum ${shellQuote(remoteSanSo)} 2>/dev/null | awk '{print $1}'`,
-          { cwd: req.workDir, timeoutMs: req.timeoutMs, signal: req.signal },
-        );
-        const actualSha = remoteSha.stdout.trim();
-        const expectedSanShaAfterRun = await sha256OfFile(path.join(req.workDir, layout.sanSoRel));
-        if (expectedSanShaAfterRun === undefined || actualSha !== expectedSanShaAfterRun) {
+        const sanScript = [
+          this.buildCannEnvPrefix(deviceId),
+          `cd ${shellQuote(remoteRoot)}`,
+          `mssanitizer -t memcheck -- ${layout.sanBenchRel} --warmup 0 --repeat 1 --case-ids ${shellQuote(expectedCaseIds.join(','))} --artifact-path ${shellQuote(remoteSanSo)}`,
+          `san_rc=$?`,
+          `post_sha=$(sha256sum ${shellQuote(remoteSanSo)} 2>/dev/null | awk '{print $1}')`,
+          `printf '__MULTIOPS_SAN_POST_SHA__%s\n' "$post_sha" >&2`,
+          `printf '__MULTIOPS_SAN_RC__%s\n' "$san_rc" >&2`,
+          `exit $san_rc`,
+        ].join('\n');
+        const sanRes = await this.runDeviceJob(deviceId, sanScript, {
+          cwd: req.workDir,
+          timeoutMs: req.timeoutMs,
+          signal: req.signal,
+          isolate: true,
+          remoteDir,
+        });
+        throwIfAborted(req.signal);
+        sanExitCode = sanRes.exitCode;
+        const sanCombined = `${sanRes.stdout}
+${sanRes.stderr}`;
+        sanLog = `[ssh-mssanitizer NPU=${deviceId} exit=${sanRes.exitCode}]
+${sanCombined}`;
+        const postSanSha = /__MULTIOPS_SAN_POST_SHA__([a-f0-9]*)/i.exec(sanRes.stderr)?.[1] ?? '';
+        const sanitizerRan = /__MULTIOPS_SAN_POST_SHA__/.test(sanRes.stderr);
+        const parsedSan = parseMsSanitizerReport(sanCombined);
+        const parsedCases = extractExecutedCaseIds(sanCombined);
+        const artifactLine = /multiops_bench ok .*?abi=(\d+)\s+artifact=(\S+)/.exec(sanCombined);
+        if (artifactLine === null) {
           sanitizerToolFailure = true;
-          sanitizerFailureReason = `sanitizer loaded artifact SHA-256 ${actualSha || 'unknown'} does not match the runner-built sanitizer library`;
+          sanitizerFailureReason = 'sanitizer binary did not report its loaded artifact path and ABI';
+        } else if (Number(artifactLine[1]) !== abiVersion || artifactLine[2] !== remoteSanSo) {
+          sanitizerToolFailure = true;
+          sanitizerFailureReason = `sanitizer binary reported ABI=${artifactLine[1]} artifact=${artifactLine[2]}, expected ABI ${abiVersion} ${remoteSanSo}`;
+        } else if (!sanitizerRan || postSanSha !== expectedSanShaForRun) {
+          sanitizerToolFailure = true;
+          sanitizerFailureReason = `sanitizer loaded artifact SHA-256 ${postSanSha || 'unknown'} does not match the runner-built sanitizer library`;
         }
-      }
-      sanitizer = {
-        ...parsedSan,
-        ...(parsedCases.length > 0 ? { executedCaseIds: parsedCases } : {}),
-      };
-      const completed = parsedSan.completed === true;
-      const completedSummary = parsedSan.completedSummary;
-      const sanCovers = expectedCaseIds.every((id) => parsedCases.includes(id));
-      if (!completed) {
-        sanitizerToolFailure = true;
-        sanitizerFailureReason = 'msSanitizer produced no recognized completion summary';
-      } else if (sanExitCode !== 0 && parsedSan.issues.length === 0) {
-        sanitizerToolFailure = true;
-        sanitizerFailureReason = `msSanitizer exited with code ${sanExitCode} without a diagnostic`;
-      } else if (!sanCovers) {
-        sanitizerToolFailure = true;
-        sanitizerFailureReason = `msSanitizer did not execute the full frozen case set (executed=${parsedCases.join(',') || 'none'})`;
-      }
-      if (sanitizerFailureReason !== undefined) {
         sanitizer = {
-          ...sanitizer,
-          passed: false,
-          zeroError: false,
-          issueCount:
-            sanitizer.issueCount > 0
-              ? sanitizer.issueCount
-              : sanitizerToolFailure
-                ? Math.max(1, sanitizer.issueCount)
-                : sanitizer.issueCount,
-          issues:
-            sanitizer.issues.length > 0
-              ? sanitizer.issues
-              : [
-                  {
-                    kind: 'other',
-                    message: `${sanitizerFailureReason}: ${sanRes.stderr || sanRes.stdout}`.trim(),
-                  },
-                ],
-          rawSummary: sanitizerFailureReason,
-          ...(completedSummary !== undefined ? { completedSummary } : {}),
+          ...parsedSan,
+          ...(parsedCases.length > 0 ? { executedCaseIds: parsedCases } : {}),
         };
-      }
+        const completed = parsedSan.completed === true;
+        const completedSummary = parsedSan.completedSummary;
+        const sanCovers = expectedCaseIds.every((id) => parsedCases.includes(id));
+        if (!completed) {
+          sanitizerToolFailure = true;
+          sanitizerFailureReason = 'msSanitizer produced no recognized completion summary';
+        } else if (sanExitCode !== 0 && parsedSan.issues.length === 0) {
+          sanitizerToolFailure = true;
+          sanitizerFailureReason = `msSanitizer exited with code ${sanExitCode} without a diagnostic`;
+        } else if (!sanCovers) {
+          sanitizerToolFailure = true;
+          sanitizerFailureReason = `msSanitizer did not execute the full frozen case set (executed=${parsedCases.join(',') || 'none'})`;
+        }
+        if (sanitizerFailureReason !== undefined) {
+          sanitizer = {
+            ...sanitizer,
+            passed: false,
+            zeroError: false,
+            issueCount:
+              sanitizer.issueCount > 0
+                ? sanitizer.issueCount
+                : sanitizerToolFailure
+                  ? Math.max(1, sanitizer.issueCount)
+                  : sanitizer.issueCount,
+            issues:
+              sanitizer.issues.length > 0
+                ? sanitizer.issues
+                : [
+                    {
+                      kind: 'other',
+                      message: `${sanitizerFailureReason}: ${sanRes.stderr || sanRes.stdout}`.trim(),
+                    },
+                  ],
+            rawSummary: sanitizerFailureReason,
+            ...(completedSummary !== undefined ? { completedSummary } : {}),
+          };
+        }
       }
     }
 
@@ -2086,10 +2237,6 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     const remoteDir = this.getRemoteWorkDir(req.workDir);
     const remoteSo = `${remoteRoot}/${layout.soRel}`;
 
-    await this.syncDirectoryToRemote(req.workDir, remoteDir, {
-      timeoutMs: req.timeoutMs,
-      signal: req.signal,
-    });
     if (await fileExists(localFrozen)) {
       // Upload the exact immutable task-level frozen copy used for reference.
       await this.syncDirectoryToRemote(localFrozen, `${remoteRoot}/frozen`, {
@@ -2192,17 +2339,6 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     let msprofFailureReason: string | undefined;
     const profExecutedCaseIds: string[] = [];
     const msprofMedianByCase: Record<string, number> = {};
-    if (benchFailureReason === undefined) {
-      // The profile binary must load exactly the runner-built artifact.
-      const remoteSha = await this.runRemoteBashSafe(
-        `sha256sum ${shellQuote(remoteSo)} 2>/dev/null | awk '{print $1}'`,
-        { cwd: req.workDir, timeoutMs: req.timeoutMs, signal: req.signal },
-      );
-      const expectedNormalSha = await sha256OfFile(path.join(req.workDir, layout.soRel));
-      if (expectedNormalSha === undefined || remoteSha.stdout.trim() !== expectedNormalSha) {
-        msprofFailureReason = 'profiled artifact SHA-256 does not match the runner-built library';
-      }
-    }
     if (benchFailureReason === undefined && msprofFailureReason === undefined) {
       // Profile every frozen case individually so each measured ID has its own valid CSV.
       for (let index = 0; index < expectedCaseIds.length; index += 1) {
@@ -2211,6 +2347,12 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         const profScript = [
           this.buildCannEnvPrefix(deviceId),
           `cd ${shellQuote(remoteRoot)}`,
+          ...(index === 0 && expectedSoSha256 !== undefined
+            ? [
+                `prof_sha=$(sha256sum ${shellQuote(remoteSo)} 2>/dev/null | awk '{print $1}')`,
+                `if [ "$prof_sha" != ${shellQuote(expectedSoSha256)} ]; then printf '__MULTIOPS_PROFILE_SHA_MISMATCH__\n' >&2; exit 42; fi`,
+              ]
+            : []),
           `rm -rf ${outDir} && mkdir -p ${outDir}`,
           `msprof --output=${outDir} --ai-core=on --aic-metrics=PipeUtilization --task-time=on --export=on --summary-format=csv ${layout.benchRel} --warmup ${warmupRuns} --repeat ${repeatRuns} --case-ids ${shellQuote(caseId)} --artifact-path ${shellQuote(remoteSo)}`,
           `SUMMARY_CSV="$(find ${outDir} -type f -name 'op_summary*.csv' | sort | head -n 1)"`,
@@ -2227,6 +2369,10 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         });
         throwIfAborted(req.signal);
         profExitCode = profRes.exitCode;
+        if (profRes.stderr.includes('__MULTIOPS_PROFILE_SHA_MISMATCH__')) {
+          msprofFailureReason = 'profiled artifact SHA-256 does not match the runner-built library';
+          break;
+        }
         const caseCsv = extractMarkedBlock(profRes.stdout, PROF_BEGIN_MARKER, PROF_END_MARKER);
         const profileArtifact = /multiops_bench ok .*?abi=(\d+)\s+artifact=(\S+)/.exec(
           profRes.stdout,

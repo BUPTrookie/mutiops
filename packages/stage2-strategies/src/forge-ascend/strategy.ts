@@ -35,12 +35,14 @@ import {
   summarizeBuildFailure,
   summarizeVerifyFailure,
 } from '../shared/host-helpers.js';
+import { isInjectableHttpMcpUrl } from '@multiops/stage2-spi';
 import { createEmptyRungStats, runMultiFidelityEvaluation } from '../shared/multi-fidelity.js';
 import {
   buildFailureAntiPattern,
   classifyFailure,
   decideTriageAction,
   formatTriageFeedback,
+  isToolFailure,
   queryBranchAntiPatterns,
 } from '../shared/triage.js';
 import { ForgeAscendConfigSchema, type ForgeAscendConfig } from './config.js';
@@ -1678,6 +1680,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       maxEvalQuota: config.localEvalQuotaPerRound,
       allowRag: config.enableRag && ctx.rag.enabled,
     });
+    const hasInjectableMcp = isInjectableHttpMcpUrl(mcpRelay.url);
 
     const unresolvedPlaceholders = listUnresolvedPlaceholderDetails(state.decisions);
     const fallbackObjective = batch.map((b) => `${b.id}: ${b.action}`).join(' | ');
@@ -1709,6 +1712,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
             branchId: branch.branchId,
             maxLocalEvalBudget: config.localEvalQuotaPerRound,
             ragSnippets: state.staticSpecs,
+            hasInjectableMcp,
           }),
           perTurnPrompt: buildForgeSubagentTurnPrompt(ctx, {
             round,
@@ -1733,6 +1737,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
             antiPatterns,
             deadEndDirections: state.deadEndDirections,
             constantOutputWarning,
+            hasInjectableMcp,
           }),
           mcpEndpoints: [mcpRelay],
           timeoutMs: config.subagentTimeoutMs,
@@ -1952,6 +1957,23 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
 
     if (evalResult.stage === 'build_failed') {
       const buildRes = evalResult.buildRes;
+      if (isToolFailure(buildRes)) {
+        const reason = buildRes.toolFailure?.reason ?? 'host build tooling failure';
+        state.lastFeedback = `Host build tool failure: ${reason}. Candidate edits are preserved; host evaluation is pending.`;
+        delete state.branchSessionIds[branch.branchId];
+        state.branchDebugRetries[branch.branchId] = 0;
+        delete state.branchTriageFeedback[branch.branchId];
+        await this.emitDispatchSummary(ctx, dispatchId, branch.branchId, {
+          briefId: `forge-${round}`,
+          outcome: 'tool_error',
+          changeSummary: state.lastFeedback,
+          toolFailure: { phase: 'build', reason },
+          achievedRung: evalResult.achievedRung,
+          evalsConsumed: totalEvalsConsumed,
+          rawLogRef: buildRes.rawLogRef,
+        });
+        return { interrupted: false, justTurnedGreen: false };
+      }
       const buildSummary = summarizeBuildFailure(buildRes);
       const failureClass = classifyFailure({ build: buildRes }) ?? 'compile_error';
       const triageAction = decideTriageAction({
@@ -2100,6 +2122,23 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
 
     if (evalResult.stage === 'verify_failed') {
       const { buildRes, verifyRes, achievedRung } = evalResult;
+      if (isToolFailure(verifyRes)) {
+        const reason = verifyRes.toolFailure?.reason ?? 'host verification tooling failure';
+        state.lastFeedback = `Host verification tool failure: ${reason}. Candidate edits are preserved; host evaluation is pending.`;
+        delete state.branchSessionIds[branch.branchId];
+        state.branchDebugRetries[branch.branchId] = 0;
+        delete state.branchTriageFeedback[branch.branchId];
+        await this.emitDispatchSummary(ctx, dispatchId, branch.branchId, {
+          briefId: `forge-${round}`,
+          outcome: 'tool_error',
+          changeSummary: state.lastFeedback,
+          toolFailure: { phase: 'verify', reason },
+          achievedRung,
+          evalsConsumed: totalEvalsConsumed,
+          rawLogRef: verifyRes.rawLogRef,
+        });
+        return { interrupted: false, justTurnedGreen: false };
+      }
       const failure = summarizeVerifyFailure(verifyRes);
       const failureClass =
         classifyFailure({ build: buildRes, verify: verifyRes }) ?? 'systematic_accuracy';
@@ -2266,6 +2305,21 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
     }
 
     const { buildRes, verifyRes, profileRes, achievedRung } = evalResult;
+
+    if (isToolFailure(profileRes)) {
+      const reason = profileRes.toolFailure?.reason ?? 'host profiling tooling failure';
+      state.lastFeedback = `Host profiling tool failure: ${reason}. Candidate edits are preserved; host evaluation is pending.`;
+      await this.emitDispatchSummary(ctx, dispatchId, branch.branchId, {
+        briefId: `forge-${round}`,
+        outcome: 'tool_error',
+        changeSummary: state.lastFeedback,
+        toolFailure: { phase: 'profile', reason },
+        achievedRung,
+        evalsConsumed: totalEvalsConsumed,
+        rawLogRef: profileRes.rawLogRef,
+      });
+      return { interrupted: false, justTurnedGreen: false };
+    }
 
     await ctx.state.emitEvent({
       kind: 'profiling.collected',

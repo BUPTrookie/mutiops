@@ -476,6 +476,18 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           diagnostics: res.diagnostics,
           rawLogRef,
           ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}),
+          ...(res.failureSource !== undefined ? { failureSource: res.failureSource } : {}),
+          ...(res.failureSource === 'tool'
+            ? {
+                toolFailure: {
+                  phase: 'build' as const,
+                  reason:
+                    res.toolFailure?.reason ??
+                    res.diagnostics.find((d) => d.severity === 'error')?.message ??
+                    res.rawLog.slice(0, 800),
+                },
+              }
+            : {}),
         };
       },
 
@@ -506,6 +518,15 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           evalConsumed: 1,
           durationMs: res.durationMs,
           rawLogRef,
+          ...(res.failureSource !== undefined ? { failureSource: res.failureSource } : {}),
+          ...(res.failureSource === 'tool'
+            ? {
+                toolFailure: {
+                  phase: 'verify' as const,
+                  reason: res.toolFailure?.reason ?? res.rawLog.slice(0, 800),
+                },
+              }
+            : {}),
         };
       },
 
@@ -539,6 +560,15 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           evalConsumed: 1,
           durationMs: raw.durationMs,
           rawLogRef: await persistRawLog('verify', branchId, raw.rawLog),
+          ...(raw.failureSource !== undefined ? { failureSource: raw.failureSource } : {}),
+          ...(raw.failureSource === 'tool'
+            ? {
+                toolFailure: {
+                  phase: 'verify' as const,
+                  reason: raw.toolFailure?.reason ?? raw.rawLog.slice(0, 800),
+                },
+              }
+            : {}),
         });
         return {
           ok: res.ok,
@@ -583,7 +613,15 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           ok: res.ok,
           medianLatencyUs: res.profiling.medianLatencyUs,
           ...(res.timing !== undefined ? { timing: res.timing } : {}),
-          ...(res.toolFailure !== undefined ? { toolFailure: res.toolFailure } : {}),
+          ...(res.toolFailure !== undefined
+            ? {
+                toolFailure: {
+                  phase: 'profile' as const,
+                  reason: res.toolFailure.reason,
+                },
+              }
+            : {}),
+          ...(res.failureSource !== undefined ? { failureSource: res.failureSource } : {}),
           speedupVsBase: res.roofline.speedup,
           gainVsFirst: res.roofline.gainOpt,
           roofline: res.roofline,

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
+import { DEFAULT_ROLE_BINDINGS } from '../src/config.js';
 
 const execFileAsync = promisify(execFile);
 const dirs: string[] = [];
@@ -237,5 +238,171 @@ describe('A5 e2e script dry-run', () => {
     expect(aggregate.results).toHaveLength(5);
     expect(aggregate.results.filter((r) => r.finalState === 'S7_DELIVERED').length).toBeGreaterThanOrEqual(4);
   }, 180_000);
+
+  it('passes --config roles/profiles and non-empty SSH environment overrides through dry-run and execution', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops a5 config '));
+    dirs.push(root);
+    const configPath = path.join(root, 'a5 config.json');
+    const roleBindings = DEFAULT_ROLE_BINDINGS.map((binding) =>
+      binding.role === 'stage2_subagent'
+        ? { ...binding, instanceId: 'sub-custom', presetId: 'custom-claude' }
+        : { ...binding },
+    );
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        defaultRoleBindings: roleBindings,
+        customProfiles: [
+          {
+            profileId: 'custom-claude',
+            protocolDriver: 'stream-json',
+            fixedArgs: [],
+          },
+        ],
+        sshCannOptions: {
+          sshTarget: 'file-user@file-host',
+          remoteWorkRoot: '/file/root',
+          cannEnvScript: '/file/cann.sh',
+          pythonBin: '/file/python3',
+          npuArch: 'dav-file',
+          socVersion: 'SocFile',
+        },
+      }),
+      'utf8',
+    );
+    const suitePath = path.join(root, 'suite.json');
+    await fs.writeFile(
+      suitePath,
+      JSON.stringify({
+        suiteName: 'config-passthrough',
+        tasks: [
+          {
+            taskId: 'config-task',
+            operatorName: 'RmsNorm',
+            requirementPrompt: 'Config passthrough probe.',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const dryOut = path.join(root, 'dry plan.json');
+    await execFileAsync(
+      process.execPath,
+      [
+        path.resolve('scripts/run-a5-real-e2e.mjs'),
+        '--suite',
+        suitePath,
+        '--out',
+        dryOut,
+        '--config',
+        configPath,
+        '--dry-run',
+      ],
+      {
+        cwd: path.resolve('.'),
+        timeout: 30_000,
+        env: {
+          ...process.env,
+          MULTIOPS_A5_TOOLCHAIN: 'ssh-cann',
+          MULTIOPS_A5_REMOTE_WORK_ROOT: '/env/remote',
+          MULTIOPS_A5_CANN_ENV_SCRIPT: '/env/cann.sh',
+          MULTIOPS_A5_PYTHON_BIN: '/env/python3',
+        },
+      },
+    );
+    const plan = JSON.parse(await fs.readFile(dryOut, 'utf8')) as {
+      configPath: string;
+      roleBindings: Array<{ role: string; instanceId: string }>;
+      customProfileCount: number;
+      sshCannOptions: Record<string, string>;
+      externalConnections: number;
+    };
+    expect(plan.configPath).toBe(configPath);
+    expect(plan.roleBindings).toContainEqual({
+      role: 'stage2_subagent',
+      instanceId: 'sub-custom',
+      presetId: 'custom-claude',
+    });
+    expect(plan.customProfileCount).toBe(1);
+    expect(plan.sshCannOptions).toMatchObject({
+      sshTarget: 'file-user@file-host',
+      remoteWorkRoot: '/env/remote',
+      cannEnvScript: '/env/cann.sh',
+      pythonBin: '/env/python3',
+      npuArch: 'dav-file',
+      socVersion: 'SocFile',
+    });
+    expect(plan.externalConnections).toBe(0);
+
+    const realOut = path.join(root, 'real report.json');
+    await execFileAsync(
+      process.execPath,
+      [
+        path.resolve('scripts/run-a5-real-e2e.mjs'),
+        '--suite',
+        suitePath,
+        '--out',
+        realOut,
+        '--config',
+        configPath,
+      ],
+      {
+        cwd: path.resolve('.'),
+        timeout: 180_000,
+        env: {
+          ...process.env,
+          MULTIOPS_A5_HOME: root,
+          MULTIOPS_A5_TOOLCHAIN: 'mock',
+        },
+      },
+    );
+    const aggregate = JSON.parse(await fs.readFile(realOut, 'utf8')) as {
+      results: Array<{ taskId: string; finalState: string }>;
+    };
+    expect(aggregate.results[0]?.finalState).toBe('S7_DELIVERED');
+    const runDirs = (await fs.readdir(path.join(root, 'a5-e2e'))).sort();
+    const taskJson = JSON.parse(
+      await fs.readFile(
+        path.join(
+          root,
+          'a5-e2e',
+          runDirs.at(-1)!,
+          'tasks',
+          aggregate.results[0]!.taskId,
+          'task.json',
+        ),
+        'utf8',
+      ),
+    ) as { config: { roleBindings: Array<{ role: string; instanceId: string; presetId?: string }> } };
+    expect(taskJson.config.roleBindings).toContainEqual(
+      expect.objectContaining({
+        role: 'stage2_subagent',
+        instanceId: 'sub-custom',
+        presetId: 'custom-claude',
+      }),
+    );
+  }, 180_000);
+
+  it('fails fast when an explicit config file is missing', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-a5-missing-config-'));
+    dirs.push(root);
+    await expect(
+      execFileAsync(
+        process.execPath,
+        [
+          path.resolve('scripts/run-a5-real-e2e.mjs'),
+          '--suite',
+          path.resolve('scripts/suites/a5-five-operators.json'),
+          '--out',
+          path.join(root, 'plan.json'),
+          '--config',
+          path.join(root, 'does-not-exist.json'),
+          '--dry-run',
+        ],
+        { cwd: path.resolve('.'), timeout: 30_000 },
+      ),
+    ).rejects.toBeTruthy();
+  }, 60_000);
 
 });

@@ -75,14 +75,13 @@ function makeContract(overrides: Partial<FrozenSpecContract> = {}): FrozenSpecCo
 const ELF_BYTES = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]);
 const ELF_SHA = createHash('sha256').update(ELF_BYTES).digest('hex');
 function extractArtifactPath(command: string): string {
-  const suffix = 'libmultiops_op.so';
-  const end = command.lastIndexOf(suffix);
+  const end = command.lastIndexOf('libmultiops_op.so');
   if (end < 0) return '';
   const marker = command.lastIndexOf('--artifact-path', end);
   if (marker < 0) return '';
-  const raw = command.slice(marker + '--artifact-path'.length, end + suffix.length).trim();
-  const pathStart = raw.search(/[A-Za-z]:[\\/]|\//);
-  return pathStart >= 0 ? raw.slice(pathStart) : '';
+  const raw = command.slice(marker + '--artifact-path'.length);
+  const match = /([A-Za-z]:[\\/][^'"\s]*?libmultiops_op\.so|\/[^'"\s]*?libmultiops_op\.so)/.exec(raw);
+  return match?.[1] ?? '';
 }
 function makeAccuracyResult(passed: boolean, caseIds = ['normal_0', 'boundary_1']): AccuracyResult {
   return {
@@ -365,10 +364,35 @@ describe('Audit defect fixes & multi-fidelity evaluation', () => {
       const cmd = req.args.at(-1) ?? '';
       sshCmds.push(cmd);
 
+      if (cmd.includes('__MULTIOPS_CACHE_SHA__')) {
+        return {
+          exitCode: 0,
+          stdout: `__MULTIOPS_CACHE_SHA__so=${ELF_SHA} san=${ELF_SHA}
+__MULTIOPS_CACHE_FILES__ready
+`,
+          stderr: '',
+          durationMs: 1,
+        };
+      }
+      if (cmd.includes('__MULTIOPS_ARTIFACT_SHA__')) {
+        return {
+          exitCode: 0,
+          stdout: '',
+          stdoutBuffer: ELF_BYTES,
+          stderr: `__MULTIOPS_ARTIFACT_SHA__${ELF_SHA}
+`,
+          durationMs: 1,
+        };
+      }
       if (cmd.includes('__MULTIOPS_ABI__')) {
         return { exitCode: 0, stdout: '__MULTIOPS_ABI__{"v":2}', stderr: '', durationMs: 1 };
       }
-      if (cmd.includes('sha256sum')) {
+      if (
+        cmd.includes('sha256sum') &&
+        !cmd.includes('verify_double_golden') &&
+        !cmd.includes('mssanitizer') &&
+        !cmd.includes('msprof')
+      ) {
         return { exitCode: 0, stdout: ELF_SHA, stderr: '', durationMs: 1 };
       }
       if (
@@ -389,7 +413,7 @@ describe('Audit defect fixes & multi-fidelity evaluation', () => {
           stdout: `MULTIOPS_EXECUTED_CASES=${executed.join(',')}\n${MULTIOPS_JSON_BEGIN_MARKER}\n${JSON.stringify(
             makeAccuracyResult(true, executed),
           )}\n${MULTIOPS_JSON_END_MARKER}`,
-          stderr: '',
+          stderr: `__MULTIOPS_SAN_PRE_SHA__${ELF_SHA}\n`,
           durationMs: 2,
         };
       }
@@ -397,7 +421,7 @@ describe('Audit defect fixes & multi-fidelity evaluation', () => {
         return {
           exitCode: 0,
           stdout: `[mssanitizer] Sanitizer finished. No error detected.\nmultiops_bench ok (4 cases: normal_main,mid_shape,boundary_min_1x1,tail_odd_37) abi=2 artifact=${extractArtifactPath(cmd)}`,
-          stderr: '',
+          stderr: `__MULTIOPS_SAN_POST_SHA__${ELF_SHA}\n__MULTIOPS_SAN_RC__0\n`,
           durationMs: 2,
         };
       }

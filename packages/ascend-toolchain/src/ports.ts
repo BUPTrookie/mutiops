@@ -54,6 +54,7 @@ export interface BuildResult {
   diagnostics: BuildDiagnostic[];
   rawLog: string;
   failureSource?: 'candidate' | 'tool';
+  toolFailure?: { phase: 'build' | 'verify' | 'profile'; reason: string };
 }
 
 export interface ArtifactIdentity {

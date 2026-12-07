@@ -6,6 +6,8 @@ import type {
   VerifyResult,
 } from '@multiops/stage2-spi';
 
+import { isToolFailure } from './triage.js';
+
 export interface MultiFidelityEvalOptions<TStop = never> {
   enableMultiFidelity: boolean;
   /** Stable host operation id for the shared R1/R2 admission. */
@@ -90,7 +92,9 @@ export async function runMultiFidelityEvaluation<TStop = never>(
   rungStats.rung0Attempted += 1;
   const buildRes = await ctx.toolchain.build(branchId);
   if (!buildRes.ok) {
-    rungStats.earlyPrunedCount += 1;
+    if (!isToolFailure(buildRes)) {
+      rungStats.earlyPrunedCount += 1;
+    }
     return {
       stage: 'build_failed',
       buildRes,
@@ -135,7 +139,7 @@ export async function runMultiFidelityEvaluation<TStop = never>(
       evalsConsumed += chain.evalsConsumed;
       if (chain.smoke !== undefined) {
         if (!chain.smoke.ok || !chain.smoke.accuracy.passed || !chain.smoke.sanitizer.zeroError) {
-          rungStats.earlyPrunedCount += 1;
+          if (!isToolFailure(chain.smoke)) rungStats.earlyPrunedCount += 1;
           return {
             stage: 'verify_failed',
             buildRes,
@@ -148,7 +152,7 @@ export async function runMultiFidelityEvaluation<TStop = never>(
       }
       verifyRes = chain.full;
       if (!chain.ok || !verifyRes.accuracy.passed || !verifyRes.sanitizer.zeroError) {
-        rungStats.earlyPrunedCount += 1;
+        if (!isToolFailure(verifyRes)) rungStats.earlyPrunedCount += 1;
         return {
           stage: 'verify_failed',
           buildRes,
@@ -166,7 +170,7 @@ export async function runMultiFidelityEvaluation<TStop = never>(
       });
       evalsConsumed += smokeRes.evalConsumed;
       if (!smokeRes.ok || !smokeRes.accuracy.passed || !smokeRes.sanitizer.zeroError) {
-        rungStats.earlyPrunedCount += 1;
+        if (!isToolFailure(smokeRes)) rungStats.earlyPrunedCount += 1;
         return {
           stage: 'verify_failed',
           buildRes,
@@ -182,7 +186,7 @@ export async function runMultiFidelityEvaluation<TStop = never>(
       });
       evalsConsumed += verifyRes.evalConsumed;
       if (!verifyRes.ok || !verifyRes.accuracy.passed || !verifyRes.sanitizer.zeroError) {
-        rungStats.earlyPrunedCount += 1;
+        if (!isToolFailure(verifyRes)) rungStats.earlyPrunedCount += 1;
         return {
           stage: 'verify_failed',
           buildRes,
@@ -208,7 +212,7 @@ export async function runMultiFidelityEvaluation<TStop = never>(
     evalsConsumed += verifyRes.evalConsumed;
 
     if (!verifyRes.ok || !verifyRes.accuracy.passed || !verifyRes.sanitizer.zeroError) {
-      rungStats.earlyPrunedCount += 1;
+      if (!isToolFailure(verifyRes)) rungStats.earlyPrunedCount += 1;
       return {
         stage: 'verify_failed',
         buildRes,

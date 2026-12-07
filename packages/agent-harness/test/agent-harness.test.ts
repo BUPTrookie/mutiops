@@ -320,6 +320,47 @@ describe('brief delivery & fail-closed MCP injection', () => {
     expect(codexMcp.cliArgs.some((a) => a.includes('mcp_servers.multiops_relay_1.url='))).toBe(true);
     expect(Object.values(codexMcp.env)).toContain(endpoint.bearerToken);
   });
+
+  it('filters in-process placeholder relay URLs before CLI/ACP injection', async () => {
+    const tempDir = await makeTempDir('multiops-mcp-placeholder-');
+    const placeholder = createMockEndpoint({
+      endpointId: 'placeholder-relay',
+      url: 'mcp://local-relay/placeholder-relay',
+    });
+    const empty = await prepareMcpInjection({
+      profileId: 'claude-code',
+      config: { mode: 'unsupported' },
+      endpoints: [placeholder],
+      dispatchId: 'd-placeholder',
+      tempDir,
+    });
+    expect(empty.cliArgs).toEqual([]);
+    expect(empty.acpMcpServers).toEqual([]);
+    expect(empty.writtenFilePath).toBeUndefined();
+    expect(await fs.readdir(tempDir)).toEqual([]);
+
+    const real = createMockEndpoint();
+    const mixed = await prepareMcpInjection({
+      profileId: 'claude-code',
+      config: { mode: 'cli-json-file', flag: '--mcp-config', strictFlag: '--strict-mcp-config' },
+      endpoints: [placeholder, real],
+      dispatchId: 'd-mixed',
+      tempDir,
+    });
+    const parsed = JSON.parse(await fs.readFile(mixed.writtenFilePath!, 'utf8')) as {
+      mcpServers: Record<string, { url: string }>;
+    };
+    expect(Object.values(parsed.mcpServers)).toHaveLength(1);
+    expect(Object.values(parsed.mcpServers)[0]?.url).toBe(real.url);
+
+    const acp = await prepareMcpInjection({
+      profileId: 'acp',
+      config: { mode: 'acp-session-servers' },
+      endpoints: [placeholder],
+      dispatchId: 'd-acp-placeholder',
+    });
+    expect(acp.acpMcpServers).toEqual([]);
+  });
 });
 
 describe('protocol drivers via ReplayTransport & injectable fetch', () => {

@@ -73,14 +73,13 @@ function makeSampleContract(overrides: Partial<FrozenSpecContract> = {}): Frozen
 const ELF_BYTES = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]);
 const ELF_SHA = createHash('sha256').update(ELF_BYTES).digest('hex');
 function extractArtifactPath(command: string): string {
-  const suffix = 'libmultiops_op.so';
-  const end = command.lastIndexOf(suffix);
+  const end = command.lastIndexOf('libmultiops_op.so');
   if (end < 0) return '';
   const marker = command.lastIndexOf('--artifact-path', end);
   if (marker < 0) return '';
-  const raw = command.slice(marker + '--artifact-path'.length, end + suffix.length).trim();
-  const pathStart = raw.search(/[A-Za-z]:[\\/]|\//);
-  return pathStart >= 0 ? raw.slice(pathStart) : '';
+  const raw = command.slice(marker + '--artifact-path'.length);
+  const match = /([A-Za-z]:[\\/][^'"\s]*?libmultiops_op\.so|\/[^'"\s]*?libmultiops_op\.so)/.exec(raw);
+  return match?.[1] ?? '';
 }
 function makeAccuracyResult(passed: boolean, caseIds: readonly string[] = ['normal_domain']): AccuracyResult {
   return {
@@ -788,7 +787,29 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
         };
       }
       const remoteCmd = req.args[req.args.length - 1] ?? '';
-      if (remoteCmd.includes('sha256sum')) {
+      if (remoteCmd.includes('__MULTIOPS_CACHE_SHA__')) {
+        return {
+          exitCode: 0,
+          stdout: `__MULTIOPS_CACHE_SHA__so=${ELF_SHA} san=${createHash('sha256').update(ELF_BYTES).digest('hex')}\n__MULTIOPS_CACHE_FILES__ready\n`,
+          stderr: '',
+          durationMs: 1,
+        };
+      }
+      if (remoteCmd.includes('__MULTIOPS_ARTIFACT_SHA__')) {
+        return {
+          exitCode: 0,
+          stdout: '',
+          stdoutBuffer: ELF_BYTES,
+          stderr: `__MULTIOPS_ARTIFACT_SHA__${ELF_SHA}\n`,
+          durationMs: 1,
+        };
+      }
+      if (
+        remoteCmd.includes('sha256sum') &&
+        !remoteCmd.includes('verify_double_golden') &&
+        !remoteCmd.includes('mssanitizer') &&
+        !remoteCmd.includes('msprof')
+      ) {
         const caseOut = /sha256sums+'?([^'s]+)'?/.exec(remoteCmd);
         const target = caseOut?.[1] ?? '';
         return { exitCode: 0, stdout: target.includes('build_san') ? createHash('sha256').update(ELF_BYTES).digest('hex') : ELF_SHA, stderr: '', durationMs: 1 };
@@ -805,7 +826,7 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
               manifestSha256: createHash('sha256').update(['abc123', ''].join('\n')).digest('hex'),
             },
           )}\n${MULTIOPS_JSON_END_MARKER}`,
-          stderr: '',
+          stderr: `__MULTIOPS_SAN_PRE_SHA__${ELF_SHA}\n`,
           durationMs: 5,
         };
       }
@@ -814,7 +835,7 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
           exitCode: 0,
           stdout:
             `[mssanitizer] Sanitizer finished on kernel rms_norm_kernel. No error detected.\nmultiops_bench ok (2 cases: c0,c1) abi=2 artifact=${extractArtifactPath(remoteCmd)}`,
-          stderr: '',
+          stderr: `__MULTIOPS_SAN_POST_SHA__${ELF_SHA}\n__MULTIOPS_SAN_RC__0\n`,
           durationMs: 5,
         };
       }

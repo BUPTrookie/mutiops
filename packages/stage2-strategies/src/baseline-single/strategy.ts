@@ -22,6 +22,8 @@ import {
   summarizeVerifyFailure,
   type StoredCandidateRecord,
 } from '../shared/host-helpers.js';
+import { isInjectableHttpMcpUrl } from '@multiops/stage2-spi';
+import { isToolFailure } from '../shared/triage.js';
 
 /**
  * Configuration schema for SingleHarnessBaselineStrategy (Table 4.4 Layer 3 baseline).
@@ -182,12 +184,18 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
       const nextRound = state.completedRounds + 1;
       const dispatchId = `disp-${ctx.taskId}-r${ctx.stageRevision}-${nextRound}`;
       const steeringBatch = this.pendingSteering.splice(0, this.pendingSteering.length);
-      const perTurnPrompt = this.buildTurnPrompt(ctx, state, nextRound, steeringBatch);
 
       const mcpRelay = await ctx.toolchain.issueBranchMcpRelay(state.branchId, {
         maxEvalQuota: config.localEvalQuotaPerRound,
         allowRag: config.enableRag && ctx.rag.enabled,
       });
+      const perTurnPrompt = this.buildTurnPrompt(
+        ctx,
+        state,
+        nextRound,
+        steeringBatch,
+        isInjectableHttpMcpUrl(mcpRelay.url),
+      );
 
       let execResult;
       try {
@@ -254,6 +262,18 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
       // Host deterministic build -> verifyAccuracyAndMemory -> benchmarkAndProfile
       const buildRes = await ctx.toolchain.build(state.branchId);
       if (!buildRes.ok) {
+        if (isToolFailure(buildRes)) {
+          state.lastFeedback = `Host build tool failure: ${buildRes.toolFailure?.reason ?? 'build infrastructure unavailable'}. Candidate edits are preserved; host evaluation is pending.`;
+          state.completedRounds = nextRound;
+          state.roundsInRevision += 1;
+          await ctx.state.saveStrategyCheckpoint(state);
+          return {
+            kind: 'failed',
+            errorCode: 'TOOLCHAIN_TOOL_ERROR',
+            retryable: true,
+            message: state.lastFeedback,
+          };
+        }
         state.lastFeedback = `Build failed: ${summarizeBuildFailure(buildRes)}`;
         if (state.bestCandidate) {
           await ctx.workspace.rollbackBranch(state.branchId, state.bestCandidate.candidateRef);
@@ -284,6 +304,18 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
 
       const verifyRes = await ctx.toolchain.verifyAccuracyAndMemory(state.branchId);
       if (!verifyRes.ok || !verifyRes.accuracy.passed || !verifyRes.sanitizer.zeroError) {
+        if (isToolFailure(verifyRes)) {
+          state.lastFeedback = `Host verification tool failure: ${verifyRes.toolFailure?.reason ?? 'verification infrastructure unavailable'}. Candidate edits are preserved; host evaluation is pending.`;
+          state.completedRounds = nextRound;
+          state.roundsInRevision += 1;
+          await ctx.state.saveStrategyCheckpoint(state);
+          return {
+            kind: 'failed',
+            errorCode: 'TOOLCHAIN_TOOL_ERROR',
+            retryable: true,
+            message: state.lastFeedback,
+          };
+        }
         const failure = summarizeVerifyFailure(verifyRes);
         state.lastFeedback = `Verification failed: ${failure.symptom}. ${failure.rootCause}`;
         if (state.bestCandidate) {
@@ -345,6 +377,18 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
         Number.isFinite(profileRes.medianLatencyUs) &&
         profileRes.medianLatencyUs > 0;
       if (!profileValid) {
+        if (isToolFailure(profileRes)) {
+          state.lastFeedback = `Host profiling tool failure: ${profileRes.toolFailure?.reason ?? 'profiling infrastructure unavailable'}. Candidate edits are preserved; host evaluation is pending.`;
+          state.completedRounds = nextRound;
+          state.roundsInRevision += 1;
+          await ctx.state.saveStrategyCheckpoint(state);
+          return {
+            kind: 'failed',
+            errorCode: 'TOOLCHAIN_TOOL_ERROR',
+            retryable: true,
+            message: state.lastFeedback,
+          };
+        }
         state.lastFeedback = `Profiling unavailable or invalid (ok=${profileRes.ok}, median=${String(profileRes.medianLatencyUs)}); candidate not admitted.`;
         state.completedRounds = nextRound;
         state.roundsInRevision += 1;
@@ -507,7 +551,7 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
     return [
       `# Stage 2 Single-Agent Ascend C Implementation Brief`,
       `You are implementing and optimizing an Ascend C NPU operator on branch \`${DEFAULT_BRANCH_ID}\`.`,
-      `Use the scoped MCP tools (ascend_build, ascend_verify, ascend_profile) within your local quota (${config.localEvalQuotaPerRound}) to compile, verify double-golden + msSanitizer, and profile.`,
+      `When scoped MCP tools are exposed, use them sparingly; the host remains the authoritative evaluator for build, double-golden accuracy, msSanitizer and profiling.`,
       `Do NOT modify files in the read-only frozen directory.`,
       formatFrozenContractMarkdown(ctx.frozenContract, ctx.frozenDirReadOnlyPath),
       `## Static CANN Specifications\n${formatRagSnippets(staticSpecs)}`,
@@ -519,6 +563,7 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
     state: BaselineSingleCheckpoint,
     round: number,
     steeringMessages: readonly HumanSteeringMessage[],
+    hasInjectableMcp: boolean,
   ): string {
     const sections = [`# Round ${round} (Stage Revision ${ctx.stageRevision})`];
 
@@ -540,12 +585,24 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
       sections.push(`## Human Live Steering Directives\n${formatSteeringMessages(steeringMessages)}`);
     }
 
+    if (hasInjectableMcp) {
+      sections.push(
+        `## Evaluation Tools\nUse the scoped MCP tools (ascend_build, ascend_verify, ascend_profile) within your local quota when needed.`,
+      );
+    } else {
+      sections.push(
+        `## Evaluation Ownership\nEdit the Ascend C kernel source and return a concise change summary. The host will run the authoritative A5 build, double-golden accuracy, msSanitizer and device timing. Skip local CANN/MCP probing and extra simulation scripts.`,
+      );
+    }
+
     if (this.abortReason) {
       sections.push(`## Prior Abort Notice\n${this.abortReason.message}`);
     }
 
     sections.push(
-      `## Action Required\nImplement or refine the Ascend C kernel and tiling code on \`${state.branchId}\`, validate via MCP tools, and summarize the exact code change.`,
+      hasInjectableMcp
+        ? `## Action Required\nImplement or refine the Ascend C kernel and tiling code on \`${state.branchId}\`, validate via MCP tools as needed, and summarize the exact code change.`
+        : `## Action Required\nEdit the Ascend C kernel source and tiling code on \`${state.branchId}\`, then summarize the exact code change. The host runs build, accuracy/msSanitizer and profiling after your turn.`,
     );
 
     return sections.join('\n\n');

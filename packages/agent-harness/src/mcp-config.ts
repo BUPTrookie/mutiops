@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { McpInjectionConfig } from '@multiops/contracts';
-import type { ScopedMcpEndpoint } from '@multiops/stage2-spi';
+import { isInjectableHttpMcpUrl, type ScopedMcpEndpoint } from '@multiops/stage2-spi';
 
 export interface AcpMcpServerSpec {
   name: string;
@@ -58,7 +58,11 @@ function sanitizeFilePart(value: string): string {
 export async function prepareMcpInjection(
   options: PrepareMcpInjectionOptions,
 ): Promise<PreparedMcpInjection> {
-  const endpoints = options.endpoints ?? [];
+  // Placeholder in-process endpoints are not valid child-runtime MCP servers. Filter them
+  // before mode validation, CLI args, ACP servers or any temp config file is created.
+  const endpoints = (options.endpoints ?? []).filter((ep) =>
+    isInjectableHttpMcpUrl(ep.url),
+  );
   if (endpoints.length === 0) {
     return {
       cliArgs: [],
