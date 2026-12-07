@@ -865,6 +865,90 @@ describe('protocol drivers via ReplayTransport & injectable fetch', () => {
     expect(res.structuredOutput).toEqual({ passed: true, latencyUs: 12.5 });
   });
 
+  it('treats a reconnect error as transient when the turn later completes successfully', async () => {
+    const profile = getBuiltinPreset('codearts')!;
+    const workDir = await makeTempDir('multiops-jsonl-reconnect-ok-');
+    const driver = new JsonlCliProtocolDriver({
+      transportFactory: (spawnOpts) =>
+        new ReplayTransport(spawnOpts, {
+          exitCode: 0,
+          initialStdoutLines: [
+            JSON.stringify({
+              type: 'error',
+              message:
+                'Reconnecting... 3/5 (stream disconnected before completion: tls handshake eof)',
+            }),
+            JSON.stringify({ type: 'text.delta', text: 'Recovered output' }),
+            JSON.stringify({ type: 'turn.completed' }),
+          ],
+        }),
+    });
+    const res = await driver
+      .createInstance('codearts-reconnect-ok', profile)
+      .execute(createEnvelope({ workingDirectory: workDir })).then((h) => h.result);
+    expect(res.status).toBe('completed');
+    expect(res.outputText).toContain('Recovered output');
+  });
+
+  it('fails when a reconnect error never sees a successful terminal event', async () => {
+    const profile = getBuiltinPreset('codearts')!;
+    const workDir = await makeTempDir('multiops-jsonl-reconnect-no-terminal-');
+    const driver = new JsonlCliProtocolDriver({
+      transportFactory: (spawnOpts) =>
+        new ReplayTransport(spawnOpts, {
+          exitCode: 0,
+          initialStdoutLines: [
+            JSON.stringify({
+              type: 'error',
+              message: 'Reconnecting... 3/5 (stream disconnected before completion: eof)',
+            }),
+            JSON.stringify({ type: 'text.delta', text: 'Partial output' }),
+          ],
+        }),
+    });
+    const res = await driver
+      .createInstance('codearts-reconnect-no-terminal', profile)
+      .execute(createEnvelope({ workingDirectory: workDir })).then((h) => h.result);
+    expect(res.status).toBe('failed');
+  });
+
+  it('keeps permanent errors fatal after reconnects and terminal failures', async () => {
+    const profile = getBuiltinPreset('codearts')!;
+    const workDir = await makeTempDir('multiops-jsonl-reconnect-permanent-');
+    const failedTurnDriver = new JsonlCliProtocolDriver({
+      transportFactory: (spawnOpts) =>
+        new ReplayTransport(spawnOpts, {
+          exitCode: 0,
+          initialStdoutLines: [
+            JSON.stringify({
+              type: 'error',
+              message: 'Reconnecting... 2/5 (stream disconnected before completion: eof)',
+            }),
+            JSON.stringify({ type: 'turn.failed', message: 'provider gave up' }),
+          ],
+        }),
+    });
+    const failedTurn = await failedTurnDriver
+      .createInstance('codearts-reconnect-failed', profile)
+      .execute(createEnvelope({ workingDirectory: workDir })).then((h) => h.result);
+    expect(failedTurn.status).toBe('failed');
+
+    const permanentDriver = new JsonlCliProtocolDriver({
+      transportFactory: (spawnOpts) =>
+        new ReplayTransport(spawnOpts, {
+          exitCode: 0,
+          initialStdoutLines: [
+            JSON.stringify({ type: 'error', message: 'authentication failed' }),
+            JSON.stringify({ type: 'turn.completed' }),
+          ],
+        }),
+    });
+    const permanent = await permanentDriver
+      .createInstance('codearts-permanent', profile)
+      .execute(createEnvelope({ workingDirectory: workDir })).then((h) => h.result);
+    expect(permanent.status).toBe('failed');
+  });
+
   it('Direct LLM API driver executes OpenAI & Anthropic tool loops with scoped MCP endpoints', async () => {
     const profile = getBuiltinPreset('direct-llm-api')!;
     let openaiTurn = 0;

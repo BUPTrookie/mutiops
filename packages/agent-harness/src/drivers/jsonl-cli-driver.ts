@@ -138,6 +138,7 @@ class JsonlCliHarnessInstance implements AgentHarnessInstance {
     let outputText = '';
     let latestUsage: AgentUsageMetrics | undefined;
     let jsonErrorMsg: string | undefined;
+    let transientJsonErrorMsg: string | undefined;
     let abortedReason: string | undefined;
 
     const result = (async (): Promise<AgentExecutionResult<TOutput>> => {
@@ -261,6 +262,7 @@ class JsonlCliHarnessInstance implements AgentHarnessInstance {
               });
             }
           } else if (evType === 'turn.completed') {
+            transientJsonErrorMsg = undefined;
             if (parsedObj.usage && typeof parsedObj.usage === 'object') {
               const u = parsedObj.usage as Record<string, unknown>;
               const inputTokens = Number(u.inputTokens ?? u.input_tokens ?? 0);
@@ -374,9 +376,14 @@ class JsonlCliHarnessInstance implements AgentHarnessInstance {
               cachedTokens,
             });
           } else if (evType === 'error') {
-            jsonErrorMsg = String(
+            const message = String(
               parsedObj.message ?? parsedObj.error ?? 'JSONL CLI error',
             );
+            if (/^Reconnecting\.\.\.\s+\d+\/\d+(?:\s|\(|$)/i.test(message)) {
+              transientJsonErrorMsg = message;
+            } else {
+              jsonErrorMsg = message;
+            }
           } else if (evType === 'result' || evType === 'done' || evType === 'turn_end') {
             if (
               !outputText &&
@@ -390,6 +397,8 @@ class JsonlCliHarnessInstance implements AgentHarnessInstance {
             }
             if (parsedObj.isError === true || parsedObj.ok === false) {
               jsonErrorMsg = String(parsedObj.error ?? parsedObj.message ?? 'CLI failed');
+            } else {
+              transientJsonErrorMsg = undefined;
             }
           }
         }
@@ -397,13 +406,14 @@ class JsonlCliHarnessInstance implements AgentHarnessInstance {
         const exitInfo = await transport.exited;
         await stderrCollector.done;
 
-        const combinedErr = [jsonErrorMsg ?? '', ...stderrCollector.lines]
+        const effectiveJsonError = jsonErrorMsg ?? transientJsonErrorMsg;
+        const combinedErr = [effectiveJsonError ?? '', ...stderrCollector.lines]
           .filter(Boolean)
           .join('\n');
 
         if (
           envelope.resumeSessionId &&
-          (jsonErrorMsg || (exitInfo.exitCode !== null && exitInfo.exitCode !== 0)) &&
+          (effectiveJsonError || (exitInfo.exitCode !== null && exitInfo.exitCode !== 0)) &&
           matchesAnyPattern(
             combinedErr,
             this.profile.resumeStrategy?.resumeRejectedPatterns,
@@ -460,7 +470,7 @@ class JsonlCliHarnessInstance implements AgentHarnessInstance {
 
         const stderrPromotion = dialect.promoteStderrError?.(stderrCollector.lines);
         if (
-          jsonErrorMsg ||
+          effectiveJsonError ||
           (exitInfo.exitCode !== null && exitInfo.exitCode !== 0) ||
           (stderrPromotion && !outputText)
         ) {
