@@ -452,6 +452,53 @@ describe('packages/workflow-engine', () => {
     expect(finalSnap.checkpoint.budgetUsage.evalsUsed).toBeLessThanOrEqual(3);
   }, 60_000);
 
+  it('turns an R1 SSH tool failure into one-eval tool_error and a resumable pause', async () => {
+    const taskId = 'task-tool-error-r1';
+    const env = await createHarnessEnv([new SingleHarnessBaselineStrategy()]);
+    const originalVerify = env.toolchainPort.verifyAccuracyAndMemory.bind(env.toolchainPort);
+    let verifyCalls = 0;
+    env.toolchainPort.verifyAccuracyAndMemory = async (req) => {
+      const base = await originalVerify(req);
+      verifyCalls += 1;
+      return {
+        ...base,
+        ok: false,
+        failureSource: 'tool',
+        toolFailure: { phase: 'verify', reason: 'SSH upload failed with exit 255' },
+        accuracy: { ...base.accuracy, passed: false },
+        sanitizer: { ...base.sanitizer, passed: false, zeroError: false },
+      };
+    };
+    const meta = buildTaskMeta(taskId, 'baseline-single');
+    meta.config.roleBindings = meta.config.roleBindings.filter(
+      (binding) => binding.role !== 'stage2_leader',
+    );
+    env.trackFrozenDir(taskId);
+    const engine = env.buildEngine();
+    await engine.createTask(meta);
+    await engine.runStage1(taskId);
+    await engine.confirmAndFreezeSpec(taskId);
+    const finalSnap = await engine.runFromCurrentState(taskId);
+    expect(finalSnap.state).toBe('S4_INTERRUPTED');
+    expect(verifyCalls).toBe(1);
+    expect(finalSnap.checkpoint.budgetUsage.evalsUsed).toBe(1);
+    const events = await env.workspaceManager.readEvents(taskId);
+    const errorEvent = events.find((event) => event.type === 'error.recorded')?.payload as
+      | { errorCode?: string; retryable?: boolean }
+      | undefined;
+    expect(errorEvent).toMatchObject({
+      errorCode: 'TOOLCHAIN_TOOL_ERROR',
+      retryable: true,
+    });
+    expect(
+      events.some(
+        (event) =>
+          event.type === 'stage2.domain' &&
+          (event.payload as { kind?: string }).kind === 'branch.rolled_back',
+      ),
+    ).toBe(false);
+  }, 60_000);
+
   it('runs baseline-single without a stage2_leader binding, with skills on and off', async () => {
     for (const enabled of [true, false]) {
       const taskId = `task-baseline-${enabled ? 'skills-on' : 'skills-off'}`;

@@ -570,6 +570,7 @@ describe('independent verification evidence gates (G1)', () => {
       'utf8',
     );
     await fs.writeFile(path.join(frozenDir, 'golden_reference.py'), 'def compute_golden(x, y): return x + y\n', 'utf8');
+    const fakeElf = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x01, 0x01, 0x01, 0x00]);
     const runner = new SshRemoteCannToolchainRunner({
       sshTarget: 'user@a5-host',
       workerIsolationCommand: ['true'],
@@ -578,6 +579,15 @@ describe('independent verification evidence gates (G1)', () => {
           return { exitCode: 0, stdout: '', stderr: '', stdoutBuffer: Buffer.from('tar'), durationMs: 1 };
         }
         const cmd = req.args.at(-1) ?? '';
+        if (cmd.includes('__MULTIOPS_ARTIFACT_SHA__')) {
+          return {
+            exitCode: 0,
+            stdout: '',
+            stdoutBuffer: fakeElf,
+            stderr: `__MULTIOPS_ARTIFACT_SHA__${createHash('sha256').update(fakeElf).digest('hex')}\n`,
+            durationMs: 1,
+          };
+        }
         if (cmd.includes('__MULTIOPS_ABI__')) {
           return { exitCode: 0, stdout: '__MULTIOPS_ABI__{"v":2}', stderr: '', durationMs: 1 };
         }
@@ -587,16 +597,7 @@ describe('independent verification evidence gates (G1)', () => {
         if (cmd.includes('sha256sum')) {
           return {
             exitCode: 0,
-            stdout: `${createHash('sha256').update(Buffer.from('FAKE_ELF_BINARY')).digest('hex')}\n`,
-            stderr: '',
-            durationMs: 1,
-          };
-        }
-        if (cmd.includes('cat ') && cmd.includes('libmultiops_op.so')) {
-          return {
-            exitCode: 0,
-            stdout: '',
-            stdoutBuffer: Buffer.from('FAKE_ELF_BINARY'),
+            stdout: `${createHash('sha256').update(fakeElf).digest('hex')}\n`,
             stderr: '',
             durationMs: 1,
           };
@@ -1604,4 +1605,47 @@ describe('cache registration binds the frozen manifest (recheck #2)', () => {
     const after = fx.sshCommands.filter((c) => c.includes('cmake --build')).length;
     expect(after).toBeGreaterThan(before);
   }, 30_000);
+});
+
+describe('transport precedence and candidate compile preservation', () => {
+  it('keeps partial compile diagnostics as tool failures when the transport times out', async () => {
+    const fx = await setupFixture({
+      driverBuildFailure: {
+        exitCode: 124,
+        timedOut: true,
+        stderr:
+          'op_kernel/softmax_kernel.cpp:42:7: error: use of undeclared identifier "tile" ssh: connect to host a5 port 22: Connection timed out',
+      },
+    });
+    const cleanDir = await createTempDir('multiops-partial-diag-');
+    const res = await fx.runner.runCleanBuildVerification({
+      cleanDir,
+      sourceDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+      expectedManifestSha256: 'manifest-fixture',
+    });
+    expect(res.passed).toBe(false);
+    expect(res.failureSource).toBe('tool');
+    expect(res.failedGates).toEqual(['clean_build']);
+  });
+
+  it('preserves a definite candidate compile failure when verify reuses the driver result', async () => {
+    const fx = await setupFixture({
+      driverBuildFailure: {
+        exitCode: 1,
+        stderr:
+          'op_kernel/softmax_kernel.cpp:42:7: error: use of undeclared identifier "tile"',
+      },
+    });
+    const result = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failureSource).toBe('candidate');
+    expect(result.toolFailure).toBeUndefined();
+    expect(result.rawLog).toContain('softmax_kernel.cpp');
+  });
 });

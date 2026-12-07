@@ -568,6 +568,16 @@ __MULTIOPS_CACHE_FILES__ready
         }
         const cmd = req.args.at(-1) ?? '';
         executedCmds.push(cmd);
+        if (cmd.includes('__MULTIOPS_ARTIFACT_SHA__')) {
+          return {
+            exitCode: 0,
+            stdout: '',
+            stdoutBuffer: ELF_BYTES,
+            stderr: `__MULTIOPS_ARTIFACT_SHA__${ELF_SHA}
+`,
+            durationMs: 1,
+          };
+        }
         if (cmd.includes('__MULTIOPS_ABI__')) {
           return { exitCode: 0, stdout: '__MULTIOPS_ABI__{"v":2}', stderr: '', durationMs: 1 };
         }

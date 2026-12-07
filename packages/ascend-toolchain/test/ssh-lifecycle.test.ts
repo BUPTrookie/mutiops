@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -60,6 +61,16 @@ describe('SSH remote directory snapshot lifecycle (recheck G5 #4)', () => {
       }
       const remote = req.args.at(-1) ?? '';
       onRemote?.(remote);
+      if (remote.includes('__MULTIOPS_ARTIFACT_SHA__')) {
+        return {
+          exitCode: 0,
+          stdout: '',
+          stdoutBuffer: ELF,
+          stderr: `__MULTIOPS_ARTIFACT_SHA__${elfSha}
+`,
+          durationMs: 1,
+        };
+      }
       if (remote.includes('sha256sum')) {
         return { exitCode: 0, stdout: `${elfSha}\n`, stderr: '', durationMs: 1 };
       }
@@ -169,6 +180,15 @@ describe('SSH lifecycle binary transport', () => {
         return { exitCode: 0, stdout: 'built', stderr: '', durationMs: 1 };
       }
       const remote = req.args.at(-1) ?? '';
+      if (remote.includes('__MULTIOPS_ARTIFACT_SHA__')) {
+        return {
+          exitCode: 0,
+          stdout: '',
+          stdoutBuffer: ELF,
+          stderr: `__MULTIOPS_ARTIFACT_SHA__${elfSha}\n`,
+          durationMs: 1,
+        };
+      }
       if (remote.includes('sha256sum')) {
         return { exitCode: 0, stdout: `${elfSha}\n`, stderr: '', durationMs: 1 };
       }
@@ -281,5 +301,133 @@ describe('SSH pre-connection retry bounds', () => {
       runner.build({ workDir, timeoutMs: 10_000, signal: controller.signal }),
     ).rejects.toMatchObject({ name: 'AbortError' });
     expect(sshAttempts).toBe(1);
+  }, 15_000);
+});
+
+describe('merged script prerequisites and artifact protocol', () => {
+  it('stops before cmake when the CANN env or remote directory is missing', async () => {
+    const workDir = await tempDir('multiops-ssh-prelude-');
+    const frozenDir = await tempDir('multiops-ssh-prelude-frozen-');
+    await fs.mkdir(path.join(workDir, 'op_kernel'), { recursive: true });
+    await fs.writeFile(path.join(workDir, 'op_kernel', 'k.cpp'), '// k', 'utf8');
+    await fs.writeFile(
+      path.join(frozenDir, 'test_cases.json'),
+      JSON.stringify({ cases: [{ caseId: 'c0', inputShapes: { x: [16], y: [16] } }] }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(frozenDir, 'golden_reference.py'),
+      'def compute_golden(x, y): return x + y',
+      'utf8',
+    );
+    await fs.writeFile(path.join(frozenDir, 'manifest.sha256'), 'manifest', 'utf8');
+    const commands: string[] = [];
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@fake-a5',
+      commandExecutor: async (req) => {
+        if (req.command === 'tar') {
+          return { exitCode: 0, stdout: '', stderr: '', stdoutBuffer: TAR, durationMs: 1 };
+        }
+        commands.push(req.args.at(-1) ?? '');
+        return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 };
+      },
+    });
+    await runner.verifyAccuracyAndMemory({
+      workDir,
+      contract: contract(),
+      frozenDirPath: frozenDir,
+    }).catch(() => undefined);
+    const phase = commands.find((command) => command.includes('__MULTIOPS_PHASE_CONFIGURE__'));
+    expect(phase).toBeDefined();
+
+    const binDir = await tempDir('multiops-ssh-prelude-bin-');
+    const marker = path.join(binDir, 'cmake-called');
+    const cmakeStub = path.join(binDir, 'cmake');
+    await fs.writeFile(cmakeStub, `#!/usr/bin/env bash
+echo called >> ${JSON.stringify(marker)}
+exit 37
+`, 'utf8');
+    await fs.chmod(cmakeStub, 0o755);
+    const res = spawnSync('bash', ['-c', phase!], {
+      env: {
+        ...process.env,
+        PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
+      },
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    expect(res.status === 0).toBe(false);
+    await expect(fs.access(marker)).rejects.toThrow();
+  }, 30_000);
+
+  async function artifactBuild(
+    bytes: Buffer,
+    stderrMarker: boolean,
+    declaredSha = createHash('sha256').update(bytes).digest('hex'),
+  ) {
+    const workDir = await tempDir('multiops-ssh-artifact-protocol-');
+    await fs.mkdir(path.join(workDir, 'op_kernel'), { recursive: true });
+    await fs.writeFile(path.join(workDir, 'op_kernel', 'k.cpp'), '// k', 'utf8');
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@fake-a5',
+      commandExecutor: async (req) => {
+        if (req.command === 'tar') {
+          return { exitCode: 0, stdout: '', stderr: '', stdoutBuffer: TAR, durationMs: 1 };
+        }
+        const cmd = req.args.at(-1) ?? '';
+        if (cmd.includes('__MULTIOPS_ARTIFACT_SHA__')) {
+          return {
+            exitCode: 0,
+            stdout: '',
+            stdoutBuffer: bytes,
+            stderr: stderrMarker ? `__MULTIOPS_ARTIFACT_SHA__${declaredSha}
+` : '',
+            durationMs: 1,
+          };
+        }
+        return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 };
+      },
+    });
+    return runner.build({ workDir });
+  }
+
+  it('accepts a matching SHA only for a real ELF payload', async () => {
+    const result = await artifactBuild(ELF, true);
+    expect(result.ok).toBe(true);
+  });
+
+  it('rejects a matching SHA when the payload is not ELF', async () => {
+    const result = await artifactBuild(Buffer.from('not-an-elf-library'), true);
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.some((d) => d.code === 'ARTIFACT_PULL_FAILED')).toBe(true);
+  });
+
+  it('rejects a payload without the remote SHA marker', async () => {
+    const result = await artifactBuild(ELF, false);
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.some((d) => d.code === 'ARTIFACT_PULL_FAILED')).toBe(true);
+  });
+});
+
+describe('operation deadline', () => {
+  it('shares one absolute deadline across tar and SSH stages', async () => {
+    const workDir = await tempDir('multiops-ssh-deadline-');
+    await fs.mkdir(path.join(workDir, 'op_kernel'), { recursive: true });
+    await fs.writeFile(path.join(workDir, 'op_kernel', 'k.cpp'), '// k', 'utf8');
+    const started = Date.now();
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@fake-a5',
+      commandExecutor: async (req) => {
+        await new Promise((resolve) => setTimeout(resolve, 65));
+        if (req.command === 'tar') {
+          return { exitCode: 0, stdout: '', stderr: '', stdoutBuffer: TAR, durationMs: 65 };
+        }
+        return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 65 };
+      },
+    });
+    const result = await runner.build({ workDir, timeoutMs: 100 });
+    expect(result.ok).toBe(false);
+    expect(result.failureSource).toBe('tool');
+    expect(Date.now() - started).toBeLessThan(600);
   }, 15_000);
 });

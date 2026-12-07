@@ -601,14 +601,18 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           signal: abortSignal,
         });
         const rawLogRef = await persistRawLog('profile', branchId, res.rawLog);
-        lastProfileTiming = res.timing;
-        lastProfileDevice = res.verificationEvidence?.profiling?.device;
-        await emitDomainEvent({
-          kind: 'profiling.collected',
-          branchId,
-          summary: res.profiling,
-          roofline: res.roofline,
-        });
+        const profileValid =
+          res.ok && res.toolFailure === undefined && res.failureSource !== 'tool';
+        if (profileValid) {
+          lastProfileTiming = res.timing;
+          lastProfileDevice = res.verificationEvidence?.profiling?.device;
+          await emitDomainEvent({
+            kind: 'profiling.collected',
+            branchId,
+            summary: res.profiling,
+            roofline: res.roofline,
+          });
+        }
         return {
           ok: res.ok,
           medianLatencyUs: res.profiling.medianLatencyUs,
@@ -717,10 +721,18 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
 
           if (toolName === 'ascend_profile' && typeof rawOutput === 'object' && rawOutput !== null) {
             const prof = rawOutput as {
+              ok?: boolean;
+              toolFailure?: unknown;
+              failureSource?: string;
               profiling?: ProfilingBottleneckSummary;
               roofline?: RooflineMetrics;
             };
-            if (prof.profiling) {
+            if (
+              prof.profiling &&
+              prof.ok !== false &&
+              prof.toolFailure === undefined &&
+              prof.failureSource !== 'tool'
+            ) {
               await emitDomainEvent({
                 kind: 'profiling.collected',
                 branchId,
