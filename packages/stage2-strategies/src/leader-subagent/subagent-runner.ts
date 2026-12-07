@@ -14,6 +14,7 @@ import {
 import {
   isInjectableHttpMcpUrl,
   type AgentSessionHandle,
+  type BuildResult,
   type BranchWorkspaceHandle,
   type CandidateSnapshot,
   type HumanSteeringMessage,
@@ -532,9 +533,31 @@ export async function runSubagentBrief(
       });
       return { summary, interrupted: false, achievedRung };
     }
-    const failure = summarizeVerifyFailure(verifyRes);
+    const compileFailure =
+      verifyRes.failureSource !== 'tool' &&
+      (verifyRes.failurePhase === 'compile' || verifyRes.failurePhase === 'build') &&
+      (verifyRes.compileDiagnostics?.length ?? 0) > 0;
+    const compileBuild: BuildResult | undefined = compileFailure
+      ? {
+          ok: false,
+          durationMs: verifyRes.durationMs,
+          exitCode: verifyRes.failureExitCode ?? 1,
+          diagnostics: verifyRes.compileDiagnostics ?? [],
+          rawLogRef: verifyRes.rawLogRef,
+          failureSource: 'candidate',
+        }
+      : undefined;
+    const buildForTriage = compileBuild ?? buildRes;
+    const verifyForTriage = compileBuild !== undefined ? undefined : verifyRes;
+    const failure = compileBuild
+      ? {
+          symptom: summarizeBuildFailure(compileBuild),
+          rootCause: 'Trusted runner candidate compilation failed',
+        }
+      : summarizeVerifyFailure(verifyRes);
     const failureClass =
-      classifyFailure({ build: buildRes, verify: verifyRes }) ?? 'systematic_accuracy';
+      classifyFailure({ build: buildForTriage, verify: verifyForTriage }) ??
+      (compileFailure ? 'compile_error' : 'systematic_accuracy');
     const triageAction = decideTriageAction({
       failureClass,
       consecutiveDebugRetries: consecutiveRetries,
@@ -547,8 +570,8 @@ export async function runSubagentBrief(
     if (triageAction === 'debug_resume') {
       const triageFeedback = formatTriageFeedback({
         failureClass,
-        build: buildRes,
-        verify: verifyRes,
+        build: buildForTriage,
+        ...(verifyForTriage !== undefined ? { verify: verifyForTriage } : {}),
         consecutiveDebugRetries: consecutiveRetries + 1,
         maxDebugRetries,
       });
@@ -557,12 +580,18 @@ export async function runSubagentBrief(
         briefId: brief.briefId,
         dispatchId,
         branchId: brief.branchId,
-        outcome: 'reverted_accuracy_fail',
-        changeSummary: `${changeSummary} (DRDebug ${failureClass} #${consecutiveRetries + 1}/${maxDebugRetries} at ${achievedRung})`,
-        metrics: {
-          accuracyPassed: verifyRes.accuracy.passed,
-          sanitizerZeroError: verifyRes.sanitizer.zeroError,
-        },
+        outcome: compileFailure ? 'build_failed' : 'reverted_accuracy_fail',
+        changeSummary: compileFailure
+          ? `${changeSummary} (Build failed: ${failure.symptom}; DRDebug ${failureClass} #${consecutiveRetries + 1}/${maxDebugRetries})`
+          : `${changeSummary} (DRDebug ${failureClass} #${consecutiveRetries + 1}/${maxDebugRetries} at ${achievedRung})`,
+        ...(!compileFailure
+          ? {
+              metrics: {
+                accuracyPassed: verifyRes.accuracy.passed,
+                sanitizerZeroError: verifyRes.sanitizer.zeroError,
+              },
+            }
+          : {}),
         failureClass,
         triageAction,
         achievedRung,
@@ -600,8 +629,10 @@ export async function runSubagentBrief(
       });
     }
 
-    const currentFingerprint = `reverted_accuracy_fail:${failure.symptom}`;
-    const constantOutputTriggered = detectConstantOutputError(
+    const currentFingerprint = compileFailure
+      ? `build_failed:${failure.symptom}`
+      : `reverted_accuracy_fail:${failure.symptom}`;
+    const constantOutputTriggered = !compileFailure && detectConstantOutputError(
       [
         ...priorTrace,
         {
@@ -622,11 +653,13 @@ export async function runSubagentBrief(
       operatorCategory: ctx.frozenContract.operatorCategory,
       failureClass,
       attemptedChange: changeSummary,
-      build: buildRes,
-      verify: verifyRes,
-      tags: constantOutputTriggered
-        ? [brief.loopKind, 'accuracy_or_sanitizer_fail', 'constant_output_flag']
-        : [brief.loopKind, 'accuracy_or_sanitizer_fail'],
+      build: buildForTriage,
+      ...(verifyForTriage !== undefined ? { verify: verifyForTriage } : {}),
+      tags: compileFailure
+        ? [brief.loopKind, 'compile_failed']
+        : constantOutputTriggered
+          ? [brief.loopKind, 'accuracy_or_sanitizer_fail', 'constant_output_flag']
+          : [brief.loopKind, 'accuracy_or_sanitizer_fail'],
     });
     if (constantOutputTriggered) {
       antiPatternDraft.rootCause = `constant_output_flag (3 consecutive identical errors): ${antiPatternDraft.rootCause}`;
@@ -642,9 +675,11 @@ export async function runSubagentBrief(
 
     await recordKernelAntiPattern(ctx, config, antiPatternDraft);
 
-    const finalChangeSummary = constantOutputTriggered
-      ? `${changeSummary} [constant_output_flag]`
-      : changeSummary;
+    const finalChangeSummary = compileFailure
+      ? `${changeSummary} (Build failed: ${failure.symptom})`
+      : constantOutputTriggered
+        ? `${changeSummary} [constant_output_flag]`
+        : changeSummary;
 
     const deadEndRecorded: DeadEndDirection = {
       locus: brief.branchId,
@@ -657,12 +692,16 @@ export async function runSubagentBrief(
       briefId: brief.briefId,
       dispatchId,
       branchId: brief.branchId,
-      outcome: 'reverted_accuracy_fail',
+      outcome: compileFailure ? 'build_failed' : 'reverted_accuracy_fail',
       changeSummary: finalChangeSummary,
-      metrics: {
-        accuracyPassed: verifyRes.accuracy.passed,
-        sanitizerZeroError: verifyRes.sanitizer.zeroError,
-      },
+      ...(!compileFailure
+        ? {
+            metrics: {
+              accuracyPassed: verifyRes.accuracy.passed,
+              sanitizerZeroError: verifyRes.sanitizer.zeroError,
+            },
+          }
+        : {}),
       antiPatternLearned: antiPattern,
       failureClass,
       triageAction,

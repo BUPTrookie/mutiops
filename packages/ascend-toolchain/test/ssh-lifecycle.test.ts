@@ -443,6 +443,9 @@ describe('shared compiler diagnostic attribution', () => {
         if (req.command === 'tar') {
           return { exitCode: 0, stdout: '', stderr: '', stdoutBuffer: TAR, durationMs: 1 };
         }
+        if (!(req.args.at(-1) ?? '').includes('cmake')) {
+          return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 };
+        }
         return {
           exitCode: 1,
           stdout: '',
@@ -457,6 +460,35 @@ describe('shared compiler diagnostic attribution', () => {
     expect(result.failureSource).toBe('tool');
     expect(result.toolFailure?.phase).toBe('build');
   });
+
+  it('classifies a missing candidate project header as a candidate compile failure', async () => {
+    const workDir = await tempDir('multiops-ssh-ordinary-project-header-');
+    await fs.mkdir(path.join(workDir, 'op_kernel'), { recursive: true });
+    await fs.writeFile(path.join(workDir, 'op_kernel', 'softmax_kernel.cpp'), '// k', 'utf8');
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@fake-a5',
+      commandExecutor: async (req) => {
+        if (req.command === 'tar') {
+          return { exitCode: 0, stdout: '', stderr: '', stdoutBuffer: TAR, durationMs: 1 };
+        }
+        if (!(req.args.at(-1) ?? '').includes('cmake')) {
+          return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 };
+        }
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr:
+            "op_kernel/softmax_kernel.cpp:20:10: fatal error: 'my_generated_tiling.h' file not found",
+          durationMs: 1,
+        };
+      },
+    });
+    const result = await runner.build({ workDir });
+    expect(result.ok).toBe(false);
+    expect(result.failureSource).toBe('candidate');
+    expect(result.toolFailure).toBeUndefined();
+  });
+
 });
 
 describe('default operation deadline', () => {
@@ -484,4 +516,5 @@ describe('default operation deadline', () => {
     expect(fakeNow).toBeLessThanOrEqual(300_000);
     expect(sshCalls).toBe(2);
   }, 15_000);
+
 });

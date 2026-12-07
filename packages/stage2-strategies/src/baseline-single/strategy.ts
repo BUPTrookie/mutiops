@@ -2,6 +2,7 @@ import type { CandidateMetrics, RagKnowledgeSnippet } from '@multiops/contracts'
 import type {
   AbortReason,
   AgentSessionHandle,
+  BuildResult,
   HumanSteeringMessage,
   Stage2HostContext,
   Stage2Outcome,
@@ -316,8 +317,27 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
             message: state.lastFeedback,
           };
         }
-        const failure = summarizeVerifyFailure(verifyRes);
-        state.lastFeedback = `Verification failed: ${failure.symptom}. ${failure.rootCause}`;
+        const compileFailure =
+          verifyRes.failureSource !== 'tool' &&
+          (verifyRes.failurePhase === 'compile' || verifyRes.failurePhase === 'build') &&
+          (verifyRes.compileDiagnostics?.length ?? 0) > 0;
+        const compileBuild: BuildResult | undefined = compileFailure
+          ? {
+              ok: false,
+              durationMs: verifyRes.durationMs,
+              exitCode: verifyRes.failureExitCode ?? 1,
+              diagnostics: verifyRes.compileDiagnostics ?? [],
+              rawLogRef: verifyRes.rawLogRef,
+              failureSource: 'candidate',
+            }
+          : undefined;
+        const failure = compileBuild
+          ? {
+              symptom: `Build failed: ${summarizeBuildFailure(compileBuild)}`,
+              rootCause: 'Trusted runner candidate compilation failed',
+            }
+          : summarizeVerifyFailure(verifyRes);
+        state.lastFeedback = `${compileFailure ? 'Build' : 'Verification'} failed: ${failure.symptom}. ${failure.rootCause}`;
         if (state.bestCandidate) {
           await ctx.workspace.rollbackBranch(state.branchId, state.bestCandidate.candidateRef);
           await ctx.state.emitEvent({

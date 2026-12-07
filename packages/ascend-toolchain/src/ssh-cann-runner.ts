@@ -1378,13 +1378,34 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
    * candidate source line are candidate faults.
    */
   private classifyBuildDiagnostics(diagnostics: readonly BuildDiagnostic[]): 'candidate' | 'tool' {
-    const missingSdkHeader = diagnostics.some(
-      (diagnostic) =>
-        diagnostic.severity === 'error' &&
-        /(?:file not found|No such file or directory|cannot find -l|undefined reference to .*(?:acl|ascend))/i.test(
-          diagnostic.message,
-        ),
-    );
+    const isSdkHeaderPath = (missingPath: string): boolean => {
+      const base = missingPath
+        .replaceAll(String.fromCharCode(92), '/')
+        .split('/')
+        .pop()
+        ?.toLowerCase() ?? '';
+      return (
+        /^(?:kernel_operator|aclnn|acl|ascend|ascendc|tikcpp)/.test(base) ||
+        /^lib(?:ascend|acl|nnopbase)/.test(base)
+      );
+    };
+    const missingSdkHeader = diagnostics.some((diagnostic) => {
+      if (diagnostic.severity !== 'error') {
+        return false;
+      }
+      const message = diagnostic.message;
+      if (
+        /cannot find -l/i.test(message) ||
+        /undefined reference to .*(?:acl|ascend)/i.test(message)
+      ) {
+        return true;
+      }
+      const missing = /(?:fatal error:\s*)?['"]([^'"]+)['"]\s*(?:file not found|No such file or directory)|No such file or directory:?\s*['"]?([^'"\s]+)/i.exec(
+        message,
+      );
+      const missingPath = missing?.[1] ?? missing?.[2];
+      return missingPath !== undefined && isSdkHeaderPath(missingPath);
+    });
     if (missingSdkHeader) {
       return 'tool';
     }
@@ -1515,6 +1536,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         layout: RunnerDriverLayout;
         source: 'candidate' | 'tool';
         phase?: 'compile' | 'build' | 'configure' | 'abi' | 'upload';
+        exitCode?: number;
         diagnostics?: BuildDiagnostic[];
       }
   > {
@@ -1644,6 +1666,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         layout,
         source,
         phase: source === 'candidate' ? 'compile' : phase === 'build' ? 'build' : phase,
+        exitCode: phase1.exitCode,
         diagnostics,
         reason: `runner-owned clean build failed (${phase}, exit=${phase1.exitCode}): ${(phase1.stderr || phase1.stdout).slice(0, 800)}`,
       };
@@ -1746,6 +1769,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         layout,
         source,
         phase: source === 'candidate' ? 'compile' : 'build',
+        exitCode: phase2.exitCode,
         diagnostics,
         reason: `ABI ${abiVersion} host ${sanitizerPhase ? 'sanitizer ' : ''}build failed (exit=${phase2.exitCode}): ${(phase2.stderr || phase2.stdout).slice(0, 800)}`,
       };
@@ -1926,6 +1950,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
             }
           : {}),
         ...(built.diagnostics !== undefined ? { compileDiagnostics: built.diagnostics } : {}),
+        ...(built.exitCode !== undefined ? { failureExitCode: built.exitCode } : {}),
       };
     }
     const { layout, abiVersion, remoteRoot } = built;
@@ -2339,6 +2364,7 @@ ${sanCombined}`;
       failureSource: 'candidate' | 'tool' = 'tool',
       failurePhase?: 'compile' | 'build' | 'verify' | 'profile',
       compileDiagnostics?: BuildDiagnostic[],
+      failureExitCode?: number,
     ): ProfileResult => ({
       ok: false,
       profiling: parseMsprofSummary('', 1),
@@ -2360,6 +2386,7 @@ ${sanCombined}`;
       failureSource,
       ...(failurePhase !== undefined ? { failurePhase } : {}),
       ...(compileDiagnostics !== undefined ? { compileDiagnostics } : {}),
+      ...(failureExitCode !== undefined ? { failureExitCode } : {}),
       verificationEvidence: {
         schemaVersion: '1.0',
         profiling: {
@@ -2414,6 +2441,7 @@ ${sanCombined}`;
         built.source,
         built.phase === 'compile' ? 'compile' : 'build',
         built.diagnostics,
+        built.exitCode,
       );
     }
     const { layout, abiVersion, remoteRoot } = built;

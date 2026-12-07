@@ -2160,3 +2160,81 @@ describe('driver compile failure and failed profile guards', () => {
     expect(host.emittedEvents.some((e) => e.kind === 'candidate.committed')).toBe(false);
   });
 });
+
+describe('trusted driver compile diagnostics in feedback and RAG writeback', () => {
+  const compileVerify = (): VerifyResult => ({
+    ...makeDefaultVerifyResult(false),
+    failureSource: 'candidate',
+    failurePhase: 'compile',
+    failureExitCode: 1,
+    compileDiagnostics: [
+      {
+        severity: 'error',
+        file: 'op_kernel/softmax_kernel.cpp',
+        line: 42,
+        column: 7,
+        message: "no member named 'NotARealAPI' in namespace 'AscendC'",
+      },
+    ],
+  });
+
+  it('builds a debug_resume prompt from the real compile diagnostics', async () => {
+    const host = createScriptedHost({
+      subagentHandler: async () => ({ outputText: 'Edited kernel' }),
+      verifyHandler: async () => compileVerify(),
+    });
+    const branch = await host.context.workspace.createBranch('arch-compile-resume', undefined);
+    const result = await runSubagentBrief(
+      host.context,
+      {
+        briefId: 'brief-compile-resume',
+        branchId: branch.branchId,
+        loopKind: 'initial_impl' as const,
+        objective: 'Implement Softmax',
+        ragSnippets: [],
+        constraints: [],
+        maxLocalEvalBudget: 2,
+      },
+      LeaderSubagentConfigSchema.parse({ maxRounds: 2, maxDebugRetries: 2 }),
+      { round: 1, branchWorkspace: branch, pendingSteering: [] },
+    );
+    expect(result.summary.outcome).toBe('build_failed');
+    expect(result.triageAction).toBe('debug_resume');
+    expect(result.triageFeedback).toContain('softmax_kernel.cpp');
+    expect(result.triageFeedback).toContain("NotARealAPI");
+    expect(result.triageFeedback).not.toContain('msSanitizer');
+    expect(result.triageFeedback).not.toContain('Double-Golden');
+    expect(host.snapshots).toHaveLength(0);
+  });
+
+  it('writes anti-patterns from compile diagnostics after debug retries are exhausted', async () => {
+    const host = createScriptedHost({
+      ragEnabled: true,
+      subagentHandler: async () => ({ outputText: 'Edited kernel' }),
+      verifyHandler: async () => compileVerify(),
+    });
+    const branch = await host.context.workspace.createBranch('arch-compile-ap', undefined);
+    const result = await runSubagentBrief(
+      host.context,
+      {
+        briefId: 'brief-compile-ap',
+        branchId: branch.branchId,
+        loopKind: 'initial_impl' as const,
+        objective: 'Implement Softmax',
+        ragSnippets: [],
+        constraints: [],
+        maxLocalEvalBudget: 2,
+      },
+      LeaderSubagentConfigSchema.parse({ maxRounds: 2, maxDebugRetries: 0 }),
+      { round: 1, branchWorkspace: branch, pendingSteering: [] },
+    );
+    expect(result.summary.outcome).toBe('build_failed');
+    expect(result.triageAction).not.toBe('debug_resume');
+    expect(host.recordedAntiPatterns).toHaveLength(1);
+    const anti = host.recordedAntiPatterns[0]!;
+    expect(`${anti.symptom} ${anti.rootCause}`).toContain('softmax_kernel.cpp');
+    expect(`${anti.symptom} ${anti.rootCause}`).not.toContain('exitCode=0');
+    expect(anti.tags ?? []).toContain('compile_failed');
+    expect(anti.tags ?? []).not.toContain('accuracy_or_sanitizer_fail');
+  });
+});

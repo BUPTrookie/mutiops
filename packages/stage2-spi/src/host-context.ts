@@ -129,6 +129,7 @@ export interface VerifyResult {
   failureSource?: 'candidate' | 'tool';
   toolFailure?: { phase: 'build' | 'verify' | 'profile'; reason: string };
   failurePhase?: 'compile' | 'build' | 'verify' | 'profile';
+  failureExitCode?: number;
   compileDiagnostics?: BuildDiagnostic[];
 }
 
@@ -150,6 +151,7 @@ export interface ProfileResult {
   toolFailure?: { phase: 'build' | 'verify' | 'profile'; reason: string };
   failureSource?: 'candidate' | 'tool';
   failurePhase?: 'compile' | 'build' | 'verify' | 'profile';
+  failureExitCode?: number;
   compileDiagnostics?: BuildDiagnostic[];
   speedupVsBase?: number;
   gainVsFirst?: number;

@@ -520,6 +520,9 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           rawLogRef,
           ...(res.failureSource !== undefined ? { failureSource: res.failureSource } : {}),
           ...(res.failurePhase !== undefined ? { failurePhase: res.failurePhase } : {}),
+          ...(res.failureExitCode !== undefined
+            ? { failureExitCode: res.failureExitCode }
+            : {}),
           ...(res.compileDiagnostics !== undefined
             ? { compileDiagnostics: res.compileDiagnostics }
             : {}),
@@ -566,6 +569,9 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           rawLogRef: await persistRawLog('verify', branchId, raw.rawLog),
           ...(raw.failureSource !== undefined ? { failureSource: raw.failureSource } : {}),
           ...(raw.failurePhase !== undefined ? { failurePhase: raw.failurePhase } : {}),
+          ...(raw.failureExitCode !== undefined
+            ? { failureExitCode: raw.failureExitCode }
+            : {}),
           ...(raw.compileDiagnostics !== undefined
             ? { compileDiagnostics: raw.compileDiagnostics }
             : {}),
@@ -635,6 +641,9 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
             : {}),
           ...(res.failureSource !== undefined ? { failureSource: res.failureSource } : {}),
           ...(res.failurePhase !== undefined ? { failurePhase: res.failurePhase } : {}),
+          ...(res.failureExitCode !== undefined
+            ? { failureExitCode: res.failureExitCode }
+            : {}),
           ...(res.compileDiagnostics !== undefined
             ? { compileDiagnostics: res.compileDiagnostics }
             : {}),

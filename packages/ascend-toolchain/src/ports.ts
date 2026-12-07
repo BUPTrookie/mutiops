@@ -95,6 +95,7 @@ export interface VerifyResult {
   toolFailure?: { reason: string };
   failureSource?: 'candidate' | 'tool';
   failurePhase?: 'compile' | 'build' | 'verify' | 'profile';
+  failureExitCode?: number;
   compileDiagnostics?: BuildDiagnostic[];
 }
 
@@ -136,6 +137,7 @@ export interface ProfileResult {
   toolFailure?: { reason: string };
   failureSource?: 'candidate' | 'tool';
   failurePhase?: 'compile' | 'build' | 'verify' | 'profile';
+  failureExitCode?: number;
   compileDiagnostics?: BuildDiagnostic[];
 }
 

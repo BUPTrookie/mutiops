@@ -1646,6 +1646,7 @@ describe('transport precedence and candidate compile preservation', () => {
     expect(result.ok).toBe(false);
     expect(result.failureSource).toBe('candidate');
     expect(result.failurePhase).toBe('compile');
+    expect(result.failureExitCode).toBe(1);
     expect(result.compileDiagnostics?.some((d) => d.line === 42)).toBe(true);
     expect(result.toolFailure).toBeUndefined();
     expect(result.rawLog).toContain('softmax_kernel.cpp');

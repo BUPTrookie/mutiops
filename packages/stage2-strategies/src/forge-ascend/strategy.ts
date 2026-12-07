@@ -15,6 +15,7 @@ import {
   type AbortReason,
   type AgentSessionHandle,
   type BranchWorkspaceHandle,
+  type BuildResult,
   type CandidateSnapshot,
   type HumanSteeringMessage,
   type ProfileResult,
@@ -2139,9 +2140,31 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         });
         return { interrupted: false, justTurnedGreen: false };
       }
-      const failure = summarizeVerifyFailure(verifyRes);
+      const compileFailure =
+        verifyRes.failureSource !== 'tool' &&
+        (verifyRes.failurePhase === 'compile' || verifyRes.failurePhase === 'build') &&
+        (verifyRes.compileDiagnostics?.length ?? 0) > 0;
+      const compileBuild: BuildResult | undefined = compileFailure
+        ? {
+            ok: false,
+            durationMs: verifyRes.durationMs,
+            exitCode: verifyRes.failureExitCode ?? 1,
+            diagnostics: verifyRes.compileDiagnostics ?? [],
+            rawLogRef: verifyRes.rawLogRef,
+            failureSource: 'candidate',
+          }
+        : undefined;
+      const buildForTriage = compileBuild ?? buildRes;
+      const verifyForTriage = compileBuild !== undefined ? undefined : verifyRes;
+      const failure = compileBuild
+        ? {
+            symptom: `Build failed: ${summarizeBuildFailure(compileBuild)}`,
+            rootCause: 'Trusted runner candidate compilation failed',
+          }
+        : summarizeVerifyFailure(verifyRes);
       const failureClass =
-        classifyFailure({ build: buildRes, verify: verifyRes }) ?? 'systematic_accuracy';
+        classifyFailure({ build: buildForTriage, verify: verifyForTriage }) ??
+        (compileFailure ? 'compile_error' : 'systematic_accuracy');
       const triageAction = decideTriageAction({
         failureClass,
         consecutiveDebugRetries: consecutiveRetries,
@@ -2158,8 +2181,8 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         }
         const triageFeedback = formatTriageFeedback({
           failureClass,
-          build: buildRes,
-          verify: verifyRes,
+          build: buildForTriage,
+          ...(verifyForTriage !== undefined ? { verify: verifyForTriage } : {}),
           consecutiveDebugRetries: nextRetry,
           maxDebugRetries,
         });
@@ -2171,10 +2194,14 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
           decisionIds: batch.map((b) => b.id),
           packageProgress: report.packageProgress,
           verdict: 'NEUTRAL',
-          metrics: {
-            accuracyPassed: verifyRes.accuracy.passed,
-            sanitizerZeroError: verifyRes.sanitizer.zeroError,
-          },
+          ...(!compileFailure
+            ? {
+                metrics: {
+                  accuracyPassed: verifyRes.accuracy.passed,
+                  sanitizerZeroError: verifyRes.sanitizer.zeroError,
+                },
+              }
+            : {}),
           failureSignature: 'debug_resume',
           failureClass,
           triageAction,
@@ -2190,12 +2217,16 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         });
         await this.emitDispatchSummary(ctx, dispatchId, branch.branchId, {
           briefId: `forge-${round}`,
-          outcome: 'reverted_accuracy_fail',
-          changeSummary: `${report.changeSummary} (DRDebug ${failureClass}: ${failure.symptom})`,
-          metrics: {
-            accuracyPassed: verifyRes.accuracy.passed,
-            sanitizerZeroError: verifyRes.sanitizer.zeroError,
-          },
+          outcome: compileFailure ? 'build_failed' : 'reverted_accuracy_fail',
+          changeSummary: `${report.changeSummary} (${compileFailure ? 'Build failed' : 'DRDebug'} ${failureClass}: ${failure.symptom})`,
+          ...(!compileFailure
+            ? {
+                metrics: {
+                  accuracyPassed: verifyRes.accuracy.passed,
+                  sanitizerZeroError: verifyRes.sanitizer.zeroError,
+                },
+              }
+            : {}),
           failureClass,
           triageAction,
           achievedRung,
@@ -2237,26 +2268,35 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         operatorCategory: ctx.frozenContract.operatorCategory,
         failureClass,
         attemptedChange: report.changeSummary,
-        build: buildRes,
-        verify: verifyRes,
-        tags: [...batch.map((b) => b.id), 'accuracy_or_sanitizer_fail'],
+        build: buildForTriage,
+        ...(verifyForTriage !== undefined ? { verify: verifyForTriage } : {}),
+        tags: [
+          ...batch.map((b) => b.id),
+          compileFailure ? 'compile_failed' : 'accuracy_or_sanitizer_fail',
+        ],
       });
       if (config.enableRag && ctx.rag.enabled) {
         await ctx.rag.recordAntiPattern(antiPatternDraft);
       }
 
-      const fp = computeVerifyFingerprint(verifyRes);
+      const fp = compileFailure
+        ? `build_failed:${failure.symptom.slice(0, 160)}`
+        : computeVerifyFingerprint(verifyRes);
       state.trace.push({
         round,
         branchId: branch.branchId,
         decisionIds: batch.map((b) => b.id),
         packageProgress: report.packageProgress,
         verdict: 'REVERT',
-        metrics: {
-          accuracyPassed: verifyRes.accuracy.passed,
-          sanitizerZeroError: verifyRes.sanitizer.zeroError,
-        },
-        failureSignature: 'accuracy_or_sanitizer_fail',
+        ...(!compileFailure
+          ? {
+              metrics: {
+                accuracyPassed: verifyRes.accuracy.passed,
+                sanitizerZeroError: verifyRes.sanitizer.zeroError,
+              },
+            }
+          : {}),
+        failureSignature: compileFailure ? 'build_failed' : 'accuracy_or_sanitizer_fail',
         errorFingerprint: fp,
         failureClass,
         triageAction,
@@ -2272,12 +2312,18 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       });
       await this.emitDispatchSummary(ctx, dispatchId, branch.branchId, {
         briefId: `forge-${round}`,
-        outcome: 'reverted_accuracy_fail',
-        changeSummary: report.changeSummary,
-        metrics: {
-          accuracyPassed: verifyRes.accuracy.passed,
-          sanitizerZeroError: verifyRes.sanitizer.zeroError,
-        },
+        outcome: compileFailure ? 'build_failed' : 'reverted_accuracy_fail',
+        changeSummary: compileFailure
+          ? `${report.changeSummary} (Build failed: ${failure.symptom})`
+          : report.changeSummary,
+        ...(!compileFailure
+          ? {
+              metrics: {
+                accuracyPassed: verifyRes.accuracy.passed,
+                sanitizerZeroError: verifyRes.sanitizer.zeroError,
+              },
+            }
+          : {}),
         antiPatternLearned: {
           symptom: antiPatternDraft.symptom,
           attemptedChange: antiPatternDraft.attemptedChange,
