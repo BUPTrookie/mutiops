@@ -78,6 +78,9 @@ export function classifyFailure(input: ClassifyFailureInput): FailureClass | und
   }
 
   if (input.verify) {
+    if (input.verify.failurePhase === 'compile' || input.verify.failurePhase === 'build') {
+      return 'compile_error';
+    }
     const { sanitizer, accuracy } = input.verify;
     if (!sanitizer.zeroError || !sanitizer.passed || sanitizer.issueCount > 0) {
       return 'memory_violation';
@@ -119,6 +122,9 @@ export function classifyFailure(input: ClassifyFailureInput): FailureClass | und
   }
 
   if (input.profile) {
+    if (input.profile.failurePhase === 'compile' || input.profile.failurePhase === 'build') {
+      return 'compile_error';
+    }
     if (!input.profile.ok) {
       return 'timeout';
     }

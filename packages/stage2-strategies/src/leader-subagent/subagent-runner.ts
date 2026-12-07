@@ -763,6 +763,35 @@ export async function runSubagentBrief(
     return { summary, interrupted: false, achievedRung };
   }
 
+  if (!profileRes.ok) {
+    const failureClass: FailureClass | undefined =
+      profileRes.failurePhase === 'compile' || profileRes.failurePhase === 'build'
+        ? 'compile_error'
+        : undefined;
+    const reason =
+      profileRes.toolFailure?.reason ??
+      profileRes.rawLogRef ??
+      'host profiling failed; candidate not sampled';
+    const summary = RunSummarySchema.parse({
+      briefId: brief.briefId,
+      dispatchId,
+      branchId: brief.branchId,
+      outcome: 'reverted_accuracy_fail',
+      changeSummary: `Profile failed${profileRes.failurePhase ? ` (${profileRes.failurePhase})` : ''}: ${reason}. Candidate edits are preserved; no sampling or promotion was performed.`,
+      ...(failureClass !== undefined ? { failureClass } : {}),
+      achievedRung,
+      evalsConsumed: totalEvalsConsumed,
+      rawLogRef: profileRes.rawLogRef,
+    });
+    await ctx.state.emitEvent({
+      kind: 'dispatch.completed',
+      dispatchId,
+      branchId: brief.branchId,
+      summary,
+    });
+    return { summary, interrupted: false, failureClass, achievedRung };
+  }
+
   await ctx.state.emitEvent({
     kind: 'profiling.collected',
     branchId: brief.branchId,

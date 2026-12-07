@@ -2098,3 +2098,65 @@ describe('subagent prompt without injectable MCP', () => {
     expect(prompt).toContain('Skip local CANN/MCP probing');
   });
 });
+
+describe('driver compile failure and failed profile guards', () => {
+  it('classifies a trusted driver candidate compile failure as compile_error, not memory_violation', () => {
+    const verify: VerifyResult = {
+      ...makeDefaultVerifyResult(false),
+      failureSource: 'candidate',
+      failurePhase: 'compile',
+      compileDiagnostics: [
+        {
+          severity: 'error',
+          file: 'op_kernel/softmax_kernel.cpp',
+          line: 42,
+          column: 7,
+          message: "no member named 'NotARealAPI' in namespace 'AscendC'",
+        },
+      ],
+    };
+    expect(classifyFailure({ verify })).toBe('compile_error');
+  });
+
+  it('does not publish sampling or promote a candidate when profile.ok is false', async () => {
+    const host = createScriptedHost({
+      subagentHandler: async () => ({ outputText: 'Edited kernel' }),
+      profileHandler: async () => ({
+        ...makeProfileResult(1),
+        ok: false,
+        failureSource: 'candidate',
+        failurePhase: 'compile',
+        compileDiagnostics: [
+          {
+            severity: 'error',
+            file: 'op_kernel/softmax_kernel.cpp',
+            line: 42,
+            column: 7,
+            message: "no member named 'NotARealAPI' in namespace 'AscendC'",
+          },
+        ],
+      }),
+    });
+    const branch = await host.context.workspace.createBranch('arch-profile-fail', undefined);
+    const result = await runSubagentBrief(
+      host.context,
+      {
+        briefId: 'brief-profile-fail',
+        branchId: branch.branchId,
+        loopKind: 'initial_impl' as const,
+        objective: 'Implement Softmax',
+        ragSnippets: [],
+        constraints: [],
+        maxLocalEvalBudget: 2,
+      },
+      LeaderSubagentConfigSchema.parse({ maxRounds: 1 }),
+      { round: 1, branchWorkspace: branch, pendingSteering: [] },
+    );
+    expect(result.summary.outcome).not.toBe('promoted');
+    expect(result.failureClass).toBe('compile_error');
+    expect(result.promotedSnapshot).toBeUndefined();
+    expect(host.snapshots).toHaveLength(0);
+    expect(host.emittedEvents.some((e) => e.kind === 'profiling.collected')).toBe(false);
+    expect(host.emittedEvents.some((e) => e.kind === 'candidate.committed')).toBe(false);
+  });
+});

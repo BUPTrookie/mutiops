@@ -2321,13 +2321,6 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       return { interrupted: false, justTurnedGreen: false };
     }
 
-    await ctx.state.emitEvent({
-      kind: 'profiling.collected',
-      branchId: branch.branchId,
-      summary: profileRes.bottleneck,
-      roofline: profileRes.roofline,
-    });
-
     const profileValid =
       profileRes.ok &&
       profileRes.toolFailure === undefined &&
@@ -2337,6 +2330,13 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       state.lastFeedback = `Profiling invalid for round ${round}; candidate not admitted.`;
       return { interrupted: false, justTurnedGreen: false };
     }
+
+    await ctx.state.emitEvent({
+      kind: 'profiling.collected',
+      branchId: branch.branchId,
+      summary: profileRes.bottleneck,
+      roofline: profileRes.roofline,
+    });
     const fixedBaseline = await ctx.toolchain.persistBaselineSample?.(
       profileRes.medianLatencyUs,
     );

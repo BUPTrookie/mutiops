@@ -519,6 +519,10 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           durationMs: res.durationMs,
           rawLogRef,
           ...(res.failureSource !== undefined ? { failureSource: res.failureSource } : {}),
+          ...(res.failurePhase !== undefined ? { failurePhase: res.failurePhase } : {}),
+          ...(res.compileDiagnostics !== undefined
+            ? { compileDiagnostics: res.compileDiagnostics }
+            : {}),
           ...(res.failureSource === 'tool'
             ? {
                 toolFailure: {
@@ -561,6 +565,10 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           durationMs: raw.durationMs,
           rawLogRef: await persistRawLog('verify', branchId, raw.rawLog),
           ...(raw.failureSource !== undefined ? { failureSource: raw.failureSource } : {}),
+          ...(raw.failurePhase !== undefined ? { failurePhase: raw.failurePhase } : {}),
+          ...(raw.compileDiagnostics !== undefined
+            ? { compileDiagnostics: raw.compileDiagnostics }
+            : {}),
           ...(raw.failureSource === 'tool'
             ? {
                 toolFailure: {
@@ -626,6 +634,10 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
               }
             : {}),
           ...(res.failureSource !== undefined ? { failureSource: res.failureSource } : {}),
+          ...(res.failurePhase !== undefined ? { failurePhase: res.failurePhase } : {}),
+          ...(res.compileDiagnostics !== undefined
+            ? { compileDiagnostics: res.compileDiagnostics }
+            : {}),
           speedupVsBase: res.roofline.speedup,
           gainVsFirst: res.roofline.gainOpt,
           roofline: res.roofline,

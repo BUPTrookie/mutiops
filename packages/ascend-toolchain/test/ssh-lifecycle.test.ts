@@ -431,3 +431,57 @@ describe('operation deadline', () => {
     expect(Date.now() - started).toBeLessThan(600);
   }, 15_000);
 });
+
+describe('shared compiler diagnostic attribution', () => {
+  it('classifies a missing kernel_operator.h header in an ordinary build as tool', async () => {
+    const workDir = await tempDir('multiops-ssh-ordinary-sdk-');
+    await fs.mkdir(path.join(workDir, 'op_kernel'), { recursive: true });
+    await fs.writeFile(path.join(workDir, 'op_kernel', 'softmax_kernel.cpp'), '// k', 'utf8');
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@fake-a5',
+      commandExecutor: async (req) => {
+        if (req.command === 'tar') {
+          return { exitCode: 0, stdout: '', stderr: '', stdoutBuffer: TAR, durationMs: 1 };
+        }
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr:
+            "op_kernel/softmax_kernel.cpp:20:10: fatal error: 'kernel_operator.h' file not found",
+          durationMs: 1,
+        };
+      },
+    });
+    const result = await runner.build({ workDir });
+    expect(result.ok).toBe(false);
+    expect(result.failureSource).toBe('tool');
+    expect(result.toolFailure?.phase).toBe('build');
+  });
+});
+
+describe('default operation deadline', () => {
+  it('uses the 300s default and refuses a fourth stage after tar + two SSH steps', async () => {
+    const workDir = await tempDir('multiops-ssh-default-deadline-');
+    await fs.mkdir(path.join(workDir, 'op_kernel'), { recursive: true });
+    await fs.writeFile(path.join(workDir, 'op_kernel', 'k.cpp'), '// k', 'utf8');
+    let fakeNow = 0;
+    let sshCalls = 0;
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@fake-a5',
+      now: () => fakeNow,
+      commandExecutor: async (req) => {
+        fakeNow += 100_000;
+        if (req.command === 'tar') {
+          return { exitCode: 0, stdout: '', stderr: '', stdoutBuffer: TAR, durationMs: 100_000 };
+        }
+        sshCalls += 1;
+        return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 100_000 };
+      },
+    });
+    const result = await runner.build({ workDir });
+    expect(result.ok).toBe(false);
+    expect(result.failureSource).toBe('tool');
+    expect(fakeNow).toBeLessThanOrEqual(300_000);
+    expect(sshCalls).toBe(2);
+  }, 15_000);
+});

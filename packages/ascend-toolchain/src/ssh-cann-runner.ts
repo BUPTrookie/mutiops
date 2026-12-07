@@ -867,14 +867,14 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     timeoutMs?: number;
     signal?: AbortSignal;
   }): Promise<SshExecResult> {
-    const startedMs = Date.now();
+    const startedMs = this.now();
     const storedDeadline = OPERATION_DEADLINE.getStore();
     const deadline = storedDeadline ?? startedMs + (req.timeoutMs ?? 300_000);
     let attempt = 0;
     let last: SshExecResult | undefined;
     while (true) {
       throwIfAborted(req.signal);
-      if (startedMs >= deadline) {
+      if (this.now() >= deadline) {
         return {
           exitCode: 124,
           stdout: '',
@@ -883,7 +883,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
           timedOut: true,
         };
       }
-      const remaining = Math.max(1, deadline - Date.now());
+      const remaining = Math.max(1, deadline - this.now());
       last = await this.commandExecutor({
         command: this.sshBin,
         args: req.args,
@@ -892,7 +892,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         timeoutMs: remaining,
         signal: req.signal,
       });
-      if (OPERATION_DEADLINE.getStore() !== undefined && Date.now() >= deadline && !last.timedOut) {
+      if (OPERATION_DEADLINE.getStore() !== undefined && this.now() >= deadline && !last.timedOut) {
         last = {
           ...last,
           exitCode: 124,
@@ -905,7 +905,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         break;
       }
       const delayMs = [1000, 2000, 4000][attempt]!;
-      if (Date.now() + delayMs >= deadline) {
+      if (this.now() + delayMs >= deadline) {
         break;
       }
       attempt += 1;
@@ -1061,10 +1061,8 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     if (existing !== undefined) {
       return fn();
     }
-    if (timeoutMs === undefined) {
-      return fn();
-    }
-    const deadline = this.now() + Math.max(1, timeoutMs);
+    const effectiveTimeoutMs = timeoutMs ?? 300_000;
+    const deadline = this.now() + Math.max(1, effectiveTimeoutMs);
     return OPERATION_DEADLINE.run(deadline, fn);
   }
 
@@ -1291,13 +1289,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       );
     const transportFailure =
       res.timedOut === true || [124, 127, 255].includes(res.exitCode);
-    const candidateDiagnostic = diagnostics.some(
-      (diagnostic) =>
-        diagnostic.severity === 'error' &&
-        diagnostic.line !== undefined &&
-        diagnostic.line > 0 &&
-        /(?:^|[\/])(?:op_kernel|op_host)[\/]/i.test(diagnostic.file),
-    );
+    const candidateDiagnostic = this.classifyBuildDiagnostics(diagnostics) === 'candidate';
     const failureSource =
       toolOnlyFailure || transportFailure || !candidateDiagnostic
         ? ('tool' as const)
@@ -1378,6 +1370,32 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     } catch (err) {
       return { ok: false, reason: `ABI probe JSON invalid: ${err instanceof Error ? err.message : String(err)}` };
     }
+  }
+
+  /**
+   * Shared compiler-diagnostic attribution for ordinary and trusted driver builds.
+   * Missing SDK/CANN headers are tool faults; real Ascend C API/template/type errors at a
+   * candidate source line are candidate faults.
+   */
+  private classifyBuildDiagnostics(diagnostics: readonly BuildDiagnostic[]): 'candidate' | 'tool' {
+    const missingSdkHeader = diagnostics.some(
+      (diagnostic) =>
+        diagnostic.severity === 'error' &&
+        /(?:file not found|No such file or directory|cannot find -l|undefined reference to .*(?:acl|ascend))/i.test(
+          diagnostic.message,
+        ),
+    );
+    if (missingSdkHeader) {
+      return 'tool';
+    }
+    const candidateSourceError = diagnostics.some(
+      (diagnostic) =>
+        diagnostic.severity === 'error' &&
+        diagnostic.line !== undefined &&
+        diagnostic.line > 0 &&
+        /(?:^|[\/])(?:op_kernel|op_host)[\/]/i.test(diagnostic.file),
+    );
+    return candidateSourceError ? 'candidate' : 'tool';
   }
 
   /**
@@ -1491,7 +1509,14 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     manifestSha256?: string;
   }): Promise<
     | { ok: true; layout: RunnerDriverLayout; abiVersion: 1 | 2; remoteRoot: string }
-    | { ok: false; reason: string; layout: RunnerDriverLayout; source: 'candidate' | 'tool' }
+    | {
+        ok: false;
+        reason: string;
+        layout: RunnerDriverLayout;
+        source: 'candidate' | 'tool';
+        phase?: 'compile' | 'build' | 'configure' | 'abi' | 'upload';
+        diagnostics?: BuildDiagnostic[];
+      }
   > {
     const guardLayout = runnerDriverLayout(params.workDir);
     const dirGuard = await this.ensureRemoteDirectoryUsable(
@@ -1581,20 +1606,8 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       };
     }
 
-    const classifyCompileDiagnostics = (output: string): 'candidate' | 'tool' => {
-      const parsed = parseBishengDiagnostics(output, '');
-      const hasCandidateSourceError = parsed.some(
-        (diagnostic) =>
-          diagnostic.severity === 'error' &&
-          diagnostic.line !== undefined &&
-          diagnostic.line > 0 &&
-          /(?:^|[\/])(?:op_kernel|op_host)[\/]/i.test(diagnostic.file) &&
-          !/(?:file not found|No such file or directory|kernel_operator|acl\/|aclnn|tikcpp|ascend)/i.test(
-            diagnostic.message,
-          ),
-      );
-      return hasCandidateSourceError ? 'candidate' : 'tool';
-    };
+    const classifyCompileDiagnostics = (output: string): 'candidate' | 'tool' =>
+      this.classifyBuildDiagnostics(parseBishengDiagnostics(output, ''));
 
     // Phase 1: one SSH call performs configure, the library-only build and the ABI probe.
     const abiProbe =
@@ -1620,13 +1633,18 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       const phase = abiPhase ? 'abi' : buildPhase ? 'build' : 'configure';
       const transportFailure =
         phase1.timedOut === true || [124, 127, 255].includes(phase1.exitCode);
+      const output = `${phase1.stderr}\n${phase1.stdout}`;
+      const diagnostics = parseBishengDiagnostics(output, '');
+      const source =
+        phase === 'build' && !transportFailure
+          ? this.classifyBuildDiagnostics(diagnostics)
+          : 'tool';
       return {
         ok: false,
         layout,
-        source:
-          phase === 'build' && !transportFailure
-            ? classifyCompileDiagnostics(`${phase1.stderr}\n${phase1.stdout}`)
-            : 'tool',
+        source,
+        phase: source === 'candidate' ? 'compile' : phase === 'build' ? 'build' : phase,
+        diagnostics,
         reason: `runner-owned clean build failed (${phase}, exit=${phase1.exitCode}): ${(phase1.stderr || phase1.stdout).slice(0, 800)}`,
       };
     }
@@ -1717,13 +1735,18 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         phase2.stdout.includes('__MULTIOPS_PHASE_SAN_BUILD__');
       const transportFailure =
         phase2.timedOut === true || [124, 127, 255].includes(phase2.exitCode);
+      const output = `${phase2.stderr}\n${phase2.stdout}`;
+      const diagnostics = parseBishengDiagnostics(output, '');
+      const source =
+        !sanitizerPhase && !transportFailure
+          ? this.classifyBuildDiagnostics(diagnostics)
+          : 'tool';
       return {
         ok: false,
         layout,
-        source:
-          !sanitizerPhase && !transportFailure
-            ? classifyCompileDiagnostics(`${phase2.stderr}\n${phase2.stdout}`)
-            : 'tool',
+        source,
+        phase: source === 'candidate' ? 'compile' : 'build',
+        diagnostics,
         reason: `ABI ${abiVersion} host ${sanitizerPhase ? 'sanitizer ' : ''}build failed (exit=${phase2.exitCode}): ${(phase2.stderr || phase2.stdout).slice(0, 800)}`,
       };
     }
@@ -1892,6 +1915,17 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         rawLog: `[runner-owned-build] ${built.reason}`,
         ...(built.source === 'tool' ? { toolFailure: { reason: built.reason } } : {}),
         failureSource: built.source,
+        ...(built.phase !== undefined
+          ? {
+              failurePhase:
+                built.phase === 'compile'
+                  ? ('compile' as const)
+                  : built.phase === 'build'
+                    ? ('build' as const)
+                    : ('build' as const),
+            }
+          : {}),
+        ...(built.diagnostics !== undefined ? { compileDiagnostics: built.diagnostics } : {}),
       };
     }
     const { layout, abiVersion, remoteRoot } = built;
@@ -2303,6 +2337,8 @@ ${sanCombined}`;
       reason: string,
       exitCode: number,
       failureSource: 'candidate' | 'tool' = 'tool',
+      failurePhase?: 'compile' | 'build' | 'verify' | 'profile',
+      compileDiagnostics?: BuildDiagnostic[],
     ): ProfileResult => ({
       ok: false,
       profiling: parseMsprofSummary('', 1),
@@ -2322,6 +2358,8 @@ ${sanCombined}`;
       durationMs: Math.max(1, this.now() - startedMs),
       rawLog: `[runner-owned-profile] ${reason}`,
       failureSource,
+      ...(failurePhase !== undefined ? { failurePhase } : {}),
+      ...(compileDiagnostics !== undefined ? { compileDiagnostics } : {}),
       verificationEvidence: {
         schemaVersion: '1.0',
         profiling: {
@@ -2370,7 +2408,13 @@ ${sanCombined}`;
       repeatRuns,
     });
     if (!built.ok) {
-      return fallbackProfile(built.reason, 1, built.source);
+      return fallbackProfile(
+        built.reason,
+        1,
+        built.source,
+        built.phase === 'compile' ? 'compile' : 'build',
+        built.diagnostics,
+      );
     }
     const { layout, abiVersion, remoteRoot } = built;
     const remoteDir = this.getRemoteWorkDir(req.workDir);

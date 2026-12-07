@@ -1645,7 +1645,27 @@ describe('transport precedence and candidate compile preservation', () => {
     });
     expect(result.ok).toBe(false);
     expect(result.failureSource).toBe('candidate');
+    expect(result.failurePhase).toBe('compile');
+    expect(result.compileDiagnostics?.some((d) => d.line === 42)).toBe(true);
     expect(result.toolFailure).toBeUndefined();
     expect(result.rawLog).toContain('softmax_kernel.cpp');
+  });
+
+  it('keeps real Ascend C API/namespace errors as candidate failures', async () => {
+    const fx = await setupFixture({
+      driverBuildFailure: {
+        exitCode: 1,
+        stderr:
+          "op_kernel/softmax_kernel.cpp:42:7: error: no member named 'NotARealAPI' in namespace 'AscendC'",
+      },
+    });
+    const res = await fx.runner.runCleanBuildVerification({
+      cleanDir: await createTempDir('multiops-ascendc-api-'),
+      sourceDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+      expectedManifestSha256: 'manifest-fixture',
+    });
+    expect(res.failureSource).toBe('candidate');
   });
 });

@@ -94,6 +94,8 @@ export interface VerifyResult {
   /** Set when the run could not produce trustworthy evidence (tool fault, not candidate fault). */
   toolFailure?: { reason: string };
   failureSource?: 'candidate' | 'tool';
+  failurePhase?: 'compile' | 'build' | 'verify' | 'profile';
+  compileDiagnostics?: BuildDiagnostic[];
 }
 
 export interface ProfileRequest {
@@ -133,6 +135,8 @@ export interface ProfileResult {
   /** Set when profiling tooling failed or produced no usable measurement. */
   toolFailure?: { reason: string };
   failureSource?: 'candidate' | 'tool';
+  failurePhase?: 'compile' | 'build' | 'verify' | 'profile';
+  compileDiagnostics?: BuildDiagnostic[];
 }
 
 export type CleanBuildGate =

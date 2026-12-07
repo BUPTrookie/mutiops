@@ -128,6 +128,8 @@ export interface VerifyResult {
   rawLogRef: string;
   failureSource?: 'candidate' | 'tool';
   toolFailure?: { phase: 'build' | 'verify' | 'profile'; reason: string };
+  failurePhase?: 'compile' | 'build' | 'verify' | 'profile';
+  compileDiagnostics?: BuildDiagnostic[];
 }
 
 export interface VerifyWithFidelityResult {
@@ -147,6 +149,8 @@ export interface ProfileResult {
   timing?: import('@multiops/contracts').TimingEvidence;
   toolFailure?: { phase: 'build' | 'verify' | 'profile'; reason: string };
   failureSource?: 'candidate' | 'tool';
+  failurePhase?: 'compile' | 'build' | 'verify' | 'profile';
+  compileDiagnostics?: BuildDiagnostic[];
   speedupVsBase?: number;
   gainVsFirst?: number;
   roofline?: RooflineMetrics;
