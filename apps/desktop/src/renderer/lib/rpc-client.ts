@@ -3,6 +3,8 @@ import type {
   CoordinatorBriefing,
   CoordinatorBriefingKind,
   DeliveryMode,
+  AgentCommsKind,
+  AgentCommsMessage,
   DetectedHarnessInfo,
   DetectedModelInfo,
   Dtype,
@@ -43,6 +45,8 @@ import type {
 import type { VerificationReport } from '@multiops/stage3-verify';
 
 export type {
+  AgentCommsKind,
+  AgentCommsMessage,
   BudgetLimit,
   CoordinatorBriefing,
   CoordinatorBriefingKind,
@@ -158,6 +162,8 @@ export const RPC_METHODS = {
   TASK_LIST: 'task.list',
   TASK_GET: 'task.get',
   TASK_CREATE: 'task.create',
+  TASK_COMMS_LIST: 'task.comms.list',
+  TASK_COMMS_SEND: 'task.comms.send',
   TASK_EVENTS: 'task.events',
   TASK_STAGE1_RUN: 'task.stage1.run',
   TASK_STAGE1_REVISE: 'task.stage1.revise',
@@ -200,6 +206,7 @@ export const NOTIFICATION_METHODS = {
   EVENT_ASSISTANCE_REQUESTED: 'event.assistance_requested',
   EVENT_ASSISTANCE_RESOLVED: 'event.assistance_resolved',
   COORDINATOR_BRIEFING: 'event.coordinator_briefing',
+  EVENT_AGENT_MESSAGE: 'event.agent_message',
 } as const;
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
@@ -918,6 +925,25 @@ export class MultiOpsRpcClient {
 
   createTask(params: TaskCreateParams): Promise<TaskCreateResult> {
     return this.call(RPC_METHODS.TASK_CREATE, params);
+  }
+
+  listAgentComms(
+    taskId: string,
+    afterSeq = 0,
+  ): Promise<{ messages: AgentCommsMessage[] }> {
+    return this.call(RPC_METHODS.TASK_COMMS_LIST, { taskId, afterSeq });
+  }
+
+  sendAgentComms(params: {
+    taskId: string;
+    toRole: string;
+    kind?: AgentCommsKind;
+    subject: string;
+    body: string;
+    branchId?: string;
+    replyToId?: string;
+  }): Promise<{ message: AgentCommsMessage }> {
+    return this.call(RPC_METHODS.TASK_COMMS_SEND, params);
   }
 
   getTaskEvents(taskId: string, afterSeq = 0, limit?: number): Promise<TaskEventsResult> {

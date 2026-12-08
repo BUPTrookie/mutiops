@@ -1,4 +1,6 @@
 import {
+  AgentCommsKindSchema,
+  AgentCommsMessageSchema,
   BudgetLimitSchema,
   BudgetUsageSchema,
   CoordinatorBriefingSchema,
@@ -62,6 +64,8 @@ export const RPC_METHODS = {
   TASK_LIST: 'task.list',
   TASK_GET: 'task.get',
   TASK_CREATE: 'task.create',
+  TASK_COMMS_LIST: 'task.comms.list',
+  TASK_COMMS_SEND: 'task.comms.send',
   TASK_EVENTS: 'task.events',
 
   // Stage 1
@@ -124,6 +128,7 @@ export const NOTIFICATION_METHODS = {
   EVENT_ASSISTANCE_REQUESTED: 'event.assistance_requested',
   EVENT_ASSISTANCE_RESOLVED: 'event.assistance_resolved',
   COORDINATOR_BRIEFING: 'event.coordinator_briefing',
+  EVENT_AGENT_MESSAGE: 'event.agent_message',
 } as const;
 
 export type NotificationMethod =
@@ -364,6 +369,28 @@ export const TaskCreateResultSchema = z.object({
   taskId: z.string().min(1),
   meta: TaskMetaSchema,
   checkpoint: TaskCheckpointSchema,
+});
+
+// 5b. task.comms
+export const TaskCommsListParamsSchema = z.object({
+  taskId: z.string().min(1),
+  afterSeq: z.number().int().nonnegative().optional(),
+});
+export const TaskCommsListResultSchema = z.object({
+  messages: z.array(AgentCommsMessageSchema),
+});
+
+export const TaskCommsSendParamsSchema = z.object({
+  taskId: z.string().min(1),
+  toRole: z.string().min(1),
+  kind: AgentCommsKindSchema.optional(),
+  subject: z.string().min(1),
+  body: z.string(),
+  branchId: z.string().min(1).optional(),
+  replyToId: z.string().min(1).optional(),
+});
+export const TaskCommsSendResultSchema = z.object({
+  message: AgentCommsMessageSchema,
 });
 
 // 6. task.events
@@ -904,6 +931,15 @@ export const EventCoordinatorBriefingNotificationSchema = z.object({
   }),
 });
 
+export const EventAgentMessageNotificationSchema = z.object({
+  jsonrpc: z.literal('2.0'),
+  method: z.literal(NOTIFICATION_METHODS.EVENT_AGENT_MESSAGE),
+  params: z.object({
+    taskId: z.string().min(1),
+    message: AgentCommsMessageSchema,
+  }),
+});
+
 export const DaemonNotificationSchema = z.discriminatedUnion('method', [
   EventWorkflowNotificationSchema,
   EventSessionNotificationSchema,
@@ -911,6 +947,7 @@ export const DaemonNotificationSchema = z.discriminatedUnion('method', [
   EventAssistanceRequestedNotificationSchema,
   EventAssistanceResolvedNotificationSchema,
   EventCoordinatorBriefingNotificationSchema,
+  EventAgentMessageNotificationSchema,
 ]);
 
 export type DaemonNotification = z.infer<typeof DaemonNotificationSchema>;
@@ -943,6 +980,14 @@ export const RPC_METHOD_SCHEMAS = {
   [RPC_METHODS.TASK_CREATE]: {
     params: TaskCreateParamsSchema,
     result: TaskCreateResultSchema,
+  },
+  [RPC_METHODS.TASK_COMMS_LIST]: {
+    params: TaskCommsListParamsSchema,
+    result: TaskCommsListResultSchema,
+  },
+  [RPC_METHODS.TASK_COMMS_SEND]: {
+    params: TaskCommsSendParamsSchema,
+    result: TaskCommsSendResultSchema,
   },
   [RPC_METHODS.TASK_EVENTS]: {
     params: TaskEventsParamsSchema,

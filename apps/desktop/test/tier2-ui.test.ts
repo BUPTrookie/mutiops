@@ -359,3 +359,26 @@ describe('simplified create modal and detected harness picker', () => {
     expect(source).toContain('setCustomModelRoles');
   });
 });
+
+describe('agent communications panel wiring', () => {
+  it('exposes structured mailbox cards, reply targeting and steering send controls', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const root = path.dirname(fileURLToPath(import.meta.url));
+    const panel = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/AgentCommsPanel.tsx'),
+      'utf8',
+    );
+    expect(panel).toContain('fromRole');
+    expect(panel).toContain('toRole');
+    expect(panel).toContain('简报');
+    expect(panel).toContain('裁定');
+    expect(panel).toContain('回复');
+    expect(panel).toContain('steering');
+    const app = await fs.readFile(path.resolve(root, '../src/renderer/App.tsx'), 'utf8');
+    expect(app).toContain('AgentCommsPanel');
+    expect(app).toContain('EVENT_AGENT_MESSAGE');
+    expect(app).toContain('listAgentComms');
+  });
+});

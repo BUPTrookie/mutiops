@@ -1,10 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
+  AgentCommsMessageSchema,
   OutboxEntrySchema,
   TaskCheckpointSchema,
   TaskMetaSchema,
   WorkflowEventEnvelopeSchema,
+  type AgentCommsMessage,
   type OutboxEntry,
   type TaskCheckpoint,
   type TaskMeta,
@@ -49,6 +51,7 @@ export class TaskWorkspaceLayout {
   readonly eventsFile: string;
   readonly checkpointFile: string;
   readonly outboxFile: string;
+  readonly agentMessagesFile: string;
   readonly frozenDir: string;
   readonly stage1Dir: string;
   readonly stage2Dir: string;
@@ -68,6 +71,7 @@ export class TaskWorkspaceLayout {
     this.eventsFile = path.join(this.taskDir, 'events.jsonl');
     this.checkpointFile = path.join(this.taskDir, 'checkpoint.json');
     this.outboxFile = path.join(this.taskDir, 'outbox.jsonl');
+    this.agentMessagesFile = path.join(this.taskDir, 'agent_messages.jsonl');
     this.frozenDir = path.join(this.taskDir, 'frozen');
     this.stage1Dir = path.join(this.taskDir, 'stage1');
     this.stage2Dir = path.join(this.taskDir, 'stage2');
@@ -183,6 +187,7 @@ export class TaskWorkspaceManager {
     await writeJsonAtomic(layout.checkpointFile, validatedCheckpoint);
     await writeFileAtomic(layout.eventsFile, '');
     await writeFileAtomic(layout.outboxFile, '');
+    await writeFileAtomic(layout.agentMessagesFile, '');
     this.lastSeqCache.set(validatedMeta.taskId, validatedCheckpoint.lastSeq);
 
     return layout;
@@ -277,6 +282,41 @@ export class TaskWorkspaceManager {
   async readOutbox(taskId: string): Promise<OutboxEntry[]> {
     const layout = this.getLayout(taskId);
     return readJsonlFile(layout.outboxFile, OutboxEntrySchema, { allowMissing: true });
+  }
+
+  /** Append one structured agent-to-agent message, assigning a monotonic per-task seq. */
+  async appendAgentCommsMessage(
+    taskId: string,
+    input: Omit<AgentCommsMessage, 'seq'>,
+  ): Promise<AgentCommsMessage> {
+    const layout = this.getLayout(taskId);
+    return this.withTaskEventLock(taskId, async () => {
+      const existing = await readJsonlFile(
+        layout.agentMessagesFile,
+        AgentCommsMessageSchema,
+        { allowMissing: true },
+      );
+      const seq = existing.reduce((max, item) => Math.max(max, item.seq), 0) + 1;
+      const message = AgentCommsMessageSchema.parse({
+        ...input,
+        taskId: layout.taskId,
+        seq,
+      });
+      await appendJsonlLine(layout.agentMessagesFile, message);
+      return message;
+    });
+  }
+
+  /** Read structured agent messages, optionally after a known sequence. */
+  async readAgentCommsMessages(
+    taskId: string,
+    afterSeq = 0,
+  ): Promise<AgentCommsMessage[]> {
+    const layout = this.getLayout(taskId);
+    const messages = await readJsonlFile(layout.agentMessagesFile, AgentCommsMessageSchema, {
+      allowMissing: true,
+    });
+    return messages.filter((message) => message.seq > afterSeq);
   }
 
   private readonly stage2SnapshotSeq = new Map<string, number>();

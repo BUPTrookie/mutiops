@@ -648,6 +648,12 @@ export class MultiOpsDaemonServer {
       armWallClockTimer: true,
       environmentDefaults: buildEnvironmentFingerprint(this.config),
       onHumanAssistanceRequest: (req) => this.handleHumanAssistanceRequest(req),
+      onAgentMessage: (taskId, message) => {
+        this.broadcastNotification(NOTIFICATION_METHODS.EVENT_AGENT_MESSAGE, {
+          taskId,
+          message,
+        });
+      },
     });
   }
 
@@ -1326,6 +1332,35 @@ export class MultiOpsDaemonServer {
           taskId: snap.taskId,
           meta: snap.taskMeta,
           checkpoint: snap.checkpoint,
+        };
+      }
+
+      case RPC_METHODS.TASK_COMMS_LIST: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_COMMS_LIST]['params']['parse']
+        >;
+        return {
+          messages: await this.workspaceManager.readAgentCommsMessages(
+            p.taskId,
+            p.afterSeq ?? 0,
+          ),
+        };
+      }
+
+      case RPC_METHODS.TASK_COMMS_SEND: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_COMMS_SEND]['params']['parse']
+        >;
+        return {
+          message: await this.engine.postAgentCommsMessage(p.taskId, {
+            fromRole: 'user',
+            toRole: p.toRole,
+            kind: p.kind ?? 'steering',
+            subject: p.subject,
+            body: p.body,
+            ...(p.branchId !== undefined ? { branchId: p.branchId } : {}),
+            ...(p.replyToId !== undefined ? { replyToId: p.replyToId } : {}),
+          }),
         };
       }
 

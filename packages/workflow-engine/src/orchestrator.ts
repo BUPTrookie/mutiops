@@ -12,8 +12,10 @@ import {
 import {
   isTerminalState,
   RefactorExperienceDraftSchema,
+  AgentCommsMessageSchema,
   TaskCheckpointSchema,
   TaskMetaSchema,
+  type AgentCommsMessage,
   type BudgetLimit,
   type BudgetSnapshot,
   type BudgetUsage,
@@ -144,6 +146,7 @@ export interface DurableWorkflowEngineDeps {
   harnessRegistry: AgentHarnessRegistry;
   mcpRelayServer?: HttpMcpRelayServer;
   onHumanAssistanceRequest?: (req: HumanAssistanceRequest) => Promise<HumanAssistanceResponse>;
+  onAgentMessage?: (taskId: string, message: AgentCommsMessage) => void;
   environmentDefaults?: Partial<EnvironmentFingerprint>;
   eventHub?: WorkflowEventHub;
   designRunnerOptions?: DesignStageRunnerOptions;
@@ -321,6 +324,7 @@ export class DurableWorkflowEngine {
   private readonly auditOnDeterministicFailure: boolean;
   private readonly armWallClockTimer: boolean;
   private readonly now: () => number;
+  private readonly onAgentMessage?: (taskId: string, message: AgentCommsMessage) => void;
 
   private readonly activeTasks = new Map<string, ActiveTaskExecution>();
 
@@ -333,6 +337,7 @@ export class DurableWorkflowEngine {
     this.harnessRegistry = deps.harnessRegistry;
     this.mcpRelayServer = deps.mcpRelayServer;
     this.onHumanAssistanceRequest = deps.onHumanAssistanceRequest;
+    this.onAgentMessage = deps.onAgentMessage;
     this.environmentDefaults = deps.environmentDefaults;
     this.eventHub = deps.eventHub ?? new WorkflowEventHub(deps.workspaceManager);
     this.stageSkillLoader =
@@ -514,6 +519,73 @@ export class DurableWorkflowEngine {
    * Confirm and freeze Stage 1 draft into read-only `frozen/` with SHA-256 manifest,
    * and atomically advance `S1_SPEC_DESIGNING -> S2_SPEC_FROZEN`.
    */
+  private async appendAgentComms(
+    taskId: string,
+    stageRevision: number,
+    input: Omit<AgentCommsMessage, 'messageId' | 'seq' | 'taskId' | 'stageRevision' | 'timestamp'>,
+  ): Promise<AgentCommsMessage> {
+    const message = await this.workspaceManager.appendAgentCommsMessage(taskId, {
+      messageId: `msg-${crypto.randomUUID()}`,
+      taskId,
+      stageRevision,
+      timestamp: new Date().toISOString(),
+      ...input,
+    });
+    this.onAgentMessage?.(taskId, message);
+    return message;
+  }
+
+  private async emitAutoAgentComms(
+    taskId: string,
+    stageRevision: number,
+    input: Omit<AgentCommsMessage, 'messageId' | 'seq' | 'taskId' | 'stageRevision' | 'timestamp'>,
+  ): Promise<void> {
+    try {
+      await this.appendAgentComms(taskId, stageRevision, input);
+    } catch {
+      // The mailbox must never fail the underlying workflow.
+    }
+  }
+
+  /** Post a mailbox message and mirror Stage 2 steering into the live strategy. */
+  async postAgentCommsMessage(
+    taskId: string,
+    input: {
+      fromRole?: string;
+      toRole: string;
+      kind: AgentCommsMessage['kind'];
+      subject: string;
+      body: string;
+      branchId?: string;
+      replyToId?: string;
+      metadata?: Record<string, unknown>;
+    },
+  ): Promise<AgentCommsMessage> {
+    const checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+    const message = await this.appendAgentComms(taskId, checkpoint.stageRevision, {
+      fromRole: input.fromRole ?? 'user',
+      toRole: input.toRole,
+      kind: input.kind,
+      subject: input.subject,
+      body: input.body,
+      ...(input.branchId !== undefined ? { branchId: input.branchId } : {}),
+      ...(input.replyToId !== undefined ? { replyToId: input.replyToId } : {}),
+      ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+    });
+    if (
+      (input.kind === 'steering' || input.kind === 'reply') &&
+      (input.toRole === 'all' ||
+        input.toRole === 'stage2_leader' ||
+        input.toRole === 'stage2_subagent')
+    ) {
+      await this.steerActiveStage2(taskId, {
+        instruction: input.body,
+        ...(input.branchId !== undefined ? { branchId: input.branchId } : {}),
+      }).catch(() => undefined);
+    }
+    return message;
+  }
+
   async confirmAndFreezeSpec(
     taskId: string,
     overrides?: Stage1ConfirmOverrides,
@@ -556,6 +628,17 @@ export class DurableWorkflowEngine {
     const frozenEvent = await this.emitEvent(taskId, checkpoint.stageRevision, 'spec.frozen', {
       manifestSha256: freezeResult.manifestSha256,
       frozenDir: layout.frozenDir,
+    });
+    await this.emitAutoAgentComms(taskId, checkpoint.stageRevision, {
+      fromRole: 'stage1_design',
+      toRole: 'coordinator',
+      kind: 'handoff',
+      subject: 'Stage 1 specification frozen',
+      body: `Frozen manifest ${freezeResult.manifestSha256} is ready for Stage 2.`,
+      metadata: {
+        manifestSha256: freezeResult.manifestSha256,
+        frozenDir: layout.frozenDir,
+      },
     });
 
     const nextCheckpoint = await this.commitStateTransition(
@@ -1243,6 +1326,23 @@ export class DurableWorkflowEngine {
     };
     budgetTracker.signal.addEventListener('abort', onBudgetAbort, { once: true });
 
+    await this.emitAutoAgentComms(taskId, checkpoint.stageRevision, {
+      fromRole: 'coordinator',
+      toRole: 'stage2_leader',
+      kind: 'brief',
+      subject: `Stage 2 round ${checkpoint.stageRevision}`,
+      body: `Execute strategy ${taskMeta.config.stage2StrategyId} for ${taskMeta.operatorName}.`,
+      metadata: { strategyId: taskMeta.config.stage2StrategyId },
+    });
+    await this.emitAutoAgentComms(taskId, checkpoint.stageRevision, {
+      fromRole: 'stage2_leader',
+      toRole: 'stage2_subagent',
+      kind: 'brief',
+      subject: `Stage 2 branch work · revision ${checkpoint.stageRevision}`,
+      body: `Implement/tune ${taskMeta.operatorName} and return a structured report.`,
+      metadata: { strategyId: taskMeta.config.stage2StrategyId },
+    });
+
     let outcome: Stage2Outcome;
     try {
       const rawOutcome = await strategy.execute(hostContext, validatedConfig);
@@ -1338,6 +1438,20 @@ export class DurableWorkflowEngine {
       lastSeq: budgetEvent.seq ?? outcomeEvent.seq,
       budgetUsage,
     };
+
+    await this.emitAutoAgentComms(taskId, checkpoint.stageRevision, {
+      fromRole: 'stage2_subagent',
+      toRole: 'stage2_leader',
+      kind: 'report',
+      subject: `Stage 2 outcome: ${outcome.kind}`,
+      body: `Strategy finished revision ${checkpoint.stageRevision} with outcome ${outcome.kind}.`,
+      metadata: {
+        outcome: outcome.kind,
+        ...('candidateRef' in outcome && outcome.candidateRef !== undefined
+          ? { candidateRef: outcome.candidateRef }
+          : {}),
+      },
+    });
 
     switch (outcome.kind) {
       case 'candidate_ready': {
@@ -1542,6 +1656,15 @@ export class DurableWorkflowEngine {
       });
     }
 
+    await this.emitAutoAgentComms(taskId, checkpoint.stageRevision, {
+      fromRole: 'stage2_leader',
+      toRole: 'stage3_verify',
+      kind: 'handoff',
+      subject: 'Candidate ready for Stage 3',
+      body: `Candidate ${candidateRef} is ready for final verification.`,
+      metadata: { candidateRef },
+    });
+
     const attempt = checkpoint.reworkAttempt + 1;
     // Clean up any leftover directories from an interrupted verification attempt before retrying.
     await fs.rm(path.join(layout.stage3Dir, `clean-source-${attempt}`), {
@@ -1738,6 +1861,14 @@ export class DurableWorkflowEngine {
         },
       );
 
+      await this.emitAutoAgentComms(taskId, checkpoint.stageRevision, {
+        fromRole: 'stage3_verify',
+        toRole: 'coordinator',
+        kind: 'verdict',
+        subject: 'Stage 3 verification passed',
+        body: `Candidate ${verifyResult.candidateRef} passed all delivery gates.`,
+        metadata: { candidateRef: verifyResult.candidateRef, passed: true },
+      });
       const experienceDraft =
         pending?.pendingExperienceDraft !== undefined && stage3RagEnabled
           ? {
@@ -1811,6 +1942,18 @@ export class DurableWorkflowEngine {
       },
     );
 
+    await this.emitAutoAgentComms(taskId, checkpoint.stageRevision, {
+      fromRole: 'stage3_verify',
+      toRole: 'stage2_leader',
+      kind: 'verdict',
+      subject: 'Stage 3 verification rejected',
+      body: `Candidate ${verifyResult.candidateRef} was rejected; rework is required.`,
+      metadata: {
+        candidateRef: verifyResult.candidateRef,
+        passed: false,
+        rejectionDiagnostic: verifyResult.rejectionDiagnostic,
+      },
+    });
     const rejectedIntent =
       verifyResult.antiPatternDraft !== undefined
         ? await this.queueRagWriteback(taskId, checkpoint.stageRevision, 'anti_pattern', {

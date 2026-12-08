@@ -291,3 +291,37 @@ export const OutboxEntrySchema = z.object({
 });
 
 export type OutboxEntry = z.infer<typeof OutboxEntrySchema>;
+
+/**
+ * Structured internal agent-to-agent communication kinds (Orca-style mailbox).
+ */
+export const AgentCommsKindSchema = z.enum([
+  'brief',
+  'report',
+  'question',
+  'escalation',
+  'verdict',
+  'steering',
+  'reply',
+  'handoff',
+]);
+
+export type AgentCommsKind = z.infer<typeof AgentCommsKindSchema>;
+
+export const AgentCommsMessageSchema = z.object({
+  messageId: z.string().min(1),
+  seq: z.number().int().nonnegative(),
+  taskId: z.string().min(1),
+  stageRevision: z.number().int().nonnegative(),
+  fromRole: z.string().min(1),
+  toRole: z.string().min(1),
+  branchId: z.string().min(1).optional(),
+  kind: AgentCommsKindSchema,
+  subject: z.string().min(1),
+  body: z.string(),
+  replyToId: z.string().min(1).optional(),
+  metadata: z.record(z.unknown()).optional(),
+  timestamp: z.string().min(1),
+});
+
+export type AgentCommsMessage = z.infer<typeof AgentCommsMessageSchema>;

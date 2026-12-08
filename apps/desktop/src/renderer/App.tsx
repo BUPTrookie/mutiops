@@ -1,5 +1,6 @@
 import { Code2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AgentCommsPanel } from './components/AgentCommsPanel';
 import { AssistanceModal } from './components/AssistanceModal';
 import type { OpenDiffFileRequest } from './components/ChangesPanel';
 import {
@@ -89,6 +90,7 @@ export function App() {
   const [connectionState, setConnectionState] = useState<ConnectionState>('disconnected');
   const [systemHealth, setSystemHealth] = useState<SystemHealthResult | undefined>();
   const [systemInfo, setSystemInfo] = useState<SystemInfoResult | undefined>();
+  const [agentCommsRefresh, setAgentCommsRefresh] = useState(0);
   const [ragStats, setRagStats] = useState<RagStatsResult | undefined>();
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | undefined>();
@@ -407,6 +409,11 @@ export function App() {
 
         if (envelope.type === 'state.transitioned' || envelope.type === 'budget.updated') {
           void refreshGlobalState().catch(() => undefined);
+        }
+      } else if (notif.method === NOTIFICATION_METHODS.EVENT_AGENT_MESSAGE) {
+        const { taskId } = notif.params;
+        if (!taskId || taskId === selectedTaskIdRef.current) {
+          setAgentCommsRefresh((value) => value + 1);
         }
       } else if (notif.method === NOTIFICATION_METHODS.EVENT_SESSION) {
         const { session } = notif.params;
@@ -1337,6 +1344,7 @@ export function App() {
                       )}
 
                       {activeTab === 'stage2' && (
+                        <>
                         <Stage2WorkbenchPanel
                           task={selectedTask}
                           branches={branches}
@@ -1362,6 +1370,15 @@ export function App() {
                             withBusy('rag:query', () => clientRef.current!.queryRag(params))
                           }
                         />
+                        <AgentCommsPanel
+                          taskId={selectedTask.taskId}
+                          refreshToken={agentCommsRefresh}
+                          onList={(taskId, afterSeq) =>
+                            clientRef.current!.listAgentComms(taskId, afterSeq)
+                          }
+                          onSend={(params) => clientRef.current!.sendAgentComms(params)}
+                        />
+                        </>
                       )}
 
                       {activeTab === 'stage3' && (
