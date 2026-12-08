@@ -135,6 +135,11 @@ export const DEFAULT_BUDGET_LIMIT: BudgetLimit = {
 
 export const DaemonConfigSchema = z.object({
   homeDir: z.string().min(1).default(() => resolveDefaultHomeDir()),
+  /**
+   * OS user home used for CLI config/cache discovery. Defaults to os.homedir();
+   * overridable so isolation tests can separate the MultiOps workspace from user configs.
+   */
+  userHomeDir: z.string().min(1).optional(),
   host: z.string().min(1).default('127.0.0.1'),
   port: z.number().int().min(0).max(65535).default(4210),
   toolchainMode: ToolchainModeSchema.default('mock'),
@@ -161,6 +166,9 @@ export function getDefaultDaemonConfig(overrides: Partial<DaemonConfigInput> = {
   return {
     ...parsed,
     homeDir: expandHomePath(parsed.homeDir),
+    ...(parsed.userHomeDir
+      ? { userHomeDir: expandHomePath(parsed.userHomeDir) }
+      : {}),
   };
 }
 

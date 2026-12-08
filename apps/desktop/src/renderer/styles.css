@@ -3601,6 +3601,13 @@ button {
   gap: 10px;
 }
 
+.role-detected-summary {
+  margin: 6px 0 10px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
 .model-picker {
   display: flex;
   flex-direction: column;

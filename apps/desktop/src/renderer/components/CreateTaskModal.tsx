@@ -361,18 +361,28 @@ export function CreateTaskModal({
 
             <div className="modal-section">
               <div className="modal-section-title role-section-title">
-                <span>
-                  5 角色异构 Harness 与模型配置 · 本机已检测到 {availableHarnesses.length} 个可用 Harness
-                </span>
+                <span>5 角色异构 Harness 与模型配置</span>
                 <button
                   type="button"
                   className="ghost-btn"
                   onClick={() => void handleRefreshHarnesses()}
                   disabled={refreshingHarnesses || !onRefreshHarnesses}
                 >
-                  {refreshingHarnesses ? '检测中…' : '重新检测'}
+                  {refreshingHarnesses ? '探测本机 CLI 与模型中…' : '重新检测'}
                 </button>
               </div>
+              {availableHarnesses.length > 0 && (
+                <div className="role-detected-summary">
+                  {availableHarnesses
+                    .map((harness) => {
+                      const modelLabel = harness.defaultModel
+                        ? `默认 ${harness.defaultModel}`
+                        : `${harness.models.length} 个模型`;
+                      return `${harness.displayName}（${modelLabel}）`;
+                    })
+                    .join(' · ')}
+                </div>
+              )}
               <div className="role-config-grid">
                 {(Object.keys(ROLE_LABELS) as AgentRoleKey[]).map((role) => {
                   const cfg = roleConfig[role];
@@ -450,7 +460,11 @@ export function CreateTaskModal({
                           {models.map((model) => (
                             <option key={model.id} value={model.id}>
                               {model.id}
-                              {model.label && model.label !== model.id ? ` · ${model.label}` : ''}
+                              {model.label &&
+                              model.label !== model.id &&
+                              !model.label.includes(model.id)
+                                ? ` · ${model.label}`
+                                : ''}
                               {model.isDefault ? ' (默认)' : model.source === 'config' ? ' (配置)' : ''}
                             </option>
                           ))}

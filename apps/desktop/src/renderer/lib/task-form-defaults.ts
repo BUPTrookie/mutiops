@@ -1,9 +1,9 @@
 /**
  * Pure form-state helpers shared by `CreateTaskModal` and `App`.
  *
- * Opening the modal refreshes `system.info` asynchronously. Only the skill overview and
- * preset list may be merged globally; daemon defaults for roles/budget may fill a form
- * only while the corresponding user edit flag is clean.
+ * Opening the modal refreshes `system.info` asynchronously. Skill overview, preset list and
+ * local harness detection may be merged globally; daemon defaults for roles/budget may fill a
+ * form only while the corresponding user edit flag is clean.
  */
 
 export interface RoleFormValue {
@@ -32,16 +32,22 @@ export interface BudgetDefaults {
 export interface StageSkillRefreshable {
   stageSkills: unknown;
   harnessPresets: unknown;
+  detectedHarnesses?: unknown;
 }
 
 export function mergeStageSkillRefresh<T extends StageSkillRefreshable>(
   previous: T,
-  incoming: Pick<T, 'stageSkills' | 'harnessPresets'>,
+  incoming: Pick<T, 'stageSkills' | 'harnessPresets'> & {
+    detectedHarnesses?: T['detectedHarnesses'];
+  },
 ): T {
   return {
     ...previous,
     stageSkills: incoming.stageSkills,
     harnessPresets: incoming.harnessPresets,
+    ...(incoming.detectedHarnesses !== undefined
+      ? { detectedHarnesses: incoming.detectedHarnesses }
+      : {}),
   };
 }
 

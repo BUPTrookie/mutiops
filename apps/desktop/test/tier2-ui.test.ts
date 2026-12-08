@@ -351,7 +351,10 @@ describe('simplified create modal and detected harness picker', () => {
     expect(source).toContain('例如：Softmax、RmsNorm 或自定义算子名称');
     expect(source).toContain('rows={4}');
     expect(source).toContain('结构化输入张量（可选）');
-    expect(source).toContain('本机已检测到');
+    expect(source).toContain('role-detected-summary');
+    expect(source).toContain('harness.displayName');
+    expect(source).toContain('探测本机 CLI 与模型中…');
+    expect(source).toContain('!model.label.includes(model.id)');
     expect(source).toContain('重新检测');
     expect(source).toContain('跟随 CLI 默认（');
     expect(source).toContain('detected?.models');

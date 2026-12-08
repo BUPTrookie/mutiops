@@ -3,13 +3,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import {
   DefaultAgentHarnessRegistry,
   HarnessDriverRegistry,
   HarnessSessionRegistry,
   discoverHarnessesAndModels,
+  discoverHarnessesAndModelsAsync,
   listBuiltinPresets,
+  resolveHarnessExecutable,
   resolveRuntimeProfile,
   SessionOwnershipError,
   type ManagedSessionRecord,
@@ -356,6 +359,7 @@ class DynamicTaskHarnessRegistry implements TaskAwareHarnessRegistry {
     private readonly driverRegistry: HarnessDriverRegistry,
     private readonly customProfiles: readonly RuntimeProfile[],
     private readonly trackingOptions: SessionTrackingWrapperOptions,
+    private readonly resolveProfile: (binding: RoleHarnessBinding) => RuntimeProfile,
   ) {}
 
   private getOrCreatePooledInstance(
@@ -382,7 +386,7 @@ class DynamicTaskHarnessRegistry implements TaskAwareHarnessRegistry {
 
   registerBindingsIfAbsent(bindings: readonly RoleHarnessBinding[]): void {
     for (const binding of bindings) {
-      const profile = resolveRuntimeProfile(binding, this.customProfiles);
+      const profile = this.resolveProfile(binding);
       const fingerprint = computeProfileFingerprint(profile);
       this.getOrCreatePooledInstance(binding.instanceId, profile, fingerprint);
     }
@@ -394,7 +398,7 @@ class DynamicTaskHarnessRegistry implements TaskAwareHarnessRegistry {
       return this.base.resolveForRole(role);
     }
 
-    const profile = resolveRuntimeProfile(binding, this.customProfiles);
+    const profile = this.resolveProfile(binding);
     const fingerprint = computeProfileFingerprint(profile);
     const taskRoleKey = `${taskMeta.taskId}::${role}`;
     const cached = this.taskRoleInstances.get(taskRoleKey);
@@ -473,6 +477,9 @@ export class MultiOpsDaemonServer {
   private readonly lastPublishedSeqByTask = new Map<string, number>();
   private readonly wsClients = new Set<WsClientContext>();
   private detectedHarnessesCache?: { at: number; result: DetectedHarnessInfo[] };
+  private harnessWarmInFlight?: Promise<void>;
+  private harnessDiscoveryStopped = false;
+  private harnessDiscoveryGeneration = 0;
 
   private httpServer?: http.Server;
   private wss?: WebSocketServer;
@@ -607,7 +614,10 @@ export class MultiOpsDaemonServer {
       });
     } else {
       const driverRegistry = new HarnessDriverRegistry();
-      const baseRegistry = new DefaultAgentHarnessRegistry(this.config.defaultRoleBindings, {
+      const executionBindings = this.config.defaultRoleBindings.map((binding) =>
+        this.bindExecutionExecutable(binding),
+      );
+      const baseRegistry = new DefaultAgentHarnessRegistry(executionBindings, {
         driverRegistry,
         customProfiles: this.config.customProfiles,
       });
@@ -617,6 +627,7 @@ export class MultiOpsDaemonServer {
         driverRegistry,
         this.config.customProfiles,
         trackingOptions,
+        (binding) => this.resolveExecutionProfile(binding),
       );
       this.harnessRegistry = this.dynamicHarnessRegistry;
     }
@@ -655,6 +666,16 @@ export class MultiOpsDaemonServer {
         });
       },
     });
+
+    // Prime the synchronous snapshot so the first SYSTEM_INFO is a cheap cache read;
+    // live CLI probes still warm in the background after RPC traffic starts.
+    this.detectedHarnessesCache = {
+      at: Date.now(),
+      result: discoverHarnessesAndModels(this.harnessProfilesForDiscovery(), {
+        homeDir: this.discoveryUserHomeDir(),
+        cacheFilePath: this.harnessModelsCacheFilePath(),
+      }),
+    };
   }
 
   /**
@@ -666,6 +687,8 @@ export class MultiOpsDaemonServer {
     }
 
     this.closing = false;
+    this.harnessDiscoveryStopped = false;
+    this.harnessDiscoveryGeneration += 1;
     this.startedAtMs = Date.now();
     await this.ensureInitialized();
 
@@ -776,6 +799,7 @@ export class MultiOpsDaemonServer {
       return;
     }
     this.closing = true;
+    this.harnessDiscoveryStopped = true;
 
     // 1. Resolve any pending HITL requests with abort so active Stage 2 strategies exit cleanly.
     const nowIso = new Date().toISOString();
@@ -1101,6 +1125,42 @@ export class MultiOpsDaemonServer {
     ];
   }
 
+  private discoveryUserHomeDir(): string {
+    return this.config.userHomeDir ?? os.homedir();
+  }
+
+  private harnessModelsCacheFilePath(): string {
+    return path.join(this.config.homeDir, 'harness-models-cache.json');
+  }
+
+  /** Resolve registry/PATH-only CLIs so selecting a detected harness can actually spawn it. */
+  private resolveExecutionProfile(binding: RoleHarnessBinding): RuntimeProfile {
+    const profile = resolveRuntimeProfile(binding, this.config.customProfiles);
+    if (binding.executableOverride || !profile.executable) {
+      return profile;
+    }
+    if (path.isAbsolute(profile.executable)) {
+      return profile;
+    }
+    const resolved = resolveHarnessExecutable(profile.executable, {
+      homeDir: this.discoveryUserHomeDir(),
+    });
+    return resolved ? { ...profile, executable: resolved } : profile;
+  }
+
+  private bindExecutionExecutable(binding: RoleHarnessBinding): RoleHarnessBinding {
+    if (binding.executableOverride) return binding;
+    const baseProfile = resolveRuntimeProfile(binding, this.config.customProfiles);
+    const profile = this.resolveExecutionProfile(binding);
+    if (
+      !profile.executable ||
+      profile.executable === baseProfile.executable
+    ) {
+      return binding;
+    }
+    return { ...binding, executableOverride: profile.executable };
+  }
+
   private getDetectedHarnesses(forceRefresh = false): DetectedHarnessInfo[] {
     const now = Date.now();
     if (
@@ -1108,13 +1168,80 @@ export class MultiOpsDaemonServer {
       this.detectedHarnessesCache !== undefined &&
       now - this.detectedHarnessesCache.at < 30_000
     ) {
+      this.scheduleHarnessWarm();
       return structuredClone(this.detectedHarnessesCache.result);
     }
     const result = discoverHarnessesAndModels(this.harnessProfilesForDiscovery(), {
-      homeDir: this.config.homeDir,
+      homeDir: this.discoveryUserHomeDir(),
+      cacheFilePath: this.harnessModelsCacheFilePath(),
       forceRefresh,
     });
     this.detectedHarnessesCache = { at: now, result };
+    this.scheduleHarnessWarm();
+    return structuredClone(result);
+  }
+
+  private scheduleHarnessWarm(): void {
+    if (this.harnessDiscoveryStopped || this.closing) return;
+    setImmediate(() => {
+      void this.warmDetectedHarnessesInBackground();
+    });
+  }
+
+  private warmDetectedHarnessesInBackground(): Promise<void> {
+    if (this.harnessDiscoveryStopped || this.closing) {
+      return Promise.resolve();
+    }
+    if (this.harnessWarmInFlight) return this.harnessWarmInFlight;
+    const generation = this.harnessDiscoveryGeneration;
+    const run = discoverHarnessesAndModelsAsync(
+      this.harnessProfilesForDiscovery(),
+      {
+        homeDir: this.discoveryUserHomeDir(),
+        cacheFilePath: this.harnessModelsCacheFilePath(),
+        shouldPersistCache: () =>
+          !this.harnessDiscoveryStopped && !this.closing,
+      },
+    )
+      .then((result) => {
+        if (
+          this.harnessDiscoveryStopped ||
+          this.closing ||
+          generation !== this.harnessDiscoveryGeneration
+        ) {
+          return;
+        }
+        this.detectedHarnessesCache = { at: Date.now(), result };
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.harnessWarmInFlight = undefined;
+      });
+    this.harnessWarmInFlight = run;
+    return run;
+  }
+
+  private async refreshDetectedHarnessesAsync(
+    forceRefresh = true,
+  ): Promise<DetectedHarnessInfo[]> {
+    const generation = ++this.harnessDiscoveryGeneration;
+    const result = await discoverHarnessesAndModelsAsync(
+      this.harnessProfilesForDiscovery(),
+      {
+        homeDir: this.discoveryUserHomeDir(),
+        cacheFilePath: this.harnessModelsCacheFilePath(),
+        forceRefresh,
+        shouldPersistCache: () =>
+          !this.harnessDiscoveryStopped && !this.closing,
+      },
+    );
+    if (
+      !this.harnessDiscoveryStopped &&
+      !this.closing &&
+      generation === this.harnessDiscoveryGeneration
+    ) {
+      this.detectedHarnessesCache = { at: Date.now(), result };
+    }
     return structuredClone(result);
   }
 
@@ -1176,7 +1303,9 @@ export class MultiOpsDaemonServer {
       }
 
       case RPC_METHODS.SYSTEM_REFRESH_HARNESSES: {
-        return { detectedHarnesses: this.getDetectedHarnesses(true) };
+        return {
+          detectedHarnesses: await this.refreshDetectedHarnessesAsync(true),
+        };
       }
 
       case RPC_METHODS.TASK_LIST: {

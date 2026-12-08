@@ -102,21 +102,40 @@ describe('modal late system.info application', () => {
     });
   });
 
-  it('global refresh merges only skills and presets, keeping other system fields', () => {
+  it('global refresh merges skills, presets and detected harnesses, keeping other fields', () => {
     const previous = {
       homeDir: '/home/u/.multiops',
       toolchainMode: 'mock',
       stageSkills: [{ id: 'old' }],
       harnessPresets: [{ profileId: 'old' }],
+      detectedHarnesses: [{ profileId: 'old-cli', models: [] }],
       ragStats: { enabled: true },
+    };
+    const detectedHarnesses = [
+      { profileId: 'codex', available: true, models: [{ id: 'gpt-6.2-sol' }] },
+    ];
+    const merged = mergeStageSkillRefresh(previous, {
+      stageSkills: [{ id: 'new' }],
+      harnessPresets: [{ profileId: 'new' }],
+      detectedHarnesses,
+    });
+    expect(merged.stageSkills).toEqual([{ id: 'new' }]);
+    expect(merged.harnessPresets).toEqual([{ profileId: 'new' }]);
+    expect(merged.detectedHarnesses).toBe(detectedHarnesses);
+    expect(merged.homeDir).toBe(previous.homeDir);
+    expect(merged.ragStats).toBe(previous.ragStats);
+  });
+
+  it('preserves detected harnesses when a legacy refresh omits the field', () => {
+    const previous = {
+      stageSkills: [{ id: 'old' }],
+      harnessPresets: [{ profileId: 'old' }],
+      detectedHarnesses: [{ profileId: 'codex', available: true }],
     };
     const merged = mergeStageSkillRefresh(previous, {
       stageSkills: [{ id: 'new' }],
       harnessPresets: [{ profileId: 'new' }],
     });
-    expect(merged.stageSkills).toEqual([{ id: 'new' }]);
-    expect(merged.harnessPresets).toEqual([{ profileId: 'new' }]);
-    expect(merged.homeDir).toBe(previous.homeDir);
-    expect(merged.ragStats).toBe(previous.ragStats);
+    expect(merged.detectedHarnesses).toBe(previous.detectedHarnesses);
   });
 });
