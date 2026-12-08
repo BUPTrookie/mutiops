@@ -14,7 +14,7 @@
     "build": "tsc -b && npm -w @multiops/desktop run build",
     "typecheck": "tsc -b && npm -w @multiops/desktop run typecheck",
     "test": "vitest run",
-    "dev:daemon:demo": "node apps/daemon/dist/cli.js serve --demo --port 4210",
+    "dev:daemon:demo": "node apps/daemon/dist/cli.js serve --demo --toolchain mock --port 4210",
     "dev:daemon:a5": "node apps/daemon/dist/cli.js serve --toolchain ssh-cann --ssh-target user@ascend-host.example --npu-devices 0 --home ~/.multiops",
     "dev:desktop": "npm -w @multiops/desktop run dev",
     "dev:electron": "npm -w @multiops/desktop run build:main && npm -w @multiops/desktop run electron:dev",

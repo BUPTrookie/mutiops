@@ -82,6 +82,26 @@ describe('modal late system.info application', () => {
     expect(reseededBudget).toEqual({ maxEvals: 99, maxBranchesK: 9, maxWallClockSec: 999 });
   });
 
+  it('never carries a model across a harness preset change', () => {
+    const previous = {
+      stage2_leader: { presetId: 'claude-code', model: 'stale-claude-model' },
+      stage2_subagent: { presetId: 'qoder', model: 'keep-qoder-model' },
+    };
+    const merged = mergeRoleDefaults(
+      previous,
+      [
+        { role: 'stage2_leader', presetId: 'codex-exec' },
+        { role: 'stage2_subagent', presetId: 'qoder' },
+      ],
+      false,
+    );
+    expect(merged.stage2_leader).toEqual({ presetId: 'codex-exec', model: '' });
+    expect(merged.stage2_subagent).toEqual({
+      presetId: 'qoder',
+      model: 'keep-qoder-model',
+    });
+  });
+
   it('global refresh merges only skills and presets, keeping other system fields', () => {
     const previous = {
       homeDir: '/home/u/.multiops',

@@ -59,10 +59,13 @@ export function mergeRoleDefaults<K extends string>(
     if (!(role in next)) {
       continue;
     }
-    next[role] = {
-      presetId: binding.presetId ?? next[role].presetId,
-      model: binding.model ?? next[role].model,
-    };
+    const presetId = binding.presetId ?? next[role].presetId;
+    const presetChanged =
+      binding.presetId !== undefined &&
+      binding.presetId !== next[role].presetId;
+    // A harness change must never carry the previous harness's model id across.
+    const model = binding.model ?? (presetChanged ? '' : next[role].model);
+    next[role] = { presetId, model };
   }
   return next;
 }

@@ -2,7 +2,8 @@ import { X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { formatStrategyDisplayName, formatStrategyShort } from '../lib/formatters';
 import type {
-  Dtype,
+  DetectedHarnessInfo,
+  DetectedModelInfo,
   RoleHarnessBinding,
   RuntimeProfile,
   SystemInfoResult,
@@ -10,10 +11,8 @@ import type {
 } from '../lib/rpc-client';
 import { budgetFromDefaults, mergeRoleDefaults } from '../lib/task-form-defaults';
 import {
-  OPERATOR_TEMPLATES,
   parseInitialInputsText,
   parseInitialInputsTextResult,
-  type OperatorTemplatePreset,
 } from '../lib/task-inputs';
 
 export { parseInitialInputsText };
@@ -23,6 +22,7 @@ export interface CreateTaskModalProps {
   systemInfo?: SystemInfoResult;
   onClose: () => void;
   onCreate: (params: TaskCreateParams) => Promise<void>;
+  onRefreshHarnesses?: () => Promise<void>;
 }
 
 type AgentRoleKey =
@@ -41,23 +41,12 @@ const ROLE_LABELS: Record<AgentRoleKey, string> = {
 };
 
 const DEFAULT_FALLBACK_BINDINGS: Record<AgentRoleKey, { presetId: string; model: string }> = {
-  coordinator: { presetId: 'claude-code', model: 'claude-sonnet-4-5' },
-  stage1_design: { presetId: 'claude-code', model: 'claude-sonnet-4-5' },
-  stage2_leader: { presetId: 'direct-llm-api', model: 'gpt-4o' },
-  stage2_subagent: { presetId: 'qoder', model: 'qwen3-coder-plus' },
-  stage3_verify: { presetId: 'workbuddy', model: 'deepseek-r1' },
+  coordinator: { presetId: 'claude-code', model: '' },
+  stage1_design: { presetId: 'claude-code', model: '' },
+  stage2_leader: { presetId: 'direct-llm-api', model: '' },
+  stage2_subagent: { presetId: 'qoder', model: '' },
+  stage3_verify: { presetId: 'workbuddy', model: '' },
 };
-
-const DTYPE_OPTIONS: readonly Dtype[] = [
-  'FP16',
-  'BF16',
-  'FP32',
-  'FP64',
-  'INT8',
-  'INT32',
-  'INT64',
-  'BOOL',
-];
 
 const STRATEGY_OPTION_LABELS: Readonly<Record<string, string>> = {
   'leader-subagent-dual-loop': 'leader-subagent-dual-loop · 双循环多分支',
@@ -70,11 +59,16 @@ export function CreateTaskModal({
   systemInfo,
   onClose,
   onCreate,
+  onRefreshHarnesses,
 }: CreateTaskModalProps) {
-  const [operatorName, setOperatorName] = useState(OPERATOR_TEMPLATES[0]!.operatorName);
-  const [requirementPrompt, setRequirementPrompt] = useState(OPERATOR_TEMPLATES[0]!.requirementPrompt);
-  const [dtype, setDtype] = useState<Dtype>(OPERATOR_TEMPLATES[0]!.dtype);
-  const [shapesText, setShapesText] = useState(OPERATOR_TEMPLATES[0]!.shapesText);
+  const [operatorName, setOperatorName] = useState('');
+  const [requirementPrompt, setRequirementPrompt] = useState('');
+  const dtype = 'FP16' as const;
+  const [shapesText, setShapesText] = useState('');
+  const [refreshingHarnesses, setRefreshingHarnesses] = useState(false);
+  const [customModelRoles, setCustomModelRoles] = useState<
+    Partial<Record<AgentRoleKey, boolean>>
+  >({});
   const [stage2StrategyId, setStage2StrategyId] = useState('leader-subagent-dual-loop');
   const [enableOuterLoop, setEnableOuterLoop] = useState(true);
   const [enableRag, setEnableRag] = useState(true);
@@ -158,6 +152,42 @@ export function CreateTaskModal({
     { profileId: 'direct-llm-api', displayName: 'Direct LLM API', protocolDriver: 'direct-llm-api', fixedArgs: [], blockedArgs: [] },
   ];
 
+  const detectedHarnesses: DetectedHarnessInfo[] = systemInfo?.detectedHarnesses ?? [];
+  const availableHarnesses = detectedHarnesses.filter((h) => h.available);
+  const detectedByProfile = new Map(
+    detectedHarnesses.map((detected) => [detected.profileId, detected]),
+  );
+  const rolePresets = (role: AgentRoleKey): RuntimeProfile[] => {
+    const selected = roleConfig[role]?.presetId;
+    if (selected && !presets.some((preset) => preset.profileId === selected)) {
+      const detected = detectedByProfile.get(selected);
+      if (detected) {
+        return [
+          ...presets,
+          {
+            profileId: detected.profileId,
+            displayName: detected.displayName,
+            protocolDriver: detected.protocolDriver,
+            fixedArgs: [],
+            blockedArgs: [],
+          },
+        ];
+      }
+    }
+    return presets;
+  };
+  const handleRefreshHarnesses = async () => {
+    if (!onRefreshHarnesses) return;
+    setRefreshingHarnesses(true);
+    try {
+      await onRefreshHarnesses();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshingHarnesses(false);
+    }
+  };
+
   const strategies = systemInfo?.stage2Strategies ?? [
     {
       id: 'leader-subagent-dual-loop',
@@ -195,13 +225,6 @@ export function CreateTaskModal({
           .slice(0, 3)
           .map((s) => s.name)
           .join('、')}${stageSkillList.length > 3 ? '…' : ''}`;
-
-  const handleApplyTemplate = (tpl: OperatorTemplatePreset) => {
-    setOperatorName(tpl.operatorName);
-    setDtype(tpl.dtype);
-    setShapesText(tpl.shapesText);
-    setRequirementPrompt(tpl.requirementPrompt);
-  };
 
   const inputValidation = parseInitialInputsTextResult(shapesText, dtype);
   const clampedParallelBranches = Math.min(6, Math.max(1, Math.round(parallelBranches || 1)));
@@ -309,23 +332,6 @@ export function CreateTaskModal({
 
         <form onSubmit={(e) => void handleSubmit(e)}>
           <div className="modal-body">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <span className="text-muted" style={{ fontSize: 11.5 }}>预设</span>
-              {OPERATOR_TEMPLATES.map((tpl) => {
-                const isSelected = operatorName.trim().toLowerCase() === tpl.operatorName.toLowerCase();
-                return (
-                  <button
-                    key={tpl.label}
-                    type="button"
-                    className={`chip-btn ${isSelected ? 'active' : ''}`}
-                    onClick={() => handleApplyTemplate(tpl)}
-                  >
-                    {tpl.label}
-                  </button>
-                );
-              })}
-            </div>
-
             {error && <div className="banner-error">{error}</div>}
 
             <div className="modal-op-grid">
@@ -335,96 +341,139 @@ export function CreateTaskModal({
                   className="input mono"
                   value={operatorName}
                   onChange={(e) => setOperatorName(e.target.value)}
+                  placeholder="例如：Softmax、RmsNorm 或自定义算子名称"
                   required
                 />
               </div>
-              <div>
-                <label className="form-label">默认精度</label>
-                <select
-                  className="select mono"
-                  value={dtype}
-                  onChange={(e) => setDtype(e.target.value as Dtype)}
-                >
-                  {DTYPE_OPTIONS.map((dt) => (
-                    <option key={dt} value={dt}>
-                      {dt}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="form-label">输入张量 &amp; 混合精度</label>
-                <input
-                  className="input mono"
-                  value={shapesText}
-                  onChange={(e) => setShapesText(e.target.value)}
-                  placeholder="x: [128, 4096] float16, w: [4096] float32"
-                />
-                {inputValidation.errors.length > 0 && (
-                  <div className="text-muted" style={{ color: '#b42318', fontSize: 11, marginTop: 4 }}>
-                    {inputValidation.errors.slice(0, 3).map((err) => (
-                      <div key={`${err.inputName ?? 'input'}:${err.field}:${err.message}`}>
-                        {err.message}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-            <div className="text-muted" style={{ fontSize: 11, marginTop: -10 }}>
-              支持逐输入指定 dtype（如 <code className="mono">x: [128, 4096] float16, w: [4096] float32</code>），未指定时回退全局默认精度。
             </div>
 
             <div>
               <label className="form-label">数学规格与需求描述</label>
               <textarea
                 className="textarea"
-                rows={3}
+                rows={4}
                 value={requirementPrompt}
                 onChange={(e) => setRequirementPrompt(e.target.value)}
+                placeholder="请描述算子数学公式、输入输出精度（如 FP16/BF16/FP32）、典型与尾块形状、边界约束等..."
                 required
               />
             </div>
 
             <div className="modal-section">
-              <div className="modal-section-title">
-                5 角色异构 Harness 配置（{presets.length} 个预设）
+              <div className="modal-section-title role-section-title">
+                <span>
+                  5 角色异构 Harness 与模型配置 · 本机已检测到 {availableHarnesses.length} 个可用 Harness
+                </span>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => void handleRefreshHarnesses()}
+                  disabled={refreshingHarnesses || !onRefreshHarnesses}
+                >
+                  {refreshingHarnesses ? '检测中…' : '重新检测'}
+                </button>
               </div>
               <div className="role-config-grid">
-                {(Object.keys(ROLE_LABELS) as AgentRoleKey[]).map((role) => (
-                  <div key={role} className="role-config-row">
-                    <span className="role-config-label">{ROLE_LABELS[role]}</span>
-                    <select
-                      className="select mono"
-                      value={roleConfig[role].presetId}
-                      onChange={(e) => {
-                        editedRolesRef.current = true;
-                        setRoleConfig((prev) => ({
-                          ...prev,
-                          [role]: { ...prev[role], presetId: e.target.value },
-                        }));
-                      }}
-                    >
-                      {presets.map((p) => (
-                        <option key={p.profileId} value={p.profileId}>
-                          {p.profileId} ({p.protocolDriver})
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      className="input mono"
-                      value={roleConfig[role].model}
-                      onChange={(e) => {
-                        editedRolesRef.current = true;
-                        setRoleConfig((prev) => ({
-                          ...prev,
-                          [role]: { ...prev[role], model: e.target.value },
-                        }));
-                      }}
-                      placeholder="model id"
-                    />
-                  </div>
-                ))}
+                {(Object.keys(ROLE_LABELS) as AgentRoleKey[]).map((role) => {
+                  const cfg = roleConfig[role];
+                  const detected = detectedByProfile.get(cfg.presetId);
+                  const models: DetectedModelInfo[] = detected?.models ?? [];
+                  const knownModel = models.some((model) => model.id === cfg.model);
+                  const isCustomModel =
+                    customModelRoles[role] ?? (cfg.model !== '' && !knownModel);
+                  const harnessOptions = rolePresets(role);
+                  const renderHarnessOption = (preset: RuntimeProfile) => {
+                    const info = detectedByProfile.get(preset.profileId);
+                    const modelCount = info?.models.length ?? 0;
+                    const suffix = info?.defaultModel
+                      ? ` · 默认 ${info.defaultModel}`
+                      : modelCount > 0
+                        ? ` · ${modelCount} 模型`
+                        : '';
+                    return (
+                      <option key={preset.profileId} value={preset.profileId}>
+                        {preset.profileId} · {preset.displayName ?? preset.profileId}
+                        {suffix}
+                      </option>
+                    );
+                  };
+                  return (
+                    <div key={role} className="role-config-row">
+                      <span className="role-config-label">{ROLE_LABELS[role]}</span>
+                      <select
+                        className="select mono"
+                        value={cfg.presetId}
+                        onChange={(e) => {
+                          editedRolesRef.current = true;
+                          const presetId = e.target.value;
+                          setRoleConfig((prev) => ({
+                            ...prev,
+                            [role]: { presetId, model: '' },
+                          }));
+                          setCustomModelRoles((prev) => ({ ...prev, [role]: false }));
+                        }}
+                      >
+                        {availableHarnesses.length > 0 && (
+                          <optgroup label="本机已检测到可用">
+                            {harnessOptions
+                              .filter((preset) => detectedByProfile.get(preset.profileId)?.available)
+                              .map(renderHarnessOption)}
+                          </optgroup>
+                        )}
+                        <optgroup label="其他预设（未检测到本机 CLI）">
+                          {harnessOptions
+                            .filter((preset) => !detectedByProfile.get(preset.profileId)?.available)
+                            .map(renderHarnessOption)}
+                        </optgroup>
+                      </select>
+                      <div className="model-picker">
+                        <select
+                          className="select mono"
+                          value={isCustomModel ? '__custom__' : cfg.model}
+                          onChange={(e) => {
+                            editedRolesRef.current = true;
+                            const value = e.target.value;
+                            if (value === '__custom__') {
+                              setCustomModelRoles((prev) => ({ ...prev, [role]: true }));
+                            } else {
+                              setCustomModelRoles((prev) => ({ ...prev, [role]: false }));
+                              setRoleConfig((prev) => ({
+                                ...prev,
+                                [role]: { ...prev[role], model: value },
+                              }));
+                            }
+                          }}
+                        >
+                          <option value="">
+                            跟随 CLI 默认（{detected?.defaultModel ?? '不覆盖'}）
+                          </option>
+                          {models.map((model) => (
+                            <option key={model.id} value={model.id}>
+                              {model.id}
+                              {model.label && model.label !== model.id ? ` · ${model.label}` : ''}
+                              {model.isDefault ? ' (默认)' : model.source === 'config' ? ' (配置)' : ''}
+                            </option>
+                          ))}
+                          <option value="__custom__">自定义模型 ID...</option>
+                        </select>
+                        {isCustomModel && (
+                          <input
+                            className="input mono"
+                            value={cfg.model}
+                            onChange={(e) => {
+                              editedRolesRef.current = true;
+                              setRoleConfig((prev) => ({
+                                ...prev,
+                                [role]: { ...prev[role], model: e.target.value },
+                              }));
+                            }}
+                            placeholder="输入任意模型 ID"
+                          />
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
@@ -439,6 +488,28 @@ export function CreateTaskModal({
                 </span>
               </summary>
               <div className="clean-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div>
+                  <label className="form-label">结构化输入张量（可选）</label>
+                  <input
+                    className="input mono"
+                    value={shapesText}
+                    onChange={(e) => setShapesText(e.target.value)}
+                    placeholder="x: [128, 4096] float16, w: [4096] float32（留空则由 Stage 1 从描述解析）"
+                  />
+                  <div className="text-muted" style={{ fontSize: 11, marginTop: 4 }}>
+                    建议显式写 dtype；未写时回退 FP16。留空即由 Stage 1 从数学描述自动解析。
+                  </div>
+                  {inputValidation.errors.length > 0 && (
+                    <div className="text-muted" style={{ color: '#b42318', fontSize: 11, marginTop: 4 }}>
+                      {inputValidation.errors.slice(0, 3).map((err) => (
+                        <div key={`${err.inputName ?? 'input'}:${err.field}:${err.message}`}>
+                          {err.message}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 <div className="grid-2">
                   <div>
                     <label className="form-label">自迭代策略</label>

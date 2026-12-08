@@ -8,11 +8,13 @@ import {
   DefaultAgentHarnessRegistry,
   HarnessDriverRegistry,
   HarnessSessionRegistry,
+  discoverHarnessesAndModels,
   listBuiltinPresets,
   resolveRuntimeProfile,
   SessionOwnershipError,
   type ManagedSessionRecord,
 } from '@multiops/agent-harness';
+import type { DetectedHarnessInfo } from '@multiops/contracts';
 import {
   HttpMcpRelayServer,
   NpuDeviceLeaseManager,
@@ -470,6 +472,7 @@ export class MultiOpsDaemonServer {
   private readonly taskEventPublishLocks = new Map<string, Promise<void>>();
   private readonly lastPublishedSeqByTask = new Map<string, number>();
   private readonly wsClients = new Set<WsClientContext>();
+  private detectedHarnessesCache?: { at: number; result: DetectedHarnessInfo[] };
 
   private httpServer?: http.Server;
   private wss?: WebSocketServer;
@@ -1084,6 +1087,31 @@ export class MultiOpsDaemonServer {
     };
   }
 
+  private harnessProfilesForDiscovery(): ReturnType<typeof listBuiltinPresets> {
+    const customIds = new Set(this.config.customProfiles.map((p) => p.profileId));
+    return [
+      ...listBuiltinPresets().filter((p) => !customIds.has(p.profileId)),
+      ...this.config.customProfiles,
+    ];
+  }
+
+  private getDetectedHarnesses(forceRefresh = false): DetectedHarnessInfo[] {
+    const now = Date.now();
+    if (
+      !forceRefresh &&
+      this.detectedHarnessesCache !== undefined &&
+      now - this.detectedHarnessesCache.at < 30_000
+    ) {
+      return structuredClone(this.detectedHarnessesCache.result);
+    }
+    const result = discoverHarnessesAndModels(this.harnessProfilesForDiscovery(), {
+      homeDir: this.config.homeDir,
+      forceRefresh,
+    });
+    this.detectedHarnessesCache = { at: now, result };
+    return structuredClone(result);
+  }
+
   // ---------------------------------------------------------------------------
   // RPC Dispatcher & Method Implementations
   // ---------------------------------------------------------------------------
@@ -1137,7 +1165,12 @@ export class MultiOpsDaemonServer {
           defaultRoleBindings: this.config.defaultRoleBindings,
           defaultBudgetLimit: this.config.defaultBudgetLimit,
           stageSkills: await this.stageSkillLoader.listAvailable(),
+          detectedHarnesses: this.getDetectedHarnesses(),
         };
+      }
+
+      case RPC_METHODS.SYSTEM_REFRESH_HARNESSES: {
+        return { detectedHarnesses: this.getDetectedHarnesses(true) };
       }
 
       case RPC_METHODS.TASK_LIST: {

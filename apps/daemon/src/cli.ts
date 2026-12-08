@@ -165,6 +165,11 @@ async function runServeCommand(args: string[]): Promise<void> {
   }
   if (parsed.values.demo) {
     overrides.demoMode = true;
+    // Demo mode must never inherit an SSH/real toolchain from config.json unless the
+    // operator explicitly supplied --toolchain.
+    if (parsed.values.toolchain === undefined) {
+      overrides.toolchainMode = 'mock';
+    }
   }
   if (parsed.values['demo-delay'] !== undefined) {
     const delay = Number(parsed.values['demo-delay']);

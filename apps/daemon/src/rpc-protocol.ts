@@ -3,6 +3,7 @@ import {
   BudgetUsageSchema,
   CoordinatorBriefingSchema,
   DeliveryModeSchema,
+  DetectedHarnessInfoSchema,
   DtypeSchema,
   FrozenSpecContractSchema,
   PrimaryBottleneckSchema,
@@ -55,6 +56,7 @@ export const RPC_METHODS = {
   // System & capabilities
   SYSTEM_HEALTH: 'system.health',
   SYSTEM_INFO: 'system.info',
+  SYSTEM_REFRESH_HARNESSES: 'system.refreshHarnesses',
 
   // Task lifecycle
   TASK_LIST: 'task.list',
@@ -293,6 +295,11 @@ export const SystemHealthResultSchema = z.object({
 
 // 2. system.info
 export const SystemInfoParamsSchema = z.object({}).optional();
+export const SystemRefreshHarnessesParamsSchema = z.object({}).optional();
+export const SystemRefreshHarnessesResultSchema = z.object({
+  detectedHarnesses: z.array(DetectedHarnessInfoSchema),
+});
+
 export const SystemInfoResultSchema = z.object({
   homeDir: z.string().min(1),
   toolchainMode: ToolchainModeSchema,
@@ -304,6 +311,7 @@ export const SystemInfoResultSchema = z.object({
   defaultRoleBindings: z.array(RoleHarnessBindingSchema),
   defaultBudgetLimit: BudgetLimitSchema,
   stageSkills: z.array(StageSkillSummarySchema).default([]),
+  detectedHarnesses: z.array(DetectedHarnessInfoSchema).optional(),
 });
 
 // 3. task.list
@@ -919,6 +927,10 @@ export const RPC_METHOD_SCHEMAS = {
   [RPC_METHODS.SYSTEM_INFO]: {
     params: SystemInfoParamsSchema,
     result: SystemInfoResultSchema,
+  },
+  [RPC_METHODS.SYSTEM_REFRESH_HARNESSES]: {
+    params: SystemRefreshHarnessesParamsSchema,
+    result: SystemRefreshHarnessesResultSchema,
   },
   [RPC_METHODS.TASK_LIST]: {
     params: TaskListParamsSchema,

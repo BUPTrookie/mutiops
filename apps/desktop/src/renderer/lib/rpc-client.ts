@@ -3,6 +3,8 @@ import type {
   CoordinatorBriefing,
   CoordinatorBriefingKind,
   DeliveryMode,
+  DetectedHarnessInfo,
+  DetectedModelInfo,
   Dtype,
   FailureClass,
   FidelityRungStats,
@@ -46,6 +48,8 @@ export type {
   CoordinatorBriefingKind,
   DaemonNotification,
   DeliveryMode,
+  DetectedHarnessInfo,
+  DetectedModelInfo,
   Dtype,
   FailureClass,
   FidelityRungStats,
@@ -150,6 +154,7 @@ export interface Stage2CreateOptions {
 export const RPC_METHODS = {
   SYSTEM_HEALTH: 'system.health',
   SYSTEM_INFO: 'system.info',
+  SYSTEM_REFRESH_HARNESSES: 'system.refreshHarnesses',
   TASK_LIST: 'task.list',
   TASK_GET: 'task.get',
   TASK_CREATE: 'task.create',
@@ -897,6 +902,10 @@ export class MultiOpsRpcClient {
 
   systemInfo(): Promise<SystemInfoResult> {
     return this.call(RPC_METHODS.SYSTEM_INFO);
+  }
+
+  refreshHarnesses(): Promise<RpcMethodResult<'system.refreshHarnesses'>> {
+    return this.call(RPC_METHODS.SYSTEM_REFRESH_HARNESSES);
   }
 
   listTasks(): Promise<TaskListResult> {

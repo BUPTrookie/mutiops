@@ -331,3 +331,31 @@ describe('responsive workbench layout', () => {
     expect(narrow).toContain('flex-direction: column');
   });
 });
+
+describe('simplified create modal and detected harness picker', () => {
+  it('removes preset chips/default precision and renders detected model choices', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const modalPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../src/renderer/components/CreateTaskModal.tsx',
+    );
+    const source = await fs.readFile(modalPath, 'utf8');
+    expect(source).not.toContain('OPERATOR_TEMPLATES');
+    expect(source).not.toContain('DTYPE_OPTIONS');
+    expect(source).not.toContain('默认精度');
+    expect(source).not.toContain('handleApplyTemplate');
+    expect(source).not.toContain('chip-btn');
+    expect(source).not.toContain('claude-sonnet-4-5');
+    expect(source).toContain('例如：Softmax、RmsNorm 或自定义算子名称');
+    expect(source).toContain('rows={4}');
+    expect(source).toContain('结构化输入张量（可选）');
+    expect(source).toContain('本机已检测到');
+    expect(source).toContain('重新检测');
+    expect(source).toContain('跟随 CLI 默认（');
+    expect(source).toContain('detected?.models');
+    expect(source).toContain('自定义模型 ID...');
+    expect(source).toContain('setCustomModelRoles');
+  });
+});

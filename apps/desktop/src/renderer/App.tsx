@@ -1536,6 +1536,14 @@ export function App() {
         systemInfo={systemInfo}
         onClose={() => setCreateModalOpen(false)}
         onCreate={handleCreateTask}
+        onRefreshHarnesses={async () => {
+          const client = clientRef.current;
+          if (!client) return;
+          const result = await client.refreshHarnesses();
+          setSystemInfo((prev) =>
+            prev ? { ...prev, detectedHarnesses: result.detectedHarnesses } : prev,
+          );
+        }}
       />
 
       <AssistanceModal

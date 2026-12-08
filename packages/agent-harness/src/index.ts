@@ -6,6 +6,7 @@ export * from './session-registry.js';
 export * from './delegation-tool.js';
 export * from './dialects.js';
 export * from './presets.js';
+export * from './discovery.js';
 export * from './drivers/base.js';
 export * from './drivers/acp-driver.js';
 export * from './drivers/stream-json-driver.js';

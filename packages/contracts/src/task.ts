@@ -215,3 +215,35 @@ export const TaskMetaSchema = z.object({
 });
 
 export type TaskMeta = z.infer<typeof TaskMetaSchema>;
+
+/**
+ * One locally detectable model exposed by a harness CLI/runtime.
+ */
+export const DetectedModelInfoSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1).optional(),
+  source: z.enum(['config', 'cache', 'env', 'probe', 'catalog']),
+  isDefault: z.boolean().optional(),
+  reasoningEffort: z.string().min(1).optional(),
+});
+
+export type DetectedModelInfo = z.infer<typeof DetectedModelInfoSchema>;
+
+/**
+ * Result of a bounded local harness executable/model discovery pass.
+ */
+export const DetectedHarnessInfoSchema = z.object({
+  profileId: z.string().min(1),
+  displayName: z.string().min(1),
+  protocolDriver: ProtocolDriverTypeSchema,
+  available: z.boolean(),
+  executable: z.string().optional(),
+  executablePath: z.string().optional(),
+  defaultModel: z.string().optional(),
+  models: z.array(DetectedModelInfoSchema).default([]),
+  detectedFrom: z.array(z.string()).default([]),
+  statusMessage: z.string().optional(),
+  checkedAt: z.string(),
+});
+
+export type DetectedHarnessInfo = z.infer<typeof DetectedHarnessInfoSchema>;
