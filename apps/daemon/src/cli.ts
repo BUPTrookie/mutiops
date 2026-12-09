@@ -25,7 +25,7 @@ Serve Options:
   --port <port>                           Bind port (default: 4210)
   --home <dir>                            Workspace home directory (default: ~/.multiops)
   --toolchain <mock|real-cann|ssh-cann>   Toolchain backend (default: mock)
-  --ssh-target <user@host>                SSH target for ssh-cann (e.g. user@ascend-host.example)
+  --ssh-target <user@host>                SSH target for ssh-cann (e.g. user@ascend-host)
   --ssh-remote-root <dir>                 Remote work root for ssh-cann
   --cann-env <path>                       Remote CANN set_env.sh path for ssh-cann
   --npu-arch <arch>                       Remote NPU architecture (default: dav-3510)

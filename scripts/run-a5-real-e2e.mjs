@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {
   BenchmarkSuiteFileSchema,
@@ -8,7 +9,9 @@ import {
 } from '@multiops/daemon';
 
 const REAL_A5_HOME =
-  process.env.MULTIOPS_A5_HOME ?? process.env.MULTIOPS_HOME ?? '~/.multiops';
+  process.env.MULTIOPS_A5_HOME ??
+  process.env.MULTIOPS_HOME ??
+  path.join(os.homedir(), '.multiops');
 const SSH_TARGET = process.env.MULTIOPS_SSH_TARGET ?? '';
 const NPU_DEVICE_ID = Number(process.env.MULTIOPS_NPU_DEVICE_ID ?? '0');
 const TOOLCHAIN_MODE = (process.env.MULTIOPS_A5_TOOLCHAIN ?? 'ssh-cann')

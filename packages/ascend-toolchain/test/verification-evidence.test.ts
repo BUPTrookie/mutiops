@@ -190,7 +190,7 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
     // ABI probe emitted by the runner's python one-liner.
     if (cmd.includes('__MULTIOPS_ABI__')) {
       // The remote shell must cd into the remote workspace, never a Windows local path.
-      if (!cmd.includes('/mnt/shared/') || /[A-Za-z]:[\/]/.test(cmd)) {
+      if (!cmd.includes('/tmp/') || /[A-Za-z]:[\/]/.test(cmd)) {
         return { exitCode: 1, stdout: '', stderr: 'remote cwd is not a remote Linux path', durationMs: 1 };
       }
       return {
@@ -446,7 +446,7 @@ describe('independent verification evidence gates (G1)', () => {
       expect(command).not.toMatch(/[A-Za-z]:[\\/]/);
     }
     const probeCommand = fx.sshCommands.find((c) => c.includes('__MULTIOPS_ABI__'))!;
-    expect(probeCommand).toContain('/mnt/shared/');
+    expect(probeCommand).toContain('/tmp/');
   });
 
   it('fails closed when the verifier exits non-zero even though it printed valid JSON', async () => {

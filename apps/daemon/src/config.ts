@@ -73,9 +73,6 @@ export function resolveDefaultHomeDir(): string {
   if (envHome) {
     return expandHomePath(envHome);
   }
-  if (process.platform === 'win32') {
-    return '~/.multiops';
-  }
   return path.join(os.homedir(), '.multiops');
 }
 

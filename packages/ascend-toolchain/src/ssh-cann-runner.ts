@@ -62,7 +62,7 @@ export const DEFAULT_ASCEND_950_BPEAK_BYTES_PER_SEC = 3.2e12;
 export const DEFAULT_A5_REMOTE_WORK_ROOT = '/tmp/multiops_a5_runs';
 export const DEFAULT_A5_CANN_ENV_SCRIPT =
   '/usr/local/Ascend/ascend-toolkit/set_env.sh';
-export const DEFAULT_A5_PYTHON_BIN = 'python3';
+export const DEFAULT_A5_PYTHON_BIN = '/usr/bin/python3';
 export const DEFAULT_A5_NPU_ARCH = 'dav-3510';
 export const DEFAULT_A5_SOC_VERSION = 'Ascend950DT_9582';
 
