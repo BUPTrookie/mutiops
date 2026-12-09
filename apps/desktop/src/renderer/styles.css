@@ -3758,49 +3758,37 @@ button {
   color: #b91c1c;
 }
 
-.directory-picker {
-  margin-top: 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  background: var(--bg-sidebar);
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.directory-picker-head {
+.workspace-picker-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
+  min-width: 0;
 }
 
-.directory-picker-roots {
+.workspace-picker-path {
+  flex: 1;
+  min-width: 0;
   display: flex;
+  align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
-}
-
-.directory-picker-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  max-height: 180px;
-  overflow-y: auto;
-}
-
-.directory-picker-entry {
-  text-align: left;
-  border: none;
-  background: transparent;
-  color: var(--text-primary);
-  border-radius: 5px;
-  padding: 4px 6px;
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-.directory-picker-entry:hover {
+  padding: 6px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
   background: var(--surface-1);
+  font-size: 11.5px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.workspace-picker-path > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.workspace-picker-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }

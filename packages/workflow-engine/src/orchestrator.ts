@@ -164,6 +164,8 @@ export interface RunStage1Options {
   readOnlyPaths?: string[];
   modelOverride?: string;
   signal?: AbortSignal;
+  /** Persisted to `task.json` before generating the draft when provided. */
+  requirementPrompt?: string;
 }
 
 export interface RunWorkflowOptions {
@@ -403,11 +405,22 @@ export class DurableWorkflowEngine {
    */
   async runStage1(taskId: string, opts: RunStage1Options = {}): Promise<DesignDraftResult> {
     return this.withActiveTask(taskId, opts.signal, async (active) => {
-      const taskMeta = await this.workspaceManager.loadTaskMeta(taskId);
       const checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
 
       if (checkpoint.state !== 'S1_SPEC_DESIGNING') {
         throw new InvalidStateTransitionError(checkpoint.state, 'S1_SPEC_DESIGNING', taskId);
+      }
+
+      const providedPrompt = opts.requirementPrompt?.trim();
+      if (providedPrompt) {
+        await this.workspaceManager.updateTaskMeta(taskId, (meta) => ({
+          ...meta,
+          requirementPrompt: providedPrompt,
+        }));
+      }
+      const taskMeta = await this.workspaceManager.loadTaskMeta(taskId);
+      if (!taskMeta.requirementPrompt.trim()) {
+        throw new Error('请先在 Stage 1 输入算子需求描述后再运行规格设计。');
       }
 
       const layout = this.workspaceManager.getLayout(taskId);

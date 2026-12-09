@@ -184,6 +184,7 @@ export const RPC_METHODS = {
   SYSTEM_INFO: 'system.info',
   SYSTEM_REFRESH_HARNESSES: 'system.refreshHarnesses',
   SYSTEM_LIST_DIRECTORIES: 'system.listDirectories',
+  SYSTEM_PICK_DIRECTORY: 'system.pickDirectory',
   RAG_MECHANISMS_LIST: 'rag.mechanisms.list',
   RAG_MECHANISMS_OVERRIDE: 'rag.mechanisms.override',
   TASK_LIST: 'task.list',
@@ -282,6 +283,16 @@ export interface SystemListDirectoriesResult {
   parentPath?: string;
   roots: string[];
   directories: Array<{ name: string; path: string }>;
+}
+
+export interface SystemPickDirectoryParams {
+  initialPath?: string;
+  title?: string;
+}
+
+export interface SystemPickDirectoryResult {
+  path: string | null;
+  cancelled: boolean;
 }
 export type TaskListResult = RpcMethodResult<'task.list'>;
 export type TaskGetResult = RpcMethodResult<'task.get'>;
@@ -975,6 +986,16 @@ export class MultiOpsRpcClient {
     return this.call(
       RPC_METHODS.SYSTEM_LIST_DIRECTORIES,
       path !== undefined ? { path } : {},
+    );
+  }
+
+  pickDirectory(
+    params: SystemPickDirectoryParams = {},
+  ): Promise<SystemPickDirectoryResult> {
+    return this.call(
+      RPC_METHODS.SYSTEM_PICK_DIRECTORY,
+      params,
+      Math.max(this.requestTimeoutMs, 180_000),
     );
   }
 

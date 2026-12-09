@@ -26,7 +26,7 @@ import { StageAgentChat, type AgentRoleKey } from './components/StageAgentChat';
 import { TaskSidebar } from './components/TaskSidebar';
 import { TopBar } from './components/TopBar';
 import { inferCodeLanguage } from './lib/code-engine';
-import { getInitialDaemonUrl } from './lib/desktop-bridge';
+import { getInitialDaemonUrl, selectDirectoryWithBridge } from './lib/desktop-bridge';
 import {
   acceptStage2SnapshotResponse,
   advanceStage2SnapshotMinimum,
@@ -612,11 +612,18 @@ export function App() {
     setActiveTab('stage1');
   };
 
-  const handleRunStage1 = async () => {
+  const handleRunStage1 = async (requirementPrompt?: string) => {
     if (!selectedTaskId) return;
     const client = clientRef.current!;
     setSelectedDispatchByRole((prev) => ({ ...prev, stage1_design: undefined }));
-    await withBusy('stage1:run', () => client.runStage1({ taskId: selectedTaskId }));
+    await withBusy('stage1:run', () =>
+      client.runStage1({
+        taskId: selectedTaskId,
+        ...(requirementPrompt?.trim()
+          ? { requirementPrompt: requirementPrompt.trim() }
+          : {}),
+      }),
+    );
     await loadTaskDetails(selectedTaskId, true);
     await refreshGlobalState();
   };
@@ -1555,12 +1562,19 @@ export function App() {
         daemonUrl={daemonUrl}
         onClose={() => setCreateModalOpen(false)}
         onCreate={handleCreateTask}
-        onListDirectories={async (targetPath) => {
+        onPickDirectory={async (initialPath) => {
+          const bridged = await selectDirectoryWithBridge(initialPath);
+          if (bridged !== undefined) {
+            return { path: bridged, cancelled: bridged === null };
+          }
           const client = clientRef.current;
           if (!client) {
-            throw new Error('Daemon client is not connected');
+            throw new Error('Daemon 未连接，无法打开系统文件夹选择框。');
           }
-          return client.listDirectories(targetPath);
+          return client.pickDirectory({
+            ...(initialPath ? { initialPath } : {}),
+            title: '选择工作目录',
+          });
         }}
         onRefreshHarnesses={async () => {
           const client = clientRef.current;

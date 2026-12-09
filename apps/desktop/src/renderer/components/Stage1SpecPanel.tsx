@@ -1,12 +1,12 @@
 import { Lock, Play, RefreshCw, ShieldCheck } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { formatSci } from '../lib/formatters';
 import type { Stage1HumanFeedback, TaskGetResult } from '../lib/rpc-client';
 
 export interface Stage1SpecPanelProps {
   task: TaskGetResult;
   busyAction: string | null;
-  onRunStage1: () => Promise<void>;
+  onRunStage1: (requirementPrompt?: string) => Promise<void>;
   onReviseStage1: (feedback: Stage1HumanFeedback) => Promise<void>;
   onFreezeStage1: () => Promise<void>;
   onStartExecution: () => Promise<void>;
@@ -30,6 +30,15 @@ export function Stage1SpecPanel({
   const [annotationTarget, setAnnotationTarget] = useState('testCases.tail');
   const [annotationComment, setAnnotationComment] = useState('');
   const [annotations, setAnnotations] = useState<Array<{ target: string; comment: string }>>([]);
+  const [requirementPrompt, setRequirementPrompt] = useState(
+    task.meta.requirementPrompt ?? '',
+  );
+  const [promptError, setPromptError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setRequirementPrompt(task.meta.requirementPrompt ?? '');
+    setPromptError(null);
+  }, [task.taskId, task.meta.requirementPrompt]);
 
   const draft = task.stage1Draft;
   const frozen = task.frozenSpec;
@@ -38,6 +47,28 @@ export function Stage1SpecPanel({
     task.checkpoint.state !== 'S1_SPEC_DESIGNING' || Boolean(task.checkpoint.frozenManifestSha256);
   const manifestSha256 =
     task.checkpoint.frozenManifestSha256 ?? frozen?.frozenFiles.manifestSha256;
+  const showInitialPrompt =
+    !draft && task.checkpoint.state === 'S1_SPEC_DESIGNING';
+
+  const submitInitialPrompt = async (): Promise<void> => {
+    const prompt = requirementPrompt.trim();
+    if (!prompt) {
+      setPromptError('请先输入算子需求描述。');
+      return;
+    }
+    setPromptError(null);
+    await onRunStage1(prompt);
+  };
+
+  const runFromHeader = async (): Promise<void> => {
+    const prompt = requirementPrompt.trim() || task.meta.requirementPrompt.trim();
+    if (!prompt) {
+      setPromptError('请先在 Stage 1 输入算子需求描述。');
+      return;
+    }
+    setPromptError(null);
+    await onRunStage1(prompt);
+  };
 
   const handleAddAnnotation = () => {
     if (!annotationComment.trim()) return;
@@ -87,14 +118,14 @@ export function Stage1SpecPanel({
               type="button"
               className="btn btn-primary btn-sm"
               disabled={busyAction !== null}
-              onClick={() => void onRunStage1()}
+              onClick={() => void runFromHeader()}
             >
               <RefreshCw size={12} />
               {busyAction === 'stage1:run'
                 ? '设计中...'
                 : draft
                   ? '重新生成'
-                  : '生成规格'}
+                  : '运行 Stage 1'}
             </button>
           )}
 
@@ -124,10 +155,61 @@ export function Stage1SpecPanel({
         </div>
       </div>
 
+      {showInitialPrompt && (
+        <section className="section-block">
+          <div className="section-head">
+            <h3>输入算子需求与数学规格</h3>
+            <span className="text-muted" style={{ fontSize: 11.5 }}>
+              Ctrl+Enter 提交
+            </span>
+          </div>
+          <textarea
+            className="textarea"
+            rows={6}
+            value={requirementPrompt}
+            onChange={(e) => {
+              setRequirementPrompt(e.target.value);
+              if (promptError) setPromptError(null);
+            }}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                void submitInitialPrompt();
+              }
+            }}
+            placeholder="请描述算子数学公式、输入输出精度（如 FP16/BF16/FP32）、典型与尾块形状、边界约束等..."
+            autoFocus
+          />
+          {promptError && <div className="banner-error">{promptError}</div>}
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'flex-end',
+              gap: 8,
+              marginTop: 8,
+            }}
+          >
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={busyAction !== null || !requirementPrompt.trim()}
+              onClick={() => void submitInitialPrompt()}
+            >
+              <RefreshCw size={12} />
+              {busyAction === 'stage1:run'
+                ? '设计中...'
+                : '生成规格草案（运行 Stage 1）'}
+            </button>
+          </div>
+        </section>
+      )}
+
       {!spec ? (
-        <div className="empty-section">
-          尚未生成 Stage 1 规格草案。点击右上角「生成规格」自动生成数学契约与测试用例。
-        </div>
+        showInitialPrompt ? null : (
+          <div className="empty-section">
+            尚未生成 Stage 1 规格草案。点击右上角「运行 Stage 1」自动生成数学契约与测试用例。
+          </div>
+        )
       ) : (
         <>
           {/* Math Spec & Signature */}

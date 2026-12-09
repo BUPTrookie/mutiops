@@ -4,6 +4,9 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   RPC_METHODS,
+  buildWindowsFolderPickerScript,
+  decodePickerOutput,
+  encodePowerShellCommand,
   getDefaultDaemonConfig,
   startDaemonServer,
 } from '../src/index.js';
@@ -80,5 +83,98 @@ describe('workspace directory RPC', () => {
     await expect(
       fs.readFile(path.join(workspace, 'rms-norm-task-workdir', 'delivery.txt'), 'utf8'),
     ).resolves.toBe('ok');
+  }, 30_000);
+
+  it('defers the requirement prompt to Stage 1 and persists it before drafting', async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-stage1-prompt-'));
+    dirs.push(home);
+    const { server } = await startDaemonServer({
+      config: getDefaultDaemonConfig({
+        homeDir: home,
+        host: '127.0.0.1',
+        port: 0,
+        toolchainMode: 'mock',
+        demoMode: true,
+        npuDeviceIds: [0],
+      }),
+    });
+    servers.push(server);
+
+    const created = (await server.invokeMethod(RPC_METHODS.TASK_CREATE, {
+      taskId: 'task-deferred-prompt',
+      operatorName: 'RmsNorm',
+    })) as { meta: { requirementPrompt: string } };
+    expect(created.meta.requirementPrompt).toBe('');
+
+    await expect(
+      server.invokeMethod(RPC_METHODS.TASK_STAGE1_RUN, {
+        taskId: 'task-deferred-prompt',
+      }),
+    ).rejects.toThrow('请先在 Stage 1 输入算子需求描述后再运行规格设计。');
+
+    const prompt = '实现 RmsNorm：y = x / sqrt(mean(x^2) + eps)，输入 FP16。';
+    const result = (await server.invokeMethod(RPC_METHODS.TASK_STAGE1_RUN, {
+      taskId: 'task-deferred-prompt',
+      requirementPrompt: prompt,
+    })) as { draft: { specContract: { operatorName: string } } };
+    expect(result.draft.specContract.operatorName.length).toBeGreaterThan(0);
+
+    const persisted = JSON.parse(
+      await fs.readFile(path.join(home, 'tasks', 'task-deferred-prompt', 'task.json'), 'utf8'),
+    ) as { requirementPrompt: string };
+    expect(persisted.requirementPrompt).toBe(prompt);
+  }, 30_000);
+
+  it('decodes non-ASCII picker output and exposes the picker RPC through a mock', async () => {
+    const chinesePath = 'D:\\代码\\昇腾算子\\测试目录';
+    const base64 = Buffer.from(chinesePath, 'utf8').toString('base64');
+    expect(decodePickerOutput(`${base64}\r\n`)).toBe(chinesePath);
+    expect(decodePickerOutput('')).toBeNull();
+
+    const script = buildWindowsFolderPickerScript({
+      initialPath: chinesePath,
+      title: '选择工作目录',
+    });
+    expect(script).toContain(chinesePath);
+    expect(script).toContain('FOS_PICKFOLDERS');
+    expect(script).toContain('IFileOpenDialog');
+    expect(script).toContain('[Convert]::ToBase64String');
+    const encoded = encodePowerShellCommand(script);
+    expect(Buffer.from(encoded, 'base64').toString('utf16le')).toBe(script);
+
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-picker-rpc-'));
+    dirs.push(home);
+    const selected = path.join(home, '代码', '昇腾算子', '测试目录');
+    const calls: Array<{ initialPath?: string; title?: string }> = [];
+    const { server } = await startDaemonServer({
+      config: getDefaultDaemonConfig({
+        homeDir: home,
+        host: '127.0.0.1',
+        port: 0,
+        toolchainMode: 'mock',
+        demoMode: true,
+        npuDeviceIds: [0],
+      }),
+      folderPicker: async (params) => {
+        calls.push(params ?? {});
+        if (params?.title === '取消') {
+          return { path: null, cancelled: true };
+        }
+        return { path: selected, cancelled: false };
+      },
+    });
+    servers.push(server);
+
+    const picked = (await server.invokeMethod(RPC_METHODS.SYSTEM_PICK_DIRECTORY, {
+      initialPath: home,
+      title: '选择工作目录',
+    })) as { path: string | null; cancelled: boolean };
+    expect(picked).toEqual({ path: path.resolve(selected), cancelled: false });
+    expect(calls[0]).toEqual({ initialPath: home, title: '选择工作目录' });
+
+    const cancelled = (await server.invokeMethod(RPC_METHODS.SYSTEM_PICK_DIRECTORY, {
+      title: '取消',
+    })) as { path: string | null; cancelled: boolean };
+    expect(cancelled).toEqual({ path: null, cancelled: true });
   }, 30_000);
 });

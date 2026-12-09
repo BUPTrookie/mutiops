@@ -61,6 +61,7 @@ export const RPC_METHODS = {
   SYSTEM_INFO: 'system.info',
   SYSTEM_REFRESH_HARNESSES: 'system.refreshHarnesses',
   SYSTEM_LIST_DIRECTORIES: 'system.listDirectories',
+  SYSTEM_PICK_DIRECTORY: 'system.pickDirectory',
   RAG_MECHANISMS_LIST: 'rag.mechanisms.list',
   RAG_MECHANISMS_OVERRIDE: 'rag.mechanisms.override',
 
@@ -338,6 +339,15 @@ export const SystemListDirectoriesResultSchema = z.object({
   ),
 });
 
+export const SystemPickDirectoryParamsSchema = z.object({
+  initialPath: z.string().min(1).optional(),
+  title: z.string().min(1).optional(),
+});
+export const SystemPickDirectoryResultSchema = z.object({
+  path: z.string().min(1).nullable(),
+  cancelled: z.boolean(),
+});
+
 // 3. task.list
 export const TaskListParamsSchema = z.object({}).optional();
 export const TaskListResultSchema = z.object({
@@ -363,7 +373,7 @@ export const TaskGetResultSchema = z.object({
 export const TaskCreateParamsSchema = z.object({
   taskId: z.string().min(1).optional(),
   operatorName: z.string().min(1),
-  requirementPrompt: z.string().min(1),
+  requirementPrompt: z.string().optional().default(''),
   initialInputs: z.array(TensorSpecSchema).optional(),
   stage2StrategyId: z.string().min(1).optional(),
   roleBindings: z.array(RoleHarnessBindingSchema).min(1).optional(),
@@ -445,6 +455,7 @@ export const TaskEventsResultSchema = z.object({
 // 7. task.stage1.run
 export const TaskStage1RunParamsSchema = z.object({
   taskId: z.string().min(1),
+  requirementPrompt: z.string().min(1).optional(),
   timeoutMs: z.number().int().positive().optional(),
   maxAutoRepairRounds: z.number().int().nonnegative().optional(),
   modelOverride: z.string().min(1).optional(),
@@ -1009,6 +1020,10 @@ export const RPC_METHOD_SCHEMAS = {
   [RPC_METHODS.SYSTEM_LIST_DIRECTORIES]: {
     params: SystemListDirectoriesParamsSchema,
     result: SystemListDirectoriesResultSchema,
+  },
+  [RPC_METHODS.SYSTEM_PICK_DIRECTORY]: {
+    params: SystemPickDirectoryParamsSchema,
+    result: SystemPickDirectoryResultSchema,
   },
   [RPC_METHODS.TASK_LIST]: {
     params: TaskListParamsSchema,

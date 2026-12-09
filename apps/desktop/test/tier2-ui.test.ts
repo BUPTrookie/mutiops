@@ -349,7 +349,6 @@ describe('simplified create modal and detected harness picker', () => {
     expect(source).not.toContain('chip-btn');
     expect(source).not.toContain('claude-sonnet-4-5');
     expect(source).toContain('例如：Softmax、RmsNorm 或自定义算子名称');
-    expect(source).toContain('rows={4}');
     expect(source).not.toContain('结构化输入张量');
     expect(source).toContain('工作目录');
     expect(source).toContain('当前未连接到后端 Daemon');
@@ -358,7 +357,13 @@ describe('simplified create modal and detected harness picker', () => {
     expect(source).toContain('预算内求最优（默认）');
     expect(source).toContain('策略与预算');
     expect(source).toContain('专家与消融开关');
-    expect(source).toContain('directory-picker');
+    expect(source).not.toContain('directory-picker');
+    expect(source).not.toContain('数学规格与需求描述');
+    expect(source).not.toContain('requirementPrompt');
+    expect(source).toContain('onPickDirectory');
+    expect(source).toContain('workspace-picker-row');
+    expect(source).toContain('选择目录…');
+    expect(source).toContain('等待选择…');
     expect(source).toContain('role-detected-summary');
     expect(source).toContain('harness.displayName');
     expect(source).toContain('探测本机 CLI 与模型中…');
@@ -374,6 +379,30 @@ describe('simplified create modal and detected harness picker', () => {
     expect(source).toContain('随模型内置');
     expect(source).toContain('不支持单独设置');
     expect(source).toContain('reasoningEffort');
+  });
+
+  it('collects the requirement prompt in Stage 1 and wires the native picker through App', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const root = path.dirname(fileURLToPath(import.meta.url));
+    const stage1 = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/Stage1SpecPanel.tsx'),
+      'utf8',
+    );
+    expect(stage1).toContain('输入算子需求与数学规格');
+    expect(stage1).toContain('生成规格草案（运行 Stage 1）');
+    expect(stage1).toContain('requirementPrompt');
+    expect(stage1).toContain('onRunStage1(prompt)');
+    expect(stage1).toContain('Ctrl+Enter');
+
+    const app = await fs.readFile(
+      path.resolve(root, '../src/renderer/App.tsx'),
+      'utf8',
+    );
+    expect(app).toContain('client.pickDirectory');
+    expect(app).toContain('selectDirectoryWithBridge');
+    expect(app).toContain('requirementPrompt');
   });
 });
 

@@ -221,7 +221,7 @@ export const TaskMetaSchema = z.object({
   schemaVersion: z.literal('1.0'),
   taskId: z.string().min(1),
   operatorName: z.string().min(1),
-  requirementPrompt: z.string().min(1),
+  requirementPrompt: z.string().default(''),
   initialInputs: z.array(TensorSpecSchema).optional(),
   config: TaskConfigSchema,
   environment: EnvironmentFingerprintSchema,

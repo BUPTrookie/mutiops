@@ -1,4 +1,4 @@
-import { X } from 'lucide-react';
+import { FolderOpen, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { formatStrategyDisplayName, formatStrategyShort } from '../lib/formatters';
 import type {
@@ -7,10 +7,10 @@ import type {
   DetectedModelInfo,
   RuntimeProfile,
   SystemInfoResult,
-  SystemListDirectoriesResult,
+  SystemPickDirectoryResult,
   TaskCreateParams,
 } from '../lib/rpc-client';
-import { selectDirectoryWithBridge } from '../lib/desktop-bridge';
+import { isElectronEnv } from '../lib/desktop-bridge';
 import { buildTaskCreateParams } from '../lib/task-create-payload';
 import { budgetFromDefaults, mergeRoleDefaults, type RoleFormValue } from '../lib/task-form-defaults';
 import { parseInitialInputsText } from '../lib/task-inputs';
@@ -25,7 +25,7 @@ export interface CreateTaskModalProps {
   onClose: () => void;
   onCreate: (params: TaskCreateParams) => Promise<void>;
   onRefreshHarnesses?: () => Promise<void>;
-  onListDirectories?: (path?: string) => Promise<SystemListDirectoriesResult>;
+  onPickDirectory?: (initialPath?: string) => Promise<SystemPickDirectoryResult>;
 }
 
 type AgentRoleKey =
@@ -78,16 +78,11 @@ export function CreateTaskModal({
   onClose,
   onCreate,
   onRefreshHarnesses,
-  onListDirectories,
+  onPickDirectory,
 }: CreateTaskModalProps) {
   const [operatorName, setOperatorName] = useState('');
-  const [requirementPrompt, setRequirementPrompt] = useState('');
   const [workspaceDir, setWorkspaceDir] = useState('');
-  const [directoryPickerOpen, setDirectoryPickerOpen] = useState(false);
-  const [directoryListing, setDirectoryListing] = useState<
-    SystemListDirectoriesResult | undefined
-  >();
-  const [directoryLoading, setDirectoryLoading] = useState(false);
+  const [pickingDirectory, setPickingDirectory] = useState(false);
   const [directoryError, setDirectoryError] = useState<string | null>(null);
   const [refreshingHarnesses, setRefreshingHarnesses] = useState(false);
   const [stage2StrategyId, setStage2StrategyId] = useState('leader-subagent-dual-loop');
@@ -259,48 +254,40 @@ export function CreateTaskModal({
   const clampedWindowW = Math.max(1, Math.round(stagnationWindowW || 2));
   const isForgeAscend = stage2StrategyId === 'forge-ascend-loop';
   const daemonOffline = !systemInfo || connectionState === 'disconnected';
+  const canPickDirectory =
+    Boolean(onPickDirectory) && (!daemonOffline || isElectronEnv());
+  const workspacePathLabel =
+    workspaceDir.trim() || `默认（${systemInfo?.homeDir ?? '~/.multiops'}）`;
 
-  const loadDirectory = async (targetPath?: string): Promise<void> => {
-    if (!onListDirectories) {
-      setDirectoryError('当前环境没有目录浏览接口，请直接输入工作目录路径。');
+  const handleBrowseDirectory = async (): Promise<void> => {
+    if (!onPickDirectory) {
+      setDirectoryError('当前环境不支持系统文件夹选择。');
       return;
     }
-    setDirectoryLoading(true);
+    setPickingDirectory(true);
     setDirectoryError(null);
     try {
-      const listing = await onListDirectories(targetPath);
-      setDirectoryListing(listing);
+      const result = await onPickDirectory(workspaceDir.trim() || systemInfo?.homeDir);
+      if (!result.cancelled && result.path) {
+        setWorkspaceDir(result.path);
+      }
     } catch (err) {
       setDirectoryError(err instanceof Error ? err.message : String(err));
     } finally {
-      setDirectoryLoading(false);
-    }
-  };
-
-  const handleBrowseDirectory = async (): Promise<void> => {
-    const defaultPath = workspaceDir.trim() || systemInfo?.homeDir;
-    const selected = await selectDirectoryWithBridge(defaultPath);
-    if (selected === undefined) {
-      setDirectoryPickerOpen(true);
-      await loadDirectory(defaultPath);
-      return;
-    }
-    if (selected !== null) {
-      setWorkspaceDir(selected);
+      setPickingDirectory(false);
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    if (!operatorName.trim() || !requirementPrompt.trim()) {
-      setError('请填写算子名称与数学需求描述。');
+    if (!operatorName.trim()) {
+      setError('请填写算子名称。');
       return;
     }
 
     const params = buildTaskCreateParams({
       operatorName,
-      requirementPrompt,
       ...(workspaceDir.trim() ? { workspaceDir } : {}),
       stage2StrategyId,
       roleConfig,
@@ -374,108 +361,44 @@ export function CreateTaskModal({
             </div>
 
             <div>
-              <label className="form-label">工作目录</label>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input
-                  className="input mono"
-                  style={{ flex: 1 }}
-                  value={workspaceDir}
-                  onChange={(e) => setWorkspaceDir(e.target.value)}
-                  placeholder={`留空使用默认工作目录 (${systemInfo?.homeDir ?? '~/.multiops'})`}
-                />
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => void handleBrowseDirectory()}
-                >
-                  浏览…
-                </button>
-              </div>
-              {directoryPickerOpen && (
-                <div className="directory-picker">
-                  <div className="directory-picker-head">
-                    <span className="mono" style={{ fontSize: 11 }}>
-                      {directoryListing?.currentPath ?? workspaceDir ?? '选择工作目录'}
-                    </span>
+              <div className="workspace-picker-row">
+                <label className="form-label" style={{ margin: 0 }}>
+                  工作目录
+                </label>
+                <div className="workspace-picker-path mono" title={workspacePathLabel}>
+                  <FolderOpen size={13} />
+                  <span className={workspaceDir.trim() ? undefined : 'text-muted'}>
+                    {workspacePathLabel}
+                  </span>
+                </div>
+                <div className="workspace-picker-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!canPickDirectory || pickingDirectory}
+                    title={canPickDirectory ? '打开系统文件夹选择框' : 'Daemon 未连接且不在 Electron 内'}
+                    onClick={() => void handleBrowseDirectory()}
+                  >
+                    {pickingDirectory ? '等待选择…' : '选择目录…'}
+                  </button>
+                  {workspaceDir.trim() && (
                     <button
                       type="button"
                       className="ghost-btn"
-                      onClick={() => setDirectoryPickerOpen(false)}
+                      disabled={pickingDirectory}
+                      onClick={() => setWorkspaceDir('')}
                     >
-                      关闭
+                      重置
                     </button>
-                  </div>
-                  <div className="directory-picker-roots">
-                    {(directoryListing?.roots ?? []).map((root) => (
-                      <button
-                        key={root}
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => void loadDirectory(root)}
-                      >
-                        {root}
-                      </button>
-                    ))}
-                    {directoryListing?.parentPath && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => void loadDirectory(directoryListing.parentPath)}
-                      >
-                        上级
-                      </button>
-                    )}
-                  </div>
-                  <div className="directory-picker-list">
-                    {directoryLoading ? (
-                      <div className="text-muted" style={{ fontSize: 11 }}>
-                        加载中…
-                      </div>
-                    ) : directoryListing?.directories.length ? (
-                      directoryListing.directories.map((entry) => (
-                        <button
-                          key={entry.path}
-                          type="button"
-                          className="directory-picker-entry"
-                          onClick={() => void loadDirectory(entry.path)}
-                        >
-                          {entry.name}
-                        </button>
-                      ))
-                    ) : (
-                      <div className="text-muted" style={{ fontSize: 11 }}>
-                        当前目录没有子目录
-                      </div>
-                    )}
-                  </div>
-                  {directoryError && <div className="banner-error">{directoryError}</div>}
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={!directoryListing}
-                    onClick={() => {
-                      if (directoryListing) {
-                        setWorkspaceDir(directoryListing.currentPath);
-                        setDirectoryPickerOpen(false);
-                      }
-                    }}
-                  >
-                    选择当前目录
-                  </button>
+                  )}
+                </div>
+              </div>
+              {directoryError && <div className="banner-error">{directoryError}</div>}
+              {!canPickDirectory && (
+                <div className="text-muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+                  后端 Daemon 未连接，系统文件夹选择不可用；将使用默认工作目录。
                 </div>
               )}
-            </div>
-
-            <div>
-              <label className="form-label">数学规格与需求描述</label>
-              <textarea
-                className="textarea"
-                rows={4}
-                value={requirementPrompt}
-                onChange={(e) => setRequirementPrompt(e.target.value)}
-                placeholder="请描述算子数学公式、输入输出精度（如 FP16/BF16/FP32）、典型与尾块形状、边界约束等..."
-                required
-              />
             </div>
 
             <div className="modal-section">

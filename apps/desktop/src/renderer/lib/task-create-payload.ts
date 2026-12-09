@@ -10,7 +10,7 @@ export type TaskRoleKey =
 
 export interface TaskCreatePayloadInput {
   operatorName: string;
-  requirementPrompt: string;
+  requirementPrompt?: string;
   workspaceDir?: string;
   stage2StrategyId: string;
   roleConfig: Record<TaskRoleKey, RoleFormValue>;
@@ -106,7 +106,7 @@ export function buildTaskCreateParams(input: TaskCreatePayloadInput): TaskCreate
 
   return {
     operatorName: input.operatorName.trim(),
-    requirementPrompt: input.requirementPrompt.trim(),
+    requirementPrompt: input.requirementPrompt?.trim() ?? '',
     ...(input.workspaceDir?.trim() ? { workspaceDir: input.workspaceDir.trim() } : {}),
     stage2StrategyId: input.stage2StrategyId,
     roleBindings,

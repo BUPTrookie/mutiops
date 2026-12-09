@@ -200,6 +200,28 @@ export class TaskWorkspaceManager {
   }
 
   /**
+   * Atomically read, update and validate `task.json`. Used when Stage 1 receives the
+   * requirement prompt after task creation.
+   */
+  async updateTaskMeta(
+    taskId: string,
+    updater: (meta: TaskMeta) => TaskMeta,
+  ): Promise<TaskMeta> {
+    const layout = this.getLayout(taskId);
+    return this.withTaskEventLock(taskId, async () => {
+      const current = await this.loadTaskMeta(taskId);
+      const next = TaskMetaSchema.parse(updater(current));
+      if (next.taskId !== layout.taskId) {
+        throw new Error(
+          `Updated taskId "${next.taskId}" does not match target workspace "${layout.taskId}"`,
+        );
+      }
+      await writeJsonAtomic(layout.taskMetaFile, next);
+      return next;
+    });
+  }
+
+  /**
    * Assign a monotonically increasing `seq` and durably append an event to `events.jsonl`.
    */
   async appendEvent(

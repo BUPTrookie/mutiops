@@ -120,6 +120,7 @@ import {
   TaskFsInvalidTargetError,
   writeTaskFile,
 } from './task-fs.js';
+import { createNativeFolderPicker, type FolderPicker } from './native-folder-picker.js';
 
 export const DAEMON_VERSION = '0.1.0';
 
@@ -136,6 +137,8 @@ export interface MultiOpsDaemonServerOptions {
   simulateStage3Rework?: boolean;
   /** Directory containing a built renderer (`index.html`); defaults to `apps/desktop/dist/renderer`. */
   rendererDir?: string;
+  /** Native folder picker; injectable so tests never open a real desktop dialog. */
+  folderPicker?: FolderPicker;
 }
 
 export interface DaemonListenAddress {
@@ -526,6 +529,7 @@ export class MultiOpsDaemonServer {
   private wss?: WebSocketServer;
   private address?: DaemonListenAddress;
   private readonly rendererDir: string;
+  private readonly folderPicker: FolderPicker;
   private startedAtMs = Date.now();
   private initialized = false;
   private closing = false;
@@ -535,6 +539,7 @@ export class MultiOpsDaemonServer {
       ? DaemonConfigSchema.parse(options.config)
       : getDefaultDaemonConfig();
     this.rendererDir = path.resolve(options.rendererDir ?? resolveDefaultRendererDir());
+    this.folderPicker = options.folderPicker ?? createNativeFolderPicker();
 
     this.workspaceManager =
       options.workspaceManager ?? new TaskWorkspaceManager(this.config.homeDir);
@@ -1488,6 +1493,21 @@ export class MultiOpsDaemonServer {
         };
       }
 
+      case RPC_METHODS.SYSTEM_PICK_DIRECTORY: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.SYSTEM_PICK_DIRECTORY]['params']['parse']
+        >;
+        const result = await this.folderPicker({
+          ...(p.initialPath !== undefined ? { initialPath: p.initialPath } : {}),
+          ...(p.title !== undefined ? { title: p.title } : {}),
+        });
+        const selected = result.path?.trim() ? path.resolve(expandHomePath(result.path.trim())) : null;
+        return {
+          path: selected,
+          cancelled: result.cancelled || selected === null,
+        };
+      }
+
       case RPC_METHODS.RAG_MECHANISMS_LIST: {
         const p = params as ReturnType<
           (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.RAG_MECHANISMS_LIST]['params']['parse']
@@ -1766,6 +1786,7 @@ export class MultiOpsDaemonServer {
           (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_STAGE1_RUN]['params']['parse']
         >;
         const res = await this.engine.runStage1(p.taskId, {
+          requirementPrompt: p.requirementPrompt,
           timeoutMs: p.timeoutMs,
           maxAutoRepairRounds: p.maxAutoRepairRounds,
           modelOverride: p.modelOverride,
