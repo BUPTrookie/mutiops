@@ -13,9 +13,12 @@ export const RagCollectionNameSchema = z.enum([
   'cann_static_specs',
   'refactor_experiences',
   'anti_patterns',
+  'hw_mechanisms',
 ]);
 
 export type RagCollectionName = z.infer<typeof RagCollectionNameSchema>;
+export const RagCollectionSchema = RagCollectionNameSchema;
+export type RagCollection = RagCollectionName;
 
 /**
  * Stored knowledge record persisted inside JSONL collections.
@@ -293,3 +296,75 @@ export type AntiPatternDraft = z.infer<typeof AntiPatternDraftSchema>;
 export const AntiPatternEntrySchema = AntiPatternDraftSchema;
 
 export type AntiPatternEntry = AntiPatternDraft;
+
+export const MechanismProbeResultSchema = z.object({
+  probeId: z.string().min(1),
+  passed: z.boolean(),
+  command: z.string(),
+  device: z.string(),
+  cannVersion: z.string(),
+  metrics: z.record(z.number()),
+  logExcerpt: z.string().optional(),
+  executedAt: z.string().min(1),
+});
+export type MechanismProbeResult = z.infer<typeof MechanismProbeResultSchema>;
+
+export const HardwareMechanismReviewSchema = z.object({
+  reviewer: z.enum(['llm', 'human']),
+  verdict: z.enum(['certified', 'quarantined']),
+  operatorAgnostic: z.boolean(),
+  zeroSourceLeak: z.boolean(),
+  evidenceSufficient: z.boolean(),
+  reason: z.string().min(1),
+  reviewedAt: z.string().min(1),
+});
+export type HardwareMechanismReview = z.infer<typeof HardwareMechanismReviewSchema>;
+
+export const HardwareMechanismEntrySchema = z.object({
+  id: z.string().min(1),
+  arch: z.string().min(1),
+  soc: z.string().min(1),
+  cannVersion: z.string().min(1),
+  title: z.string().min(1),
+  mechanism: z.string().min(1),
+  applicability: z.array(z.string().min(1)).min(1),
+  triggerSymptoms: z.array(z.string().min(1)).min(1),
+  minimalExample: z.string().min(1),
+  limitations: z.array(z.string().min(1)).min(1),
+  measuredEvidence: z
+    .object({
+      metric: z.string().min(1),
+      before: z.number(),
+      after: z.number(),
+      caseId: z.string().optional(),
+      device: z.string().optional(),
+      command: z.string().optional(),
+    })
+    .optional(),
+  probeResult: MechanismProbeResultSchema.optional(),
+  status: z.enum(['candidate', 'certified', 'quarantined']),
+  lintWarnings: z.array(z.string()).default([]),
+  review: HardwareMechanismReviewSchema.optional(),
+  provenance: z.object({
+    derivedFrom: z.enum(['stage2', 'stage3', 'human']),
+    taskId: z.string().optional(),
+    candidateRef: z.string().optional(),
+    author: z.string().min(1),
+  }),
+  tags: z.array(z.string()).default([]),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type HardwareMechanismEntry = z.infer<typeof HardwareMechanismEntrySchema>;
+
+export const HardwareMechanismDraftSchema = HardwareMechanismEntrySchema.omit({
+  id: true,
+  status: true,
+  lintWarnings: true,
+  review: true,
+  createdAt: true,
+  updatedAt: true,
+}).extend({
+  id: z.string().min(1).optional(),
+});
+export type HardwareMechanismDraft = z.infer<typeof HardwareMechanismDraftSchema>;

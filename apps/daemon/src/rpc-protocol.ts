@@ -1,6 +1,7 @@
 import {
   AgentCommsKindSchema,
   AgentCommsMessageSchema,
+  HardwareMechanismEntrySchema,
   BudgetLimitSchema,
   BudgetUsageSchema,
   CoordinatorBriefingSchema,
@@ -59,6 +60,8 @@ export const RPC_METHODS = {
   SYSTEM_HEALTH: 'system.health',
   SYSTEM_INFO: 'system.info',
   SYSTEM_REFRESH_HARNESSES: 'system.refreshHarnesses',
+  RAG_MECHANISMS_LIST: 'rag.mechanisms.list',
+  RAG_MECHANISMS_OVERRIDE: 'rag.mechanisms.override',
 
   // Task lifecycle
   TASK_LIST: 'task.list',
@@ -391,6 +394,23 @@ export const TaskCommsSendParamsSchema = z.object({
 });
 export const TaskCommsSendResultSchema = z.object({
   message: AgentCommsMessageSchema,
+});
+
+// 5c. hardware mechanisms KB
+export const RagMechanismsListParamsSchema = z.object({
+  status: z.enum(['candidate', 'certified', 'quarantined']).optional(),
+});
+export const RagMechanismsListResultSchema = z.object({
+  mechanisms: z.array(HardwareMechanismEntrySchema),
+});
+export const RagMechanismsOverrideParamsSchema = z.object({
+  id: z.string().min(1),
+  status: z.enum(['certified', 'quarantined']),
+  reason: z.string().min(1),
+  reviewer: z.enum(['llm', 'human']).optional(),
+});
+export const RagMechanismsOverrideResultSchema = z.object({
+  mechanism: HardwareMechanismEntrySchema,
 });
 
 // 6. task.events
@@ -988,6 +1008,14 @@ export const RPC_METHOD_SCHEMAS = {
   [RPC_METHODS.TASK_COMMS_SEND]: {
     params: TaskCommsSendParamsSchema,
     result: TaskCommsSendResultSchema,
+  },
+  [RPC_METHODS.RAG_MECHANISMS_LIST]: {
+    params: RagMechanismsListParamsSchema,
+    result: RagMechanismsListResultSchema,
+  },
+  [RPC_METHODS.RAG_MECHANISMS_OVERRIDE]: {
+    params: RagMechanismsOverrideParamsSchema,
+    result: RagMechanismsOverrideResultSchema,
   },
   [RPC_METHODS.TASK_EVENTS]: {
     params: TaskEventsParamsSchema,

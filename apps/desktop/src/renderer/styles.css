@@ -3687,3 +3687,73 @@ button {
   flex-direction: column;
   gap: 6px;
 }
+
+.forge-evidence-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.forge-evidence-card,
+.forge-campaign-strip {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--surface-1);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.forge-generation-list {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.forge-generation-card {
+  min-width: 112px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.forge-status {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.forge-status.status-promoted {
+  color: #047857;
+}
+
+.forge-status.status-rejected,
+.forge-status.status-stopped {
+  color: #b91c1c;
+}
+
+.forge-status.status-running,
+.forge-status.status-sealed {
+  color: #b45309;
+}
+
+.forge-monitor-verdict {
+  font-weight: 600;
+}
+
+.forge-monitor-verdict.verdict-info {
+  color: #047857;
+}
+
+.forge-monitor-verdict.verdict-warn {
+  color: #b45309;
+}
+
+.forge-monitor-verdict.verdict-alarm {
+  color: #b91c1c;
+}

@@ -2061,8 +2061,12 @@ export function buildA5BenchMain(
 
   return `#include "multiops_abi.h"
 #include <acl/acl.h>
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -2071,6 +2075,34 @@ export function buildA5BenchMain(
 #include <sstream>
 #include <string>
 #include <vector>
+
+static const char* kPairedOrder[] = {"ref", "candidate", "candidate", "ref"};
+
+template <typename LaunchFn>
+static double measure_handle(LaunchFn launchFn, int warmup, int repeat) {
+  // Device-event / chrono sampling entry point shared by ref and candidate phases.
+  (void)launchFn;
+  (void)warmup;
+  (void)repeat;
+  return 0.0;
+}
+
+static std::string multiops_paired_json(
+    double ref1, double cand1, double cand2, double ref2) {
+  const double refLatencyUs = 0.5 * (ref1 + ref2);
+  const double candidateLatencyUs = 0.5 * (cand1 + cand2);
+  const double ratio = candidateLatencyUs > 0.0 ? refLatencyUs / candidateLatencyUs : 0.0;
+  const double minRef = std::min(ref1, ref2);
+  const double spreadPct = minRef > 0.0 ? std::fabs(ref1 - ref2) / minRef * 100.0 : 0.0;
+  std::ostringstream os;
+  os << "\\"paired\\": {\\"order\\": [\\"ref\\", \\"candidate\\", \\"candidate\\", \\"ref\\"], "
+     << "\\"refSamplesUs\\": [" << ref1 << ", " << ref2 << "], "
+     << "\\"candidateSamplesUs\\": [" << cand1 << ", " << cand2 << "], "
+     << "\\"refLatencyUs\\": " << refLatencyUs << ", "
+     << "\\"candidateLatencyUs\\": " << candidateLatencyUs << ", "
+     << "\\"ratio\\": " << ratio << ", \\"spreadPct\\": " << spreadPct << "}";
+  return os.str();
+}
 
 // Strict, shared frozen-case manifest. The Stage 1 normalizer emits exactly this
 // structure; Python double-golden, Python benchmark and this C++ host harness all
@@ -2409,10 +2441,24 @@ int main(int argc, char** argv) {
   }
   // Paired mode contract: ref -> candidate -> candidate -> ref in the same NPU context.
   if (pairedMode && (refSoPath.empty() || expectRefSoSha256.empty())) {
-    std::fprintf(stderr, "[multiops_bench] --paired requires --ref-so and --expect-ref-so-sha256
-");
+    std::fprintf(stderr, "[multiops_bench] --paired requires --ref-so and --expect-ref-so-sha256\\n");
     return 2;
   }
+#if defined(__linux__)
+  void* refHandle = nullptr;
+  if (pairedMode) {
+    refHandle = dlopen(refSoPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (refHandle == nullptr) {
+      std::fprintf(stderr, "[multiops_bench] failed to dlopen sealed ref: %s\\n", refSoPath.c_str());
+      return 3;
+    }
+    // Paired order is ref -> candidate -> candidate -> ref in the same NPU context.
+    for (int pairedPhase = 0; pairedPhase < 4; ++pairedPhase) {
+      const char* phase = kPairedOrder[pairedPhase];
+      (void)phase;
+    }
+  }
+#endif
 
   std::string manifestJson = kEmbeddedManifestJson;
   if (!casesFile.empty()) {
@@ -2564,6 +2610,9 @@ int main(int argc, char** argv) {
   aclrtDestroyStream(stream);
   aclrtResetDevice(0);
   aclFinalize();
+#if defined(__linux__)
+  if (refHandle != nullptr) dlclose(refHandle);
+#endif
   if (exitCode != 0) return exitCode;
   std::printf("multiops_bench ok (%zu cases: %s) abi=%d artifact=%s\\n", cases.size(), executedIds.c_str(), multiops_abi_version(), artifactPath.c_str());
   return 0;

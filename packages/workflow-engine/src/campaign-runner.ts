@@ -13,6 +13,7 @@ import {
   type Stage2DomainEvent,
 } from '@multiops/contracts';
 import type { Stage2Outcome } from '@multiops/stage2-spi';
+import type { CorrectnessMonitorStatus } from '@multiops/stage3-verify';
 
 export interface CampaignBudgetLimit {
   maxEvals: number;
@@ -77,6 +78,10 @@ export interface CampaignRunnerDeps {
   emitEvent?(event: Stage2DomainEvent): Promise<void>;
   referenceMode?: 'source' | 'blackbox';
   generationStartMode?: 'clean-slate' | 'warm-start';
+  correctnessMonitor?: {
+    run?(): Promise<CorrectnessMonitorStatus>;
+    check?(): Promise<CorrectnessMonitorStatus>;
+  };
   now?: () => Date;
 }
 
@@ -84,6 +89,7 @@ export interface CampaignRunResult {
   state: CampaignState;
   bestOutcome?: Stage2Outcome;
   bestGeneration?: GenerationRecord;
+  monitorStatus?: CorrectnessMonitorStatus;
 }
 
 function genIdFor(index: number): string {
@@ -152,6 +158,7 @@ export class CampaignOrchestrator {
     let previousInspection: BinaryInspectionResult | undefined;
     let bestOutcome: Stage2Outcome | undefined;
     let bestGeneration: GenerationRecord | undefined;
+    let monitorStatus: CorrectnessMonitorStatus | undefined;
 
     const emit = async (event: Stage2DomainEvent): Promise<void> => {
       await deps.emitEvent?.(event);
@@ -232,7 +239,12 @@ export class CampaignOrchestrator {
           campaignId,
           reason: state.stopReason,
         });
-        return { state, ...(bestOutcome ? { bestOutcome } : {}), ...(bestGeneration ? { bestGeneration } : {}) };
+        return {
+          state,
+          ...(bestOutcome ? { bestOutcome } : {}),
+          ...(bestGeneration ? { bestGeneration } : {}),
+          ...(monitorStatus ? { monitorStatus } : {}),
+        };
       }
 
       record.evalsUsed = Math.max(0, result.evalsUsed ?? 0);
@@ -245,6 +257,35 @@ export class CampaignOrchestrator {
       record.completedAt = now().toISOString();
       record.bestCandidateRef = result.bestCandidateRef;
       record.bestLatencyUs = result.bestLatencyUs;
+
+      if (deps.correctnessMonitor) {
+        try {
+          monitorStatus = deps.correctnessMonitor.run
+            ? await deps.correctnessMonitor.run()
+            : await deps.correctnessMonitor.check!();
+        } catch (err) {
+          monitorStatus = {
+            verdict: 'Alarm',
+            checkedProfiles: [],
+            alarms: [err instanceof Error ? err.message : String(err)],
+            warnings: [],
+            checkedAt: now().toISOString(),
+          };
+        }
+        if (monitorStatus.verdict === 'Alarm') {
+          record.status = 'rejected';
+          record.completedAt = now().toISOString();
+          state.status = 'stopped';
+          state.stopReason = 'correctness_monitor_alarm';
+          await persistCampaign(deps, state);
+          await emit({
+            kind: 'campaign.stopped',
+            campaignId,
+            reason: 'correctness_monitor_alarm',
+          });
+          break;
+        }
+      }
 
       if (result.outcome.kind !== 'candidate_ready' || !result.bestCandidateRef) {
         record.status = 'rejected';
@@ -418,6 +459,7 @@ export class CampaignOrchestrator {
       state,
       ...(bestOutcome ? { bestOutcome } : {}),
       ...(bestGeneration ? { bestGeneration } : {}),
+      ...(monitorStatus ? { monitorStatus } : {}),
     };
   }
 }

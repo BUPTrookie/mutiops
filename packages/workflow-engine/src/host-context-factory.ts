@@ -15,12 +15,19 @@ import type {
   RooflineMetrics,
   SealedBuildResult,
   SealedRef,
+  HardwareMechanismDraft,
+  HardwareMechanismEntry,
   BinaryInspectionResult,
   PairedBenchmarkResult,
   Stage2DomainEvent,
   TaskMeta,
 } from '@multiops/contracts';
 import type { LocalHybridRagEngine } from '@multiops/rag-engine';
+import {
+  buildHardwareMechanismReviewPrompt,
+  parseHardwareMechanismReviewOutput,
+  type LlmMechanismReviewer,
+} from '@multiops/rag-engine';
 import type {
   AgentHarnessInstance,
   AgentHarnessRegistry,
@@ -1025,6 +1032,64 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           targetSoc: query.targetSoc ?? taskMeta.environment.npuDeviceName,
           cannVersion: query.cannVersion ?? taskMeta.environment.cannVersion,
         });
+      },
+      async queryMechanisms(query) {
+        if (!taskMeta.config.enableRag || !ragEngine.enabled) return [];
+        return ragEngine.queryMechanisms(query);
+      },
+      async submitMechanism(draft: HardwareMechanismDraft): Promise<HardwareMechanismEntry> {
+        if (!taskMeta.config.enableRag || !ragEngine.enabled) {
+          throw new Error('RAG is disabled for this task');
+        }
+        const reviewer: LlmMechanismReviewer = async (entry) => {
+          let harness: AgentHarnessInstance | undefined;
+          for (const role of ['stage3_verify', 'stage2_leader'] as const) {
+            try {
+              harness = resolveHarnessByRole(taskMeta, harnessRegistry, role);
+              break;
+            } catch {
+              // Try the next read-only role.
+            }
+          }
+          if (!harness) {
+            return {
+              reviewer: 'llm',
+              verdict: 'quarantined',
+              operatorAgnostic: false,
+              zeroSourceLeak: false,
+              evidenceSufficient: false,
+              reason: 'no independent reviewer harness is available',
+              reviewedAt: new Date().toISOString(),
+            };
+          }
+          try {
+            const handle = await harness.execute({
+              dispatchId: `mechanism-review-${entry.id}-${Date.now()}`,
+              role: 'stage3_verify',
+              workingDirectory: layout.taskDir,
+              readOnlyPaths: [frozenDirPath],
+              permissionMode: 'read_only',
+              staticBriefMarkdown:
+                'You are an independent hardware mechanism reviewer. Return strict JSON only.',
+              perTurnPrompt: buildHardwareMechanismReviewPrompt(entry),
+              timeoutMs: 120_000,
+              abortSignal,
+            });
+            const result = await handle.result;
+            return parseHardwareMechanismReviewOutput(result.outputText);
+          } catch (err) {
+            return {
+              reviewer: 'llm',
+              verdict: 'quarantined',
+              operatorAgnostic: false,
+              zeroSourceLeak: false,
+              evidenceSufficient: false,
+              reason: err instanceof Error ? err.message : String(err),
+              reviewedAt: new Date().toISOString(),
+            };
+          }
+        };
+        return ragEngine.submitHardwareMechanism(draft, { llmReviewer: reviewer });
       },
       async recordAntiPattern(record) {
         // Respect the task-level `enableRag` ablation and backfill the active hardware

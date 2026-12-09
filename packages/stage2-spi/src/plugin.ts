@@ -141,6 +141,15 @@ export const Stage2PublicSnapshotSchema = z.object({
     })
     .optional(),
   refInspection: BinaryInspectionResultSchema.optional(),
+  monitorStatus: z
+    .object({
+      verdict: z.enum(['Info', 'Warn', 'Alarm']),
+      checkedProfiles: z.array(z.string()),
+      alarms: z.array(z.string()),
+      warnings: z.array(z.string()),
+      checkedAt: z.string(),
+    })
+    .optional(),
 });
 
 export type Stage2PublicSnapshot = z.infer<typeof Stage2PublicSnapshotSchema>;

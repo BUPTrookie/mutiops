@@ -487,6 +487,110 @@ export function Stage2WorkbenchPanel({
         </details>
       )}
 
+      {/* ForgeKernel cross-generation / M0 / SASS / Monitor evidence */}
+      {(publicSnapshot?.campaign ||
+        publicSnapshot?.m0Status ||
+        publicSnapshot?.refInspection ||
+        publicSnapshot?.monitorStatus) && (
+        <section className="section-block forge-evidence-section">
+          <div className="section-head">
+            <h3>ForgeKernel 证据与跨代进化</h3>
+          </div>
+          {publicSnapshot?.campaign && (
+            <div className="forge-campaign-strip">
+              <div className="s2-detail-title">跨代进化 · {publicSnapshot.campaign.status}</div>
+              <div className="forge-generation-list">
+                {publicSnapshot.campaign.generations.map((generation) => (
+                  <div key={generation.genId} className="forge-generation-card">
+                    <div className="mono" style={{ fontWeight: 600 }}>
+                      Gen {generation.genIndex}
+                    </div>
+                    <span className={`forge-status status-${generation.status}`}>
+                      {generation.status}
+                    </span>
+                    <div className="text-muted" style={{ fontSize: 10.5 }}>
+                      {generation.startMode}
+                    </div>
+                    <div className="mono" style={{ fontSize: 11 }}>
+                      {formatLatencyUs(generation.bestLatencyUs)}
+                    </div>
+                    <div className="mono" style={{ fontSize: 11 }}>
+                      vs Ref {generation.ratioVsRef ? `${generation.ratioVsRef.toFixed(3)}x` : 'n/a'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {publicSnapshot.campaign.stopReason && (
+                <div className="text-muted" style={{ fontSize: 11 }}>
+                  stop: {publicSnapshot.campaign.stopReason}
+                </div>
+              )}
+            </div>
+          )}
+          <div className="forge-evidence-grid">
+            {publicSnapshot?.m0Status && (
+              <div className="forge-evidence-card">
+                <div className="s2-detail-title">M0 硬冻结与审计</div>
+                <div className="mono" style={{ fontSize: 11.5 }}>
+                  M0 v{publicSnapshot.m0Status.version} ·{' '}
+                  {publicSnapshot.m0Status.frozen ? '已冻结' : '未冻结'} ·{' '}
+                  {publicSnapshot.m0Status.audited ? '已审计' : '待审计'}
+                </div>
+                {publicSnapshot.m0Status.lastAuditVerdict && (
+                  <div className="text-secondary" style={{ fontSize: 11 }}>
+                    verdict: {publicSnapshot.m0Status.lastAuditVerdict}
+                  </div>
+                )}
+                {publicSnapshot.m0Status.contractSummary && (
+                  <div className="text-muted" style={{ fontSize: 10.5 }}>
+                    {publicSnapshot.m0Status.contractSummary}
+                  </div>
+                )}
+              </div>
+            )}
+            {publicSnapshot?.refInspection && (
+              <div className="forge-evidence-card">
+                <div className="s2-detail-title">Ascend SASS 反汇编画像</div>
+                <div className="mono" style={{ fontSize: 11.5 }}>
+                  {publicSnapshot.refInspection.tool} · {publicSnapshot.refInspection.verdict} ·{' '}
+                  {publicSnapshot.refInspection.totalInstructions} insn
+                </div>
+                <div className="mono text-secondary" style={{ fontSize: 10.5 }}>
+                  C{publicSnapshot.refInspection.isaCategoryCounts.cube} · V
+                  {publicSnapshot.refInspection.isaCategoryCounts.vector} · MTE
+                  {publicSnapshot.refInspection.isaCategoryCounts.mte} · S
+                  {publicSnapshot.refInspection.isaCategoryCounts.scalar} · Sync
+                  {publicSnapshot.refInspection.isaCategoryCounts.sync} · Mem
+                  {publicSnapshot.refInspection.isaCategoryCounts.memory}
+                </div>
+                <div className="text-muted" style={{ fontSize: 10.5 }}>
+                  PIPE_ALL {publicSnapshot.refInspection.syncFlags.pipeBarrierAllCount} · 零源码泄漏{' '}
+                  {publicSnapshot.refInspection.sourceLeakFree ? '✓' : '✗'}
+                </div>
+              </div>
+            )}
+            {publicSnapshot?.monitorStatus && (
+              <div className="forge-evidence-card">
+                <div className="s2-detail-title">Correctness Monitor</div>
+                <div
+                  className={`mono forge-monitor-verdict verdict-${publicSnapshot.monitorStatus.verdict.toLowerCase()}`}
+                >
+                  {publicSnapshot.monitorStatus.verdict}
+                </div>
+                <div className="text-secondary" style={{ fontSize: 11 }}>
+                  检查 {publicSnapshot.monitorStatus.checkedProfiles.length} 个扰动 profile
+                </div>
+                {publicSnapshot.monitorStatus.alarms.length > 0 && (
+                  <div className="text-muted" style={{ fontSize: 10.5, color: '#b91c1c' }}>
+                    {publicSnapshot.monitorStatus.alarms[0]}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
       {/* Charts */}
       <ProfilingCharts points={plotPoints} latestProfiling={latestProfiling} />
 

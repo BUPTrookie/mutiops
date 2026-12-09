@@ -2091,10 +2091,13 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
         const pairedLine = pairedRes.stdout
           .split(/\r?\n/)
           .map((line) => line.trim())
-          .find((line) => line.startsWith('{"paired"'));
+          .find((line) => line.includes('"paired"'));
         if (pairedLine) {
           try {
-            const parsed = JSON.parse(pairedLine) as {
+            const jsonStart = pairedLine.indexOf('{"paired"');
+            const parsed = JSON.parse(
+              jsonStart >= 0 ? pairedLine.slice(jsonStart) : pairedLine,
+            ) as {
               paired: PairedBenchmarkResult;
             };
             if (

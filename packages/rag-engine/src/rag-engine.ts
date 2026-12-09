@@ -3,6 +3,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   AntiPatternDraftSchema,
+  HardwareMechanismDraftSchema,
+  HardwareMechanismEntrySchema,
   RagBottleneckQuerySchema,
   RagCollectionNameSchema,
   RagDocumentSchema,
@@ -12,6 +14,9 @@ import {
   type AntiPatternDraft,
   type Dtype,
   type FailureClass,
+  type HardwareMechanismDraft,
+  type HardwareMechanismEntry,
+  type HardwareMechanismReview,
   type HardwareValidity,
   type PrimaryBottleneck,
   type RagBottleneckQuery,
@@ -30,6 +35,17 @@ import {
   ASCEND_SEED_ANTI_PATTERNS,
 } from './seeds/ascend-a5-extended-specs.js';
 import { CANN_8_5_STATIC_SPECS } from './seeds/cann-8.5-specs.js';
+import { ASCEND_A5_HARDWARE_MECHANISMS } from './seeds/ascend-a5-mechanisms.js';
+import {
+  buildHardwareMechanismReviewPrompt,
+  isCertifyingReview,
+  lintHardwareMechanism,
+  mechanismMatchesQuery,
+  parseHardwareMechanismReviewOutput,
+  type HardwareMechanismQuery,
+  type LlmMechanismReviewer,
+  type MechanismProbeRunner,
+} from './hw-kb.js';
 import { InMemoryVectorIndex, writeFileAtomic } from './vector-index.js';
 
 export type RagSpecQueryInput = z.input<typeof RagSpecQuerySchema>;
@@ -77,6 +93,17 @@ export interface LocalHybridRagEngineOptions {
   enabled?: boolean;
   rrfK?: number;
   bm25Options?: Bm25Options;
+  llmMechanismReviewer?: LlmMechanismReviewer;
+  mechanismProbeRunner?: MechanismProbeRunner;
+  /** Aliases accepted by host adapters. */
+  llmReviewer?: LlmMechanismReviewer;
+  probeRunner?: MechanismProbeRunner;
+}
+
+export interface SubmitHardwareMechanismOptions {
+  probeRunner?: MechanismProbeRunner;
+  llmReviewer?: LlmMechanismReviewer;
+  now?: () => string;
 }
 
 export interface InitializeRagOptions {
@@ -97,9 +124,12 @@ const COLLECTION_FILES: Record<RagCollectionName, string> = {
   cann_static_specs: 'cann_static_specs.jsonl',
   refactor_experiences: 'refactor_experiences.jsonl',
   anti_patterns: 'anti_patterns.jsonl',
+  hw_mechanisms: 'hw_mechanisms.jsonl',
 };
 
-const ALL_COLLECTIONS: readonly RagCollectionName[] = RagCollectionNameSchema.options;
+const ALL_COLLECTIONS: readonly RagCollectionName[] = RagCollectionNameSchema.options.filter(
+  (name) => name !== 'hw_mechanisms',
+);
 
 interface FilterCriteria {
   operatorCategory?: string;
@@ -510,12 +540,19 @@ export class LocalHybridRagEngine {
   private readonly collections = new Map<RagCollectionName, Map<string, RagDocument>>();
   private readonly bm25Indexes = new Map<RagCollectionName, Bm25Index>();
   private readonly vectorIndex = new InMemoryVectorIndex();
+  private readonly hardwareMechanisms = new Map<string, HardwareMechanismEntry>();
+  private readonly llmMechanismReviewer?: LlmMechanismReviewer;
+  private readonly mechanismProbeRunner?: MechanismProbeRunner;
 
   constructor(options: LocalHybridRagEngineOptions) {
     this.storeDir = options.storeDir;
     this.embeddingProvider = options.embeddingProvider ?? new LocalHashEmbeddingProvider();
     this._enabled = options.enabled ?? true;
     this.rrfK = options.rrfK ?? 60;
+    this.llmMechanismReviewer =
+      options.llmMechanismReviewer ?? options.llmReviewer;
+    this.mechanismProbeRunner =
+      options.mechanismProbeRunner ?? options.probeRunner;
 
     if (!Number.isFinite(this.rrfK) || this.rrfK <= 0) {
       throw new Error(`LocalHybridRagEngine requires positive rrfK, got ${this.rrfK}`);
@@ -612,6 +649,7 @@ export class LocalHybridRagEngine {
         }
       }
 
+      await this.loadHardwareMechanismsUnlocked(seedDefaultSpecs);
       await this.syncVectorsWithDisk();
       this.initialized = true;
     });
@@ -621,6 +659,207 @@ export class LocalHybridRagEngine {
     if (!this.initialized) {
       await this.initialize({ seedDefaultSpecs: false });
     }
+  }
+
+  private get hwMechanismsFilePath(): string {
+    return path.join(this.storeDir, COLLECTION_FILES.hw_mechanisms);
+  }
+
+  private async loadHardwareMechanismsUnlocked(seed: boolean): Promise<void> {
+    this.hardwareMechanisms.clear();
+    let raw = '';
+    try {
+      raw = await fs.readFile(this.hwMechanismsFilePath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const entry = HardwareMechanismEntrySchema.parse(JSON.parse(line));
+        this.hardwareMechanisms.set(entry.id, entry);
+      } catch {
+        // Corrupt KB rows are ignored; lint/review can republish them.
+      }
+    }
+    let seeded = false;
+    if (seed) {
+      for (const entry of ASCEND_A5_HARDWARE_MECHANISMS) {
+        if (!this.hardwareMechanisms.has(entry.id)) {
+          this.hardwareMechanisms.set(entry.id, HardwareMechanismEntrySchema.parse(entry));
+          seeded = true;
+        }
+      }
+    }
+    if (seeded) {
+      await this.persistHardwareMechanismsUnlocked();
+    }
+  }
+
+  private async persistHardwareMechanismsUnlocked(): Promise<void> {
+    const lines = [...this.hardwareMechanisms.values()]
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+      .map((entry) => JSON.stringify(entry));
+    await writeFileAtomic(
+      this.hwMechanismsFilePath,
+      lines.length > 0 ? `${lines.join('\n')}\n` : '',
+    );
+  }
+
+  async submitHardwareMechanism(
+    draftInput: HardwareMechanismDraft,
+    opts: SubmitHardwareMechanismOptions = {},
+  ): Promise<HardwareMechanismEntry> {
+    await this.ensureInitialized();
+    const draft = HardwareMechanismDraftSchema.parse(draftInput);
+    const now = opts.now ?? (() => new Date().toISOString());
+    const timestamp = now();
+    const lint = lintHardwareMechanism(draft);
+    const id =
+      draft.id ??
+      `hw_${sanitizeIdPart(draft.arch)}_${sanitizeIdPart(draft.title)}_${crypto
+        .createHash('sha256')
+        .update(JSON.stringify(draft))
+        .digest('hex')
+        .slice(0, 10)}`;
+    const entry: HardwareMechanismEntry = HardwareMechanismEntrySchema.parse({
+      ...draft,
+      id,
+      status: 'candidate',
+      lintWarnings: lint.violations,
+      createdAt: this.hardwareMechanisms.get(id)?.createdAt ?? timestamp,
+      updatedAt: timestamp,
+    });
+
+    if (!lint.passed) {
+      entry.status = 'quarantined';
+      return this.persistMechanism(entry);
+    }
+
+    const probeRunner = opts.probeRunner ?? this.mechanismProbeRunner;
+    let probeResult = entry.probeResult;
+    if (probeRunner) {
+      try {
+        probeResult = await probeRunner(entry);
+      } catch (err) {
+        entry.status = 'quarantined';
+        entry.lintWarnings = [
+          ...entry.lintWarnings,
+          `probe runner failed: ${err instanceof Error ? err.message : String(err)}`,
+        ];
+        return this.persistMechanism(entry);
+      }
+    }
+    if (probeResult) entry.probeResult = probeResult;
+    if (probeResult && probeResult.passed !== true) {
+      entry.status = 'quarantined';
+      return this.persistMechanism(entry);
+    }
+    if (!probeResult) {
+      entry.status = 'candidate';
+      return this.persistMechanism(entry);
+    }
+
+    const reviewer = opts.llmReviewer ?? this.llmMechanismReviewer;
+    if (!reviewer) {
+      entry.status = 'candidate';
+      return this.persistMechanism(entry);
+    }
+    let review: HardwareMechanismReview;
+    try {
+      review = await reviewer(entry);
+    } catch (err) {
+      review = {
+        reviewer: 'llm',
+        verdict: 'quarantined',
+        operatorAgnostic: false,
+        zeroSourceLeak: false,
+        evidenceSufficient: false,
+        reason: `reviewer failed: ${err instanceof Error ? err.message : String(err)}`,
+        reviewedAt: timestamp,
+      };
+    }
+    entry.review = review;
+    entry.status = isCertifyingReview(review) ? 'certified' : 'quarantined';
+    return this.persistMechanism(entry);
+  }
+
+  private async persistMechanism(entry: HardwareMechanismEntry): Promise<HardwareMechanismEntry> {
+    return this.withWriteLock(async () => {
+      this.hardwareMechanisms.set(entry.id, entry);
+      await this.persistHardwareMechanismsUnlocked();
+      return entry;
+    });
+  }
+
+  async queryMechanisms(
+    query: HardwareMechanismQuery = {},
+  ): Promise<HardwareMechanismEntry[]> {
+    await this.ensureInitialized();
+    const eligible = [...this.hardwareMechanisms.values()].filter(
+      (entry) => entry.status !== 'quarantined' && mechanismMatchesQuery(entry, query),
+    );
+    const symptom = query.symptom?.toLowerCase();
+    eligible.sort((a, b) => {
+      const statusRank = (entry: HardwareMechanismEntry): number =>
+        entry.status === 'certified' ? 0 : 1;
+      const statusDiff = statusRank(a) - statusRank(b);
+      if (statusDiff !== 0) return statusDiff;
+      const score = (entry: HardwareMechanismEntry): number => {
+        if (!symptom) return 0;
+        const text = [
+          entry.title,
+          entry.mechanism,
+          ...entry.triggerSymptoms,
+          ...entry.tags,
+        ]
+          .join(' ')
+          .toLowerCase();
+        return text.includes(symptom) ? 1 : 0;
+      };
+      return score(b) - score(a);
+    });
+    return eligible.slice(0, query.topK ?? 5);
+  }
+
+  listHardwareMechanisms(filter: {
+    status?: HardwareMechanismEntry['status'];
+  } = {}): HardwareMechanismEntry[] {
+    const entries = [...this.hardwareMechanisms.values()].filter(
+      (entry) => filter.status === undefined || entry.status === filter.status,
+    );
+    return entries.sort(
+      (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
+    );
+  }
+
+  async overrideHardwareMechanismStatus(
+    id: string,
+    status: 'certified' | 'quarantined',
+    reason: string,
+    reviewer: 'llm' | 'human' = 'human',
+  ): Promise<HardwareMechanismEntry> {
+    await this.ensureInitialized();
+    const existing = this.hardwareMechanisms.get(id);
+    if (!existing) {
+      throw new Error(`Hardware mechanism "${id}" not found`);
+    }
+    const reviewedAt = new Date().toISOString();
+    const updated: HardwareMechanismEntry = HardwareMechanismEntrySchema.parse({
+      ...existing,
+      status,
+      review: {
+        reviewer,
+        verdict: status,
+        operatorAgnostic: status === 'certified',
+        zeroSourceLeak: status === 'certified',
+        evidenceSufficient: status === 'certified',
+        reason,
+        reviewedAt,
+      },
+      updatedAt: reviewedAt,
+    });
+    return this.persistMechanism(updated);
   }
 
   private async readCollectionJsonl(collection: RagCollectionName): Promise<RagDocument[]> {
@@ -1299,6 +1538,9 @@ export class LocalHybridRagEngine {
   }
 
   getCollectionDocuments(collection: RagCollectionName): readonly RagDocument[] {
+    if (collection === 'hw_mechanisms') {
+      return [];
+    }
     return Array.from(this.collections.get(collection)!.values());
   }
 
@@ -1314,6 +1556,7 @@ export class LocalHybridRagEngine {
         cann_static_specs: this.collections.get('cann_static_specs')!.size,
         refactor_experiences: this.collections.get('refactor_experiences')!.size,
         anti_patterns: this.collections.get('anti_patterns')!.size,
+        hw_mechanisms: this.hardwareMechanisms.size,
       },
     };
   }

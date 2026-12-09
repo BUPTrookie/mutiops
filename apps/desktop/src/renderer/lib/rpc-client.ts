@@ -1,5 +1,7 @@
 import type {
   BudgetLimit,
+  CampaignState,
+  BinaryInspectionResult,
   CoordinatorBriefing,
   CoordinatorBriefingKind,
   DeliveryMode,
@@ -11,6 +13,8 @@ import type {
   FailureClass,
   FidelityRungStats,
   FrozenSpecContract,
+  HardwareMechanismEntry,
+  HardwareMechanismDraft,
   PrimaryBottleneck,
   ProfilingBottleneckSummary,
   RagKnowledgeSnippet,
@@ -48,6 +52,8 @@ export type {
   AgentCommsKind,
   AgentCommsMessage,
   BudgetLimit,
+  CampaignState,
+  BinaryInspectionResult,
   CoordinatorBriefing,
   CoordinatorBriefingKind,
   DaemonNotification,
@@ -58,6 +64,8 @@ export type {
   FailureClass,
   FidelityRungStats,
   FrozenSpecContract,
+  HardwareMechanismEntry,
+  HardwareMechanismDraft,
   PendingAssistanceRequest,
   PrimaryBottleneck,
   ProfilingBottleneckSummary,
@@ -143,6 +151,22 @@ export interface Stage2PublicSnapshot {
   deadEnds?: Stage2PublicDeadEnd[];
   dagNodes?: Stage2PublicDagNode[];
   triageHistory?: Stage2PublicTriageEntry[];
+  campaign?: CampaignState;
+  m0Status?: {
+    frozen: boolean;
+    version: number;
+    audited: boolean;
+    lastAuditVerdict?: string;
+    contractSummary?: string;
+  };
+  refInspection?: BinaryInspectionResult;
+  monitorStatus?: {
+    verdict: 'Info' | 'Warn' | 'Alarm';
+    checkedProfiles: string[];
+    alarms: string[];
+    warnings: string[];
+    checkedAt: string;
+  };
 }
 
 export interface Stage2CreateOptions {
@@ -159,6 +183,8 @@ export const RPC_METHODS = {
   SYSTEM_HEALTH: 'system.health',
   SYSTEM_INFO: 'system.info',
   SYSTEM_REFRESH_HARNESSES: 'system.refreshHarnesses',
+  RAG_MECHANISMS_LIST: 'rag.mechanisms.list',
+  RAG_MECHANISMS_OVERRIDE: 'rag.mechanisms.override',
   TASK_LIST: 'task.list',
   TASK_GET: 'task.get',
   TASK_CREATE: 'task.create',
@@ -346,6 +372,28 @@ export function extractStage2PublicSnapshot(
         typeof n.status === 'string',
     );
     if (dagNodes.length > 0) snapshot.dagNodes = dagNodes;
+  }
+  if (isRecord(raw.campaign) && typeof raw.campaign.campaignId === 'string') {
+    snapshot.campaign = raw.campaign as unknown as CampaignState;
+  }
+  if (
+    isRecord(raw.m0Status) &&
+    typeof raw.m0Status.frozen === 'boolean' &&
+    typeof raw.m0Status.version === 'number' &&
+    typeof raw.m0Status.audited === 'boolean'
+  ) {
+    snapshot.m0Status = raw.m0Status as unknown as NonNullable<Stage2PublicSnapshot['m0Status']>;
+  }
+  if (isRecord(raw.refInspection) && typeof raw.refInspection.verdict === 'string') {
+    snapshot.refInspection = raw.refInspection as unknown as BinaryInspectionResult;
+  }
+  if (
+    isRecord(raw.monitorStatus) &&
+    typeof raw.monitorStatus.verdict === 'string' &&
+    Array.isArray(raw.monitorStatus.checkedProfiles)
+  ) {
+    snapshot.monitorStatus =
+      raw.monitorStatus as unknown as NonNullable<Stage2PublicSnapshot['monitorStatus']>;
   }
   if (Array.isArray(raw.triageHistory)) {
     const triageHistory = raw.triageHistory.filter(
@@ -913,6 +961,21 @@ export class MultiOpsRpcClient {
 
   refreshHarnesses(): Promise<RpcMethodResult<'system.refreshHarnesses'>> {
     return this.call(RPC_METHODS.SYSTEM_REFRESH_HARNESSES);
+  }
+
+  listHardwareMechanisms(params: {
+    status?: 'candidate' | 'certified' | 'quarantined';
+  } = {}): Promise<{ mechanisms: HardwareMechanismEntry[] }> {
+    return this.call(RPC_METHODS.RAG_MECHANISMS_LIST, params);
+  }
+
+  overrideHardwareMechanism(params: {
+    id: string;
+    status: 'certified' | 'quarantined';
+    reason: string;
+    reviewer?: 'llm' | 'human';
+  }): Promise<{ mechanism: HardwareMechanismEntry }> {
+    return this.call(RPC_METHODS.RAG_MECHANISMS_OVERRIDE, params);
   }
 
   listTasks(): Promise<TaskListResult> {

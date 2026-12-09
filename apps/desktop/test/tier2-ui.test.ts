@@ -390,3 +390,98 @@ describe('agent communications panel wiring', () => {
     expect(app).toContain('listAgentComms');
   });
 });
+
+describe('ForgeKernel phase 3 evidence extraction and controls', () => {
+  it('extracts campaign, M0, SASS and correctness monitor snapshot fields', () => {
+    const snapshot = extractStage2PublicSnapshot(
+      makeStateResult({
+        publicSnapshot: {
+          strategyId: 'forge-ascend-loop',
+          campaign: {
+            campaignId: 'campaign-1',
+            taskId: 'task-tier2',
+            generations: [],
+            budget: { maxGenerations: 3 },
+            status: 'running',
+          },
+          m0Status: {
+            frozen: true,
+            version: 2,
+            audited: true,
+            lastAuditVerdict: 'OK',
+            contractSummary: 'tile | blockDim',
+          },
+          refInspection: {
+            tool: 'msobjdump',
+            available: true,
+            verdict: 'ASM-OK',
+            kernelSymbols: ['kernel'],
+            sections: ['.text'],
+            totalInstructions: 8,
+            opcodeHistogram: { MOV: 2 },
+            isaCategoryCounts: {
+              cube: 0,
+              vector: 1,
+              mte: 0,
+              scalar: 5,
+              sync: 0,
+              memory: 2,
+              other: 0,
+            },
+            syncFlags: { pipeBarrierAllCount: 0, setWaitFlagCount: 2 },
+            sourceLeakFree: true,
+          },
+          monitorStatus: {
+            verdict: 'Warn',
+            checkedProfiles: ['base', 'repeat'],
+            alarms: [],
+            warnings: ['near threshold'],
+            checkedAt: '2026-12-09T00:00:00.000Z',
+          },
+        },
+      }),
+    );
+    expect(snapshot?.campaign?.campaignId).toBe('campaign-1');
+    expect(snapshot?.m0Status).toMatchObject({
+      frozen: true,
+      version: 2,
+      lastAuditVerdict: 'OK',
+    });
+    expect(snapshot?.refInspection).toMatchObject({
+      verdict: 'ASM-OK',
+      totalInstructions: 8,
+      sourceLeakFree: true,
+    });
+    expect(snapshot?.monitorStatus).toMatchObject({
+      verdict: 'Warn',
+      checkedProfiles: ['base', 'repeat'],
+    });
+  });
+
+  it('renders all ForgeKernel controls and evidence labels in the renderer source', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const root = path.dirname(fileURLToPath(import.meta.url));
+    const modal = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/CreateTaskModal.tsx'),
+      'utf8',
+    );
+    expect(modal).toContain('referenceMode');
+    expect(modal).toContain('generationStartMode');
+    expect(modal).toContain('maxGenerations');
+    expect(modal).toContain('enableM0HardFreeze');
+    expect(modal).toContain('clean-slate · 空骨架从零重写');
+    expect(modal).toContain('blackbox · 全员黑盒');
+
+    const panel = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/Stage2WorkbenchPanel.tsx'),
+      'utf8',
+    );
+    expect(panel).toContain('ForgeKernel 证据与跨代进化');
+    expect(panel).toContain('跨代进化');
+    expect(panel).toContain('M0 硬冻结与审计');
+    expect(panel).toContain('Ascend SASS 反汇编画像');
+    expect(panel).toContain('Correctness Monitor');
+  });
+});

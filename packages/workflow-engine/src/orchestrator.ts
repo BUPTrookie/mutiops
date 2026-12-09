@@ -1470,6 +1470,9 @@ export class DurableWorkflowEngine {
             publicSnapshot: {
               ...(strategyState['publicSnapshot'] as Record<string, unknown>),
               campaign: campaign.state,
+              ...(campaign.monitorStatus
+                ? { monitorStatus: campaign.monitorStatus }
+                : {}),
             },
           });
         }

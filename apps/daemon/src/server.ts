@@ -1308,6 +1308,31 @@ export class MultiOpsDaemonServer {
         };
       }
 
+      case RPC_METHODS.RAG_MECHANISMS_LIST: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.RAG_MECHANISMS_LIST]['params']['parse']
+        >;
+        return {
+          mechanisms: this.ragEngine.listHardwareMechanisms({
+            ...(p.status !== undefined ? { status: p.status } : {}),
+          }),
+        };
+      }
+
+      case RPC_METHODS.RAG_MECHANISMS_OVERRIDE: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.RAG_MECHANISMS_OVERRIDE]['params']['parse']
+        >;
+        return {
+          mechanism: await this.ragEngine.overrideHardwareMechanismStatus(
+            p.id,
+            p.status,
+            p.reason,
+            p.reviewer ?? 'human',
+          ),
+        };
+      }
+
       case RPC_METHODS.TASK_LIST: {
         const tasks = await this.listAllTasksSafe();
         return { tasks };

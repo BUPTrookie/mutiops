@@ -89,6 +89,12 @@ export function CreateTaskModal({
   const [enableFailureTriage, setEnableFailureTriage] = useState(true);
   const [enableCrossBranchCrossover, setEnableCrossBranchCrossover] = useState(true);
   const [enableM0AuditOnGreen, setEnableM0AuditOnGreen] = useState(true);
+  const [referenceMode, setReferenceMode] = useState<'source' | 'blackbox'>('source');
+  const [generationStartMode, setGenerationStartMode] = useState<'clean-slate' | 'warm-start'>(
+    'clean-slate',
+  );
+  const [maxGenerations, setMaxGenerations] = useState(3);
+  const [enableM0HardFreeze, setEnableM0HardFreeze] = useState(true);
   const [enableCompanionPackageExemption, setEnableCompanionPackageExemption] = useState(true);
   const [maxEvals, setMaxEvals] = useState(24);
   const [maxBranchesK, setMaxBranchesK] = useState(4);
@@ -282,6 +288,10 @@ export function CreateTaskModal({
       enableCrossBranchCrossover,
       ...(isForgeAscend
         ? {
+            referenceMode,
+            generationStartMode,
+            maxGenerations: Math.min(6, Math.max(1, Math.round(maxGenerations || 3))),
+            enableM0HardFreeze,
             enableM0AuditOnGreen,
             enableCompanionPackageExemption,
           }
@@ -792,6 +802,59 @@ export function CreateTaskModal({
                   </div>
                   {isForgeAscend && (
                     <>
+                      <div className="grid-2">
+                        <div>
+                          <label className="form-label">Teacher 参考模式 (referenceMode)</label>
+                          <select
+                            className="select"
+                            value={referenceMode}
+                            onChange={(e) =>
+                              setReferenceMode(e.target.value === 'blackbox' ? 'blackbox' : 'source')
+                            }
+                          >
+                            <option value="source">source · Teacher 可读参考源码 / Student 始终黑盒</option>
+                            <option value="blackbox">blackbox · 全员黑盒（仅二进制 + 证据）</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="form-label">跨代起点 (generationStartMode)</label>
+                          <select
+                            className="select"
+                            value={generationStartMode}
+                            onChange={(e) =>
+                              setGenerationStartMode(
+                                e.target.value === 'warm-start' ? 'warm-start' : 'clean-slate',
+                              )
+                            }
+                          >
+                            <option value="clean-slate">clean-slate · 空骨架从零重写</option>
+                            <option value="warm-start">warm-start · 从上代最佳分叉</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="form-label">跨代自进化代数 (maxGenerations)</label>
+                          <input
+                            className="input mono"
+                            type="number"
+                            min={1}
+                            max={6}
+                            value={maxGenerations}
+                            onChange={(e) =>
+                              setMaxGenerations(
+                                Math.min(6, Math.max(1, Number(e.target.value) || 1)),
+                              )
+                            }
+                          />
+                        </div>
+                      </div>
+                      <label className="modal-check-label">
+                        <input
+                          type="checkbox"
+                          checked={enableM0HardFreeze}
+                          onChange={(e) => setEnableM0HardFreeze(e.target.checked)}
+                        />
+                        M0 架构硬冻结 (enableM0HardFreeze)
+                      </label>
                       <label className="modal-check-label">
                         <input
                           type="checkbox"

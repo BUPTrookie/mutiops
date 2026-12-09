@@ -5,6 +5,8 @@ import {
   RunSummarySchema,
   type CandidateMetrics,
   type FailureClass,
+  type HardwareMechanismEntry,
+  type ReopenPrice,
   type PrimaryBottleneck,
   type RagKnowledgeSnippet,
   type RagRefactorCase,
@@ -557,6 +559,45 @@ export class ForgeAscendLoopStrategy implements Stage2StrategyPlugin<ForgeAscend
       } catch {
         // Ignore teardown abort errors.
       }
+    }
+  }
+
+  private async queryKbMechanisms(
+    ctx: Stage2HostContext,
+    symptom: string,
+  ): Promise<HardwareMechanismEntry[]> {
+    if (!ctx.rag.queryMechanisms) return [];
+    try {
+      return await ctx.rag.queryMechanisms({ symptom, topK: 5 });
+    } catch {
+      return [];
+    }
+  }
+
+  private kbMechanismMarkdown(
+    mechanisms: readonly HardwareMechanismEntry[],
+  ): string {
+    if (mechanisms.length === 0) return '';
+    return [
+      '## Certified Hardware Mechanism KB',
+      ...mechanisms.map(
+        (entry) =>
+          `- KB:${entry.id} [${entry.status}] ${entry.title}: ${entry.mechanism}`,
+      ),
+    ].join('\n');
+  }
+
+  private async resolveGroundedReopenPrice(
+    ctx: Stage2HostContext,
+    price: ReopenPrice | undefined,
+  ): Promise<ReopenPrice | undefined> {
+    if (!price || price.kind !== 'kb_entry') return price;
+    if (!price.kbEntryId || !ctx.rag.queryMechanisms) return undefined;
+    try {
+      const entries = await ctx.rag.queryMechanisms({ topK: 1000 });
+      return entries.some((entry) => entry.id === price.kbEntryId) ? price : undefined;
+    } catch {
+      return undefined;
     }
   }
 
@@ -1154,7 +1195,14 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       config.bPeakBytesPerSec,
     );
     const steeringBatch = this.pendingSteering.splice(0, this.pendingSteering.length);
-    const perTurnPrompt = buildDistillDagPrompt(ctx, {
+    const kbMarkdown = this.kbMechanismMarkdown(
+      await this.queryKbMechanisms(
+        ctx,
+        `${ctx.frozenContract.operatorName} ${ctx.frozenContract.operatorCategory ?? ''} bottleneck`,
+      ),
+    );
+    const perTurnPrompt = [
+      buildDistillDagPrompt(ctx, {
       rooflineMarkdown,
       archRefMarkdown: renderBinaryInspectionSummary(state.activeRefInspection),
       ...(state.ratioVsReference !== undefined
@@ -1165,7 +1213,11 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
           ? ctx.reworkDiagnostic
           : undefined,
       pendingSteering: steeringBatch,
-    });
+      }),
+      kbMarkdown,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
 
     const turnResult = await runHarnessTurn(
       leaderHarness,
@@ -1350,11 +1402,15 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       return { interrupted: false };
     }
 
+    const groundedReopenPrice = await this.resolveGroundedReopenPrice(
+      ctx,
+      parsed.reopenPrice,
+    );
     if (parsed.verdict === 'R1' && parsed.reopenIds.length > 0) {
       const guard = validateM0ReopenGuard(state.decisions, parsed.reopenIds, {
         m0Frozen: state.m0Frozen,
         enableM0HardFreeze: config.enableM0HardFreeze,
-        ...(parsed.reopenPrice ? { reopenPrice: parsed.reopenPrice } : {}),
+        ...(groundedReopenPrice ? { reopenPrice: groundedReopenPrice } : {}),
       });
       if (!guard.allowed) {
         await ctx.state.emitEvent({
@@ -1373,8 +1429,8 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         branchId: state.activeBranchId,
         version: state.m0Version,
         reopenIds: [...parsed.reopenIds],
-        priceKind: parsed.reopenPrice?.kind ?? 'measured_evidence',
-        priceSource: parsed.reopenPrice?.source ?? 'unknown',
+        priceKind: groundedReopenPrice?.kind ?? 'measured_evidence',
+        priceSource: groundedReopenPrice?.source ?? 'unknown',
       });
     }
 
@@ -1392,7 +1448,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         newBranchName: parsed.newBranchName,
         targetLocus: parsed.targetLocus ?? parsed.reopenIds.join(','),
         directionSummary: parsed.directionSummary ?? parsed.diagnosis,
-        ...(parsed.reopenPrice ? { reopenPrice: parsed.reopenPrice } : {}),
+        ...(groundedReopenPrice ? { reopenPrice: groundedReopenPrice } : {}),
       });
     } else if (parsed.reopenIds.length > 0 && canReopen) {
       state.decisions = computeReopenClosure(state.decisions, parsed.reopenIds);
@@ -1631,6 +1687,12 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
     );
 
     const steeringBatch = this.pendingSteering.splice(0, this.pendingSteering.length);
+    const metaKbMarkdown = this.kbMechanismMarkdown(
+      await this.queryKbMechanisms(
+        ctx,
+        `${ctx.frozenContract.operatorName} ${plateauReason} ${state.initialBottleneck ?? ''}`,
+      ),
+    );
     const canResume =
       leaderHarness.getCapabilities().supportsSessionResume &&
       Boolean(state.leaderProviderSessionId);
@@ -1645,7 +1707,8 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         permissionMode: 'read_only',
         resumeSessionId: canResume ? state.leaderProviderSessionId : undefined,
         staticBriefMarkdown: leaderStaticBrief,
-        perTurnPrompt: buildMetaDiagnosePrompt(ctx, {
+        perTurnPrompt: [
+          buildMetaDiagnosePrompt(ctx, {
           round: state.currentRound + 1,
           activeBranchId: state.activeBranchId,
           budget: budgetSnap,
@@ -1669,7 +1732,11 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
               ? ctx.reworkDiagnostic
               : undefined,
           pendingSteering: steeringBatch,
-        }),
+          }),
+          metaKbMarkdown,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
         outputSchema: MetaDiagnoseOutputSchema,
         timeoutMs: config.leaderTimeoutMs,
         abortSignal: ctx.abortSignal,
@@ -1813,6 +1880,10 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
     }
 
     const prePatchSnapshot = cloneDecisions(state.decisions);
+    const groundedMetaRevisionPrice =
+      parsed.diagnosisClass === 'R1'
+        ? await this.resolveGroundedReopenPrice(ctx, parsed.reopenPrice)
+        : parsed.reopenPrice;
 
     if (parsed.diagnosisClass === 'R1') {
       let guardTargets = parsed.reopenIds;
@@ -1824,7 +1895,9 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         const guard = validateM0ReopenGuard(state.decisions, guardTargets, {
           m0Frozen: state.m0Frozen,
           enableM0HardFreeze: config.enableM0HardFreeze,
-          ...(parsed.reopenPrice ? { reopenPrice: parsed.reopenPrice } : {}),
+          ...(groundedMetaRevisionPrice
+            ? { reopenPrice: groundedMetaRevisionPrice }
+            : {}),
         });
         if (!guard.allowed) {
           await ctx.state.emitEvent({
@@ -1844,8 +1917,8 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
             branchId: state.activeBranchId,
             version: state.m0Version,
             reopenIds: [...guardTargets],
-            priceKind: parsed.reopenPrice?.kind ?? 'measured_evidence',
-            priceSource: parsed.reopenPrice?.source ?? 'unknown',
+            priceKind: groundedMetaRevisionPrice?.kind ?? 'measured_evidence',
+            priceSource: groundedMetaRevisionPrice?.source ?? 'unknown',
           });
         }
       }
@@ -1882,7 +1955,9 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         targetLocus:
           parsed.targetLocus ?? (reopenTargets.join(',') || parsed.newNodes.map((n) => n.id).join(',')),
         directionSummary: parsed.directionSummary ?? parsed.reason,
-        ...(parsed.reopenPrice ? { reopenPrice: parsed.reopenPrice } : {}),
+        ...(groundedMetaRevisionPrice
+          ? { reopenPrice: groundedMetaRevisionPrice }
+          : {}),
       });
     } else {
       // G1..G5: local graph repair / micro-step addition on active branch.

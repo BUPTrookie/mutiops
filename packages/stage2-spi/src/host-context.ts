@@ -24,6 +24,8 @@ import type {
   SealedBuildResult,
   BinaryInspectionResult,
   PairedBenchmarkResult,
+  HardwareMechanismEntry,
+  HardwareMechanismDraft,
 } from '@multiops/contracts';
 import type { AgentHarnessInstance, ScopedMcpEndpoint } from './harness.js';
 
@@ -362,6 +364,14 @@ export interface Stage2RagPort {
     query: RagBottleneckQuery | RagBottleneckQueryInput,
   ): Promise<RagRefactorCase[]>;
   queryAntiPatterns?(query: RagAntiPatternQuery): Promise<RagSnippet[]>;
+  queryMechanisms?(query: {
+    arch?: string;
+    soc?: string;
+    cannVersion?: string;
+    symptom?: string;
+    topK?: number;
+  }): Promise<HardwareMechanismEntry[]>;
+  submitMechanism?(draft: HardwareMechanismDraft): Promise<HardwareMechanismEntry>;
   recordAntiPattern(record: AntiPatternDraft): Promise<void>;
 }
 

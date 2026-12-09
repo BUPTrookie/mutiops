@@ -26,6 +26,18 @@ export {
   ASCEND_EXTENDED_STATIC_SPECS,
   ASCEND_SEED_ANTI_PATTERNS,
 } from './seeds/ascend-a5-extended-specs.js';
+export { ASCEND_A5_HARDWARE_MECHANISMS } from './seeds/ascend-a5-mechanisms.js';
+export {
+  buildHardwareMechanismReviewPrompt,
+  isCertifyingReview,
+  lintHardwareMechanism,
+  mechanismMatchesQuery,
+  parseHardwareMechanismReviewOutput,
+  type HardwareMechanismQuery,
+  type LlmMechanismReviewer,
+  type MechanismLintResult,
+  type MechanismProbeRunner,
+} from './hw-kb.js';
 export {
   LocalHybridRagEngine,
   type AntiPatternDraftInput,
@@ -38,4 +50,5 @@ export {
   type RagSnippetHit,
   type RagSpecQueryInput,
   type RefactorExperienceDraftInput,
+  type SubmitHardwareMechanismOptions,
 } from './rag-engine.js';

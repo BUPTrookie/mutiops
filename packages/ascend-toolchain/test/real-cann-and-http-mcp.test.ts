@@ -992,6 +992,10 @@ describe('ForgeKernel phase 2 SSH paired bench and remote strip guards', () => {
     expect(benchSource).toContain('--expect-ref-so-sha256');
     expect(benchSource).toContain('--paired');
     expect(benchSource).toContain('ref -> candidate -> candidate -> ref');
+    expect(benchSource).toContain('dlopen(refSoPath.c_str()');
+    expect(benchSource).toContain('kPairedOrder');
+    expect(benchSource).toContain('\\"paired\\":');
+    expect(benchSource).toContain('refSamplesUs');
 
     const runnerSource = await fs.readFile(
       path.resolve(process.cwd(), 'packages/ascend-toolchain/src/ssh-cann-runner.ts'),
