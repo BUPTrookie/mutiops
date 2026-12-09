@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { TensorSpecSchema } from './metrics.js';
 import { SkillInstallDirSchema, StageSkillSelectionSchema } from './stage-skills.js';
 import { AgentRoleSchema, BudgetLimitSchema, DeliveryModeSchema } from './states.js';
+import { GenerationStartModeSchema, ReferenceModeSchema } from './forgekernel.js';
 
 /**
  * Underlying protocol driver families for heterogeneous coding agent execution.
@@ -171,6 +172,8 @@ export const Stage2StrategyOptionsSchema = z
     maxDebugRetries: z.number().int().nonnegative().default(2),
     enableM0AuditOnGreen: z.boolean().default(true),
     enableCompanionPackageExemption: z.boolean().default(true),
+    referenceMode: ReferenceModeSchema.default('source'),
+    generationStartMode: GenerationStartModeSchema.default('clean-slate'),
   })
   .passthrough();
 

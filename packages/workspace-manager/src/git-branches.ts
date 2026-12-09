@@ -22,6 +22,11 @@ export interface BranchWorkspaceHandle {
 
 export type CandidateTags = readonly string[] | Record<string, string>;
 
+export interface CreateBranchOptions {
+  /** Create the worktree from the repository's empty root commit, ignoring fromCandidateRef. */
+  cleanSlate?: boolean;
+}
+
 export interface CandidateCommitMeta {
   candidateId: string;
   summary: string;
@@ -87,6 +92,17 @@ function assertSafeGitIdentifier(value: string, label: string): void {
   ) {
     throw new GitWorkspaceError(`Invalid ${label}: "${value}"`);
   }
+}
+
+function isBuildArtifactPath(relPath: string): boolean {
+  const normalized = relPath.replaceAll('\\', '/');
+  const segments = normalized.toLowerCase().split('/');
+  if (segments.includes('build')) return true;
+  const base = segments.at(-1) ?? '';
+  if (/\.(?:so|o|a|gcda|gcno|prof)$/i.test(base)) return true;
+  if (base.includes('.prof')) return true;
+  if (/^msprof[_-]/i.test(base)) return true;
+  return false;
 }
 
 function runGit(
@@ -248,6 +264,7 @@ export class Stage2GitWorkspace {
   async createBranch(
     branchId: string,
     fromCandidateRef?: string,
+    opts?: CreateBranchOptions,
   ): Promise<BranchWorkspaceHandle> {
     assertSafeGitIdentifier(branchId, 'branchId');
     await fs.mkdir(this.branchesDir, { recursive: true });
@@ -262,14 +279,16 @@ export class Stage2GitWorkspace {
       }
     }
 
-    const startPoint = fromCandidateRef ?? 'HEAD';
+    const cleanSlate = opts?.cleanSlate === true;
+    const effectiveFrom = cleanSlate ? undefined : fromCandidateRef;
+    const startPoint = effectiveFrom ?? 'HEAD';
     await this.verifyCommitRef(startPoint);
 
     await this.gitRepo(['worktree', 'add', '-b', branchId, worktreePath, startPoint]);
     const headCommitSha = (await this.gitWorktree(worktreePath, ['rev-parse', 'HEAD'])).trim();
 
-    if (fromCandidateRef !== undefined) {
-      this.branchBaseRefs.set(branchId, fromCandidateRef);
+    if (effectiveFrom !== undefined) {
+      this.branchBaseRefs.set(branchId, effectiveFrom);
     }
 
     return {
@@ -277,7 +296,7 @@ export class Stage2GitWorkspace {
       worktreePath,
       branchName: branchId,
       headCommitSha,
-      ...(fromCandidateRef !== undefined ? { baseCandidateRef: fromCandidateRef } : {}),
+      ...(effectiveFrom !== undefined ? { baseCandidateRef: effectiveFrom } : {}),
     };
   }
 
@@ -422,6 +441,23 @@ export class Stage2GitWorkspace {
     await this.gitWorktree(worktreePath, ['reset', '-q', '--', ...targets]);
   }
 
+  /** Remove loader mounts and build artifacts accidentally staged by `git add -A`. */
+  private async unstageGeneratedAndBinaryFiles(worktreePath: string): Promise<void> {
+    await this.unstageLoaderMounts(worktreePath);
+    const raw = await this.gitWorktree(worktreePath, [
+      'diff',
+      '--cached',
+      '--name-only',
+      '-z',
+    ]);
+    const artifacts = raw
+      .split('\0')
+      .filter((entry) => entry.length > 0)
+      .filter((entry) => isBuildArtifactPath(entry));
+    if (artifacts.length === 0) return;
+    await this.gitWorktree(worktreePath, ['reset', '-q', '--', ...artifacts]);
+  }
+
   /**
    * Stage all worktree changes (including untracked files), commit on the branch, and record an
    * immutable hidden ref `refs/multiops/candidates/<candidateId>` without polluting `git branch`.
@@ -450,7 +486,7 @@ export class Stage2GitWorkspace {
     }
 
     await this.gitWorktree(worktreePath, ['add', '-A']);
-    await this.unstageLoaderMounts(worktreePath);
+    await this.unstageGeneratedAndBinaryFiles(worktreePath);
     await this.gitWorktree(worktreePath, [
       'commit',
       '--allow-empty',

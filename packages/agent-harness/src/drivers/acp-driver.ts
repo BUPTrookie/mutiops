@@ -18,6 +18,7 @@ import { getDialectHook, type DialectHook } from '../dialects.js';
 import { prepareMcpInjection } from '../mcp-config.js';
 import {
   AsyncEventQueue,
+  appendReadIsolationPolicy,
   buildModelCliArgs,
   classifyErrorText,
   matchesAnyPattern,
@@ -158,7 +159,10 @@ class AcpHarnessInstance implements AgentHarnessInstance {
 
     const brief = await prepareBriefDelivery({
       config: this.profile.briefDelivery,
-      staticBriefMarkdown: envelope.staticBriefMarkdown,
+      staticBriefMarkdown: appendReadIsolationPolicy(
+        envelope.staticBriefMarkdown,
+        envelope,
+      ),
       perTurnPrompt: envelope.perTurnPrompt,
       workingDirectory: envelope.workingDirectory,
       dispatchId: envelope.dispatchId,

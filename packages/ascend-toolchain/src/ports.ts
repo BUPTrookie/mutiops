@@ -1,10 +1,14 @@
 import type {
   AccuracyResult,
+  BinaryInspectionResult,
   FidelityRung,
   FrozenSpecContract,
+  PairedBenchmarkResult,
   ProfilingBottleneckSummary,
   RooflineMetrics,
   SanitizerResult,
+  SealedBuildResult,
+  SealedRef,
   VerificationEvidence,
 } from '@multiops/contracts';
 
@@ -13,6 +17,8 @@ export interface InitProjectRequest {
   contract: FrozenSpecContract;
   overwrite?: boolean;
   signal?: AbortSignal;
+  /** Emit only an ABI/minimal placeholder kernel instead of a full working baseline. */
+  skeletonOnly?: boolean;
 }
 
 export interface InitProjectResult {
@@ -34,6 +40,8 @@ export interface BuildRequest {
   useCcache?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Extra CMake configure flags used by sealed-release builds. */
+  cmakeExtraArgs?: string[];
 }
 
 export interface BuildDiagnostic {
@@ -204,6 +212,19 @@ export interface AscendToolchainPort {
   readonly kind: 'mock' | 'real-cann';
   initOperatorProject(req: InitProjectRequest): Promise<InitProjectResult>;
   build(req: BuildRequest): Promise<BuildResult>;
+  buildSealedRelease?(
+    req: BuildRequest,
+    opts?: { stripDebug?: boolean },
+  ): Promise<SealedBuildResult>;
+  inspectArtifact?(
+    soPath: string,
+    opts?: { allowDisasm?: boolean },
+  ): Promise<BinaryInspectionResult>;
+  benchmarkAgainstSealed?(
+    req: ProfileRequest,
+    sealed: SealedRef,
+    opts?: { refInJob?: boolean; order?: Array<'ref' | 'candidate'> },
+  ): Promise<ProfileResult & { paired: PairedBenchmarkResult }>;
   verifyAccuracyAndMemory(req: VerifyRequest): Promise<VerifyResult>;
   benchmarkAndProfile(req: ProfileRequest): Promise<ProfileResult>;
   runCleanBuildVerification(req: CleanBuildVerifyRequest): Promise<CleanBuildVerifyResult>;

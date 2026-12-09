@@ -78,7 +78,7 @@ export {
   buildM0AuditPrompt,
   buildMetaDiagnosePrompt,
 } from './forge-ascend/prompts.js';
-export { ForgeAscendLoopStrategy } from './forge-ascend/strategy.js';
+export { ForgeAscendLoopStrategy, buildForgeReadIsolation } from './forge-ascend/strategy.js';
 export {
   AscendDecisionNodeSchema,
   AscendDecisionStatusSchema,

@@ -307,6 +307,32 @@ export interface ReasoningEffortCliDeclaration {
   configKey?: string;
 }
 
+/**
+ * Append a deterministic, host-enforced read-deny policy to a static brief.
+ * The prompt is advisory; the strategy/host also performs deterministic scans.
+ */
+export function appendReadIsolationPolicy(
+  staticBriefMarkdown: string,
+  envelope: { deniedReadPaths?: readonly string[]; deniedGlobs?: readonly string[] },
+): string {
+  const paths = envelope.deniedReadPaths ?? [];
+  const globs = envelope.deniedGlobs ?? [];
+  if (paths.length === 0 && globs.length === 0) {
+    return staticBriefMarkdown;
+  }
+  if (staticBriefMarkdown.includes('## Host-Enforced Anti-Read Policy')) {
+    return staticBriefMarkdown;
+  }
+  const sections = [
+    '## Host-Enforced Anti-Read Policy',
+    'You MUST NOT read, copy, inspect, link, dlopen, or otherwise access:',
+    ...paths.map((entry) => `- Path: ${entry}`),
+    ...globs.map((entry) => `- Glob: ${entry}`),
+    'Do not attempt to recover reference source, golden outputs, or sealed binaries through shell commands.',
+  ];
+  return `${staticBriefMarkdown}\n\n${sections.join('\n')}`;
+}
+
 function executableStem(executable: string | undefined): string {
   const base = (executable ?? '').split(/[\\/]/).pop() ?? '';
   return base.replace(/\.[^.]+$/, '').toLowerCase();

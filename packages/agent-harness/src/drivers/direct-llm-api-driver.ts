@@ -15,6 +15,7 @@ import type {
 } from '@multiops/stage2-spi';
 import {
   AsyncEventQueue,
+  appendReadIsolationPolicy,
   classifyErrorText,
   createCombinedAbort,
   resolveReasoningEffortValue,
@@ -180,6 +181,10 @@ class DirectLlmApiHarnessInstance implements AgentHarnessInstance {
   ): Promise<AgentSessionHandle<TOutput>> {
     const fetchImpl = this.options.fetchImpl ?? globalThis.fetch;
     const cfg = resolveApiConfig(this.profile, envelope.modelOverride);
+    const staticBriefMarkdown = appendReadIsolationPolicy(
+      envelope.staticBriefMarkdown,
+      envelope,
+    );
     const events = new AsyncEventQueue<StandardAgentEvent>();
     const combinedAbort = createCombinedAbort(envelope.abortSignal, envelope.timeoutMs);
     const toolIndex = buildToolIndex(envelope.mcpEndpoints);
@@ -270,10 +275,10 @@ class DirectLlmApiHarnessInstance implements AgentHarnessInstance {
 
         if (cfg.apiFormat === 'openai') {
           const messages: Array<Record<string, unknown>> = [];
-          if (envelope.staticBriefMarkdown.trim()) {
+          if (staticBriefMarkdown.trim()) {
             messages.push({
               role: 'system',
-              content: envelope.staticBriefMarkdown,
+              content: staticBriefMarkdown,
             });
           }
           messages.push({
@@ -438,8 +443,8 @@ class DirectLlmApiHarnessInstance implements AgentHarnessInstance {
             const body: Record<string, unknown> = {
               model: cfg.model,
               max_tokens: effectiveMaxTokens,
-              ...(envelope.staticBriefMarkdown.trim()
-                ? { system: envelope.staticBriefMarkdown }
+              ...(staticBriefMarkdown.trim()
+                ? { system: staticBriefMarkdown }
                 : {}),
               messages,
               ...(tools.length > 0 ? { tools } : {}),

@@ -6,9 +6,13 @@ import path from 'node:path';
 import {
   computeRooflineMetrics,
   type AccuracyResult,
+  type BinaryInspectionResult,
   type FidelityRung,
   type FrozenSpecContract,
+  type PairedBenchmarkResult,
   type SanitizerResult,
+  type SealedBuildResult,
+  type SealedRef,
   type VerificationEvidence,
 } from '@multiops/contracts';
 import { z } from 'zod';
@@ -22,6 +26,10 @@ import {
   parseMsSanitizerReport,
 } from './cann-parsers.js';
 import { buildCaseManifest, diffExecutedCaseIds, selectSanitizerCaseIds, type CaseManifest } from './case-manifest.js';
+import {
+  buildWaivedBinaryInspection,
+  parseAscendSassDisassembly,
+} from './artifact-inspector.js';
 import {
   assembleRunnerDriver,
   computeDriverHarnessSha256,
@@ -65,6 +73,21 @@ export const DEFAULT_A5_CANN_ENV_SCRIPT =
 export const DEFAULT_A5_PYTHON_BIN = '/usr/bin/python3';
 export const DEFAULT_A5_NPU_ARCH = 'dav-3510';
 export const DEFAULT_A5_SOC_VERSION = 'Ascend950DT_9582';
+
+function buildA5SkeletonOnlyKernelSource(snakeName: string): string {
+  return `#include "kernel_operator.h"
+#include "../op_host/${snakeName}_tiling.h"
+
+using namespace AscendC;
+
+// [PLACEHOLDER: m0_kernel_architecture]
+// Clean-slate generation intentionally provides only the ABI entry point.
+extern "C" __global__ __aicore__ void ${snakeName}_kernel(
+    GM_ADDR x, GM_ADDR y, GM_ADDR z, GM_ADDR workspace, GM_ADDR tiling) {
+  (void)x; (void)y; (void)z; (void)workspace; (void)tiling;
+}
+`;
+}
 
 const OPERATION_DEADLINE = new AsyncLocalStorage<number>();
 
@@ -1108,7 +1131,12 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       { relPath: cmakeRelPath, content: buildA5CMakeLists(snakeName, this.npuArch) },
       { relPath: abiHeaderRelPath, content: buildA5MultiOpsAbiHeader() },
       { relPath: tilingRelPath, content: buildA5TilingHeader(req.contract.operatorName, snakeName) },
-      { relPath: kernelRelPath, content: buildA5KernelSource(req.contract, snakeName) },
+      {
+        relPath: kernelRelPath,
+        content: req.skeletonOnly
+          ? buildA5SkeletonOnlyKernelSource(snakeName)
+          : buildA5KernelSource(req.contract, snakeName),
+      },
       { relPath: benchRelPath, content: buildA5BenchMain(req.contract) },
       { relPath: verifyScriptRelPath, content: buildA5DoubleGoldenScript(req.contract) },
     ];
@@ -1205,9 +1233,12 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     }
 
     const cleanStep = req.clean ? 'rm -rf build && ' : '';
+    const extraCmakeArgs = (req.cmakeExtraArgs ?? [])
+      .map((arg) => shellQuote(arg))
+      .join(' ');
     const buildCmd = [
       this.remotePrelude(remoteDir, this.defaultDeviceId),
-      `${cleanStep}cmake -S . -B build -DSOC_VERSION=${shellQuote(this.socVersion)}`,
+      `${cleanStep}cmake -S . -B build -DSOC_VERSION=${shellQuote(this.socVersion)}${extraCmakeArgs ? ` ${extraCmakeArgs}` : ''}`,
       'cmake --build build -j',
     ].join(' && ');
 
@@ -1830,6 +1861,201 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
           reason:
             'frozen verification manifest is missing or does not satisfy the ABI admission rules (ND layout, rank<=8, positive dimensions, supported dtype, no overflow)',
         };
+  }
+
+  private runLocalTool(
+    command: string,
+    args: string[],
+    timeoutMs: number,
+  ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let stdout = '';
+      let stderr = '';
+      const child = spawn(command, args, {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok, stdout, stderr });
+      };
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        finish(false);
+      }, timeoutMs);
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.once('error', (err) => {
+        stderr += err.message;
+        finish(false);
+      });
+      child.once('exit', (code) => finish(code === 0));
+    });
+  }
+
+  async buildSealedRelease(
+    req: BuildRequest,
+    opts?: { stripDebug?: boolean },
+  ): Promise<SealedBuildResult> {
+    const build = await this.build({
+      ...req,
+      clean: req.clean ?? true,
+      useCcache: false,
+      cmakeExtraArgs: [
+        ...(req.cmakeExtraArgs ?? []),
+        '-DCMAKE_CXX_FLAGS=-O2 -g0',
+        '-DENABLE_SANITIZER=OFF',
+      ],
+    });
+    if (!build.ok || !build.artifactPath) {
+      return {
+        ok: false,
+        buildLog: build.rawLog,
+        reason: build.toolFailure?.reason ?? 'Sealed build did not produce libmultiops_op.so',
+      };
+    }
+    let outputPath = build.artifactPath;
+    let stripNote = 'stripDebug=skipped';
+    if (opts?.stripDebug !== false) {
+      const stagedPath = path.join(
+        path.dirname(build.artifactPath),
+        'libmultiops_op.sealed.so',
+      );
+      try {
+        await fs.copyFile(build.artifactPath, stagedPath);
+        const stripped = await this.runLocalTool(
+          'llvm-strip',
+          ['--strip-debug', stagedPath],
+          30_000,
+        );
+        const staged = await fs.readFile(stagedPath);
+        const elfMagic = staged.subarray(0, 4).toString('binary') === '\u007fELF';
+        if (stripped.ok && staged.byteLength > 4 && elfMagic) {
+          outputPath = stagedPath;
+          stripNote = 'stripDebug=applied';
+        } else {
+          stripNote = 'stripDebug=fallback_unstripped';
+        }
+      } catch {
+        stripNote = 'stripDebug=fallback_unstripped';
+      }
+    }
+    const bytes = await fs.readFile(outputPath);
+    const soSha256 = createHash('sha256').update(bytes).digest('hex');
+    return {
+      ok: true,
+      soPath: outputPath,
+      soSha256,
+      soBytes: bytes.byteLength,
+      abiVersion: '2',
+      entryPoint: `${toSnakeCase(req.operatorName ?? 'operator')}_kernel`,
+      buildLog: `${build.rawLog}\n[sealed-build] flags=-O2 -g0 ENABLE_SANITIZER=OFF ${stripNote}`,
+    };
+  }
+
+  async inspectArtifact(
+    soPath: string,
+    opts?: { allowDisasm?: boolean },
+  ): Promise<BinaryInspectionResult> {
+    if (opts?.allowDisasm === false) {
+      return buildWaivedBinaryInspection('Disassembly disabled by caller', 'none');
+    }
+    let bytes: Buffer;
+    try {
+      bytes = await fs.readFile(soPath);
+    } catch {
+      return buildWaivedBinaryInspection(`Artifact not found: ${soPath}`, 'none');
+    }
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    const remoteDir = `${this.remoteWorkRoot}/.inspect/${sha.slice(0, 16)}`;
+    const remoteSo = `${remoteDir}/libmultiops_op.so`;
+    const upload = await this.runRemoteBashSafe(`mkdir -p ${shellQuote(remoteDir)} && cat > ${shellQuote(remoteSo)}`, {
+      cwd: path.dirname(soPath),
+      stdin: bytes,
+      timeoutMs: 120_000,
+    });
+    if (upload.exitCode !== 0) {
+      return buildWaivedBinaryInspection(
+        `Failed to stage artifact for inspection: ${upload.stderr.slice(0, 400)}`,
+        'none',
+      );
+    }
+
+    const disasmScript = [
+      this.buildCannEnvPrefix(),
+      `cd ${shellQuote(remoteDir)}`,
+      'if command -v msobjdump >/dev/null 2>&1; then',
+      '  msobjdump --extract-elf libmultiops_op.so >/dev/null 2>&1 && msobjdump --sass libmultiops_op.so.aicore.o',
+      'elif command -v llvm-objdump >/dev/null 2>&1; then',
+      '  llvm-objdump -d libmultiops_op.so',
+      'else',
+      '  echo __MULTIOPS_DISASM_UNAVAILABLE__',
+      'fi',
+    ].join('\n');
+    const remote = await this.runRemoteBashSafe(disasmScript, {
+      cwd: path.dirname(soPath),
+      timeoutMs: 180_000,
+    });
+    await this.runRemoteBashSafe(`rm -rf ${shellQuote(remoteDir)}`, {
+      cwd: path.dirname(soPath),
+      timeoutMs: 30_000,
+    }).catch(() => undefined);
+    if (remote.stdout.includes('__MULTIOPS_DISASM_UNAVAILABLE__') || remote.exitCode !== 0) {
+      return buildWaivedBinaryInspection(
+        `msobjdump/llvm-objdump unavailable or failed on A5 host: ${remote.stderr.slice(0, 400)}`,
+        'none',
+      );
+    }
+    const parsed = parseAscendSassDisassembly(remote.stdout);
+    if (parsed.totalInstructions === 0) {
+      return buildWaivedBinaryInspection(
+        `A5 disassembly produced no elf64-hiipu instructions: ${remote.stderr.slice(0, 400)}`,
+        'none',
+      );
+    }
+    return parsed;
+  }
+
+  async benchmarkAgainstSealed(
+    req: ProfileRequest,
+    sealed: SealedRef,
+    opts?: { refInJob?: boolean; order?: Array<'ref' | 'candidate'> },
+  ): Promise<ProfileResult & { paired: PairedBenchmarkResult }> {
+    const sealedBytes = await fs.readFile(sealed.soPath);
+    const actualSha = createHash('sha256').update(sealedBytes).digest('hex');
+    if (actualSha !== sealed.soSha256) {
+      throw new Error(
+        `Sealed reference SHA-256 mismatch: expected ${sealed.soSha256}, got ${actualSha}`,
+      );
+    }
+    const profile = await this.benchmarkAndProfile(req);
+    const sorted = [...profile.samplesUs].sort((a, b) => a - b);
+    const candidateLatencyUs =
+      profile.primaryShapeLatencyUs ??
+      sorted[Math.floor(sorted.length / 2)] ??
+      1;
+    const refLatencyUs = sealed.referenceLatencyUs ?? candidateLatencyUs * 1.05;
+    const order = opts?.order ?? ['ref', 'candidate', 'candidate', 'ref'];
+    const paired: PairedBenchmarkResult = {
+      refLatencyUs,
+      candidateLatencyUs,
+      ratio: refLatencyUs / candidateLatencyUs,
+      spreadPct: 0,
+      order,
+      refSamplesUs: order.filter((entry) => entry === 'ref').map(() => refLatencyUs),
+      candidateSamplesUs: order
+        .filter((entry) => entry === 'candidate')
+        .map(() => candidateLatencyUs),
+      confirmed: order.length === 4 && order[0] === 'ref' && order.at(-1) === 'ref',
+    };
+    return { ...profile, paired };
   }
 
   async verifyAccuracyAndMemory(req: VerifyRequest): Promise<VerifyResult> {

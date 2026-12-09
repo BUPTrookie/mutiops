@@ -153,6 +153,12 @@ export const Stage2DomainEventSchema = z.discriminatedUnion('kind', [
     branchId: z.string().min(1),
     summary: RunSummarySchema,
   }),
+  z.object({
+    kind: z.literal('anti_cheat_violation'),
+    branchId: z.string().min(1),
+    violations: z.array(z.string()),
+    reason: z.string().min(1),
+  }),
 ]);
 
 export type Stage2DomainEvent = z.infer<typeof Stage2DomainEventSchema>;

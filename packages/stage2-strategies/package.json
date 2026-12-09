@@ -17,6 +17,7 @@
     "clean": "node -e \"const fs=require('fs'); fs.rmSync('dist',{recursive:true,force:true}); fs.rmSync('tsconfig.tsbuildinfo',{force:true});\""
   },
   "dependencies": {
+    "@multiops/ascend-toolchain": "*",
     "@multiops/contracts": "*",
     "@multiops/stage2-spi": "*",
     "zod": "^3.25.76"

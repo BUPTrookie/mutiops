@@ -87,6 +87,10 @@ export interface AgentTaskEnvelope {
   role: AgentRole;
   workingDirectory: string;
   readOnlyPaths: string[];
+  /** Explicit host-enforced deny-list for source/config paths that must never be read. */
+  deniedReadPaths?: string[];
+  /** Glob-style deny-list applied by harness prompts and host-side anti-cheat scans. */
+  deniedGlobs?: string[];
   permissionMode: AgentPermissionMode;
   modelOverride?: string;
   resumeSessionId?: string;

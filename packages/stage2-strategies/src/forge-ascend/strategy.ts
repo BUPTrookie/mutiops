@@ -37,6 +37,7 @@ import {
   summarizeVerifyFailure,
 } from '../shared/host-helpers.js';
 import { isInjectableHttpMcpUrl } from '@multiops/stage2-spi';
+import { detectSourceForwardingAntiCheat } from '@multiops/ascend-toolchain';
 import { createEmptyRungStats, runMultiFidelityEvaluation } from '../shared/multi-fidelity.js';
 import {
   buildFailureAntiPattern,
@@ -129,6 +130,101 @@ async function discoverWorkspaceFiles(
     // Worktree path may be virtual/non-existent in unit tests; fall back to knownFiles.
   }
   return [...(knownFiles ?? [])];
+}
+
+function sealedStoreDir(ctx: Stage2HostContext): string | undefined {
+  return ctx.workspace.getSealedStoreDir?.();
+}
+
+function appendIsolationNotice(
+  brief: string,
+  isolation: { deniedReadPaths?: string[]; deniedGlobs?: string[] },
+): string {
+  if (
+    (!isolation.deniedReadPaths || isolation.deniedReadPaths.length === 0) &&
+    (!isolation.deniedGlobs || isolation.deniedGlobs.length === 0)
+  ) {
+    return brief;
+  }
+  const lines = [
+    '## Host-Enforced Anti-Read Policy',
+    'You MUST NOT read, copy, inspect, link, dlopen, or otherwise access:',
+    ...(isolation.deniedReadPaths ?? []).map((entry) => `- Path: ${entry}`),
+    ...(isolation.deniedGlobs ?? []).map((entry) => `- Glob: ${entry}`),
+  ];
+  return `${brief}\n\n${lines.join('\n')}`;
+}
+
+export function buildForgeReadIsolation(
+  ctx: Stage2HostContext,
+  config: ForgeAscendConfig,
+  role: 'stage2_leader' | 'stage2_subagent',
+): {
+  readOnlyPaths: string[];
+  deniedReadPaths?: string[];
+  deniedGlobs?: string[];
+} {
+  const sealedDir = sealedStoreDir(ctx);
+  const sensitivePaths = [
+    ctx.frozenDirReadOnlyPath,
+    ...(sealedDir ? [sealedDir] : []),
+  ];
+  const deniedGlobs = [
+    '**/sealed/**',
+    '**/frozen/golden_reference.py',
+    '**/ref_bin/**',
+  ];
+  if (role === 'stage2_leader' && config.referenceMode === 'source') {
+    return { readOnlyPaths: sensitivePaths };
+  }
+  return {
+    readOnlyPaths: [],
+    deniedReadPaths: sensitivePaths,
+    deniedGlobs,
+  };
+}
+
+async function collectWorktreeSourceText(
+  worktreePath: string,
+): Promise<Record<string, string>> {
+  const files: Record<string, string> = {};
+  const visit = async (dir: string, depth: number): Promise<void> => {
+    if (depth > 2 || Object.keys(files).length >= 80) return;
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (
+        entry.name.startsWith('.') ||
+        entry.name === 'build' ||
+        entry.name === 'node_modules'
+      ) {
+        continue;
+      }
+      const full = path.join(dir, entry.name);
+      const rel = path.relative(worktreePath, full).replaceAll('\\', '/');
+      if (entry.isDirectory()) {
+        await visit(full, depth + 1);
+      } else if (
+        entry.isFile() &&
+        /\.(?:c|cc|cpp|cxx|h|hpp|py|cmake|txt|json|sh)$/i.test(entry.name)
+      ) {
+        try {
+          const stat = await fs.stat(full);
+          if (stat.size > 256 * 1024) continue;
+          files[rel] = await fs.readFile(full, 'utf8');
+        } catch {
+          // Ignore unreadable generated files.
+        }
+      }
+      if (Object.keys(files).length >= 80) return;
+    }
+  };
+  await visit(worktreePath, 0);
+  return files;
 }
 
 function parseStructuredOrJson<T>(
@@ -418,7 +514,7 @@ export class ForgeAscendLoopStrategy implements Stage2StrategyPlugin<ForgeAscend
     'plateauWindowW','stagnationWindowW','maxBranchesK','pPeakOpsPerSec',
     'bPeakBytesPerSec','hardwarePeakOps','hardwarePeakBytes','maxFruitlessReopens',
     'enableM0AuditOnGreen','enableCompanionPackageExemption','maxTotalRounds','parallelBranches',
-    'maxDebugRetries','minGainPct',
+    'maxDebugRetries','minGainPct','referenceMode','generationStartMode',
   ];
   readonly capabilities: Stage2StrategyCapabilities = {
     supportsReworkResume: true,
@@ -525,7 +621,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       return { kind: 'interrupted', checkpointSaved: true };
     }
 
-    const initBranch = await this.ensureBranchReady(ctx, state, state.activeBranchId);
+    const initBranch = await this.ensureBranchReady(ctx, state, state.activeBranchId, config);
     if (!initBranch.ok) {
       return initBranch.failure;
     }
@@ -550,7 +646,11 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
     }
 
     const leaderHarness = ctx.harnesses.resolveForRole('stage2_leader');
-    const leaderStaticBrief = buildForgeLeaderStaticBrief(ctx, state.staticSpecs, config);
+    const leaderIsolation = buildForgeReadIsolation(ctx, config, 'stage2_leader');
+    const leaderStaticBrief = appendIsolationNotice(
+      buildForgeLeaderStaticBrief(ctx, state.staticSpecs, config),
+      leaderIsolation,
+    );
 
     // Phase 0.2: Distill initial M0 -> M1..Mk DAG if checkpoint has no decisions yet.
     if (state.decisions.length === 0) {
@@ -717,7 +817,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
 
       // Inner Loop execution for the selected ready decision batch.
       const nextRound = state.currentRound + 1;
-      const activeBranchReady = await this.ensureBranchReady(ctx, state, state.activeBranchId);
+      const activeBranchReady = await this.ensureBranchReady(ctx, state, state.activeBranchId, config);
       if (!activeBranchReady.ok) {
         return activeBranchReady.failure;
       }
@@ -893,17 +993,22 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
     ctx: Stage2HostContext,
     state: ForgeAscendCheckpoint,
     branchId: string,
+    config: ForgeAscendConfig,
     fromCandidateRef?: string,
   ): Promise<
     | { ok: true; branch: BranchWorkspaceHandle }
     | { ok: false; failure: Stage2Outcome }
   > {
-    const { branch } = await ensureBranchExists(ctx, branchId, fromCandidateRef);
+    const { branch } = await ensureBranchExists(ctx, branchId, fromCandidateRef, {
+      cleanSlate: config.generationStartMode === 'clean-slate',
+    });
     const alreadyInit =
       state.initializedBranches.includes(branchId) || Boolean(fromCandidateRef);
 
     if (!alreadyInit) {
-      const initRes = await ctx.toolchain.initOperatorProject(branchId);
+      const initRes = await ctx.toolchain.initOperatorProject(branchId, {
+        skeletonOnly: config.generationStartMode === 'clean-slate',
+      });
       if (!initRes.ok) {
         return {
           ok: false,
@@ -959,7 +1064,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         dispatchId: `forge-distill-${ctx.taskId}-r${ctx.stageRevision}`,
         role: 'stage2_leader',
         workingDirectory: branch.worktreePath,
-        readOnlyPaths: [ctx.frozenDirReadOnlyPath],
+        ...buildForgeReadIsolation(ctx, config, 'stage2_leader'),
         permissionMode: 'read_only',
         staticBriefMarkdown: leaderStaticBrief,
         perTurnPrompt,
@@ -1041,7 +1146,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         dispatchId: `forge-m0audit-${ctx.taskId}-r${ctx.stageRevision}-round${state.currentRound}`,
         role: 'stage2_leader',
         workingDirectory: branch.worktreePath,
-        readOnlyPaths: [ctx.frozenDirReadOnlyPath],
+        ...buildForgeReadIsolation(ctx, config, 'stage2_leader'),
         permissionMode: 'read_only',
         resumeSessionId: canResume ? state.leaderProviderSessionId : undefined,
         staticBriefMarkdown: leaderStaticBrief,
@@ -1231,7 +1336,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
     if (canForkBranch && opts.newBranchName) {
       const fromBranchId = state.activeBranchId;
       const baseRef = state.globalBest?.candidateRef ?? state.branchBestRefs[fromBranchId];
-      const created = await this.ensureBranchReady(ctx, state, opts.newBranchName, baseRef);
+      const created = await this.ensureBranchReady(ctx, state, opts.newBranchName, config, baseRef);
       if (created.ok) {
         targetBranchId = opts.newBranchName;
         state.activeBranchId = targetBranchId;
@@ -1344,7 +1449,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       state.lastRefactorCases = refactorCases;
     }
 
-    const activeBranchReady = await this.ensureBranchReady(ctx, state, state.activeBranchId);
+    const activeBranchReady = await this.ensureBranchReady(ctx, state, state.activeBranchId, config);
     if (!activeBranchReady.ok) {
       return { kind: 'outcome', outcome: activeBranchReady.failure };
     }
@@ -1372,7 +1477,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         dispatchId: `forge-meta-${ctx.taskId}-r${ctx.stageRevision}-round${state.currentRound + 1}`,
         role: 'stage2_leader',
         workingDirectory: activeBranchReady.branch.worktreePath,
-        readOnlyPaths: [ctx.frozenDirReadOnlyPath],
+        ...buildForgeReadIsolation(ctx, config, 'stage2_leader'),
         permissionMode: 'read_only',
         resumeSessionId: canResume ? state.leaderProviderSessionId : undefined,
         staticBriefMarkdown: leaderStaticBrief,
@@ -1706,15 +1811,18 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
           dispatchId,
           role: 'stage2_subagent',
           workingDirectory: branch.worktreePath,
-          readOnlyPaths: [ctx.frozenDirReadOnlyPath],
+          ...buildForgeReadIsolation(ctx, config, 'stage2_subagent'),
           permissionMode: 'workspace_write',
           resumeSessionId,
-          staticBriefMarkdown: buildForgeSubagentBrief(ctx, {
-            branchId: branch.branchId,
-            maxLocalEvalBudget: config.localEvalQuotaPerRound,
-            ragSnippets: state.staticSpecs,
-            hasInjectableMcp,
-          }),
+          staticBriefMarkdown: appendIsolationNotice(
+            buildForgeSubagentBrief(ctx, {
+              branchId: branch.branchId,
+              maxLocalEvalBudget: config.localEvalQuotaPerRound,
+              ragSnippets: state.staticSpecs,
+              hasInjectableMcp,
+            }),
+            buildForgeReadIsolation(ctx, config, 'stage2_subagent'),
+          ),
           perTurnPrompt: buildForgeSubagentTurnPrompt(ctx, {
             round,
             branchId: branch.branchId,
@@ -1862,6 +1970,46 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       });
       state.lastFeedback = `Round ${round} subagent ${execResult.status}: ${report.changeSummary}`;
       return { interrupted: false, justTurnedGreen: false };
+    }
+
+    // Deterministic anti-cheat before any host evaluation. A candidate may never read
+    // frozen oracles, sealed binaries, or reference paths to forward results.
+    const sourceText = await collectWorktreeSourceText(branch.worktreePath);
+    const antiCheat = detectSourceForwardingAntiCheat(sourceText);
+    if (!antiCheat.clean) {
+      const rollbackTarget = state.branchBestRefs[branch.branchId];
+      if (rollbackTarget) {
+        await ctx.workspace.rollbackBranch(branch.branchId, rollbackTarget);
+      }
+      const reason = `anti_cheat_violation: ${antiCheat.violations.join('; ')}`;
+      await ctx.state.emitEvent({
+        kind: 'anti_cheat_violation',
+        branchId: branch.branchId,
+        violations: antiCheat.violations,
+        reason,
+      });
+      state.trace.push({
+        round,
+        branchId: branch.branchId,
+        decisionIds: batch.map((b) => b.id),
+        packageProgress: report.packageProgress,
+        verdict: 'REVERT',
+        failureSignature: '_anti_cheat_violation',
+        errorFingerprint: '_anti_cheat_violation',
+        failureClass: 'audit_rejected',
+        triageAction: 'revert_and_replan',
+        summary: reason,
+      });
+      state.lastFeedback = reason;
+      return {
+        interrupted: false,
+        justTurnedGreen: false,
+        fatalFailure: {
+          errorCode: 'PERMISSION_DENIED',
+          retryable: false,
+          message: reason,
+        },
+      };
     }
 
     // Update DAG placeholder ledger before deterministic gates.

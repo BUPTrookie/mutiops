@@ -1,4 +1,12 @@
-import type { BudgetSnapshot, FrozenSpecContract } from '@multiops/contracts';
+import type {
+  BudgetSnapshot,
+  BinaryInspectionResult,
+  FrozenSpecContract,
+  PairedBenchmarkResult,
+  SealedBuildResult,
+  SealedRef,
+} from '@multiops/contracts';
+import { buildWaivedBinaryInspection } from './artifact-inspector.js';
 import type { BudgetTracker } from './budget.js';
 import {
   ScopedMcpToolDispatcher,
@@ -189,6 +197,78 @@ export class MeteredToolchainService {
     return this.port.build({
       ...req,
       signal: combineSignals(req.signal, this.budget.wallClockSignal),
+    });
+  }
+
+  async buildSealedRelease(
+    req: BuildRequest,
+    opts?: { stripDebug?: boolean },
+  ): Promise<SealedBuildResult> {
+    if (!this.port.buildSealedRelease) {
+      return {
+        ok: false,
+        buildLog: '',
+        reason: 'Sealed-release build is not supported by the configured toolchain',
+      };
+    }
+    return this.port.buildSealedRelease(
+      { ...req, signal: combineSignals(req.signal, this.budget.wallClockSignal) },
+      opts,
+    );
+  }
+
+  async inspectArtifact(
+    soPath: string,
+    opts?: { allowDisasm?: boolean },
+  ): Promise<BinaryInspectionResult> {
+    if (!this.port.inspectArtifact) {
+      return buildWaivedBinaryInspection(
+        'Artifact inspection is not supported by the configured toolchain',
+      );
+    }
+    return this.port.inspectArtifact(soPath, opts);
+  }
+
+  async benchmarkAgainstSealed(
+    req: ProfileRequest,
+    sealed: SealedRef,
+    opts?: { refInJob?: boolean; order?: Array<'ref' | 'candidate'> },
+    ownerTag = `profile:${req.contract.taskId}`,
+  ): Promise<ProfileResult & { paired: PairedBenchmarkResult }> {
+    const signal = combineSignals(req.signal, this.budget.wallClockSignal);
+    const operationId = this.nextOperationId('profile', ownerTag, req.operationId);
+    return this.withChargedOperation(operationId, 'profile', ownerTag, signal, async (lease) => {
+      const enriched = {
+        ...req,
+        pPeakOpsPerSec: req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec,
+        bPeakBytesPerSec: req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec,
+        deviceEnv: { ...req.deviceEnv, ...lease.env },
+        signal,
+      };
+      if (this.port.benchmarkAgainstSealed) {
+        return this.port.benchmarkAgainstSealed(enriched, sealed, opts);
+      }
+      const profile = await this.port.benchmarkAndProfile(enriched);
+      const sorted = [...profile.samplesUs].sort((a, b) => a - b);
+      const candidateLatencyUs =
+        profile.primaryShapeLatencyUs ?? sorted[Math.floor(sorted.length / 2)] ?? 1;
+      const refLatencyUs = sealed.referenceLatencyUs ?? candidateLatencyUs;
+      const order = opts?.order ?? ['ref', 'candidate', 'candidate', 'ref'];
+      return {
+        ...profile,
+        paired: {
+          refLatencyUs,
+          candidateLatencyUs,
+          ratio: refLatencyUs / candidateLatencyUs,
+          spreadPct: 0,
+          order,
+          refSamplesUs: order.filter((entry) => entry === 'ref').map(() => refLatencyUs),
+          candidateSamplesUs: order
+            .filter((entry) => entry === 'candidate')
+            .map(() => candidateLatencyUs),
+          confirmed: false,
+        },
+      };
     });
   }
 

@@ -9,6 +9,7 @@ export * from './mcp-relay.js';
 export * from './metered-toolchain.js';
 export * from './mock-runner.js';
 export * from './cann-parsers.js';
+export * from './artifact-inspector.js';
 export * from './python-scripts.js';
 export * from './real-cann-runner.js';
 export * from './generic-a5-harness.js';

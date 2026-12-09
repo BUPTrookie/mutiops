@@ -93,7 +93,6 @@ export function formatFrozenContractMarkdown(
     `- Theoretical Cost: ops=${contract.theoreticalCost.ops}, minBytes=${contract.theoreticalCost.minBytes}, dominantUnit=${contract.theoreticalCost.dominantUnit}`,
     `- Accuracy Policy: tau=${contract.accuracyPolicy.tau}, delta=${contract.accuracyPolicy.delta}, eta=${contract.accuracyPolicy.eta}, k=${contract.accuracyPolicy.k}, kRmse=${contract.accuracyPolicy.kRmse}, epsRmse=${contract.accuracyPolicy.epsRmse}, epsEb=${contract.accuracyPolicy.epsEb}`,
     `- Delivery Mode: ${deliveryText}`,
-    `- Read-Only Frozen Dir: ${frozenDirReadOnlyPath} (golden=${contract.frozenFiles.goldenScriptRelPath}, cases=${contract.frozenFiles.testCasesRelPath})`,
   ].join('\n');
 }
 
@@ -348,17 +347,18 @@ export async function ensureBranchExists(
   ctx: Stage2HostContext,
   branchId: string,
   fromCandidateRef?: string,
+  opts?: { cleanSlate?: boolean },
 ) {
   const existing = await ctx.workspace.listBranches();
   const found = existing.find((b) => b.branchId === branchId);
   if (found) {
     return { branch: found, created: false };
   }
-  const branch = await ctx.workspace.createBranch(branchId, fromCandidateRef);
+  const branch = await ctx.workspace.createBranch(branchId, fromCandidateRef, opts);
   await ctx.state.emitEvent({
     kind: 'branch.created',
     branchId: branch.branchId,
-    fromCandidateRef,
+    ...(fromCandidateRef && opts?.cleanSlate !== true ? { fromCandidateRef } : {}),
     reason: `Initialized branch ${branchId}`,
   });
   return { branch, created: true };

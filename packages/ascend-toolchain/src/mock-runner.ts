@@ -8,15 +8,23 @@ import {
   type AccuracyCaseResult,
   type AccuracyPolicy,
   type AccuracyResult,
+  type BinaryInspectionResult,
   type FidelityRung,
   type FrozenSpecContract,
+  type PairedBenchmarkResult,
   type PrimaryBottleneck,
   type ProfilingBottleneckSummary,
   type SanitizerIssue,
   type SanitizerIssueKind,
   type SanitizerResult,
+  type SealedBuildResult,
+  type SealedRef,
   type VerificationEvidence,
 } from '@multiops/contracts';
+import {
+  buildWaivedBinaryInspection,
+  parseAscendSassDisassembly,
+} from './artifact-inspector.js';
 import { buildCaseManifest, type ManifestCase } from './case-manifest.js';
 import { computeSourceSetSha256 } from './runner-driver.js';
 import type {
@@ -181,6 +189,31 @@ async function copyWorkspaceCleanly(srcDir: string, destDir: string): Promise<vo
   };
 
   await copyRecursive(srcDir, destDir);
+}
+
+function buildSkeletonOnlyKernelSource(operatorName: string, snakeName: string): string {
+  const className = toKernelClassName(operatorName);
+  return `#include "kernel_operator.h"
+#include "../op_host/${snakeName}_tiling.h"
+
+using namespace AscendC;
+
+// [PLACEHOLDER: m0_kernel_architecture]
+// Clean-slate mode intentionally omits a working baseline computation body.
+class ${className} {
+public:
+  __aicore__ inline ${className}() {}
+  __aicore__ inline void Init(GM_ADDR, GM_ADDR, GM_ADDR, uint32_t, uint32_t) {}
+  __aicore__ inline void Process() {}
+};
+
+extern "C" __global__ __aicore__ void ${snakeName}_custom(
+    GM_ADDR x, GM_ADDR y, GM_ADDR z, GM_ADDR workspace, GM_ADDR tiling) {
+  (void)x; (void)y; (void)z; (void)workspace; (void)tiling;
+  ${className} op;
+  op.Process();
+}
+`;
 }
 
 function buildSkeletonKernelSource(operatorName: string, snakeName: string): string {
@@ -677,7 +710,9 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
     const filesToWrite: Array<{ relPath: string; content: string }> = [
       {
         relPath: kernelRelPath,
-        content: buildSkeletonKernelSource(req.contract.operatorName, snakeName),
+        content: req.skeletonOnly
+          ? buildSkeletonOnlyKernelSource(req.contract.operatorName, snakeName)
+          : buildSkeletonKernelSource(req.contract.operatorName, snakeName),
       },
       {
         relPath: tilingRelPath,
@@ -781,6 +816,96 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
       diagnostics: [],
       rawLog: `[mock-bisheng] Build succeeded (${kernelFiles.length} kernel file(s), ccacheHitRate=${ccacheHitRate.toFixed(2)})`,
     };
+  }
+
+  async buildSealedRelease(
+    req: BuildRequest,
+    _opts?: { stripDebug?: boolean },
+  ): Promise<SealedBuildResult> {
+    const build = await this.build(req);
+    if (!build.ok) {
+      return { ok: false, buildLog: build.rawLog, reason: 'Mock build failed' };
+    }
+    const soPath = path.join(req.workDir, 'build', 'libmultiops_op.so');
+    await fs.mkdir(path.dirname(soPath), { recursive: true });
+    const bytes = Buffer.from(
+      `MOCK_ELF64_HIIPU\noperator=${req.operatorName ?? 'operator'}\n`,
+      'utf8',
+    );
+    await fs.writeFile(soPath, bytes);
+    return {
+      ok: true,
+      soPath,
+      soSha256: createHash('sha256').update(bytes).digest('hex'),
+      soBytes: bytes.byteLength,
+      abiVersion: '2',
+      entryPoint: `${toSnakeCase(req.operatorName ?? 'operator')}_kernel`,
+      buildLog: `${build.rawLog}\n[mock-sealed] -O2 -g0 ENABLE_SANITIZER=OFF`,
+    };
+  }
+
+  async inspectArtifact(
+    soPath: string,
+    opts?: { allowDisasm?: boolean },
+  ): Promise<BinaryInspectionResult> {
+    if (opts?.allowDisasm === false) {
+      return buildWaivedBinaryInspection('Disassembly disabled by caller', 'none');
+    }
+    try {
+      await fs.access(soPath);
+    } catch {
+      return buildWaivedBinaryInspection(`Artifact not found: ${soPath}`, 'none');
+    }
+    return parseAscendSassDisassembly(
+      [
+        `${path.basename(soPath)}:\tfile format elf64-hiipu`,
+        '',
+        'Disassembly of section .text:',
+        '',
+        '0000000000000000 <mock_kernel>:',
+        '       0:\t02004880\tMOV\tX0, PARA_BASE',
+        '       4:\t08c00000\tDC_PRELOADI\t[X0], #0',
+        '       8:\t0cca0520\tLDP.b64\tX5, X10, [X0], #16',
+        '       c:\t15c00033\tMOVEMASK\tMASK[1], X0 <mock_kernel+0x1>',
+        '      10:\t003bd781\tSET_FLAG\tPIPE_MTE2, PIPE_V',
+        '      14:\t003bd782\tWAIT_FLAG\tPIPE_MTE2, PIPE_V',
+        '      18:\t02e00900\tMOV\tLOOP_SIZE_UBTOOUT, X0',
+      ].join('\n'),
+    );
+  }
+
+  async benchmarkAgainstSealed(
+    req: ProfileRequest,
+    sealed: SealedRef,
+    opts?: { refInJob?: boolean; order?: Array<'ref' | 'candidate'> },
+  ): Promise<ProfileResult & { paired: PairedBenchmarkResult }> {
+    const profile = await this.benchmarkAndProfile(req);
+    const candidateLatencyUs = profile.profiling.medianLatencyUs;
+    const refLatencyUs = sealed.referenceLatencyUs ?? candidateLatencyUs * 1.05;
+    const order = opts?.order ?? ['ref', 'candidate', 'candidate', 'ref'];
+    const refSamplesUs = order
+      .filter((entry) => entry === 'ref')
+      .map((_entry, index) => refLatencyUs * (1 + (index === 0 ? -0.01 : 0.01)));
+    const candidateSamplesUs = order
+      .filter((entry) => entry === 'candidate')
+      .map((_entry, index) => candidateLatencyUs * (1 + (index === 0 ? -0.005 : 0.005)));
+    const spreadPct =
+      refSamplesUs.length > 1
+        ? ((Math.max(...refSamplesUs) - Math.min(...refSamplesUs)) /
+            Math.min(...refSamplesUs)) *
+          100
+        : 0;
+    const paired: PairedBenchmarkResult = {
+      refLatencyUs,
+      candidateLatencyUs,
+      ratio: refLatencyUs / candidateLatencyUs,
+      spreadPct,
+      order,
+      refSamplesUs,
+      candidateSamplesUs,
+      confirmed: order.length === 4 && order[0] === 'ref' && order.at(-1) === 'ref',
+    };
+    return { ...profile, paired };
   }
 
   async verifyAccuracyAndMemory(req: VerifyRequest): Promise<VerifyResult> {

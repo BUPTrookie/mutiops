@@ -104,6 +104,7 @@ export function buildForgeLeaderStaticBrief(
       `- enableRag: ${config.enableRag}`,
       `- enableM0AuditOnGreen: ${config.enableM0AuditOnGreen}`,
       `- enableCompanionPackageExemption: ${config.enableCompanionPackageExemption}`,
+      `- referenceMode: ${config.referenceMode}, generationStartMode: ${config.generationStartMode}`,
       `- plateauWindowW: ${config.plateauWindowW}, minGainPct: ${config.minGainPct}%`,
       `- maxFruitlessReopens: ${config.maxFruitlessReopens}, maxBranchesK: ${config.maxBranchesK}`,
       `- pPeakOpsPerSec: ${config.pPeakOpsPerSec.toExponential(2)}, bPeakBytesPerSec: ${config.bPeakBytesPerSec.toExponential(2)}`,

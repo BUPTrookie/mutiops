@@ -18,6 +18,7 @@ import { prepareMcpInjection } from '../mcp-config.js';
 import { resolveWindowsExecutable } from '../process-tree.js';
 import {
   AsyncEventQueue,
+  appendReadIsolationPolicy,
   buildModelCliArgs,
   buildPermissionCliArgs,
   buildReasoningEffortCliArgs,
@@ -82,7 +83,10 @@ class StreamJsonHarnessInstance implements AgentHarnessInstance {
 
     const brief = await prepareBriefDelivery({
       config: this.profile.briefDelivery,
-      staticBriefMarkdown: envelope.staticBriefMarkdown,
+      staticBriefMarkdown: appendReadIsolationPolicy(
+        envelope.staticBriefMarkdown,
+        envelope,
+      ),
       perTurnPrompt: envelope.perTurnPrompt,
       workingDirectory: envelope.workingDirectory,
       dispatchId: envelope.dispatchId,

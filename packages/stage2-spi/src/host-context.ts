@@ -20,6 +20,10 @@ import type {
   RooflineMetrics,
   SanitizerResult,
   Stage2DomainEvent,
+  SealedRef,
+  SealedBuildResult,
+  BinaryInspectionResult,
+  PairedBenchmarkResult,
 } from '@multiops/contracts';
 import type { AgentHarnessInstance, ScopedMcpEndpoint } from './harness.js';
 
@@ -227,14 +231,42 @@ export interface AbortReason {
 }
 
 /**
+ * Host request to seal a compiled reference generation outside branch worktrees.
+ */
+export interface SealGenerationRequest {
+  genId: string;
+  soPath?: string;
+  soBytes?: Uint8Array;
+  sourceCandidateRef?: string;
+  sourceCommitSha?: string;
+  frozenManifestSha256?: string;
+  entryPoint?: string;
+  abiVersion?: string;
+  socVersion?: string;
+  npuArch?: string;
+  cannVersion?: string;
+  referenceLatencyUs?: number;
+  inspection?: BinaryInspectionResult;
+  disasmText?: string;
+  sourceFiles?: Record<string, string>;
+  provenance?: Record<string, unknown>;
+}
+
+/**
  * Host port 1: isolated branch workspace and Git hidden-ref candidate management.
  */
 export interface Stage2WorkspacePort {
-  createBranch(branchId: string, fromCandidateRef?: string): Promise<BranchWorkspaceHandle>;
+  createBranch(
+    branchId: string,
+    fromCandidateRef?: string,
+    opts?: { cleanSlate?: boolean },
+  ): Promise<BranchWorkspaceHandle>;
   listBranches(): Promise<BranchWorkspaceHandle[]>;
   commitCandidate(branchId: string, meta: CandidateCommitMeta): Promise<CandidateSnapshot>;
   rollbackBranch(branchId: string, toCandidateRef: string): Promise<void>;
   diffCandidates(baseRef: string, targetRef: string): Promise<UnifiedDiffResult>;
+  sealGeneration?(req: SealGenerationRequest): Promise<SealedRef>;
+  getSealedStoreDir?(): string;
 }
 
 /**
@@ -263,8 +295,24 @@ export interface ToolchainProfileOptions {
  * Host port 2: deterministic Ascend toolchain execution with NPU leases and budget metering.
  */
 export interface Stage2ToolchainPort {
-  initOperatorProject(branchId: string): Promise<InitProjectResult>;
+  initOperatorProject(
+    branchId: string,
+    opts?: { skeletonOnly?: boolean },
+  ): Promise<InitProjectResult>;
   build(branchId: string, opts?: { clean?: boolean; timeoutMs?: number }): Promise<BuildResult>;
+  buildSealedRelease?(
+    branchId: string,
+    opts?: { stripDebug?: boolean },
+  ): Promise<SealedBuildResult>;
+  benchmarkAgainstSealed?(
+    branchId: string,
+    sealed: SealedRef,
+    opts?: ToolchainProfileOptions & { refInJob?: boolean },
+  ): Promise<ProfileResult & { paired: PairedBenchmarkResult }>;
+  inspectArtifact?(
+    soPath: string,
+    opts?: { allowDisasm?: boolean },
+  ): Promise<BinaryInspectionResult>;
   verifyAccuracyAndMemory(branchId: string, opts?: ToolchainVerifyOptions): Promise<VerifyResult>;
   /** Host-only R1→R2 chain sharing one admission and lease; optional for legacy mocks. */
   verifyWithFidelity?(

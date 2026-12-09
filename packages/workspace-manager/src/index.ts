@@ -38,6 +38,15 @@ export {
   type CandidateCommitMeta,
   type CandidateSnapshot,
   type CandidateTags,
+  type CreateBranchOptions,
   type InitRepoResult,
   type UnifiedDiffResult,
 } from './git-branches.js';
+
+export {
+  SealedArtifactStore,
+  type SealedGenerationIndex,
+  type SealedGenerationIndexEntry,
+  type SealedGenerationManifest,
+  type WriteSealedGenerationInput,
+} from './sealed-store.js';

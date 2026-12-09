@@ -13,6 +13,10 @@ import type {
   ProfilingBottleneckSummary,
   RagSnippet,
   RooflineMetrics,
+  SealedBuildResult,
+  SealedRef,
+  BinaryInspectionResult,
+  PairedBenchmarkResult,
   Stage2DomainEvent,
   TaskMeta,
 } from '@multiops/contracts';
@@ -33,6 +37,7 @@ import type {
   ScopedMcpEndpoint,
   ScopedMcpToolCall,
   ScopedMcpToolResult,
+  SealGenerationRequest,
   Stage2HostContext,
   ToolchainProfileOptions,
   ToolchainVerifyOptions,
@@ -41,6 +46,7 @@ import type {
   VerifyWithFidelityResult,
 } from '@multiops/stage2-spi';
 import {
+  SealedArtifactStore,
   writeFileAtomic,
   type Stage2GitWorkspace,
   type TaskWorkspaceManager,
@@ -191,6 +197,7 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
 
   const taskId = taskMeta.taskId;
   const layout = workspaceManager.getLayout(taskId);
+  const sealedStore = new SealedArtifactStore(layout.stage2Dir);
   const contextDispatchId =
     deps.dispatchId ?? `s2-r${stageRevision}-${crypto.randomUUID().slice(0, 8)}`;
 
@@ -291,28 +298,36 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
     abortSignal,
 
     workspace: {
-      async createBranch(branchId: string, fromCandidateRef?: string): Promise<BranchWorkspaceHandle> {
+      async createBranch(
+        branchId: string,
+        fromCandidateRef?: string,
+        opts?: { cleanSlate?: boolean },
+      ): Promise<BranchWorkspaceHandle> {
         return withGitMutationLock(async () => {
           budgetTracker.registerBranch(branchId);
-          const handle = await gitWorkspace.createBranch(branchId, fromCandidateRef);
+          const handle = await gitWorkspace.createBranch(branchId, fromCandidateRef, opts);
           await deps.stage2Skills?.ensureBranchMounts(handle.worktreePath);
           const nowIso = new Date().toISOString();
           branchCreatedAt.set(branchId, nowIso);
           branchWorktrees.set(branchId, handle.worktreePath);
-          if (fromCandidateRef) {
+          if (fromCandidateRef && opts?.cleanSlate !== true) {
             branchHeadRefs.set(branchId, fromCandidateRef);
           }
           emittedCreatedBranches.add(branchId);
           await emitDomainEvent({
             kind: 'branch.created',
             branchId,
-            ...(fromCandidateRef ? { fromCandidateRef } : {}),
+            ...(fromCandidateRef && opts?.cleanSlate !== true
+              ? { fromCandidateRef }
+              : {}),
           });
           return {
             branchId: handle.branchId,
             worktreePath: handle.worktreePath,
             ...(handle.baseCandidateRef ? { baseCandidateRef: handle.baseCandidateRef } : {}),
-            ...(fromCandidateRef ? { headCandidateRef: fromCandidateRef } : {}),
+            ...(fromCandidateRef && opts?.cleanSlate !== true
+              ? { headCandidateRef: fromCandidateRef }
+              : {}),
             createdAt: nowIso,
           };
         });
@@ -437,14 +452,57 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           deletions,
         };
       },
+
+      getSealedStoreDir(): string {
+        return sealedStore.getSealedRootPath();
+      },
+
+      async sealGeneration(req: SealGenerationRequest): Promise<SealedRef> {
+        const entryPoint =
+          req.entryPoint ??
+          `${frozenContract.operatorName
+            .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+            .replace(/[^a-zA-Z0-9]+/g, '_')
+            .toLowerCase()}_kernel`;
+        return sealedStore.writeSealedGeneration({
+          genId: req.genId,
+          ...(req.soBytes ? { soBytes: req.soBytes } : {}),
+          ...(req.soPath ? { soPath: req.soPath } : {}),
+          abiVersion: req.abiVersion ?? '2',
+          entryPoint,
+          socVersion: req.socVersion ?? taskMeta.environment.npuDeviceName,
+          npuArch: req.npuArch ?? 'dav-3510',
+          cannVersion: req.cannVersion ?? taskMeta.environment.cannVersion,
+          ...(req.sourceCandidateRef
+            ? { sourceCandidateRef: req.sourceCandidateRef }
+            : {}),
+          ...(req.sourceCommitSha ? { sourceCommitSha: req.sourceCommitSha } : {}),
+          ...(req.frozenManifestSha256
+            ? { frozenManifestSha256: req.frozenManifestSha256 }
+            : {}),
+          ...(req.referenceLatencyUs !== undefined
+            ? { referenceLatencyUs: req.referenceLatencyUs }
+            : {}),
+          ...(req.inspection ? { inspection: req.inspection } : {}),
+          ...(req.disasmText ? { disasmText: req.disasmText } : {}),
+          ...(req.sourceFiles ? { sourceFiles: req.sourceFiles } : {}),
+          ...(req.provenance ? { provenance: req.provenance } : {}),
+        });
+      },
     },
 
     toolchain: {
-      async initOperatorProject(branchId: string): Promise<InitProjectResult> {
+      async initOperatorProject(
+        branchId: string,
+        opts?: { skeletonOnly?: boolean },
+      ): Promise<InitProjectResult> {
         const workDir = await resolveWorktree(branchId);
         const res = await meteredToolchain.initOperatorProject({
           workDir,
           contract: frozenContract,
+          ...(opts?.skeletonOnly !== undefined
+            ? { skeletonOnly: opts.skeletonOnly }
+            : {}),
           signal: abortSignal,
         });
         return {
@@ -488,6 +546,101 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
                 },
               }
             : {}),
+        };
+      },
+
+      async buildSealedRelease(
+        branchId: string,
+        opts?: { stripDebug?: boolean },
+      ): Promise<SealedBuildResult> {
+        const workDir = await resolveWorktree(branchId);
+        return meteredToolchain.buildSealedRelease(
+          {
+            workDir,
+            operatorName: frozenContract.operatorName,
+            clean: true,
+            useCcache: false,
+            signal: abortSignal,
+          },
+          opts,
+        );
+      },
+
+      inspectArtifact(
+        soPath: string,
+        opts?: { allowDisasm?: boolean },
+      ): Promise<BinaryInspectionResult> {
+        return meteredToolchain.inspectArtifact(soPath, opts);
+      },
+
+      async benchmarkAgainstSealed(
+        branchId: string,
+        sealed: SealedRef,
+        opts?: ToolchainProfileOptions & { refInJob?: boolean },
+      ): Promise<ProfileResult & { paired: PairedBenchmarkResult }> {
+        const workDir = await resolveWorktree(branchId);
+        const res = await meteredToolchain.benchmarkAgainstSealed(
+          {
+            workDir,
+            contract: frozenContract,
+            ...(frozenDirPath !== undefined ? { frozenDirPath } : {}),
+            baselineLatencyUs,
+            firstCandidateLatencyUs,
+            pPeakOpsPerSec: taskMeta.environment.pPeakOpsPerSec,
+            bPeakBytesPerSec: taskMeta.environment.bPeakBytesPerSec,
+            warmupRuns: opts?.warmupRuns,
+            repeatRuns: opts?.repeatRuns,
+            timeoutMs: opts?.timeoutMs,
+            smokeOnly: opts?.smokeOnly,
+            maxRung: opts?.maxRung,
+            skipSanitizer: opts?.skipSanitizer,
+            signal: abortSignal,
+          },
+          sealed,
+          {
+            ...(opts?.refInJob !== undefined ? { refInJob: opts.refInJob } : {}),
+          },
+        );
+        const rawLogRef = await persistRawLog('paired-profile', branchId, res.rawLog);
+        if (res.ok && res.toolFailure === undefined) {
+          lastProfileTiming = res.timing;
+          lastProfileDevice = res.verificationEvidence?.profiling?.device;
+          await emitDomainEvent({
+            kind: 'profiling.collected',
+            branchId,
+            summary: res.profiling,
+            roofline: res.roofline,
+          });
+        }
+        return {
+          ok: res.ok,
+          medianLatencyUs: res.profiling.medianLatencyUs,
+          ...(res.timing !== undefined ? { timing: res.timing } : {}),
+          ...(res.toolFailure !== undefined
+            ? {
+                toolFailure: {
+                  phase: 'profile' as const,
+                  reason: res.toolFailure.reason,
+                },
+              }
+            : {}),
+          ...(res.failureSource !== undefined ? { failureSource: res.failureSource } : {}),
+          ...(res.failurePhase !== undefined ? { failurePhase: res.failurePhase } : {}),
+          ...(res.failureExitCode !== undefined
+            ? { failureExitCode: res.failureExitCode }
+            : {}),
+          ...(res.compileDiagnostics !== undefined
+            ? { compileDiagnostics: res.compileDiagnostics }
+            : {}),
+          speedupVsBase: res.roofline.speedup,
+          gainVsFirst: res.roofline.gainOpt,
+          roofline: res.roofline,
+          bottleneck: res.profiling,
+          ...(res.achievedRung !== undefined ? { achievedRung: res.achievedRung } : {}),
+          evalConsumed: 1,
+          durationMs: res.durationMs,
+          rawLogRef,
+          paired: res.paired,
         };
       },
 
