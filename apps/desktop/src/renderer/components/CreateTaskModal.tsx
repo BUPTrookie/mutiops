@@ -5,13 +5,13 @@ import type {
   ConnectionState,
   DetectedHarnessInfo,
   DetectedModelInfo,
-  RoleHarnessBinding,
   RuntimeProfile,
   SystemInfoResult,
   SystemListDirectoriesResult,
   TaskCreateParams,
 } from '../lib/rpc-client';
 import { selectDirectoryWithBridge } from '../lib/desktop-bridge';
+import { buildTaskCreateParams } from '../lib/task-create-payload';
 import { budgetFromDefaults, mergeRoleDefaults, type RoleFormValue } from '../lib/task-form-defaults';
 import { parseInitialInputsText } from '../lib/task-inputs';
 
@@ -298,86 +298,40 @@ export function CreateTaskModal({
       return;
     }
 
-    const roleBindings: RoleHarnessBinding[] = (Object.keys(roleConfig) as AgentRoleKey[]).map(
-      (role) => {
-        const cfg = roleConfig[role];
-        const preset = presets.find((p) => p.profileId === cfg.presetId);
-        return {
-          role,
-          instanceId: `${role}-${cfg.presetId}`,
-          presetId: cfg.presetId,
-          ...(preset ? { protocolDriver: preset.protocolDriver } : {}),
-          ...(cfg.model.trim() ? { model: cfg.model.trim() } : {}),
-          ...(cfg.reasoningEffort.trim()
-            ? { reasoningEffort: cfg.reasoningEffort.trim() }
-            : {}),
-        };
-      },
-    );
-
-    const parsedLatency = Number(targetLatencyUs);
-    const deliveryMode =
-      deliveryKind === 'explicit_target'
-        ? {
-            kind: 'explicit_target' as const,
-            ...(targetSpeedup > 0 ? { targetSpeedup } : {}),
-            ...(targetLatencyUs.trim() && Number.isFinite(parsedLatency) && parsedLatency > 0
-              ? { targetLatencyUs: parsedLatency }
-              : {}),
-          }
-        : { kind: 'budget_optimal' as const };
-
-    const strategyOptions: Record<string, unknown> = {
-      ...(supportsParallelBranches
-        ? { parallelBranches: clampedParallelBranches }
-        : {}),
-      ...(supportsMultiFidelity ? { enableMultiFidelity } : {}),
+    const params = buildTaskCreateParams({
+      operatorName,
+      requirementPrompt,
+      ...(workspaceDir.trim() ? { workspaceDir } : {}),
+      stage2StrategyId,
+      roleConfig,
+      presets,
+      enableOuterLoop,
+      enableRag,
+      enableStageSkills,
+      stagnationWindowW: clampedWindowW,
+      parallelBranches: clampedParallelBranches,
+      enableMultiFidelity,
       enableFailureTriage,
       enableCrossBranchCrossover,
-      ...(isForgeAscend
-        ? {
-            referenceMode,
-            generationStartMode,
-            maxGenerations: Math.min(6, Math.max(1, Math.round(maxGenerations || 3))),
-            enableM0HardFreeze,
-            enableM0AuditOnGreen,
-            enableCompanionPackageExemption,
-          }
-        : {}),
-    };
+      supportsParallelBranches,
+      supportsMultiFidelity,
+      referenceMode,
+      generationStartMode,
+      maxGenerations,
+      enableM0HardFreeze,
+      enableM0AuditOnGreen,
+      enableCompanionPackageExemption,
+      maxEvals,
+      maxBranchesK,
+      maxWallClockSec,
+      deliveryKind,
+      targetSpeedup,
+      targetLatencyUs,
+    });
 
     setSubmitting(true);
     try {
-      await onCreate({
-        operatorName: operatorName.trim(),
-        requirementPrompt: requirementPrompt.trim(),
-        ...(workspaceDir.trim() ? { workspaceDir: workspaceDir.trim() } : {}),
-        stage2StrategyId,
-        roleBindings,
-        enableOuterLoop,
-        enableRag,
-        enableStageSkills,
-        stagnationWindowW: clampedWindowW,
-        ...(supportsParallelBranches
-          ? { parallelBranches: clampedParallelBranches }
-          : {}),
-        ...(supportsMultiFidelity ? { enableMultiFidelity } : {}),
-        enableFailureTriage,
-        enableCrossBranchCrossover,
-        ...(isForgeAscend
-          ? {
-              enableM0AuditOnGreen,
-              enableCompanionPackageExemption,
-            }
-          : {}),
-        strategyOptions,
-        budgetLimit: {
-          maxEvals: Math.max(1, maxEvals),
-          maxBranchesK: Math.max(1, maxBranchesK),
-          maxWallClockMs: Math.max(10_000, maxWallClockSec * 1000),
-        },
-        deliveryMode,
-      });
+      await onCreate(params);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

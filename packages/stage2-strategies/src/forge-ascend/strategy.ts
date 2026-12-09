@@ -516,11 +516,13 @@ export class ForgeAscendLoopStrategy implements Stage2StrategyPlugin<ForgeAscend
   readonly configSchema = ForgeAscendConfigSchema;
   readonly optionKeys = [
     'enableOuterLoop','enableRag','enableMultiFidelity','enableFailureTriage',
-    'plateauWindowW','stagnationWindowW','maxBranchesK','pPeakOpsPerSec',
-    'bPeakBytesPerSec','hardwarePeakOps','hardwarePeakBytes','maxFruitlessReopens',
-    'enableM0AuditOnGreen','enableCompanionPackageExemption','maxTotalRounds','parallelBranches',
-    'maxDebugRetries','minGainPct','referenceMode','generationStartMode',
-    'enableM0HardFreeze','maxGenerations','stepRatio','noiseFloorPct','generationIndex',
+    'enableCrossBranchCrossover','plateauWindowW','stagnationWindowW','maxBranchesK',
+    'pPeakOpsPerSec','bPeakBytesPerSec','hardwarePeakOps','hardwarePeakBytes',
+    'maxFruitlessReopens','enableM0AuditOnGreen','enableCompanionPackageExemption',
+    'maxTotalRounds','parallelBranches','maxDebugRetries','minGainPct','referenceMode',
+    'generationStartMode','enableM0HardFreeze','maxGenerations','stepRatio','noiseFloorPct',
+    'generationIndex','localEvalQuotaPerRound','leaderTimeoutMs','subagentTimeoutMs',
+    'initialSealedRef','initialRefInspection',
   ];
   readonly capabilities: Stage2StrategyCapabilities = {
     supportsReworkResume: true,

@@ -21,7 +21,25 @@ export function getInitialDaemonUrl(): string {
   if (stored && stored.trim().length > 0) {
     return stored.trim();
   }
-  return window.multiopsDesktop?.defaultDaemonUrl ?? 'http://127.0.0.1:4210';
+  if (window.multiopsDesktop?.defaultDaemonUrl) {
+    return window.multiopsDesktop.defaultDaemonUrl;
+  }
+  // The daemon serves the built renderer itself outside Vite's dev port.
+  const origin = window.location?.origin;
+  if (origin) {
+    try {
+      const parsed = new URL(origin);
+      if (
+        (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+        parsed.port !== '5173'
+      ) {
+        return origin;
+      }
+    } catch {
+      // Fall through to the standard daemon port.
+    }
+  }
+  return 'http://127.0.0.1:4210';
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {

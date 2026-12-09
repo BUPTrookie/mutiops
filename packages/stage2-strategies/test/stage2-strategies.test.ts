@@ -1,3 +1,6 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {
   DEFAULT_ACCURACY_POLICY_BY_DTYPE,
   RefactorExperienceDraftSchema,
@@ -31,6 +34,7 @@ import {
   type VerifyResult,
 } from '@multiops/stage2-spi';
 import { describe, expect, it } from 'vitest';
+import { buildTaskCreateParams } from '../../../apps/desktop/src/renderer/lib/task-create-payload.js';
 import {
   analyzeStagnation,
   buildSubagentTurnPrompt,
@@ -1831,6 +1835,168 @@ describe('resolveStage2Config', () => {
       ),
     ).toThrow(/Unsupported Stage 2 option "wrongOpt"/);
   });
+});
+
+describe('strategy optionKeys drift and frontend payload RPC', () => {
+  it('keeps optionKeys aligned with every schema and accepts both modal payloads', async () => {
+    const { resolveStage2Config } = await import('../src/index.js');
+    const registry = createDefaultStage2Registry();
+
+    const schemaKeys = (schema: unknown): string[] => {
+      let current = schema as
+        | {
+            _def?: {
+              shape?: (() => Record<string, unknown>) | Record<string, unknown>;
+              schema?: unknown;
+            };
+          }
+        | undefined;
+      while (current?._def) {
+        const def = current._def;
+        if (def.shape) {
+          const shape = typeof def.shape === 'function' ? def.shape() : def.shape;
+          return Object.keys(shape);
+        }
+        if (def.schema) {
+          current = def.schema as typeof current;
+          continue;
+        }
+        break;
+      }
+      return [];
+    };
+    const acceptedAliases: Record<string, ReadonlySet<string>> = {
+      'forge-ascend-loop': new Set([
+        'stagnationWindowW',
+        'hardwarePeakOps',
+        'hardwarePeakBytes',
+      ]),
+    };
+
+    for (const plugin of registry.list()) {
+      const shapeKeys = schemaKeys(plugin.configSchema);
+      expect(shapeKeys.length, `${plugin.id} schema must expose object keys`).toBeGreaterThan(0);
+      const optionKeys = new Set(plugin.optionKeys ?? []);
+      expect(
+        shapeKeys.filter((key) => !optionKeys.has(key)),
+        `${plugin.id} optionKeys missing schema keys`,
+      ).toEqual([]);
+      const aliases = acceptedAliases[plugin.id] ?? new Set<string>();
+      expect(
+        [...optionKeys].filter((key) => !shapeKeys.includes(key) && !aliases.has(key)),
+        `${plugin.id} optionKeys contains unknown keys`,
+      ).toEqual([]);
+    }
+
+    const roleConfig = {
+      coordinator: { presetId: 'claude-code', model: '', reasoningEffort: '' },
+      stage1_design: { presetId: 'claude-code', model: '', reasoningEffort: '' },
+      stage2_leader: { presetId: 'direct-llm-api', model: '', reasoningEffort: '' },
+      stage2_subagent: { presetId: 'qoder', model: '', reasoningEffort: '' },
+      stage3_verify: { presetId: 'workbuddy', model: '', reasoningEffort: '' },
+    };
+    const presets = [
+      { profileId: 'claude-code', protocolDriver: 'stream-json' },
+      { profileId: 'direct-llm-api', protocolDriver: 'direct-llm-api' },
+      { profileId: 'qoder', protocolDriver: 'acp' },
+      { profileId: 'workbuddy', protocolDriver: 'acp' },
+    ] as const;
+    const makePayload = (stage2StrategyId: string, supportsParallelBranches: boolean) =>
+      buildTaskCreateParams({
+        operatorName: 'RmsNorm',
+        requirementPrompt: 'Implement RmsNorm with Ascend C.',
+        stage2StrategyId,
+        roleConfig,
+        presets,
+        enableOuterLoop: true,
+        enableRag: true,
+        enableStageSkills: true,
+        stagnationWindowW: 3,
+        parallelBranches: supportsParallelBranches ? 2 : 1,
+        enableMultiFidelity: true,
+        enableFailureTriage: true,
+        enableCrossBranchCrossover: true,
+        supportsParallelBranches,
+        supportsMultiFidelity: true,
+        referenceMode: 'source',
+        generationStartMode: 'clean-slate',
+        maxGenerations: 3,
+        enableM0HardFreeze: true,
+        enableM0AuditOnGreen: true,
+        enableCompanionPackageExemption: true,
+        maxEvals: 24,
+        maxBranchesK: 4,
+        maxWallClockSec: 300,
+        deliveryKind: 'budget_optimal',
+        targetSpeedup: 2.5,
+        targetLatencyUs: '',
+      });
+
+    const payloads = [
+      makePayload('leader-subagent-dual-loop', true),
+      makePayload('forge-ascend-loop', false),
+    ];
+    for (const payload of payloads) {
+      expect(() =>
+        resolveStage2Config(
+          registry,
+          payload.stage2StrategyId!,
+          {
+            strategyOptions: payload.strategyOptions,
+            enableRag: payload.enableRag,
+            enableOuterLoop: payload.enableOuterLoop,
+            stagnationWindowW: payload.stagnationWindowW,
+            parallelBranches: payload.parallelBranches,
+            enableMultiFidelity: payload.enableMultiFidelity,
+            enableFailureTriage: payload.enableFailureTriage,
+            enableCrossBranchCrossover: payload.enableCrossBranchCrossover,
+            maxDebugRetries: payload.maxDebugRetries,
+            enableM0AuditOnGreen: payload.enableM0AuditOnGreen,
+            enableCompanionPackageExemption: payload.enableCompanionPackageExemption,
+            maxBranchesK: payload.budgetLimit?.maxBranchesK,
+          },
+          'strict',
+        ),
+      ).not.toThrow();
+    }
+
+    const { getDefaultDaemonConfig, startDaemonServer } = await import('@multiops/daemon');
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-payload-rpc-'));
+    const { server, address } = await startDaemonServer({
+      config: getDefaultDaemonConfig({
+        homeDir: home,
+        host: '127.0.0.1',
+        port: 0,
+        toolchainMode: 'mock',
+        demoMode: true,
+        npuDeviceIds: [0],
+      }),
+    });
+    try {
+      for (const [index, payload] of payloads.entries()) {
+        const response = await fetch(`${address.httpUrl}/rpc`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: index + 1,
+            method: 'task.create',
+            params: payload,
+          }),
+        });
+        expect(response.status).toBe(200);
+        const body = (await response.json()) as {
+          error?: unknown;
+          result?: { meta: { config: { stage2StrategyId: string } } };
+        };
+        expect(body.error).toBeUndefined();
+        expect(body.result?.meta.config.stage2StrategyId).toBe(payload.stage2StrategyId);
+      }
+    } finally {
+      await server.close();
+      await fs.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  }, 30_000);
 });
 
 describe('tool/infrastructure failure separation', () => {

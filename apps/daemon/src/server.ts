@@ -5,6 +5,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   DefaultAgentHarnessRegistry,
   HarnessDriverRegistry,
@@ -133,6 +134,8 @@ export interface MultiOpsDaemonServerOptions {
   sessionRegistry?: HarnessSessionRegistry;
   mcpRelayServer?: HttpMcpRelayServer;
   simulateStage3Rework?: boolean;
+  /** Directory containing a built renderer (`index.html`); defaults to `apps/desktop/dist/renderer`. */
+  rendererDir?: string;
 }
 
 export interface DaemonListenAddress {
@@ -183,6 +186,24 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Content-Length', Buffer.byteLength(payload));
   res.end(payload);
+}
+
+const STATIC_CONTENT_TYPES: Readonly<Record<string, string>> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.json': 'application/json; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ico': 'image/x-icon',
+};
+
+/** Built renderer directory for a daemon launched from either `src/` or `dist/`. */
+export function resolveDefaultRendererDir(): string {
+  return fileURLToPath(new URL('../../desktop/dist/renderer/', import.meta.url));
 }
 
 async function readJsonBody(req: IncomingMessage, maxBytes = 4 * 1024 * 1024): Promise<unknown> {
@@ -504,6 +525,7 @@ export class MultiOpsDaemonServer {
   private httpServer?: http.Server;
   private wss?: WebSocketServer;
   private address?: DaemonListenAddress;
+  private readonly rendererDir: string;
   private startedAtMs = Date.now();
   private initialized = false;
   private closing = false;
@@ -512,6 +534,7 @@ export class MultiOpsDaemonServer {
     this.config = options.config
       ? DaemonConfigSchema.parse(options.config)
       : getDefaultDaemonConfig();
+    this.rendererDir = path.resolve(options.rendererDir ?? resolveDefaultRendererDir());
 
     this.workspaceManager =
       options.workspaceManager ?? new TaskWorkspaceManager(this.config.homeDir);
@@ -944,7 +967,95 @@ export class MultiOpsDaemonServer {
       return;
     }
 
+    if (
+      (method === 'GET' || method === 'HEAD') &&
+      pathname !== '/health' &&
+      pathname !== '/rpc' &&
+      pathname !== '/ws'
+    ) {
+      if (await this.tryServeStatic(pathname, method, res)) {
+        return;
+      }
+    }
+
     sendJson(res, 404, { error: 'Not Found' });
+  }
+
+  /**
+   * Serve the built renderer from `rendererDir`. Returns false when no build exists or the
+   * path names a missing asset so the caller can keep the historical JSON 404 behavior.
+   */
+  private async tryServeStatic(
+    pathname: string,
+    method: string,
+    res: ServerResponse,
+  ): Promise<boolean> {
+    const rootDir = this.rendererDir;
+    const indexFile = path.join(rootDir, 'index.html');
+    const hasBuild = await fs
+      .stat(indexFile)
+      .then((stat) => stat.isFile())
+      .catch(() => false);
+    if (!hasBuild) {
+      return false;
+    }
+
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(pathname);
+    } catch {
+      sendJson(res, 400, { error: 'Malformed URL encoding' });
+      return true;
+    }
+    if (decoded.includes('\0')) {
+      sendJson(res, 400, { error: 'Malformed path' });
+      return true;
+    }
+
+    const relative = decoded.replace(/^\/+/, '');
+    const resolved = path.resolve(rootDir, relative);
+    if (
+      resolved !== rootDir &&
+      !resolved.startsWith(rootDir.endsWith(path.sep) ? rootDir : `${rootDir}${path.sep}`)
+    ) {
+      sendJson(res, 403, { error: 'Forbidden' });
+      return true;
+    }
+
+    let target = relative.length > 0 ? resolved : indexFile;
+    let stat = await fs.stat(target).catch(() => undefined);
+    if (stat?.isDirectory()) {
+      target = path.join(target, 'index.html');
+      stat = await fs.stat(target).catch(() => undefined);
+    }
+    if (!stat?.isFile()) {
+      const ext = path.extname(relative).toLowerCase();
+      if (ext !== '' && ext !== '.html') {
+        return false;
+      }
+      target = indexFile;
+    }
+
+    const body = await fs.readFile(target).catch(() => undefined);
+    if (!body) {
+      sendJson(res, 404, { error: 'Not Found' });
+      return true;
+    }
+
+    const contentType = STATIC_CONTENT_TYPES[path.extname(target).toLowerCase()];
+    res.statusCode = 200;
+    res.setHeader(
+      'Content-Type',
+      contentType ?? 'application/octet-stream',
+    );
+    res.setHeader('Content-Length', body.length);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (method === 'HEAD') {
+      res.end();
+      return true;
+    }
+    res.end(body);
+    return true;
   }
 
   private handleWsConnection(ws: WebSocket): void {
