@@ -92,35 +92,30 @@ export const DEFAULT_ROLE_BINDINGS: readonly RoleHarnessBinding[] = [
     instanceId: 'coordinator-main',
     presetId: 'claude-code',
     protocolDriver: 'stream-json',
-    model: 'claude-sonnet-4-5',
   },
   {
     role: 'stage1_design',
     instanceId: 'claude-stage1',
     presetId: 'claude-code',
     protocolDriver: 'stream-json',
-    model: 'claude-sonnet-4-5',
   },
   {
     role: 'stage2_leader',
     instanceId: 'leader-direct-api',
     presetId: 'direct-llm-api',
     protocolDriver: 'direct-llm-api',
-    model: 'gpt-4o',
   },
   {
     role: 'stage2_subagent',
     instanceId: 'qoder-subagent',
     presetId: 'qoder',
     protocolDriver: 'acp',
-    model: 'qwen3-coder-plus',
   },
   {
     role: 'stage3_verify',
     instanceId: 'workbuddy-verifier',
     presetId: 'workbuddy',
     protocolDriver: 'acp',
-    model: 'deepseek-r1',
   },
 ];
 

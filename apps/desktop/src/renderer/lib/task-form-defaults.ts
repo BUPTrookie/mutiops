@@ -19,6 +19,20 @@ export interface RoleBindingDefaults {
   reasoningEffort?: string;
 }
 
+export interface DetectedHarnessDefault {
+  profileId: string;
+  available: boolean;
+  models?: ReadonlyArray<{ id: string }>;
+}
+
+const LOCAL_HARNESS_PREFERENCE = [
+  'codex-exec',
+  'codex',
+  'claude-code',
+  'antigravity',
+  'opencode',
+] as const;
+
 export interface BudgetFormValues {
   maxEvals: number;
   maxBranchesK: number;
@@ -57,25 +71,52 @@ export function mergeRoleDefaults<K extends string>(
   previous: Record<K, RoleFormValue>,
   bindings: readonly RoleBindingDefaults[],
   edited: boolean,
+  detectedHarnesses: readonly DetectedHarnessDefault[] = [],
 ): Record<K, RoleFormValue> {
   if (edited) {
     return previous;
   }
+  const detectedByProfile = new Map(
+    detectedHarnesses.map((entry) => [entry.profileId, entry]),
+  );
+  const availableHarnesses = detectedHarnesses.filter((entry) => entry.available);
+  const preferredAvailable =
+    LOCAL_HARNESS_PREFERENCE.map((id) => detectedByProfile.get(id)).find(
+      (entry): entry is DetectedHarnessDefault => Boolean(entry?.available),
+    ) ?? availableHarnesses[0];
+
   const next = { ...previous };
   for (const binding of bindings) {
     const role = binding.role as K;
     if (!(role in next)) {
       continue;
     }
-    const presetId = binding.presetId ?? next[role].presetId;
-    const presetChanged =
-      binding.presetId !== undefined &&
-      binding.presetId !== next[role].presetId;
+    const requestedPreset = binding.presetId ?? next[role].presetId;
+    const requestedInfo = detectedByProfile.get(requestedPreset);
+    const shouldFallback =
+      availableHarnesses.length > 0 &&
+      requestedInfo?.available === false &&
+      preferredAvailable !== undefined;
+    const presetId = shouldFallback
+      ? preferredAvailable.profileId
+      : requestedPreset;
+    const presetChanged = presetId !== next[role].presetId;
     // A harness change must never carry the previous harness's model or effort across.
-    const model = binding.model ?? (presetChanged ? '' : next[role].model);
-    const reasoningEffort = presetChanged
+    let model = shouldFallback
       ? ''
-      : binding.reasoningEffort ?? next[role].reasoningEffort ?? '';
+      : binding.model ?? (presetChanged ? '' : next[role].model);
+    const chosenModels = detectedByProfile.get(presetId)?.models ?? [];
+    if (
+      model &&
+      chosenModels.length > 0 &&
+      !chosenModels.some((candidate) => candidate.id === model)
+    ) {
+      model = '';
+    }
+    const reasoningEffort =
+      shouldFallback || presetChanged
+        ? ''
+        : binding.reasoningEffort ?? next[role].reasoningEffort ?? '';
     next[role] = { presetId, model, reasoningEffort };
   }
   return next;

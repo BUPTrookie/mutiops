@@ -90,9 +90,6 @@ export function CreateTaskModal({
   const [directoryLoading, setDirectoryLoading] = useState(false);
   const [directoryError, setDirectoryError] = useState<string | null>(null);
   const [refreshingHarnesses, setRefreshingHarnesses] = useState(false);
-  const [customModelRoles, setCustomModelRoles] = useState<
-    Partial<Record<AgentRoleKey, boolean>>
-  >({});
   const [stage2StrategyId, setStage2StrategyId] = useState('leader-subagent-dual-loop');
   const [enableOuterLoop, setEnableOuterLoop] = useState(true);
   const [enableRag, setEnableRag] = useState(true);
@@ -130,7 +127,14 @@ export function CreateTaskModal({
   systemInfoRef.current = systemInfo;
 
   const applyRoleDefaults = (info: SystemInfoResult) => {
-    setRoleConfig((prev) => mergeRoleDefaults(prev, info.defaultRoleBindings, false));
+    setRoleConfig((prev) =>
+      mergeRoleDefaults(
+        prev,
+        info.defaultRoleBindings,
+        false,
+        info.detectedHarnesses ?? [],
+      ),
+    );
   };
 
   const applyBudgetDefaults = (info: SystemInfoResult) => {
@@ -550,8 +554,6 @@ export function CreateTaskModal({
                   const detected = detectedByProfile.get(cfg.presetId);
                   const models: DetectedModelInfo[] = detected?.models ?? [];
                   const knownModel = models.some((model) => model.id === cfg.model);
-                  const isCustomModel =
-                    customModelRoles[role] ?? (cfg.model !== '' && !knownModel);
                   const effectiveModelId = cfg.model || detected?.defaultModel || '';
                   const selectedModel = models.find(
                     (model) => model.id === effectiveModelId,
@@ -569,21 +571,11 @@ export function CreateTaskModal({
                       ? '随模型内置'
                       : '不支持单独设置';
                   const harnessOptions = rolePresets(role);
-                  const renderHarnessOption = (preset: RuntimeProfile) => {
-                    const info = detectedByProfile.get(preset.profileId);
-                    const modelCount = info?.models.length ?? 0;
-                    const suffix = info?.defaultModel
-                      ? ` · 默认 ${info.defaultModel}`
-                      : modelCount > 0
-                        ? ` · ${modelCount} 模型`
-                        : '';
-                    return (
-                      <option key={preset.profileId} value={preset.profileId}>
-                        {preset.profileId} · {preset.displayName ?? preset.profileId}
-                        {suffix}
-                      </option>
-                    );
-                  };
+                  const renderHarnessOption = (preset: RuntimeProfile) => (
+                    <option key={preset.profileId} value={preset.profileId}>
+                      {preset.profileId} · {preset.displayName ?? preset.profileId}
+                    </option>
+                  );
                   return (
                     <div key={role} className="role-config-row">
                       <span className="role-config-label">{ROLE_LABELS[role]}</span>
@@ -597,7 +589,6 @@ export function CreateTaskModal({
                             ...prev,
                             [role]: { presetId, model: '', reasoningEffort: '' },
                           }));
-                          setCustomModelRoles((prev) => ({ ...prev, [role]: false }));
                         }}
                       >
                         {availableHarnesses.length > 0 && (
@@ -616,13 +607,12 @@ export function CreateTaskModal({
                       <div className="model-picker">
                         <select
                           className="select mono"
-                          value={isCustomModel ? '__custom__' : cfg.model}
+                          value={cfg.model}
                           onChange={(e) => {
                             editedRolesRef.current = true;
                             const value = e.target.value;
-                            const nextModel = value === '__custom__' ? cfg.model : value;
                             const nextModelForEffort =
-                              value === '' ? detected?.defaultModel ?? '' : nextModel;
+                              value === '' ? detected?.defaultModel ?? '' : value;
                             const nextSelected = models.find(
                               (model) => model.id === nextModelForEffort,
                             );
@@ -635,16 +625,11 @@ export function CreateTaskModal({
                               nextEfforts.includes(cfg.reasoningEffort)
                                 ? cfg.reasoningEffort
                                 : '';
-                            if (value === '__custom__') {
-                              setCustomModelRoles((prev) => ({ ...prev, [role]: true }));
-                            } else {
-                              setCustomModelRoles((prev) => ({ ...prev, [role]: false }));
-                            }
                             setRoleConfig((prev) => ({
                               ...prev,
                               [role]: {
                                 ...prev[role],
-                                model: nextModel,
+                                model: value,
                                 reasoningEffort: nextEffort,
                               },
                             }));
@@ -664,22 +649,10 @@ export function CreateTaskModal({
                               {model.isDefault ? ' (默认)' : model.source === 'config' ? ' (配置)' : ''}
                             </option>
                           ))}
-                          <option value="__custom__">自定义模型 ID...</option>
+                          {cfg.model && !knownModel && (
+                            <option value={cfg.model}>{cfg.model}</option>
+                          )}
                         </select>
-                        {isCustomModel && (
-                          <input
-                            className="input mono"
-                            value={cfg.model}
-                            onChange={(e) => {
-                              editedRolesRef.current = true;
-                              setRoleConfig((prev) => ({
-                                ...prev,
-                                [role]: { ...prev[role], model: e.target.value },
-                              }));
-                            }}
-                            placeholder="输入任意模型 ID"
-                          />
-                        )}
                       </div>
                       <div className="role-effort-picker">
                         {effortOptions.length > 0 ? (

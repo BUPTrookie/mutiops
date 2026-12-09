@@ -154,6 +154,55 @@ describe('modal late system.info application', () => {
     });
   });
 
+  it('falls back to detected local harnesses and clears stale default models', () => {
+    const previous = {
+      coordinator: { presetId: 'claude-code', model: '', reasoningEffort: '' },
+      stage1_design: { presetId: 'claude-code', model: '', reasoningEffort: '' },
+      stage2_leader: { presetId: 'direct-llm-api', model: 'gpt-4o', reasoningEffort: '' },
+      stage2_subagent: { presetId: 'qoder', model: 'qwen3-coder-plus', reasoningEffort: 'high' },
+      stage3_verify: { presetId: 'workbuddy', model: 'deepseek-r1', reasoningEffort: '' },
+    };
+    const detected = [
+      { profileId: 'claude-code', available: true, models: [{ id: 'claude-local' }] },
+      { profileId: 'direct-llm-api', available: false, models: [] },
+      { profileId: 'qoder', available: false, models: [] },
+      { profileId: 'workbuddy', available: false, models: [] },
+      { profileId: 'codex-exec', available: true, models: [{ id: 'gpt-6.2-sol' }] },
+    ];
+    const merged = mergeRoleDefaults(
+      previous,
+      [
+        { role: 'coordinator', presetId: 'claude-code' },
+        { role: 'stage1_design', presetId: 'claude-code' },
+        { role: 'stage2_leader', presetId: 'direct-llm-api', model: 'gpt-4o' },
+        { role: 'stage2_subagent', presetId: 'qoder', model: 'qwen3-coder-plus' },
+        { role: 'stage3_verify', presetId: 'workbuddy', model: 'deepseek-r1' },
+      ],
+      false,
+      detected,
+    );
+    expect(merged.coordinator).toEqual({
+      presetId: 'claude-code',
+      model: '',
+      reasoningEffort: '',
+    });
+    expect(merged.stage2_leader).toEqual({
+      presetId: 'codex-exec',
+      model: '',
+      reasoningEffort: '',
+    });
+    expect(merged.stage2_subagent).toEqual({
+      presetId: 'codex-exec',
+      model: '',
+      reasoningEffort: '',
+    });
+    expect(merged.stage3_verify).toEqual({
+      presetId: 'codex-exec',
+      model: '',
+      reasoningEffort: '',
+    });
+  });
+
   it('global refresh merges skills, presets and detected harnesses, keeping other fields', () => {
     const previous = {
       homeDir: '/home/u/.multiops',
