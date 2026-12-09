@@ -120,6 +120,8 @@ export function buildDistillDagPrompt(
   ctx: Stage2HostContext,
   options: {
     rooflineMarkdown: string;
+    archRefMarkdown?: string;
+    ratioVsReference?: number;
     reworkDiagnostic?: Readonly<RejectionDiagnostic>;
     pendingSteering?: readonly HumanSteeringMessage[];
   },
@@ -127,6 +129,8 @@ export function buildDistillDagPrompt(
   const sections = [
     `# Phase 0: Distill Initial Ascend Optimization DAG`,
     `Operator: ${ctx.frozenContract.operatorName} (${ctx.frozenContract.operatorCategory ?? 'general'})`,
+    `vs Sealed Ref ratio: ${options.ratioVsReference?.toFixed(4) ?? 'n/a'}`,
+    ...(options.archRefMarkdown ? [options.archRefMarkdown] : []),
     options.rooflineMarkdown,
   ];
 
@@ -158,6 +162,9 @@ export function buildM0AuditPrompt(
     traceTableMarkdown: string;
     rooflineMarkdown: string;
     latestCandidateRef?: string;
+    archRefMarkdown?: string;
+    m0Contract?: unknown;
+    ratioVsReference?: number;
   },
 ): string {
   const dagSummary = options.decisions
@@ -170,14 +177,21 @@ export function buildM0AuditPrompt(
   return [
     `# Mandatory M0 Audit-on-Green (${ctx.frozenContract.operatorName})`,
     `First green candidate ref: ${options.latestCandidateRef ?? 'unknown'}`,
+    `vs Sealed Ref ratio: ${options.ratioVsReference?.toFixed(4) ?? 'n/a'}`,
+    ...(options.m0Contract
+      ? [`## Frozen M0 Architecture Contract\n\`\`\`json\n${JSON.stringify(options.m0Contract, null, 2)}\n\`\`\``]
+      : []),
+    ...(options.archRefMarkdown ? [options.archRefMarkdown] : []),
     options.rooflineMarkdown,
     `## Profiling Trace\n${options.traceTableMarkdown}`,
     `## Current DAG\n${dagSummary}`,
     [
       `## Audit Task`,
+      `Classify each structural finding as (a) expected_in_m0, (b) student_defect, or (c) milestone_defect in "attributions".`,
+      `Any R1 reopen touching M0 requires a grounded "reopenPrice" with kind measured_evidence | kb_entry | lever_pricing and non-empty source + metricSummary.`,
       `Verify whether the green M0 implementation has structural flaws (e.g., excessive GM traffic, scalar loops, non-aligned UB buffers, insufficient double-buffering) that block downstream M1..M3 scaling.`,
       `Return ONLY a JSON object matching M0AuditOutputSchema:`,
-      `{ "verdict": "OK" | "G1" | "G2" | "G3" | "G4" | "G5" | "R1", "diagnosis": string, "reopenIds"?: string[], "updatedNodes"?: AscendDecisionNode[], "newNodes"?: AscendDecisionNode[], "newBranchName"?: string, "targetLocus"?: string, "directionSummary"?: string }.`,
+      `{ "verdict": "OK" | "G1" | "G2" | "G3" | "G4" | "G5" | "R1" | "R2" | "DEFERRED", "diagnosis": string, "reopenIds"?: string[], "reopenPrice"?: { "kind": string, "source": string, "metricSummary": string, "kbEntryId"?: string }, "attributions"?: Array<{ "axis": string, "category": "expected_in_m0" | "student_defect" | "milestone_defect", "detail": string }>, "updatedNodes"?: AscendDecisionNode[], "newNodes"?: AscendDecisionNode[], "newBranchName"?: string, "targetLocus"?: string, "directionSummary"?: string }.`,
     ].join('\n'),
   ].join('\n\n');
 }
@@ -196,6 +210,8 @@ export function buildMetaDiagnosePrompt(
     traceTableMarkdown: string;
     reflectSummaryMarkdown: string;
     rooflineMarkdown: string;
+    archRefMarkdown?: string;
+    ratioVsReference?: number;
     refactorCases: readonly RagRefactorCase[];
     globalBest?: StoredCandidateRecord;
     plateauReason: string;
@@ -216,6 +232,8 @@ export function buildMetaDiagnosePrompt(
 
   const sections: string[] = [
     `# Outer Meta-Loop Diagnosis (Round ${options.round}, Branch ${options.activeBranchId})`,
+    `vs Sealed Ref ratio: ${options.ratioVsReference?.toFixed(4) ?? 'n/a'}`,
+    ...(options.archRefMarkdown ? [options.archRefMarkdown] : []),
     [
       `## Status & Guardrails`,
       `- Trigger: ${options.plateauReason}${options.constantOutputFlag ? ' | ALERT: constant_output_flag (3 consecutive identical REVERT fingerprints)' : ''}`,

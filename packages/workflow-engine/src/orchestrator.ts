@@ -72,6 +72,7 @@ import {
 } from '@multiops/workspace-manager';
 import { WorkflowEventHub, type WorkflowEventListener } from './event-bus.js';
 import { createStage2HostContext } from './host-context-factory.js';
+import { runForgeCampaign } from './campaign-runner.js';
 import { StageSkillLoader } from './stage-skills.js';
 import {
   EvalOutboxLedger,
@@ -1345,8 +1346,149 @@ export class DurableWorkflowEngine {
 
     let outcome: Stage2Outcome;
     try {
-      const rawOutcome = await strategy.execute(hostContext, validatedConfig);
-      outcome = Stage2OutcomeSchema.parse(rawOutcome);
+      const configRecord = validatedConfig as unknown as Record<string, unknown>;
+      const requestedGenerations = Number(configRecord['maxGenerations'] ?? 1);
+      const useCampaign =
+        taskMeta.config.stage2StrategyId === 'forge-ascend-loop' &&
+        Number.isFinite(requestedGenerations) &&
+        requestedGenerations > 1;
+      if (useCampaign) {
+        const campaign = await runForgeCampaign({
+          taskId,
+          taskDir: layout.taskDir,
+          budgetLimit: taskMeta.config.budgetLimit,
+          campaignBudget: {
+            maxGenerations: requestedGenerations,
+            ...(typeof configRecord['stepRatio'] === 'number'
+              ? { stepRatio: configRecord['stepRatio'] }
+              : {}),
+            ...(typeof configRecord['noiseFloorPct'] === 'number'
+              ? { noiseFloorPct: configRecord['noiseFloorPct'] }
+              : {}),
+          },
+          referenceMode:
+            configRecord['referenceMode'] === 'blackbox' ? 'blackbox' : 'source',
+          generationStartMode:
+            configRecord['generationStartMode'] === 'warm-start'
+              ? 'warm-start'
+              : 'clean-slate',
+          emitEvent: (event) => hostContext.state.emitEvent(event),
+          runGeneration: async (generation) => {
+            const generationStrategy =
+              generation.genIndex === 0
+                ? strategy
+                : this.strategyRegistry.createForExecution(
+                    taskMeta.config.stage2StrategyId,
+                  );
+            active.activeStrategy = generationStrategy;
+            const before = budgetTracker.getSnapshot();
+            const startedAt = Date.now();
+            const raw = await generationStrategy.execute(hostContext, {
+              ...(validatedConfig as Record<string, unknown>),
+              generationIndex: generation.genIndex,
+              maxGenerations: 1,
+              generationStartMode: generation.startMode,
+              referenceMode: generation.referenceMode,
+              ...(generation.sealedRef
+                ? { initialSealedRef: generation.sealedRef }
+                : {}),
+              ...(generation.refInspection
+                ? { initialRefInspection: generation.refInspection }
+                : {}),
+            });
+            const generationOutcome = Stage2OutcomeSchema.parse(raw);
+            const after = budgetTracker.getSnapshot();
+            const bestMetrics =
+              generationOutcome.kind === 'candidate_ready'
+                ? generationOutcome.metricsSummary
+                : generationOutcome.kind === 'budget_exhausted'
+                  ? generationOutcome.metrics
+                  : undefined;
+            return {
+              outcome: generationOutcome,
+              ...(generationOutcome.kind === 'candidate_ready'
+                ? {
+                    bestCandidateRef: generationOutcome.candidateRef,
+                    bestBranchId: generationOutcome.branchId,
+                  }
+                : generationOutcome.kind === 'budget_exhausted' &&
+                    generationOutcome.bestCandidateRef
+                  ? {
+                      bestCandidateRef: generationOutcome.bestCandidateRef,
+                      ...(generationOutcome.branchId
+                        ? { bestBranchId: generationOutcome.branchId }
+                        : {}),
+                    }
+                  : {}),
+              ...(bestMetrics?.medianLatencyUs !== undefined
+                ? { bestLatencyUs: bestMetrics.medianLatencyUs }
+                : {}),
+              evalsUsed: Math.max(0, after.usedEvals - before.usedEvals),
+              wallClockMs: Math.max(1, Date.now() - startedAt),
+            };
+          },
+          buildSealedRelease: async ({ branchId }) =>
+            hostContext.toolchain.buildSealedRelease?.(branchId, {
+              stripDebug: true,
+            }),
+          inspectArtifact: async (soPath) =>
+            hostContext.toolchain.inspectArtifact?.(soPath),
+          sealGeneration: async (input) => {
+            if (!hostContext.workspace.sealGeneration) {
+              throw new Error('Sealed workspace generation is unavailable');
+            }
+            return hostContext.workspace.sealGeneration({
+              genId: input.genId,
+              ...(input.soPath ? { soPath: input.soPath } : {}),
+              ...(input.inspection ? { inspection: input.inspection } : {}),
+              ...(input.abiVersion ? { abiVersion: input.abiVersion } : {}),
+              ...(input.entryPoint ? { entryPoint: input.entryPoint } : {}),
+              sourceCandidateRef: input.candidateRef,
+              ...(input.soSha256 ? { provenance: { soSha256: input.soSha256 } } : {}),
+            });
+          },
+          benchmarkAgainstSealed: async ({ branchId, sealed }) => {
+            if (!hostContext.toolchain.benchmarkAgainstSealed) return undefined;
+            const result = await hostContext.toolchain.benchmarkAgainstSealed(
+              branchId,
+              sealed,
+              { refInJob: true },
+            );
+            return { paired: result.paired };
+          },
+        });
+        const strategyState = await this.workspaceManager.loadStage2State<
+          Record<string, unknown>
+        >(taskId);
+        if (
+          strategyState &&
+          strategyState['publicSnapshot'] &&
+          typeof strategyState['publicSnapshot'] === 'object'
+        ) {
+          await this.workspaceManager.saveStage2State(taskId, {
+            ...strategyState,
+            publicSnapshot: {
+              ...(strategyState['publicSnapshot'] as Record<string, unknown>),
+              campaign: campaign.state,
+            },
+          });
+        }
+        if (!campaign.bestOutcome) {
+          outcome = {
+            kind: 'failed',
+            errorCode: 'CAMPAIGN_NO_CANDIDATE',
+            retryable: false,
+            message:
+              campaign.state.stopReason ??
+              'Cross-generation campaign produced no deliverable candidate',
+          };
+        } else {
+          outcome = Stage2OutcomeSchema.parse(campaign.bestOutcome);
+        }
+      } else {
+        const rawOutcome = await strategy.execute(hostContext, validatedConfig);
+        outcome = Stage2OutcomeSchema.parse(rawOutcome);
+      }
     } catch (err) {
       const budgetSnapshot = budgetTracker.getSnapshot();
       const updatedBudget = toBudgetUsage(budgetSnapshot);

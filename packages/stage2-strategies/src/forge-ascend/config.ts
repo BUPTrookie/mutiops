@@ -1,7 +1,9 @@
 import { z, type ZodType, type ZodTypeDef } from 'zod';
 import {
+  BinaryInspectionResultSchema,
   GenerationStartModeSchema,
   ReferenceModeSchema,
+  SealedRefSchema,
 } from '@multiops/contracts';
 
 /** Default Ascend 950DT peak FP16/Cube compute throughput (Ops/s). */
@@ -20,6 +22,13 @@ const BaseForgeAscendConfigSchema = z.object({
   enableCompanionPackageExemption: z.boolean().default(true),
   referenceMode: ReferenceModeSchema.default('source'),
   generationStartMode: GenerationStartModeSchema.default('clean-slate'),
+  enableM0HardFreeze: z.boolean().default(true),
+  maxGenerations: z.number().int().positive().default(1),
+  stepRatio: z.number().gt(1).default(1.05),
+  noiseFloorPct: z.number().nonnegative().default(1.5),
+  initialSealedRef: SealedRefSchema.optional(),
+  initialRefInspection: BinaryInspectionResultSchema.optional(),
+  generationIndex: z.number().int().nonnegative().default(0),
   parallelBranches: z.number().int().positive().default(1),
   maxDebugRetries: z.number().int().nonnegative().default(2),
   plateauWindowW: z.number().int().positive().default(3),

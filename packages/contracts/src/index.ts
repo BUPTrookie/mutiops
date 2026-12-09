@@ -6,3 +6,4 @@ export * from './events.js';
 export * from './task.js';
 export * from './stage-skills.js';
 export * from './forgekernel.js';
+export * from './campaign.js';

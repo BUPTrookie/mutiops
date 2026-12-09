@@ -159,6 +159,51 @@ export const Stage2DomainEventSchema = z.discriminatedUnion('kind', [
     violations: z.array(z.string()),
     reason: z.string().min(1),
   }),
+  z.object({
+    kind: z.literal('campaign.generation_started'),
+    campaignId: z.string().min(1),
+    genId: z.string().min(1),
+    genIndex: z.number().int().nonnegative(),
+    targetRatio: z.number().positive(),
+  }),
+  z.object({
+    kind: z.literal('campaign.generation_sealed'),
+    campaignId: z.string().min(1),
+    genId: z.string().min(1),
+    sealedSoSha256: z.string().min(1),
+    disasmVerdict: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal('campaign.generation_promoted'),
+    campaignId: z.string().min(1),
+    genId: z.string().min(1),
+    ratio: z.number().positive().optional(),
+    noiseFloorPct: z.number().nonnegative().optional(),
+  }),
+  z.object({
+    kind: z.literal('campaign.stopped'),
+    campaignId: z.string().min(1),
+    reason: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal('m0.frozen'),
+    branchId: z.string().min(1),
+    version: z.number().int().nonnegative(),
+  }),
+  z.object({
+    kind: z.literal('m0.reopen_denied'),
+    branchId: z.string().min(1),
+    reason: z.string().min(1),
+    reopenIds: z.array(z.string().min(1)).default([]),
+  }),
+  z.object({
+    kind: z.literal('m0.reopened'),
+    branchId: z.string().min(1),
+    version: z.number().int().nonnegative(),
+    reopenIds: z.array(z.string().min(1)).default([]),
+    priceKind: z.string().min(1),
+    priceSource: z.string().min(1),
+  }),
 ]);
 
 export type Stage2DomainEvent = z.infer<typeof Stage2DomainEventSchema>;

@@ -1924,28 +1924,53 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     let outputPath = build.artifactPath;
     let stripNote = 'stripDebug=skipped';
     if (opts?.stripDebug !== false) {
-      const stagedPath = path.join(
-        path.dirname(build.artifactPath),
-        'libmultiops_op.sealed.so',
+      const remoteDir = this.getRemoteWorkDir(req.workDir);
+      const remoteOriginal = `${remoteDir}/build/libmultiops_op.so`;
+      const remoteStripped = `${remoteDir}/build/libmultiops_op.sealed.so`;
+      const stripRes = await this.runRemoteBashSafe(
+        [
+          this.buildCannEnvPrefix(),
+          `cd ${shellQuote(`${remoteDir}/build`)}`,
+          'if ! command -v llvm-strip >/dev/null 2>&1; then printf "__MULTIOPS_STRIP_UNAVAILABLE__\\n"; exit 0; fi',
+          `cp ${shellQuote(remoteOriginal)} ${shellQuote(remoteStripped)}`,
+          `llvm-strip --strip-debug ${shellQuote(remoteStripped)}`,
+          `python3 -c ${shellQuote(`import ctypes; ctypes.CDLL(${JSON.stringify(remoteStripped)})`)}`,
+          'printf "__MULTIOPS_STRIP_LOAD_OK__\\n"',
+        ].join(' && '),
+        {
+          cwd: req.workDir,
+          timeoutMs: Math.min(req.timeoutMs ?? 120_000, 120_000),
+          signal: req.signal,
+        },
       );
-      try {
-        await fs.copyFile(build.artifactPath, stagedPath);
-        const stripped = await this.runLocalTool(
-          'llvm-strip',
-          ['--strip-debug', stagedPath],
-          30_000,
-        );
-        const staged = await fs.readFile(stagedPath);
-        const elfMagic = staged.subarray(0, 4).toString('binary') === '\u007fELF';
-        if (stripped.ok && staged.byteLength > 4 && elfMagic) {
-          outputPath = stagedPath;
-          stripNote = 'stripDebug=applied';
-        } else {
-          stripNote = 'stripDebug=fallback_unstripped';
+      if (
+        stripRes.exitCode === 0 &&
+        stripRes.stdout.includes('__MULTIOPS_STRIP_LOAD_OK__')
+      ) {
+        try {
+          await this.pullVerifiedArtifact(
+            remoteStripped,
+            'build/libmultiops_op.sealed.so',
+            {
+              workDir: req.workDir,
+              ...(req.timeoutMs ? { timeoutMs: req.timeoutMs } : {}),
+              ...(req.signal ? { signal: req.signal } : {}),
+            },
+          );
+          outputPath = path.join(req.workDir, 'build', 'libmultiops_op.sealed.so');
+          stripNote = 'stripDebug=remote_applied_cdll_ok';
+        } catch {
+          stripNote = 'stripDebug=fallback_unstripped_pull_failed';
         }
-      } catch {
-        stripNote = 'stripDebug=fallback_unstripped';
+      } else {
+        stripNote = stripRes.stdout.includes('__MULTIOPS_STRIP_UNAVAILABLE__')
+          ? 'stripDebug=fallback_llvm_strip_unavailable'
+          : 'stripDebug=fallback_cdll_load_failed';
       }
+      await this.runRemoteBashSafe(
+        `rm -f ${shellQuote(remoteStripped)}`,
+        { cwd: req.workDir, timeoutMs: 30_000 },
+      ).catch(() => undefined);
     }
     const bytes = await fs.readFile(outputPath);
     const soSha256 = createHash('sha256').update(bytes).digest('hex');
@@ -2036,6 +2061,60 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       );
     }
     const profile = await this.benchmarkAndProfile(req);
+
+    if (opts?.refInJob !== false) {
+      const remoteDir = this.getRemoteWorkDir(req.workDir);
+      const remoteRef = `${remoteDir}/sealed_ref/libmultiops_op.so`;
+      const staged = await this.runRemoteBashSafe(
+        `mkdir -p ${shellQuote(path.posix.dirname(remoteRef))} && cat > ${shellQuote(remoteRef)} && chmod 444 ${shellQuote(remoteRef)}`,
+        {
+          cwd: req.workDir,
+          stdin: sealedBytes,
+          ...(req.timeoutMs ? { timeoutMs: req.timeoutMs } : {}),
+          ...(req.signal ? { signal: req.signal } : {}),
+        },
+      );
+      if (staged.exitCode === 0) {
+        const remoteCandidate = `${remoteDir}/build/libmultiops_op.so`;
+        const pairedCommand = [
+          this.buildCannEnvPrefix(),
+          `cd ${shellQuote(remoteDir)}`,
+          `ref_sha=$(sha256sum ${shellQuote(remoteRef)} | awk '{print $1}')`,
+          `if [ "$ref_sha" != ${shellQuote(sealed.soSha256)} ]; then exit 43; fi`,
+          `./build/multiops_bench --warmup 2 --repeat 5 --artifact-path ${shellQuote(remoteCandidate)} --ref-so ${shellQuote(remoteRef)} --expect-ref-so-sha256 ${shellQuote(sealed.soSha256)} --paired`,
+        ].join(' && ');
+        const pairedRes = await this.runRemoteBashSafe(pairedCommand, {
+          cwd: req.workDir,
+          ...(req.timeoutMs ? { timeoutMs: req.timeoutMs } : {}),
+          ...(req.signal ? { signal: req.signal } : {}),
+        });
+        const pairedLine = pairedRes.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .find((line) => line.startsWith('{"paired"'));
+        if (pairedLine) {
+          try {
+            const parsed = JSON.parse(pairedLine) as {
+              paired: PairedBenchmarkResult;
+            };
+            if (
+              parsed.paired &&
+              parsed.paired.refLatencyUs > 0 &&
+              parsed.paired.candidateLatencyUs > 0
+            ) {
+              return { ...profile, paired: parsed.paired };
+            }
+          } catch {
+            // Fall through to confirmed:false compatibility evidence below.
+          }
+        }
+        await this.runRemoteBashSafe(`rm -rf ${shellQuote(path.posix.dirname(remoteRef))}`, {
+          cwd: req.workDir,
+          timeoutMs: 30_000,
+        }).catch(() => undefined);
+      }
+    }
+
     const sorted = [...profile.samplesUs].sort((a, b) => a - b);
     const candidateLatencyUs =
       profile.primaryShapeLatencyUs ??
@@ -2053,7 +2132,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       candidateSamplesUs: order
         .filter((entry) => entry === 'candidate')
         .map(() => candidateLatencyUs),
-      confirmed: order.length === 4 && order[0] === 'ref' && order.at(-1) === 'ref',
+      confirmed: false,
     };
     return { ...profile, paired };
   }

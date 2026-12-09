@@ -1,4 +1,8 @@
-import type { CandidateMetrics, FrozenSpecContract } from '@multiops/contracts';
+import type {
+  BinaryInspectionResult,
+  CandidateMetrics,
+  FrozenSpecContract,
+} from '@multiops/contracts';
 import {
   DEFAULT_ASCEND_950DT_B_PEAK_BYTES_PER_SEC,
   DEFAULT_ASCEND_950DT_P_PEAK_OPS_PER_SEC,
@@ -135,4 +139,30 @@ export function renderRooflineAnalysis(
   }
 
   return lines.join('\n');
+}
+
+/**
+ * Render a source-free SASS capability profile for Teacher diagnostics.
+ */
+export function renderBinaryInspectionSummary(
+  inspection?: BinaryInspectionResult,
+): string {
+  if (!inspection) {
+    return '### Binary Inspection (ARCH_REF)\n- unavailable: no sealed reference inspection';
+  }
+  const total = Math.max(1, inspection.totalInstructions);
+  const pct = (count: number): string => `${((count / total) * 100).toFixed(1)}%`;
+  const categories = inspection.isaCategoryCounts;
+  const topOpcodes = Object.entries(inspection.opcodeHistogram)
+    .slice(0, 8)
+    .map(([opcode, count]) => `${opcode}=${count}`)
+    .join(', ');
+  return [
+    '### Binary Inspection (ARCH_REF)',
+    `- Tool: ${inspection.tool} | Verdict: ${inspection.verdict} | Instructions: ${inspection.totalInstructions}`,
+    `- ISA: Cube=${pct(categories.cube)} (${categories.cube}), Vector=${pct(categories.vector)} (${categories.vector}), MTE=${pct(categories.mte)} (${categories.mte}), Scalar=${pct(categories.scalar)} (${categories.scalar}), Sync=${pct(categories.sync)} (${categories.sync}), Memory=${pct(categories.memory)} (${categories.memory}), Other=${pct(categories.other)} (${categories.other})`,
+    `- Top opcodes: ${topOpcodes || 'n/a'}`,
+    `- PIPE_ALL/PIPE_BARRIER: ${inspection.syncFlags.pipeBarrierAllCount} | SET/WAIT flag: ${inspection.syncFlags.setWaitFlagCount}`,
+    `- sourceLeakFree: ${inspection.sourceLeakFree}${inspection.sourceLeakFree ? '' : ' (LEAK DETECTED)'}`,
+  ].join('\n');
 }

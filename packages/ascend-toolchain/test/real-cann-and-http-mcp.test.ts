@@ -10,6 +10,7 @@ import {
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   BudgetTracker,
+  buildA5BenchMain,
   buildDoubleGoldenDriverScript,
   buildStreamSyncBenchmarkScript,
   HttpMcpRelayServer,
@@ -981,5 +982,24 @@ describe('SSH sync excludes stage skill mounts', () => {
     expect(tarArgs).toContain(`--exclude=${mountRel}`);
     expect(tarArgs).toContain('--exclude=.multiops-stage-skills.json');
     expect(tarArgs).not.toContain('--exclude=op_kernel');
+  });
+});
+
+describe('ForgeKernel phase 2 SSH paired bench and remote strip guards', () => {
+  it('generates same-process paired bench flags and remote strip/CDLL load fallback', async () => {
+    const benchSource = buildA5BenchMain(makeSampleContract());
+    expect(benchSource).toContain('--ref-so');
+    expect(benchSource).toContain('--expect-ref-so-sha256');
+    expect(benchSource).toContain('--paired');
+    expect(benchSource).toContain('ref -> candidate -> candidate -> ref');
+
+    const runnerSource = await fs.readFile(
+      path.resolve(process.cwd(), 'packages/ascend-toolchain/src/ssh-cann-runner.ts'),
+      'utf8',
+    );
+    expect(runnerSource).toContain('llvm-strip --strip-debug');
+    expect(runnerSource).toContain('ctypes.CDLL');
+    expect(runnerSource).toContain('__MULTIOPS_STRIP_LOAD_OK__');
+    expect(runnerSource).toContain('stripDebug=fallback_cdll_load_failed');
   });
 });

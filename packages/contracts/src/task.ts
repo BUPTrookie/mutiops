@@ -174,6 +174,10 @@ export const Stage2StrategyOptionsSchema = z
     enableCompanionPackageExemption: z.boolean().default(true),
     referenceMode: ReferenceModeSchema.default('source'),
     generationStartMode: GenerationStartModeSchema.default('clean-slate'),
+    enableM0HardFreeze: z.boolean().default(true),
+    maxGenerations: z.number().int().positive().default(1),
+    stepRatio: z.number().gt(1).default(1.05),
+    noiseFloorPct: z.number().nonnegative().default(1.5),
   })
   .passthrough();
 

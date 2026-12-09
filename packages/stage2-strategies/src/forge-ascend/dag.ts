@@ -1,4 +1,4 @@
-import type { FrozenSpecContract } from '@multiops/contracts';
+import type { FrozenSpecContract, ReopenPrice } from '@multiops/contracts';
 import {
   DEFAULT_ASCEND_950DT_B_PEAK_BYTES_PER_SEC,
   DEFAULT_ASCEND_950DT_P_PEAK_OPS_PER_SEC,
@@ -99,6 +99,92 @@ export function computeReopenClosure(
       status: 'reopened',
     };
   });
+}
+
+function buildReopenClosureIds(
+  decisions: readonly AscendDecisionNode[],
+  changedIds: readonly string[],
+): Set<string> {
+  const nodeMap = new Map(decisions.map((node) => [node.id, node]));
+  const dependents = new Map<string, Set<string>>();
+  const companions = new Map<string, Set<string>>();
+  for (const node of decisions) {
+    dependents.set(node.id, dependents.get(node.id) ?? new Set());
+    companions.set(node.id, companions.get(node.id) ?? new Set());
+  }
+  for (const node of decisions) {
+    for (const depId of node.dependsOn) {
+      dependents.set(depId, dependents.get(depId) ?? new Set());
+      dependents.get(depId)!.add(node.id);
+    }
+    for (const compId of node.companions) {
+      companions.set(compId, companions.get(compId) ?? new Set());
+      companions.get(node.id)!.add(compId);
+      companions.get(compId)!.add(node.id);
+    }
+  }
+  const visited = new Set<string>();
+  const queue = changedIds.filter((id) => nodeMap.has(id));
+  for (const id of queue) visited.add(id);
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const next of dependents.get(current) ?? []) {
+      if (nodeMap.has(next) && !visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+    for (const next of companions.get(current) ?? []) {
+      if (nodeMap.has(next) && !visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return visited;
+}
+
+export function validateM0ReopenGuard(
+  decisions: readonly AscendDecisionNode[],
+  targetIds: readonly string[],
+  opts: {
+    m0Frozen: boolean;
+    enableM0HardFreeze: boolean;
+    reopenPrice?: ReopenPrice;
+  },
+): { allowed: boolean; touchesM0: boolean; reason?: string } {
+  const closure = buildReopenClosureIds(decisions, targetIds);
+  const touchesM0 = decisions.some(
+    (node) => closure.has(node.id) && node.phase === 'M0',
+  );
+  if (!touchesM0 || !opts.m0Frozen || !opts.enableM0HardFreeze) {
+    return { allowed: true, touchesM0 };
+  }
+  const price = opts.reopenPrice;
+  const grounded =
+    price !== undefined &&
+    price.source.trim().length > 0 &&
+    price.metricSummary.trim().length > 0;
+  if (!grounded) {
+    return {
+      allowed: false,
+      touchesM0: true,
+      reason:
+        'M0 is hard-frozen; structural reopen requires a grounded reopenPrice (measured evidence / kb_entry / lever_pricing).',
+    };
+  }
+  return { allowed: true, touchesM0: true };
+}
+
+export function isEligibleCompanionExemption(
+  batch: readonly AscendDecisionNode[],
+  _allDecisions: readonly AscendDecisionNode[],
+  packageProgress: PackageProgress | undefined,
+): boolean {
+  if (!packageProgress || packageProgress.k >= packageProgress.n) {
+    return false;
+  }
+  return batch.length > 1 || batch.some((node) => node.companions.length > 0);
 }
 
 function isRunnableStatus(status: AscendDecisionNode['status']): boolean {

@@ -50,6 +50,8 @@ import {
 import { ForgeAscendConfigSchema, type ForgeAscendConfig } from './config.js';
 import {
   computeReopenClosure,
+  isEligibleCompanionExemption,
+  validateM0ReopenGuard,
   computeRooflineFloorUs,
   detectConstantOutputError,
   detectSegmentPlateau,
@@ -61,6 +63,7 @@ import {
   pickReadyDecisionBatch,
 } from './dag.js';
 import {
+  renderBinaryInspectionSummary,
   renderMsprofTraceTable,
   renderReflectSummary,
   renderRooflineAnalysis,
@@ -515,6 +518,7 @@ export class ForgeAscendLoopStrategy implements Stage2StrategyPlugin<ForgeAscend
     'bPeakBytesPerSec','hardwarePeakOps','hardwarePeakBytes','maxFruitlessReopens',
     'enableM0AuditOnGreen','enableCompanionPackageExemption','maxTotalRounds','parallelBranches',
     'maxDebugRetries','minGainPct','referenceMode','generationStartMode',
+    'enableM0HardFreeze','maxGenerations','stepRatio','noiseFloorPct','generationIndex',
   ];
   readonly capabilities: Stage2StrategyCapabilities = {
     supportsReworkResume: true,
@@ -599,6 +603,28 @@ export class ForgeAscendLoopStrategy implements Stage2StrategyPlugin<ForgeAscend
         outcome: d.status === 'kept' ? 'kept' : d.status === 'dead_end' ? 'dead_end' : undefined,
       })),
       triageHistory: [...state.triageHistory],
+      m0Status: {
+        frozen: state.m0Frozen,
+        version: state.m0Version,
+        audited: state.m0Audited,
+        ...(state.m0AuditHistory.at(-1)?.verdict
+          ? { lastAuditVerdict: state.m0AuditHistory.at(-1)!.verdict }
+          : {}),
+        ...(state.m0Contract
+          ? {
+              contractSummary: [
+                state.m0Contract.kernelSplit.join(' → '),
+                state.m0Contract.tileShape.summary,
+                state.m0Contract.corePartition.summary,
+              ]
+                .filter((entry): entry is string => Boolean(entry))
+                .join(' | '),
+            }
+          : {}),
+      },
+      ...(state.activeRefInspection
+        ? { refInspection: state.activeRefInspection }
+        : {}),
     });
 
     await ctx.state.saveStrategyCheckpoint(state);
@@ -614,7 +640,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
     this.abortReason = undefined;
 
     const loaded = await ctx.state.loadStrategyCheckpoint<ForgeAscendCheckpoint>();
-    const state = this.initializeState(ctx, loaded);
+    const state = this.initializeState(ctx, loaded, config);
 
     if (this.isInterrupted(ctx)) {
       await this.saveCheckpoint(ctx, state);
@@ -858,6 +884,37 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       state.roundsInRevision += 1;
       await this.saveCheckpoint(ctx, state);
 
+      if (
+        innerResult.justTurnedGreen &&
+        config.enableM0HardFreeze &&
+        !state.m0Frozen
+      ) {
+        const sourceText = await collectWorktreeSourceText(activeBranchReady.branch.worktreePath);
+        const abusesPipeAll = Object.values(sourceText).some((text) =>
+          /PipeBarrier\s*<\s*PIPE_ALL\s*>/.test(text),
+        );
+        if (!hasUnresolvedPlaceholders(state.decisions) && !abusesPipeAll) {
+          const m0Contract = state.decisions.find(
+            (node) => node.phase === 'M0' && node.m0Contract,
+          )?.m0Contract;
+          if (m0Contract) {
+            state.m0Contract = m0Contract;
+          }
+          state.m0Frozen = true;
+          state.m0Version += 1;
+          await ctx.state.emitEvent({
+            kind: 'm0.frozen',
+            branchId: activeBranchReady.branch.branchId,
+            version: state.m0Version,
+          });
+          await this.saveCheckpoint(ctx, state);
+        } else {
+          state.lastFeedback = abusesPipeAll
+            ? 'M0 static audit rejected: PipeBarrier<PIPE_ALL>() abuse detected; M0 remains unfrozen.'
+            : 'M0 static audit rejected: unresolved placeholders remain; M0 remains unfrozen.';
+        }
+      }
+
       // Mandatory M0 Audit-on-Green on first verified green transition.
       if (innerResult.justTurnedGreen && config.enableM0AuditOnGreen && !state.m0Audited) {
         const auditRes = await this.runM0AuditOnGreen(
@@ -868,7 +925,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
           activeBranchReady.branch,
           config,
         );
-        state.m0Audited = true;
+        state.m0Audited = state.m0Frozen;
         await this.saveCheckpoint(ctx, state);
         if (auditRes.interrupted) {
           return { kind: 'interrupted', checkpointSaved: true };
@@ -923,14 +980,19 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
   private initializeState(
     ctx: Stage2HostContext,
     loaded: ForgeAscendCheckpoint | undefined,
+    config: ForgeAscendConfig,
   ): ForgeAscendCheckpoint {
     if (!loaded) {
+      const initialBranchId =
+        config.generationIndex > 0
+          ? `gen-${config.generationIndex}-${INITIAL_BRANCH_ID}`
+          : INITIAL_BRANCH_ID;
       return {
         stageRevision: ctx.stageRevision,
         currentRound: 0,
         roundsInRevision: 0,
         segmentStartRound: 1,
-        activeBranchId: INITIAL_BRANCH_ID,
+        activeBranchId: initialBranchId,
         nextBranchIndex: 1,
         lineageGreen: false,
         m0Audited: false,
@@ -953,13 +1015,55 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         branchDebugRetries: {},
         branchTriageFeedback: {},
         branchWorkspaceFiles: {},
+        m0Frozen: false,
+        m0Version: 0,
+        m0AuditHistory: [],
+        generationIndex: config.generationIndex,
+        ...(config.initialSealedRef
+          ? { activeSealedRef: config.initialSealedRef }
+          : {}),
+        ...(config.initialRefInspection
+          ? { activeRefInspection: config.initialRefInspection }
+          : {}),
       };
     }
 
     const normalized = ForgeAscendCheckpointSchema.parse(loaded);
+    const crossGenerationCleanSlate =
+      config.generationIndex > normalized.generationIndex &&
+      config.generationStartMode === 'clean-slate';
+    const generationOverlay = {
+      generationIndex: Math.max(normalized.generationIndex, config.generationIndex),
+      ...(config.initialSealedRef
+        ? { activeSealedRef: config.initialSealedRef }
+        : {}),
+      ...(config.initialRefInspection
+        ? { activeRefInspection: config.initialRefInspection }
+        : {}),
+      ...(crossGenerationCleanSlate
+        ? {
+            activeBranchId: `gen-${config.generationIndex}-${INITIAL_BRANCH_ID}`,
+            decisions: [],
+            trace: [],
+            globalBest: undefined,
+            branchBestRefs: {},
+            branchBestRecords: {},
+            branchWorkingRefs: {},
+            initializedBranches: [],
+            deadEndDirections: [],
+            openPendingPatch: undefined,
+            m0Frozen: false,
+            m0Audited: false,
+            m0Version: 0,
+            m0Contract: undefined,
+            m0AuditHistory: [],
+          }
+        : {}),
+    };
     if (normalized.stageRevision !== ctx.stageRevision) {
       return {
         ...normalized,
+        ...generationOverlay,
         stageRevision: ctx.stageRevision,
         roundsInRevision: 0,
         reworkResolvedInRevision: !ctx.reworkDiagnostic,
@@ -971,6 +1075,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
 
     return {
       ...normalized,
+      ...generationOverlay,
       decisions: cloneDecisions(normalized.decisions),
       trace: [...normalized.trace],
       branchBestRefs: { ...normalized.branchBestRefs },
@@ -1051,6 +1156,10 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
     const steeringBatch = this.pendingSteering.splice(0, this.pendingSteering.length);
     const perTurnPrompt = buildDistillDagPrompt(ctx, {
       rooflineMarkdown,
+      archRefMarkdown: renderBinaryInspectionSummary(state.activeRefInspection),
+      ...(state.ratioVsReference !== undefined
+        ? { ratioVsReference: state.ratioVsReference }
+        : {}),
       reworkDiagnostic:
         ctx.reworkDiagnostic && !state.reworkResolvedInRevision
           ? ctx.reworkDiagnostic
@@ -1155,6 +1264,11 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
           traceTableMarkdown,
           rooflineMarkdown,
           latestCandidateRef: state.globalBest?.candidateRef,
+          archRefMarkdown: renderBinaryInspectionSummary(state.activeRefInspection),
+          ...(state.m0Contract ? { m0Contract: state.m0Contract } : {}),
+          ...(state.ratioVsReference !== undefined
+            ? { ratioVsReference: state.ratioVsReference }
+            : {}),
         }),
         outputSchema: M0AuditOutputSchema,
         timeoutMs: config.leaderTimeoutMs,
@@ -1205,8 +1319,27 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       state.lastFeedback = parsed
         ? `M0 Audit OK: ${parsed.diagnosis}`
         : 'M0 Audit passed (default OK).';
+      state.m0AuditHistory.push({
+        round: state.currentRound,
+        m0Version: state.m0Version,
+        verdict: parsed?.verdict ?? 'OK',
+        diagnosis: parsed?.diagnosis ?? 'default OK',
+        ...(parsed?.attributions
+          ? { attributionsCount: parsed.attributions.length }
+          : {}),
+      });
       return { interrupted: false };
     }
+
+    state.m0AuditHistory.push({
+      round: state.currentRound,
+      m0Version: state.m0Version,
+      verdict: parsed.verdict,
+      diagnosis: parsed.diagnosis,
+      ...(parsed.attributions
+        ? { attributionsCount: parsed.attributions.length }
+        : {}),
+    });
 
     // Apply structural updates from M0 Audit if permitted.
     const canReopen =
@@ -1215,6 +1348,34 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
     if (parsed.verdict === 'R1' && !canReopen) {
       state.lastFeedback = `M0 Audit suggested R1 (${parsed.diagnosis}), but outer loop/reopen fuse blocked it.`;
       return { interrupted: false };
+    }
+
+    if (parsed.verdict === 'R1' && parsed.reopenIds.length > 0) {
+      const guard = validateM0ReopenGuard(state.decisions, parsed.reopenIds, {
+        m0Frozen: state.m0Frozen,
+        enableM0HardFreeze: config.enableM0HardFreeze,
+        ...(parsed.reopenPrice ? { reopenPrice: parsed.reopenPrice } : {}),
+      });
+      if (!guard.allowed) {
+        await ctx.state.emitEvent({
+          kind: 'm0.reopen_denied',
+          branchId: state.activeBranchId,
+          reason: guard.reason ?? 'M0 reopen denied',
+          reopenIds: [...parsed.reopenIds],
+        });
+        state.lastFeedback = guard.reason ?? 'M0 reopen denied';
+        return { interrupted: false };
+      }
+      state.m0Frozen = false;
+      state.m0Audited = false;
+      await ctx.state.emitEvent({
+        kind: 'm0.reopened',
+        branchId: state.activeBranchId,
+        version: state.m0Version,
+        reopenIds: [...parsed.reopenIds],
+        priceKind: parsed.reopenPrice?.kind ?? 'measured_evidence',
+        priceSource: parsed.reopenPrice?.source ?? 'unknown',
+      });
     }
 
     const prePatchSnapshot = cloneDecisions(state.decisions);
@@ -1231,6 +1392,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         newBranchName: parsed.newBranchName,
         targetLocus: parsed.targetLocus ?? parsed.reopenIds.join(','),
         directionSummary: parsed.directionSummary ?? parsed.diagnosis,
+        ...(parsed.reopenPrice ? { reopenPrice: parsed.reopenPrice } : {}),
       });
     } else if (parsed.reopenIds.length > 0 && canReopen) {
       state.decisions = computeReopenClosure(state.decisions, parsed.reopenIds);
@@ -1321,6 +1483,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       newBranchName?: string;
       targetLocus?: string;
       directionSummary?: string;
+      reopenPrice?: import('@multiops/contracts').ReopenPrice;
     },
   ): Promise<void> {
     const budgetSnap = ctx.budget.getSnapshot();
@@ -1378,6 +1541,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       decisionsSnapshot: opts.prePatchSnapshot,
       targetLocus: opts.targetLocus,
       directionSummary: opts.directionSummary,
+      ...(opts.reopenPrice ? { reopenPrice: opts.reopenPrice } : {}),
     };
 
     state.openPendingPatch = patch;
@@ -1489,6 +1653,10 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
           traceTableMarkdown,
           reflectSummaryMarkdown,
           rooflineMarkdown,
+          archRefMarkdown: renderBinaryInspectionSummary(state.activeRefInspection),
+          ...(state.ratioVsReference !== undefined
+            ? { ratioVsReference: state.ratioVsReference }
+            : {}),
           refactorCases,
           globalBest: state.globalBest,
           plateauReason,
@@ -1646,6 +1814,43 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
 
     const prePatchSnapshot = cloneDecisions(state.decisions);
 
+    if (parsed.diagnosisClass === 'R1') {
+      let guardTargets = parsed.reopenIds;
+      if (guardTargets.length === 0 && parsed.newNodes.length === 0) {
+        const lastKept = [...state.decisions].reverse().find((d) => d.status === 'kept');
+        if (lastKept) guardTargets = [lastKept.id];
+      }
+      if (guardTargets.length > 0) {
+        const guard = validateM0ReopenGuard(state.decisions, guardTargets, {
+          m0Frozen: state.m0Frozen,
+          enableM0HardFreeze: config.enableM0HardFreeze,
+          ...(parsed.reopenPrice ? { reopenPrice: parsed.reopenPrice } : {}),
+        });
+        if (!guard.allowed) {
+          await ctx.state.emitEvent({
+            kind: 'm0.reopen_denied',
+            branchId: state.activeBranchId,
+            reason: guard.reason ?? 'M0 reopen denied',
+            reopenIds: [...guardTargets],
+          });
+          state.lastFeedback = guard.reason ?? 'M0 reopen denied';
+          return { kind: 'proceed_inner' };
+        }
+        if (guard.touchesM0) {
+          state.m0Frozen = false;
+          state.m0Audited = false;
+          await ctx.state.emitEvent({
+            kind: 'm0.reopened',
+            branchId: state.activeBranchId,
+            version: state.m0Version,
+            reopenIds: [...guardTargets],
+            priceKind: parsed.reopenPrice?.kind ?? 'measured_evidence',
+            priceSource: parsed.reopenPrice?.source ?? 'unknown',
+          });
+        }
+      }
+    }
+
     if (parsed.updatedNodes.length > 0 || parsed.newNodes.length > 0) {
       state.decisions = mergeDagNodes(state.decisions, parsed.updatedNodes, parsed.newNodes);
     }
@@ -1677,6 +1882,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         targetLocus:
           parsed.targetLocus ?? (reopenTargets.join(',') || parsed.newNodes.map((n) => n.id).join(',')),
         directionSummary: parsed.directionSummary ?? parsed.reason,
+        ...(parsed.reopenPrice ? { reopenPrice: parsed.reopenPrice } : {}),
       });
     } else {
       // G1..G5: local graph repair / micro-step addition on active branch.
@@ -2525,6 +2731,20 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       return { interrupted: false, justTurnedGreen: false };
     }
 
+    if (state.activeSealedRef && ctx.toolchain.benchmarkAgainstSealed) {
+      try {
+        const paired = await ctx.toolchain.benchmarkAgainstSealed(
+          branch.branchId,
+          state.activeSealedRef,
+          { refInJob: true },
+        );
+        state.ratioVsReference = paired.paired.ratio;
+        totalEvalsConsumed += 1;
+      } catch {
+        // Sealed comparison is diagnostic; a tool failure must not invalidate candidate evaluation.
+      }
+    }
+
     await ctx.state.emitEvent({
       kind: 'profiling.collected',
       branchId: branch.branchId,
@@ -2567,8 +2787,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
     const isCompanionIntermediate = Boolean(
       config.enableCompanionPackageExemption &&
         state.lineageGreen &&
-        report.packageProgress &&
-        report.packageProgress.k < report.packageProgress.n,
+        isEligibleCompanionExemption(batch, state.decisions, report.packageProgress),
     );
 
     if (improved) {
@@ -2620,7 +2839,8 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         state.reworkResolvedInRevision = true;
       }
 
-      const justTurnedGreen = !state.lineageGreen;
+      const justTurnedGreen =
+        !state.lineageGreen || (config.enableM0HardFreeze && !state.m0Frozen);
       state.lineageGreen = true;
 
       for (const node of state.decisions) {

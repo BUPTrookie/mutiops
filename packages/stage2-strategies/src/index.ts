@@ -51,6 +51,8 @@ export {
 } from './forge-ascend/config.js';
 export {
   computeReopenClosure,
+  isEligibleCompanionExemption,
+  validateM0ReopenGuard,
   computeRooflineFloorUs,
   detectConstantOutputError,
   detectSegmentPlateau,
@@ -66,6 +68,7 @@ export {
   type SegmentPlateauResult,
 } from './forge-ascend/dag.js';
 export {
+  renderBinaryInspectionSummary,
   renderMsprofTraceTable,
   renderReflectSummary,
   renderRooflineAnalysis,

@@ -20,6 +20,16 @@ export {
 } from './state-machine.js';
 
 export {
+  CampaignOrchestrator,
+  runForgeCampaign,
+  type CampaignBudgetLimit,
+  type CampaignGenerationInput,
+  type CampaignGenerationResult,
+  type CampaignRunResult,
+  type CampaignRunnerDeps,
+} from './campaign-runner.js';
+
+export {
   createStage2HostContext,
   type CreateStage2HostContextDeps,
 } from './host-context-factory.js';

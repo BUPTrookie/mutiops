@@ -1,12 +1,16 @@
 import {
+  BinaryInspectionResultSchema,
   CandidateMetricsSchema,
   FailureClassSchema,
   FidelityRungSchema,
   FidelityRungStatsSchema,
+  M0ArchitectureContractSchema,
   PrimaryBottleneckSchema,
   RagKnowledgeSnippetSchema,
   RagRefactorCaseSchema,
   RefactorExperienceDraftSchema,
+  ReopenPriceSchema,
+  SealedRefSchema,
   TriageActionSchema,
 } from '@multiops/contracts';
 import {
@@ -80,6 +84,8 @@ export const AscendDecisionNodeSchema = z.object({
   verifyTag: AscendVerifyTagSchema.nullish().transform((v) => v ?? 'msprof'),
   status: AscendDecisionStatusSchema.nullish().transform((v) => v ?? 'pending'),
   placeholderNote: nullableOptStr,
+  m0Contract: M0ArchitectureContractSchema.optional(),
+  kbEntryIds: z.array(z.string().min(1)).optional(),
 });
 
 export type AscendDecisionNode = z.infer<typeof AscendDecisionNodeSchema>;
@@ -143,6 +149,7 @@ export const PendingPatchTransactionSchema = z.object({
   decisionsSnapshot: z.array(AscendDecisionNodeSchema).optional(),
   targetLocus: z.string().optional(),
   directionSummary: z.string().optional(),
+  reopenPrice: ReopenPriceSchema.optional(),
 });
 
 export type PendingPatchTransaction = z.infer<typeof PendingPatchTransactionSchema>;
@@ -204,6 +211,24 @@ export const ForgeAscendCheckpointSchema = z.object({
   branchDebugRetries: z.record(z.number().int().nonnegative()).default({}),
   branchTriageFeedback: z.record(z.string()).default({}),
   branchWorkspaceFiles: z.record(z.array(z.string())).default({}),
+  m0Frozen: z.boolean().default(false),
+  m0Version: z.number().int().nonnegative().default(0),
+  m0Contract: M0ArchitectureContractSchema.optional(),
+  m0AuditHistory: z
+    .array(
+      z.object({
+        round: z.number(),
+        m0Version: z.number(),
+        verdict: z.string(),
+        diagnosis: z.string(),
+        attributionsCount: z.number().optional(),
+      }),
+    )
+    .default([]),
+  generationIndex: z.number().int().nonnegative().default(0),
+  activeSealedRef: SealedRefSchema.optional(),
+  activeRefInspection: BinaryInspectionResultSchema.optional(),
+  ratioVsReference: z.number().positive().optional(),
   publicSnapshot: Stage2PublicSnapshotSchema.optional(),
 });
 
@@ -223,7 +248,7 @@ export type DistilledDagOutput = z.infer<typeof DistilledDagOutputSchema>;
  * Structured output returned by Leader during Mandatory M0 Audit-on-Green.
  */
 export const M0AuditOutputSchema = z.object({
-  verdict: z.enum(['OK', 'G1', 'G2', 'G3', 'G4', 'G5', 'R1']),
+  verdict: z.enum(['OK', 'G1', 'G2', 'G3', 'G4', 'G5', 'R1', 'R2', 'DEFERRED']),
   diagnosis: z.string().min(1),
   reopenIds: z
     .array(z.string().min(1))
@@ -240,6 +265,16 @@ export const M0AuditOutputSchema = z.object({
   newBranchName: nullableOptStr,
   targetLocus: nullableOptStr,
   directionSummary: nullableOptStr,
+  reopenPrice: ReopenPriceSchema.optional(),
+  attributions: z
+    .array(
+      z.object({
+        axis: z.string(),
+        category: z.enum(['expected_in_m0', 'student_defect', 'milestone_defect']),
+        detail: z.string(),
+      }),
+    )
+    .optional(),
 });
 
 export type M0AuditOutput = z.infer<typeof M0AuditOutputSchema>;
@@ -255,6 +290,8 @@ export const MetaDiagnoseOutputSchema = z.object({
     'G4',
     'G5',
     'R1',
+    'R2',
+    'DEFERRED',
     'CONVERGE',
     'INFEASIBLE_STOP',
     'REQUEST_HUMAN',
@@ -275,6 +312,16 @@ export const MetaDiagnoseOutputSchema = z.object({
   newBranchName: nullableOptStr,
   targetLocus: nullableOptStr,
   directionSummary: nullableOptStr,
+  reopenPrice: ReopenPriceSchema.optional(),
+  attributions: z
+    .array(
+      z.object({
+        axis: z.string(),
+        category: z.enum(['expected_in_m0', 'student_defect', 'milestone_defect']),
+        detail: z.string(),
+      }),
+    )
+    .optional(),
   experienceDraft: RefactorExperienceDraftSchema.nullish().transform((v) => v ?? undefined),
   suggestedActions: z
     .array(z.string())

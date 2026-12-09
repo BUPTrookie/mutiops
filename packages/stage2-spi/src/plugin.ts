@@ -1,4 +1,6 @@
 import {
+  BinaryInspectionResultSchema,
+  CampaignStateSchema,
   CandidateMetricsSchema,
   FailureClassSchema,
   FidelityRungStatsSchema,
@@ -128,6 +130,17 @@ export const Stage2PublicSnapshotSchema = z.object({
   deadEnds: z.array(Stage2PublicDeadEndSchema).optional(),
   dagNodes: z.array(Stage2PublicDagNodeSchema).optional(),
   triageHistory: z.array(Stage2PublicTriageEntrySchema).optional(),
+  campaign: CampaignStateSchema.optional(),
+  m0Status: z
+    .object({
+      frozen: z.boolean(),
+      version: z.number().int().nonnegative(),
+      audited: z.boolean(),
+      lastAuditVerdict: z.string().optional(),
+      contractSummary: z.string().optional(),
+    })
+    .optional(),
+  refInspection: BinaryInspectionResultSchema.optional(),
 });
 
 export type Stage2PublicSnapshot = z.infer<typeof Stage2PublicSnapshotSchema>;

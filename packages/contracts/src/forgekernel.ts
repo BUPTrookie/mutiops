@@ -105,3 +105,45 @@ export const DEFAULT_PAIRED_BENCHMARK_ORDER = [
   'candidate',
   'ref',
 ] as const;
+
+export const M0ArchitectureContractSchema = z.object({
+  kernelSplit: z.array(z.string()).default([]),
+  tileShape: z.object({
+    m: z.number().int().positive().optional(),
+    n: z.number().int().positive().optional(),
+    k: z.number().int().positive().optional(),
+    summary: z.string().optional(),
+  }),
+  corePartition: z.object({
+    aic: z.number().int().nonnegative().optional(),
+    aiv: z.number().int().nonnegative().optional(),
+    blockDim: z.number().int().positive().optional(),
+    summary: z.string().optional(),
+  }),
+  ubBudgetBytes: z.number().int().nonnegative().optional(),
+  l1BudgetBytes: z.number().int().nonnegative().optional(),
+  tqueDepth: z.record(z.number().int().nonnegative()).default({}),
+  registerBudget: z.number().int().nonnegative().optional(),
+  pipelineStages: z.number().int().positive().optional(),
+  syncTopology: z.enum(['tque', 'set-wait', 'cross-core', 'none']).default('tque'),
+  issueOrder: z.array(z.string()).default([]),
+  intermediateLedger: z.array(z.string()).default([]),
+  evidence: z
+    .array(
+      z.object({
+        kind: z.enum(['measured', 'estimate']),
+        source: z.string(),
+        value: z.string(),
+      }),
+    )
+    .default([]),
+});
+export type M0ArchitectureContract = z.infer<typeof M0ArchitectureContractSchema>;
+
+export const ReopenPriceSchema = z.object({
+  kind: z.enum(['measured_evidence', 'kb_entry', 'lever_pricing']),
+  source: z.string().min(1),
+  metricSummary: z.string().min(1),
+  kbEntryId: z.string().min(1).optional(),
+});
+export type ReopenPrice = z.infer<typeof ReopenPriceSchema>;

@@ -2380,6 +2380,9 @@ int main(int argc, char** argv) {
   std::string attrsOverrideCli;
   std::string artifactPath;
   bool allCases = false;
+  std::string refSoPath;
+  std::string expectRefSoSha256;
+  bool pairedMode = false;
 
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) {
@@ -2396,7 +2399,19 @@ int main(int argc, char** argv) {
       artifactPath = argv[++i];
     } else if (std::strcmp(argv[i], "--all-cases") == 0) {
       allCases = true;
+    } else if (std::strcmp(argv[i], "--ref-so") == 0 && i + 1 < argc) {
+      refSoPath = argv[++i];
+    } else if (std::strcmp(argv[i], "--expect-ref-so-sha256") == 0 && i + 1 < argc) {
+      expectRefSoSha256 = argv[++i];
+    } else if (std::strcmp(argv[i], "--paired") == 0) {
+      pairedMode = true;
     }
+  }
+  // Paired mode contract: ref -> candidate -> candidate -> ref in the same NPU context.
+  if (pairedMode && (refSoPath.empty() || expectRefSoSha256.empty())) {
+    std::fprintf(stderr, "[multiops_bench] --paired requires --ref-so and --expect-ref-so-sha256
+");
+    return 2;
   }
 
   std::string manifestJson = kEmbeddedManifestJson;
