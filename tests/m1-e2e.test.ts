@@ -1038,20 +1038,16 @@ describe('M1 end-to-end integration across all 10 packages', () => {
     expect(finalSnap.checkpoint.budgetUsage.branchesCreated).toBe(1);
   });
 
-  it('Scenario 4: enforces Table 4.4 ablation toggles (enableOuterLoop=false, enableRag=false) and switches cleanly to baseline-single strategy', async () => {
+  it('Scenario 4: enforces Table 4.4 ablation toggles (enableOuterLoop=false, enableRag=false)', async () => {
     const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-m1-s4-'));
     const multiopsHome = path.join(rootDir, '.multiops');
     const ragStoreDir = path.join(multiopsHome, 'rag_store');
 
     const workspaceManager = new TaskWorkspaceManager(multiopsHome);
     const ablationTaskId = 'task-m1-s4-ablation';
-    const baselineTaskId = 'task-m1-s4-baseline';
     cleanupTargets.push({
       rootDir,
-      frozenDirs: [
-        workspaceManager.getLayout(ablationTaskId).frozenDir,
-        workspaceManager.getLayout(baselineTaskId).frozenDir,
-      ],
+      frozenDirs: [workspaceManager.getLayout(ablationTaskId).frozenDir],
     });
 
     const ragEngine = new LocalHybridRagEngine({ storeDir: ragStoreDir });
@@ -1059,7 +1055,10 @@ describe('M1 end-to-end integration across all 10 packages', () => {
     expect(ragEngine.enabled).toBe(true);
 
     const strategyRegistry = createDefaultStage2Registry();
-    expect(strategyRegistry.get('baseline-single')).toBeDefined();
+    expect(strategyRegistry.list().map((strategy) => strategy.id)).toEqual([
+      'leader-subagent-dual-loop',
+      'forge-ascend-loop',
+    ]);
 
     const bindings = buildHeterogeneousBindings();
     const [b1, b2Leader, b2Sub, b3] = bindings as [
@@ -1191,76 +1190,5 @@ describe('M1 end-to-end integration across all 10 packages', () => {
       .map((e) => e.payload as Stage2DomainEvent);
     expect(ablationDomainEvents.some((ev) => ev.kind === 'rag.hit')).toBe(false);
     expect(ablationDomainEvents.some((ev) => ev.kind === 'outer_loop.triggered')).toBe(false);
-
-    // 4B. Strategy switching: run baseline-single end-to-end S1 -> S7
-    let baselineSubagentRound = 0;
-    const baselineEngine = new DurableWorkflowEngine({
-      workspaceManager,
-      ragEngine,
-      toolchainPort: new MockAscendToolchainRunner(),
-      leaseManager: new NpuDeviceLeaseManager({ deviceIds: [0] }),
-      strategyRegistry,
-      harnessRegistry: createScriptedRegistryFromBindings(bindings, {
-        stage1_design: buildRoleHarness(b1, [
-          { result: { outputText: JSON.stringify(createStage1Draft(baselineTaskId)) } },
-        ]),
-        stage2_leader: buildRoleHarness(b2Leader, [
-          { result: { outputText: '{}' } },
-        ]),
-        stage2_subagent: buildRoleHarness(b2Sub, async (envelope) => {
-          baselineSubagentRound += 1;
-          const kernelPath = path.join(envelope.workingDirectory, 'op_kernel', 'rms_norm.cpp');
-          const orig = await fs.readFile(kernelPath, 'utf8');
-          const optTag =
-            baselineSubagentRound === 1 ? '// OPT: DOUBLE_BUFFER' : '// OPT: TILING_ALIGN';
-          await fs.writeFile(kernelPath, `${optTag}\n${orig}`, 'utf8');
-          return {
-            result: {
-              outputText: `Baseline round ${baselineSubagentRound} optimization (${optTag})`,
-            },
-          };
-        }),
-        stage3_verify: buildRoleHarness(b3, [
-          {
-            result: {
-              outputText: JSON.stringify({
-                verdict: 'pass',
-                summary: 'Baseline-single strategy output verified.',
-                violations: [],
-              }),
-            },
-          },
-        ]),
-      }),
-      armWallClockTimer: false,
-    });
-
-    await baselineEngine.createTask(
-      buildTaskMeta(baselineTaskId, {
-        stage2StrategyId: 'baseline-single',
-        enableRag: true,
-        enableOuterLoop: false,
-        strategyOptions: { maxRounds: 2, localEvalQuotaPerRound: 3 },
-      }),
-    );
-    await baselineEngine.runStage1(baselineTaskId);
-    await baselineEngine.confirmAndFreezeSpec(baselineTaskId);
-
-    const baselineSnap = await baselineEngine.runFromCurrentState(baselineTaskId);
-    expect(baselineSnap.state).toBe('S7_DELIVERED');
-    expect(baselineSubagentRound).toBe(2);
-    expect(baselineSnap.checkpoint.budgetUsage.branchesCreated).toBe(1);
-    expect(baselineSnap.checkpoint.bestCandidate?.branchId).toBe('arch-0');
-
-    const baselineReport = VerificationReportSchema.parse(
-      await readJsonFile(
-        path.join(
-          workspaceManager.getLayout(baselineTaskId).deliveryDir,
-          VERIFICATION_REPORT_FILENAME,
-        ),
-      ),
-    );
-    expect(baselineReport.taskId).toBe(baselineTaskId);
-    expect(baselineReport.semanticAudit.verdict).toBe('pass');
   });
 });

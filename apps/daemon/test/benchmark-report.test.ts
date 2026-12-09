@@ -169,7 +169,7 @@ describe('benchmark report evidence', () => {
         },
         outPath: path.join(root, 'report.json'),
         homeDir: path.join(root, 'home'),
-        strategyId: 'baseline-single',
+        strategyId: 'leader-subagent-dual-loop',
         toolchainMode: 'mock',
         demoMode: true,
         enableRag: false,

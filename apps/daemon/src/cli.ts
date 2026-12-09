@@ -40,7 +40,7 @@ Benchmark Options:
   --out <report.json>                     Output JSON report path (also writes .md sibling)
   --md-out <report.md>                    Explicit Markdown report path
   --home <dir>                            Workspace home directory for benchmark artifacts
-  --strategy <id>                         Stage 2 strategy (leader-subagent-dual-loop | baseline-single)
+  --strategy <id>                         Stage 2 strategy (leader-subagent-dual-loop | forge-ascend-loop)
   --no-outer-loop                         Disable Stage 2 outer-loop refactoring
   --no-rag                                Disable local hybrid RAG retrieval
   --demo                                  Use scripted demo harnesses

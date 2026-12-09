@@ -89,7 +89,7 @@ describe('Orca-style agent communications mailbox', () => {
         taskId: 'task-comms-mailbox',
         operatorName: 'RmsNorm',
         requirementPrompt: 'Implement RmsNorm for mailbox integration.',
-        stage2StrategyId: 'baseline-single',
+        stage2StrategyId: 'leader-subagent-dual-loop',
         budgetLimit: { maxEvals: 8, maxBranchesK: 2, maxWallClockMs: 60_000 },
       });
       await client.call(RPC_METHODS.SUBSCRIBE_TASK, {

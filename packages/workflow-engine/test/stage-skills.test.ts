@@ -119,7 +119,7 @@ function taskMeta(config: TaskMeta['config'], env: EnvironmentFingerprint = ENV)
     operatorName: 'VectorAdd',
     requirementPrompt: 'Add two vectors on Ascend.',
     config: {
-      stage2StrategyId: 'baseline-single',
+      stage2StrategyId: 'leader-subagent-dual-loop',
       roleBindings: [
         { role: 'stage1_design', instanceId: 'a', presetId: 'claude-code' },
         { role: 'stage2_leader', instanceId: 'b', presetId: 'codex' },

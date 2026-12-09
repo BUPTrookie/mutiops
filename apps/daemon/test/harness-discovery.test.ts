@@ -103,7 +103,7 @@ describe('daemon local harness discovery', () => {
         taskId: 'task-reasoning-effort',
         operatorName: 'RmsNorm',
         requirementPrompt: 'Verify reasoning effort propagation.',
-        stage2StrategyId: 'baseline-single',
+        stage2StrategyId: 'leader-subagent-dual-loop',
         roleBindings: [
           {
             role: 'stage1_design',

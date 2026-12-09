@@ -1,9 +1,4 @@
 export {
-  BaselineSingleConfigSchema,
-  SingleHarnessBaselineStrategy,
-  type BaselineSingleConfig,
-} from './baseline-single/strategy.js';
-export {
   LeaderSubagentConfigSchema,
   type LeaderSubagentConfig,
   type LeaderSubagentConfigInput,

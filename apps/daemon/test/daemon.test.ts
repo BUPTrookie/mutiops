@@ -270,9 +270,10 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
     };
     expect(infoBody.result.npuPool.totalDevices).toBe(1);
     expect(infoBody.result.npuPool.freeDeviceIds).toEqual([0]);
-    expect(infoBody.result.stage2Strategies.map((s) => s.id)).toEqual(
-      expect.arrayContaining(['leader-subagent-dual-loop', 'baseline-single']),
-    );
+    expect(infoBody.result.stage2Strategies.map((s) => s.id)).toEqual([
+      'leader-subagent-dual-loop',
+      'forge-ascend-loop',
+    ]);
     // 16 built-in presets + 1 custom profile = 17
     expect(infoBody.result.harnessPresets.length).toBeGreaterThanOrEqual(17);
     expect(infoBody.result.harnessPresets.some((p) => p.profileId === 'custom-team-cli')).toBe(
@@ -871,13 +872,13 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       '--home',
       path.join(tmpRoot, 'home-cli'),
       '--strategy',
-      'baseline-single',
+      'leader-subagent-dual-loop',
       '--no-outer-loop',
       '--demo',
     ]);
 
     const cliReport = await readJsonFile<BenchmarkReport>(cliOutJson);
-    expect(cliReport.config.strategyId).toBe('baseline-single');
+    expect(cliReport.config.strategyId).toBe('leader-subagent-dual-loop');
     expect(cliReport.config.enableOuterLoop).toBe(false);
     expect(cliReport.aggregate.deliveredCount).toBe(2);
   }, 60_000);

@@ -1,15 +1,14 @@
-import type { CandidateMetrics, RagKnowledgeSnippet } from '@multiops/contracts';
+import type { RagKnowledgeSnippet } from '@multiops/contracts';
 import type {
   AbortReason,
   AgentSessionHandle,
-  BuildResult,
   HumanSteeringMessage,
   Stage2HostContext,
   Stage2Outcome,
   Stage2StrategyCapabilities,
   Stage2StrategyPlugin,
 } from '@multiops/stage2-spi';
-import { z } from 'zod';
+import { isInjectableHttpMcpUrl } from '@multiops/stage2-spi';
 import {
   buildCandidateMetrics,
   ensureBranchExists,
@@ -22,23 +21,24 @@ import {
   summarizeBuildFailure,
   summarizeVerifyFailure,
   type StoredCandidateRecord,
-} from '../shared/host-helpers.js';
-import { isInjectableHttpMcpUrl } from '@multiops/stage2-spi';
-import { isToolFailure } from '../shared/triage.js';
+} from '@multiops/stage2-strategies';
+import { z } from 'zod';
 
 /**
- * Configuration schema for SingleHarnessBaselineStrategy (Table 4.4 Layer 3 baseline).
+ * Test-only single-harness loop. The production single-loop baseline strategy was
+ * removed; workflow infrastructure tests still need a simple strategy that does not
+ * require a stage2_leader binding and exercises one subagent + host evaluation loop.
  */
-export const BaselineSingleConfigSchema = z.object({
+const SingleLoopTestConfigSchema = z.object({
   maxRounds: z.number().int().positive().default(5),
   localEvalQuotaPerRound: z.number().int().positive().default(4),
   enableRag: z.boolean().default(true),
   subagentTimeoutMs: z.number().int().positive().default(300_000),
 });
 
-export type BaselineSingleConfig = z.infer<typeof BaselineSingleConfigSchema>;
+type SingleLoopTestConfig = z.infer<typeof SingleLoopTestConfigSchema>;
 
-interface BaselineSingleCheckpoint {
+interface SingleLoopTestCheckpoint {
   stageRevision: number;
   branchId: string;
   projectInitialized: boolean;
@@ -53,18 +53,33 @@ interface BaselineSingleCheckpoint {
   providerSessionId?: string;
 }
 
-const DEFAULT_BRANCH_ID = 'arch-0';
+interface ToolFailureLike {
+  failureSource?: 'candidate' | 'tool';
+  toolFailure?: { reason: string };
+}
 
-/**
- * Strategy A: Single-harness hybrid baseline strategy operating on a single `arch-0` branch.
- * Serves both as the M1 fast-loop baseline and the Table 4.4 single-framework comparison baseline.
- */
-export class SingleHarnessBaselineStrategy implements Stage2StrategyPlugin<BaselineSingleConfig> {
-  readonly id = 'baseline-single';
-  readonly displayName = 'Single Harness Baseline Strategy';
+function isToolFailure(result?: ToolFailureLike): boolean {
+  return result?.failureSource === 'tool' || result?.toolFailure !== undefined;
+}
+
+const BRANCH_ID = 'arch-0';
+
+export class SingleLoopTestStrategy
+  implements Stage2StrategyPlugin<SingleLoopTestConfig>
+{
+  readonly id = 'single-loop-test';
+  readonly displayName = 'Single-loop workflow test strategy';
   readonly version = '0.1.0';
-  readonly configSchema = BaselineSingleConfigSchema;
-  readonly optionKeys = ['maxRounds', 'localEvalQuotaPerRound', 'enableRag', 'subagentTimeoutMs', 'enableOuterLoop', 'enableFailureTriage', 'enableCrossBranchCrossover'];
+  readonly configSchema = SingleLoopTestConfigSchema;
+  readonly optionKeys = [
+    'maxRounds',
+    'localEvalQuotaPerRound',
+    'enableRag',
+    'subagentTimeoutMs',
+    'enableOuterLoop',
+    'enableFailureTriage',
+    'enableCrossBranchCrossover',
+  ];
   readonly capabilities: Stage2StrategyCapabilities = {
     supportsReworkResume: true,
     supportsMultiBranch: false,
@@ -83,12 +98,11 @@ export class SingleHarnessBaselineStrategy implements Stage2StrategyPlugin<Basel
 
   async onHumanSteering(message: HumanSteeringMessage): Promise<void> {
     if (this.activeSession?.steer) {
-      const formatted = formatSteeringMessages([message]);
       try {
-        await this.activeSession.steer(formatted);
+        await this.activeSession.steer(formatSteeringMessages([message]));
         return;
       } catch {
-        // Fall back to queuing for the next subagent turn if live steer fails.
+        // Queue for the next subagent turn.
       }
     }
     this.pendingSteering.push(message);
@@ -98,30 +112,24 @@ export class SingleHarnessBaselineStrategy implements Stage2StrategyPlugin<Basel
     this.aborted = true;
     this.abortReason = reason;
     if (this.activeSession) {
-      try {
-        await this.activeSession.abort(reason.message);
-      } catch {
-        // Ignore session abort errors during teardown.
-      }
+      await this.activeSession.abort(reason.message).catch(() => undefined);
     }
   }
 
-  private isInterrupted(ctx: Stage2HostContext): boolean {
-    return this.aborted || ctx.abortSignal.aborted;
+  createInstance(): SingleLoopTestStrategy {
+    return new SingleLoopTestStrategy();
   }
 
-    createInstance(): SingleHarnessBaselineStrategy {
-    return new SingleHarnessBaselineStrategy();
-  }
-
-async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<Stage2Outcome> {
-    const config = BaselineSingleConfigSchema.parse(rawConfig ?? {});
+  async execute(
+    ctx: Stage2HostContext,
+    rawConfig: SingleLoopTestConfig,
+  ): Promise<Stage2Outcome> {
+    const config = SingleLoopTestConfigSchema.parse(rawConfig ?? {});
     this.aborted = false;
     this.abortReason = undefined;
 
-    const loaded = await ctx.state.loadStrategyCheckpoint<BaselineSingleCheckpoint>();
+    const loaded = await ctx.state.loadStrategyCheckpoint<SingleLoopTestCheckpoint>();
     const state = this.initializeState(ctx, loaded);
-
     if (this.isInterrupted(ctx)) {
       await ctx.state.saveStrategyCheckpoint(state);
       return { kind: 'interrupted', checkpointSaved: true };
@@ -135,7 +143,9 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
           kind: 'failed',
           errorCode: 'TOOLCHAIN_BUILD_ERROR',
           retryable: true,
-          message: initRes.message ?? `Failed to initialize operator project on ${state.branchId}`,
+          message:
+            initRes.message ??
+            `Failed to initialize operator project on ${state.branchId}`,
         };
       }
       state.projectInitialized = true;
@@ -143,24 +153,23 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
     }
 
     if (!state.staticSpecsQueried && config.enableRag && ctx.rag.enabled) {
-      const specs = await ctx.rag.queryStaticSpecs({
+      state.staticSpecs = await ctx.rag.queryStaticSpecs({
         queryText: `${ctx.frozenContract.operatorName} ${ctx.frozenContract.mathSpec} Ascend C UB alignment`,
         operatorCategory: ctx.frozenContract.operatorCategory,
-        dtypes: ctx.frozenContract.inputs.map((i) => i.dtype),
+        dtypes: ctx.frozenContract.inputs.map((input) => input.dtype),
         topK: 5,
       });
-      state.staticSpecs = specs;
       state.staticSpecsQueried = true;
       await ctx.state.emitEvent({
         kind: 'rag.hit',
         queryKind: 'static_specs',
-        hitCount: specs.length,
-        snippetIds: specs.map((s) => s.id),
+        hitCount: state.staticSpecs.length,
+        snippetIds: state.staticSpecs.map((snippet) => snippet.id),
       });
       await ctx.state.saveStrategyCheckpoint(state);
     }
 
-    const staticBriefMarkdown = this.buildStaticBrief(ctx, state.staticSpecs, config);
+    const staticBriefMarkdown = this.buildStaticBrief(ctx, state.staticSpecs);
     const subagentHarness = ctx.harnesses.resolveForRole('stage2_subagent');
 
     while (state.roundsInRevision < config.maxRounds) {
@@ -184,8 +193,10 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
 
       const nextRound = state.completedRounds + 1;
       const dispatchId = `disp-${ctx.taskId}-r${ctx.stageRevision}-${nextRound}`;
-      const steeringBatch = this.pendingSteering.splice(0, this.pendingSteering.length);
-
+      const steeringBatch = this.pendingSteering.splice(
+        0,
+        this.pendingSteering.length,
+      );
       const mcpRelay = await ctx.toolchain.issueBranchMcpRelay(state.branchId, {
         maxEvalQuota: config.localEvalQuotaPerRound,
         allowRag: config.enableRag && ctx.rag.enabled,
@@ -201,7 +212,8 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
       let execResult;
       try {
         const canResume =
-          subagentHarness.getCapabilities().supportsSessionResume && Boolean(state.providerSessionId);
+          subagentHarness.getCapabilities().supportsSessionResume &&
+          Boolean(state.providerSessionId);
         const turnResult = await runHarnessTurn(
           subagentHarness,
           {
@@ -218,8 +230,8 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
             abortSignal: ctx.abortSignal,
           },
           {
-            onSessionStarted: (s) => {
-              this.activeSession = s;
+            onSessionStarted: (session) => {
+              this.activeSession = session;
             },
             onSessionEnded: () => {
               this.activeSession = undefined;
@@ -244,13 +256,17 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
       }
 
       if (execResult.status === 'failed' || execResult.status === 'timeout') {
-        if (execResult.errorCode === 'AUTH_FAILED' || execResult.errorCode === 'PERMISSION_DENIED') {
+        if (
+          execResult.errorCode === 'AUTH_FAILED' ||
+          execResult.errorCode === 'PERMISSION_DENIED'
+        ) {
           await ctx.state.saveStrategyCheckpoint(state);
           return {
             kind: 'failed',
             errorCode: execResult.errorCode,
             retryable: false,
-            message: execResult.errorMessage ?? 'Subagent execution failed fatally',
+            message:
+              execResult.errorMessage ?? 'Subagent execution failed fatally',
           };
         }
         state.lastFeedback = `Previous subagent turn (${execResult.status}): ${execResult.errorMessage ?? execResult.errorCode ?? 'unknown error'}`;
@@ -260,11 +276,10 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
         continue;
       }
 
-      // Host deterministic build -> verifyAccuracyAndMemory -> benchmarkAndProfile
       const buildRes = await ctx.toolchain.build(state.branchId);
       if (!buildRes.ok) {
         if (isToolFailure(buildRes)) {
-          state.lastFeedback = `Host build tool failure: ${buildRes.toolFailure?.reason ?? 'build infrastructure unavailable'}. Candidate edits are preserved; host evaluation is pending.`;
+          state.lastFeedback = `Host build tool failure: ${buildRes.toolFailure?.reason ?? 'build infrastructure unavailable'}.`;
           state.completedRounds = nextRound;
           state.roundsInRevision += 1;
           await ctx.state.saveStrategyCheckpoint(state);
@@ -277,7 +292,10 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
         }
         state.lastFeedback = `Build failed: ${summarizeBuildFailure(buildRes)}`;
         if (state.bestCandidate) {
-          await ctx.workspace.rollbackBranch(state.branchId, state.bestCandidate.candidateRef);
+          await ctx.workspace.rollbackBranch(
+            state.branchId,
+            state.bestCandidate.candidateRef,
+          );
           await ctx.state.emitEvent({
             kind: 'branch.rolled_back',
             branchId: state.branchId,
@@ -304,9 +322,13 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
       }
 
       const verifyRes = await ctx.toolchain.verifyAccuracyAndMemory(state.branchId);
-      if (!verifyRes.ok || !verifyRes.accuracy.passed || !verifyRes.sanitizer.zeroError) {
+      if (
+        !verifyRes.ok ||
+        !verifyRes.accuracy.passed ||
+        !verifyRes.sanitizer.zeroError
+      ) {
         if (isToolFailure(verifyRes)) {
-          state.lastFeedback = `Host verification tool failure: ${verifyRes.toolFailure?.reason ?? 'verification infrastructure unavailable'}. Candidate edits are preserved; host evaluation is pending.`;
+          state.lastFeedback = `Host verification tool failure: ${verifyRes.toolFailure?.reason ?? 'verification infrastructure unavailable'}.`;
           state.completedRounds = nextRound;
           state.roundsInRevision += 1;
           await ctx.state.saveStrategyCheckpoint(state);
@@ -317,29 +339,13 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
             message: state.lastFeedback,
           };
         }
-        const compileFailure =
-          verifyRes.failureSource !== 'tool' &&
-          (verifyRes.failurePhase === 'compile' || verifyRes.failurePhase === 'build') &&
-          (verifyRes.compileDiagnostics?.length ?? 0) > 0;
-        const compileBuild: BuildResult | undefined = compileFailure
-          ? {
-              ok: false,
-              durationMs: verifyRes.durationMs,
-              exitCode: verifyRes.failureExitCode ?? 1,
-              diagnostics: verifyRes.compileDiagnostics ?? [],
-              rawLogRef: verifyRes.rawLogRef,
-              failureSource: 'candidate',
-            }
-          : undefined;
-        const failure = compileBuild
-          ? {
-              symptom: `Build failed: ${summarizeBuildFailure(compileBuild)}`,
-              rootCause: 'Trusted runner candidate compilation failed',
-            }
-          : summarizeVerifyFailure(verifyRes);
-        state.lastFeedback = `${compileFailure ? 'Build' : 'Verification'} failed: ${failure.symptom}. ${failure.rootCause}`;
+        const failure = summarizeVerifyFailure(verifyRes);
+        state.lastFeedback = `Verification failed: ${failure.symptom}. ${failure.rootCause}`;
         if (state.bestCandidate) {
-          await ctx.workspace.rollbackBranch(state.branchId, state.bestCandidate.candidateRef);
+          await ctx.workspace.rollbackBranch(
+            state.branchId,
+            state.bestCandidate.candidateRef,
+          );
           await ctx.state.emitEvent({
             kind: 'branch.rolled_back',
             branchId: state.branchId,
@@ -354,31 +360,6 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
       }
 
       if (!ctx.budget.hasEvalBudget(1)) {
-        // Accuracy & memory passed; preserve candidate if none saved yet before reporting budget exhaustion.
-        if (!state.bestCandidate || (ctx.reworkDiagnostic && !state.reworkResolvedInRevision)) {
-          const fallbackMetrics: CandidateMetrics = {
-            accuracyPassed: true,
-            sanitizerZeroError: true,
-          };
-          const snapshot = await ctx.workspace.commitCandidate(state.branchId, {
-            summary: `Verified accurate candidate at round ${nextRound} (unprofiled due to budget limit)`,
-            metrics: fallbackMetrics,
-          });
-          state.bestCandidate = {
-            candidateId: snapshot.candidateId,
-            branchId: snapshot.branchId,
-            candidateRef: snapshot.candidateRef,
-            metrics: fallbackMetrics,
-            summary: snapshot.summary,
-          };
-          await ctx.state.emitEvent({
-            kind: 'candidate.committed',
-            branchId: snapshot.branchId,
-            candidateId: snapshot.candidateId,
-            candidateRef: snapshot.candidateRef,
-            metrics: fallbackMetrics,
-          });
-        }
         await ctx.state.saveStrategyCheckpoint(state);
         return {
           kind: 'budget_exhausted',
@@ -398,7 +379,7 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
         profileRes.medianLatencyUs > 0;
       if (!profileValid) {
         if (isToolFailure(profileRes)) {
-          state.lastFeedback = `Host profiling tool failure: ${profileRes.toolFailure?.reason ?? 'profiling infrastructure unavailable'}. Candidate edits are preserved; host evaluation is pending.`;
+          state.lastFeedback = `Host profiling tool failure: ${profileRes.toolFailure?.reason ?? 'profiling infrastructure unavailable'}.`;
           state.completedRounds = nextRound;
           state.roundsInRevision += 1;
           await ctx.state.saveStrategyCheckpoint(state);
@@ -409,7 +390,7 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
             message: state.lastFeedback,
           };
         }
-        state.lastFeedback = `Profiling unavailable or invalid (ok=${profileRes.ok}, median=${String(profileRes.medianLatencyUs)}); candidate not admitted.`;
+        state.lastFeedback = `Profiling unavailable or invalid (ok=${profileRes.ok}, median=${String(profileRes.medianLatencyUs)}).`;
         state.completedRounds = nextRound;
         state.roundsInRevision += 1;
         await ctx.state.saveStrategyCheckpoint(state);
@@ -429,9 +410,11 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
         state.firstLatencyUs =
           fixedBaseline?.firstCandidateLatencyUs ?? profileRes.medianLatencyUs;
       }
-
-      const metrics = buildCandidateMetrics(verifyRes, profileRes, state.firstLatencyUs);
-      // The first accepted single-branch sample becomes the fixed baseline/first denominator.
+      const metrics = buildCandidateMetrics(
+        verifyRes,
+        profileRes,
+        state.firstLatencyUs,
+      );
       const baselineUs =
         fixedBaseline?.baselineLatencyUs ?? state.firstLatencyUs;
       const firstUs =
@@ -449,12 +432,15 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
         }
         state.firstLatencyUs = firstUs ?? baselineUs;
       }
-      const mustAcceptForRework = Boolean(ctx.reworkDiagnostic && !state.reworkResolvedInRevision);
+
+      const mustAcceptForRework = Boolean(
+        ctx.reworkDiagnostic && !state.reworkResolvedInRevision,
+      );
       const isBetter =
         !state.bestCandidate ||
         state.bestCandidate.metrics.medianLatencyUs === undefined ||
-        profileRes.medianLatencyUs <= state.bestCandidate.metrics.medianLatencyUs;
-
+        profileRes.medianLatencyUs <=
+          state.bestCandidate.metrics.medianLatencyUs;
       if (mustAcceptForRework || isBetter) {
         const summaryText =
           execResult.outputText.trim().slice(0, 240) ||
@@ -471,8 +457,7 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
           summary: snapshot.summary,
         };
         state.reworkResolvedInRevision = true;
-        state.lastFeedback = `Round ${nextRound} committed: medianLatencyUs=${profileRes.medianLatencyUs}, speedupVsBase=${profileRes.speedupVsBase ?? 'n/a'}, bottleneck=${profileRes.bottleneck.primaryBottleneck}.`;
-
+        state.lastFeedback = `Round ${nextRound} committed: medianLatencyUs=${profileRes.medianLatencyUs}.`;
         await ctx.state.emitEvent({
           kind: 'candidate.committed',
           branchId: snapshot.branchId,
@@ -481,9 +466,11 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
           metrics,
         });
       } else if (state.bestCandidate) {
-        const prevUs = state.bestCandidate.metrics.medianLatencyUs;
-        await ctx.workspace.rollbackBranch(state.branchId, state.bestCandidate.candidateRef);
-        state.lastFeedback = `Round ${nextRound} regressed (${profileRes.medianLatencyUs} us vs best ${prevUs} us); rolled back to ${state.bestCandidate.candidateRef}.`;
+        await ctx.workspace.rollbackBranch(
+          state.branchId,
+          state.bestCandidate.candidateRef,
+        );
+        state.lastFeedback = `Round ${nextRound} regressed; rolled back.`;
         await ctx.state.emitEvent({
           kind: 'branch.rolled_back',
           branchId: state.branchId,
@@ -531,14 +518,18 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
     };
   }
 
+  private isInterrupted(ctx: Stage2HostContext): boolean {
+    return this.aborted || ctx.abortSignal.aborted;
+  }
+
   private initializeState(
     ctx: Stage2HostContext,
-    loaded: BaselineSingleCheckpoint | undefined,
-  ): BaselineSingleCheckpoint {
+    loaded: SingleLoopTestCheckpoint | undefined,
+  ): SingleLoopTestCheckpoint {
     if (!loaded) {
       return {
         stageRevision: ctx.stageRevision,
-        branchId: DEFAULT_BRANCH_ID,
+        branchId: BRANCH_ID,
         projectInitialized: false,
         completedRounds: 0,
         roundsInRevision: 0,
@@ -547,7 +538,6 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
         reworkResolvedInRevision: !ctx.reworkDiagnostic,
       };
     }
-
     if (loaded.stageRevision !== ctx.stageRevision) {
       return {
         ...loaded,
@@ -559,20 +549,18 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
           : loaded.lastFeedback,
       };
     }
-
     return { ...loaded };
   }
 
   private buildStaticBrief(
     ctx: Stage2HostContext,
     staticSpecs: readonly RagKnowledgeSnippet[],
-    config: BaselineSingleConfig,
   ): string {
     return [
-      `# Stage 2 Single-Agent Ascend C Implementation Brief`,
-      `You are implementing and optimizing an Ascend C NPU operator on branch \`${DEFAULT_BRANCH_ID}\`.`,
-      `When scoped MCP tools are exposed, use them sparingly; the host remains the authoritative evaluator for build, double-golden accuracy, msSanitizer and profiling.`,
-      `Do NOT modify files in the read-only frozen directory.`,
+      '# Stage 2 Single-Agent Ascend C Implementation Brief',
+      `You are implementing and optimizing an Ascend C NPU operator on branch \`${BRANCH_ID}\`.`,
+      'The host remains the authoritative evaluator for build, accuracy, sanitizer and profiling.',
+      'Do NOT modify files in the read-only frozen directory.',
       formatFrozenContractMarkdown(ctx.frozenContract, ctx.frozenDirReadOnlyPath),
       `## Static CANN Specifications\n${formatRagSnippets(staticSpecs)}`,
     ].join('\n\n');
@@ -580,51 +568,36 @@ async execute(ctx: Stage2HostContext, rawConfig: BaselineSingleConfig): Promise<
 
   private buildTurnPrompt(
     ctx: Stage2HostContext,
-    state: BaselineSingleCheckpoint,
+    state: SingleLoopTestCheckpoint,
     round: number,
     steeringMessages: readonly HumanSteeringMessage[],
     hasInjectableMcp: boolean,
   ): string {
     const sections = [`# Round ${round} (Stage Revision ${ctx.stageRevision})`];
-
     if (ctx.reworkDiagnostic && !state.reworkResolvedInRevision) {
       sections.push(formatRejectionDiagnostic(ctx.reworkDiagnostic));
     }
-
     if (state.bestCandidate) {
       sections.push(
         `## Current Best Candidate\n- Ref: ${state.bestCandidate.candidateRef}\n- Metrics: ${JSON.stringify(state.bestCandidate.metrics)}`,
       );
     }
-
     if (state.lastFeedback) {
       sections.push(`## Previous Round Feedback\n${state.lastFeedback}`);
     }
-
     if (steeringMessages.length > 0) {
-      sections.push(`## Human Live Steering Directives\n${formatSteeringMessages(steeringMessages)}`);
-    }
-
-    if (hasInjectableMcp) {
       sections.push(
-        `## Evaluation Tools\nUse the scoped MCP tools (ascend_build, ascend_verify, ascend_profile) within your local quota when needed.`,
-      );
-    } else {
-      sections.push(
-        `## Evaluation Ownership\nEdit the Ascend C kernel source and return a concise change summary. The host will run the authoritative A5 build, double-golden accuracy, msSanitizer and device timing. Skip local CANN/MCP probing and extra simulation scripts.`,
+        `## Human Live Steering Directives\n${formatSteeringMessages(steeringMessages)}`,
       );
     }
-
+    sections.push(
+      hasInjectableMcp
+        ? '## Evaluation Tools\nUse scoped MCP tools within your local quota when needed.'
+        : '## Evaluation Ownership\nEdit the kernel source and return a concise change summary; the host evaluates authoritatively.',
+    );
     if (this.abortReason) {
       sections.push(`## Prior Abort Notice\n${this.abortReason.message}`);
     }
-
-    sections.push(
-      hasInjectableMcp
-        ? `## Action Required\nImplement or refine the Ascend C kernel and tiling code on \`${state.branchId}\`, validate via MCP tools as needed, and summarize the exact code change.`
-        : `## Action Required\nEdit the Ascend C kernel source and tiling code on \`${state.branchId}\`, then summarize the exact code change. The host runs build, accuracy/msSanitizer and profiling after your turn.`,
-    );
-
     return sections.join('\n\n');
   }
 }

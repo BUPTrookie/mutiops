@@ -58,9 +58,10 @@ const EFFORT_LABELS: Readonly<Record<string, string>> = {
 };
 
 const STRATEGY_OPTION_LABELS: Readonly<Record<string, string>> = {
-  'leader-subagent-dual-loop': 'leader-subagent-dual-loop · 双循环多分支',
-  'forge-ascend-loop': 'forge-ascend-loop · M0 DAG 架构优先',
-  'baseline-single': 'baseline-single · 单循环基线',
+  'leader-subagent-dual-loop':
+    'leader-subagent-dual-loop · 双循环多分支 (K-Search + AscendEvolve + RAG)',
+  'forge-ascend-loop':
+    'forge-ascend-loop · ForgeKernel M0 DAG 架构优先 (Roofline + RAG)',
 };
 
 export function CreateTaskModal({
@@ -205,12 +206,7 @@ export function CreateTaskModal({
     },
     {
       id: 'forge-ascend-loop',
-      displayName: 'M0 DAG 架构优先',
-      version: '0.1.0',
-    },
-    {
-      id: 'baseline-single',
-      displayName: '单循环基线',
+      displayName: 'ForgeKernel M0 DAG 架构优先 (Roofline + RAG)',
       version: '0.1.0',
     },
   ];

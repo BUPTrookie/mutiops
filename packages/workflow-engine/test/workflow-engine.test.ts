@@ -31,7 +31,7 @@ import {
   type Stage2HostContext,
   type Stage2StrategyPlugin,
 } from '@multiops/stage2-spi';
-import { LeaderSubagentDualLoopStrategy, SingleHarnessBaselineStrategy } from '@multiops/stage2-strategies';
+import { LeaderSubagentDualLoopStrategy } from '@multiops/stage2-strategies';
 import {
   makeWritableRecursive,
   readJsonFile,
@@ -47,6 +47,7 @@ import {
   WorkflowEventHub,
   type BudgetStopSummary,
 } from '../src/index.js';
+import { SingleLoopTestStrategy } from './single-loop-test-strategy.js';
 
 const VALID_GOLDEN_SCRIPT = `import torch
 
@@ -427,10 +428,10 @@ describe('packages/workflow-engine', () => {
 
   it('hands a completed baseline candidate to the reserved Stage 3 eval at maxEvals=3', async () => {
     const taskId = 'task-baseline-stage3-001';
-    const env = await createHarnessEnv([new SingleHarnessBaselineStrategy()]);
+    const env = await createHarnessEnv([new SingleLoopTestStrategy()]);
     env.trackFrozenDir(taskId);
     const engine = env.buildEngine();
-    const meta = buildTaskMeta(taskId, 'baseline-single');
+    const meta = buildTaskMeta(taskId, 'single-loop-test');
     meta.config.roleBindings = meta.config.roleBindings.filter(
       (binding) => binding.role !== 'stage2_leader',
     );
@@ -454,7 +455,7 @@ describe('packages/workflow-engine', () => {
 
   it('turns an R1 SSH tool failure into one-eval tool_error and a resumable pause', async () => {
     const taskId = 'task-tool-error-r1';
-    const env = await createHarnessEnv([new SingleHarnessBaselineStrategy()]);
+    const env = await createHarnessEnv([new SingleLoopTestStrategy()]);
     const originalVerify = env.toolchainPort.verifyAccuracyAndMemory.bind(env.toolchainPort);
     let verifyCalls = 0;
     env.toolchainPort.verifyAccuracyAndMemory = async (req) => {
@@ -469,7 +470,7 @@ describe('packages/workflow-engine', () => {
         sanitizer: { ...base.sanitizer, passed: false, zeroError: false },
       };
     };
-    const meta = buildTaskMeta(taskId, 'baseline-single');
+    const meta = buildTaskMeta(taskId, 'single-loop-test');
     meta.config.roleBindings = meta.config.roleBindings.filter(
       (binding) => binding.role !== 'stage2_leader',
     );
@@ -499,11 +500,11 @@ describe('packages/workflow-engine', () => {
     ).toBe(false);
   }, 60_000);
 
-  it('runs baseline-single without a stage2_leader binding, with skills on and off', async () => {
+  it('runs single-loop-test without a stage2_leader binding, with skills on and off', async () => {
     for (const enabled of [true, false]) {
       const taskId = `task-baseline-${enabled ? 'skills-on' : 'skills-off'}`;
-      const env = await createHarnessEnv([new SingleHarnessBaselineStrategy()]);
-      const meta = buildTaskMeta(taskId, 'baseline-single');
+      const env = await createHarnessEnv([new SingleLoopTestStrategy()]);
+      const meta = buildTaskMeta(taskId, 'single-loop-test');
       meta.config.roleBindings = meta.config.roleBindings.filter(
         (binding) => binding.role !== 'stage2_leader',
       );
@@ -545,7 +546,7 @@ describe('packages/workflow-engine', () => {
       stageSkillLoader: loader,
       armWallClockTimer: false,
     });
-    const meta = buildTaskMeta('task-skills-s1', 'baseline-single');
+    const meta = buildTaskMeta('task-skills-s1', 'single-loop-test');
     meta.config.skillLibraryDir = skillLibrary;
     await engine.createTask(meta);
     env.trackFrozenDir('task-skills-s1');
@@ -1585,10 +1586,10 @@ describe('packages/workflow-engine', () => {
     expect(strategyState.publicSnapshot?.rungStats?.rung3Passed ?? 0).toBeGreaterThan(0);
   });
   it('recovers only full candidate results and ignores metric-less Git snapshots', async () => {
-    const env = await createHarnessEnv([new SingleHarnessBaselineStrategy()]);
+    const env = await createHarnessEnv([new SingleLoopTestStrategy()]);
     const engine = env.buildEngine();
     const taskId = 'task-hydrate-candidates';
-    await engine.createTask(buildTaskMeta(taskId, 'baseline-single'));
+    await engine.createTask(buildTaskMeta(taskId, 'single-loop-test'));
     await env.workspaceManager.appendOutbox(
       taskId,
       buildOutboxEntry({
@@ -1678,7 +1679,7 @@ describe('packages/workflow-engine', () => {
 
   it('does not re-dispatch Stage 2 when only the Stage 3 reservation remains after rejection', async () => {
     const taskId = 'task-s5-budget-no-redispatch';
-    const env = await createHarnessEnv([new SingleHarnessBaselineStrategy()], {
+    const env = await createHarnessEnv([new SingleLoopTestStrategy()], {
       stage3Responder: () => ({
         status: 'completed',
         outputText: JSON.stringify({
@@ -1707,7 +1708,7 @@ describe('packages/workflow-engine', () => {
     });
     env.trackFrozenDir(taskId);
     const engine = env.buildEngine();
-    const meta = buildTaskMeta(taskId, 'baseline-single');
+    const meta = buildTaskMeta(taskId, 'single-loop-test');
     meta.config.budgetLimit = { ...meta.config.budgetLimit, maxEvals: 4 };
     await engine.createTask(meta);
     await engine.runStage1(taskId);
@@ -1756,12 +1757,12 @@ describe('packages/workflow-engine', () => {
         }),
       );
     };
-    const env = await createHarnessEnv([new SingleHarnessBaselineStrategy()]);
+    const env = await createHarnessEnv([new SingleLoopTestStrategy()]);
     const engine = env.buildEngine();
 
     // 1. Disabled RAG must never learn from a pending row.
     const disabledId = 'task-replay-disabled';
-    const disabledMeta = buildTaskMeta(disabledId, 'baseline-single');
+    const disabledMeta = buildTaskMeta(disabledId, 'single-loop-test');
     disabledMeta.config.enableRag = false;
     await engine.createTask(disabledMeta);
     await makePending(disabledId, 'rejected');
@@ -1775,7 +1776,7 @@ describe('packages/workflow-engine', () => {
 
     // 2. Same attempt later committed a pass: the stale rejected row is discarded.
     const changedId = 'task-replay-changed';
-    await engine.createTask(buildTaskMeta(changedId, 'baseline-single'));
+    await engine.createTask(buildTaskMeta(changedId, 'single-loop-test'));
     await env.workspaceManager.appendEvent(changedId, {
       taskId: changedId,
       stageRevision: 0,
@@ -1807,7 +1808,7 @@ describe('packages/workflow-engine', () => {
 
     // 3. A transient write failure is retryable under the same operation id.
     const retryId = 'task-replay-retry';
-    await engine.createTask(buildTaskMeta(retryId, 'baseline-single'));
+    await engine.createTask(buildTaskMeta(retryId, 'single-loop-test'));
     await env.workspaceManager.appendEvent(retryId, {
       taskId: retryId,
       stageRevision: 0,
@@ -1845,7 +1846,7 @@ describe('packages/workflow-engine', () => {
 
     // 4. A second rejection whose S5 checkpoint never committed stays pending.
     const uncommittedId = 'task-replay-uncommitted-attempt';
-    await engine.createTask(buildTaskMeta(uncommittedId, 'baseline-single'));
+    await engine.createTask(buildTaskMeta(uncommittedId, 'single-loop-test'));
     const cp2 = await env.workspaceManager.loadCheckpoint(uncommittedId);
     await env.workspaceManager.saveCheckpoint(
       uncommittedId,

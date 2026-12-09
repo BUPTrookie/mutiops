@@ -43,7 +43,6 @@ import {
   LeaderSubagentConfigSchema,
   LeaderSubagentDualLoopStrategy,
   runSubagentBrief,
-  SingleHarnessBaselineStrategy,
   type LeaderDecision,
   type LeaderStrategyCheckpoint,
   type RoundHistoryEntry,
@@ -653,21 +652,12 @@ function createScriptedHost(options: ScriptedHostOptions) {
 }
 
 describe('createDefaultStage2Registry', () => {
-  it('registers baseline-single, leader-subagent-dual-loop, and forge-ascend-loop with valid Zod configs', () => {
+  it('registers only leader-subagent-dual-loop and forge-ascend-loop with valid Zod configs', () => {
     const registry = createDefaultStage2Registry();
     expect(registry.list().map((p) => p.id)).toEqual([
-      'baseline-single',
       'leader-subagent-dual-loop',
       'forge-ascend-loop',
     ]);
-
-    const baselineCfg = registry.validateConfig('baseline-single', {});
-    expect(baselineCfg).toEqual({
-      maxRounds: 5,
-      localEvalQuotaPerRound: 4,
-      enableRag: true,
-      subagentTimeoutMs: 300_000,
-    });
 
     const dualCfg = registry.validateConfig('leader-subagent-dual-loop', {
       enableOuterLoop: false,
@@ -703,7 +693,6 @@ describe('createDefaultStage2Registry', () => {
   it('creates an isolated execution instance per task revision', () => {
     const registry = createDefaultStage2Registry();
     for (const id of [
-      'baseline-single',
       'leader-subagent-dual-loop',
       'forge-ascend-loop',
     ]) {
@@ -715,120 +704,6 @@ describe('createDefaultStage2Registry', () => {
       expect(registry.require(id)).not.toBe(first);
     }
   });
-
-describe('SingleHarnessBaselineStrategy', () => {
-  it('completes normal delivery, injects live steering, and revokes scoped MCP relay', async () => {
-    const strategy = new SingleHarnessBaselineStrategy();
-    const host = createScriptedHost({
-      totalEvals: 10,
-      subagentHandler: async () => ({
-        outputText: 'Implemented vectorized RmsNorm with 32B aligned DataCopy',
-        invokeMcpTool: {
-          callId: 'mcp-1',
-          toolName: 'ascend_build',
-          arguments: { branchId: 'arch-0' },
-        },
-      }),
-      profileHandler: async () => makeProfileResult(42, { speedupVsBase: 2.38, etaHw: 0.71 }),
-    });
-
-    await strategy.onHumanSteering({
-      messageId: 'steer-1',
-      taskId: host.context.taskId,
-      branchId: 'arch-0',
-      instruction: 'Prefer VecAdd/VecMul intrinsics with 32B alignment',
-      annotations: [{ file: 'op_kernel/rms_norm.cpp', lineStart: 12, lineEnd: 24, comment: 'Use TQue<2>' }],
-      createdAt: '2026-11-29T00:00:00.000Z',
-    });
-
-    const config = strategy.configSchema.parse({ maxRounds: 2, localEvalQuotaPerRound: 3 });
-    const outcome = await strategy.execute(host.context, config);
-
-    expect(Stage2OutcomeSchema.parse(outcome)).toMatchObject({
-      kind: 'candidate_ready',
-      branchId: 'arch-0',
-      metricsSummary: {
-        accuracyPassed: true,
-        sanitizerZeroError: true,
-        medianLatencyUs: 42,
-        speedupVsBase: 1,
-      },
-    });
-    expect(host.specQueries).toHaveLength(1);
-    expect(host.mcpInvocations).toHaveLength(2);
-    expect(host.revokedEndpoints).toHaveLength(2);
-    expect(host.subagentEnvelopes[0]?.perTurnPrompt).toContain(
-      'Prefer VecAdd/VecMul intrinsics with 32B alignment',
-    );
-    expect(host.subagentEnvelopes[0]?.perTurnPrompt).toContain('op_kernel/rms_norm.cpp:12-24');
-    expect(host.getCheckpoint()).toBeDefined();
-  });
-
-  it('handles Stage 3 rejection reworkDiagnostic and commits a new fixed candidate', async () => {
-    const strategy = new SingleHarnessBaselineStrategy();
-    const host = createScriptedHost({
-      totalEvals: 10,
-      subagentHandler: async (_env, callIdx) => ({
-        outputText: callIdx === 1 ? 'Initial impl' : 'Replaced high-level API with custom UB kernel',
-      }),
-      profileHandler: async (_branch, callIdx) => makeProfileResult(callIdx === 1 ? 50 : 48),
-    });
-
-    const cfg = strategy.configSchema.parse({ maxRounds: 1 });
-    const firstOutcome = await strategy.execute(host.context, cfg);
-    expect(firstOutcome.kind).toBe('candidate_ready');
-    if (firstOutcome.kind !== 'candidate_ready') throw new Error('expected candidate_ready');
-
-    const reworkCtx = host.makeContext({
-      stageRevision: 2,
-      reworkDiagnostic: {
-        attempt: 1,
-        candidateRef: firstOutcome.candidateRef,
-        failedGates: ['semantic_audit'],
-        deterministicFindings: { measuredLatencyUs: 50 },
-        semanticAuditFindings: {
-          verdict: 'reject',
-          violations: [
-            {
-              rule: 'high_level_api_bypass',
-              file: 'op_kernel/rms_norm.cpp',
-              lineRange: [30, 42],
-              explanation: 'Called RmsNorm high-level API instead of custom kernel',
-            },
-          ],
-        },
-        rawReportRef: 'stage3/rejection-1.json',
-      },
-    });
-
-    const reworkOutcome = await strategy.execute(reworkCtx, cfg);
-    expect(reworkOutcome.kind).toBe('candidate_ready');
-    if (reworkOutcome.kind !== 'candidate_ready') throw new Error('expected candidate_ready');
-    expect(reworkOutcome.candidateRef).not.toBe(firstOutcome.candidateRef);
-    expect(host.subagentEnvelopes[1]?.perTurnPrompt).toContain('high_level_api_bypass');
-    expect(host.subagentEnvelopes[1]?.perTurnPrompt).toContain(firstOutcome.candidateRef);
-  });
-
-  it('returns budget_exhausted when eval budget runs out before target or rounds complete', async () => {
-    const strategy = new SingleHarnessBaselineStrategy();
-    const host = createScriptedHost({
-      totalEvals: 2,
-      deliveryMode: { kind: 'explicit_target', targetSpeedup: 10 },
-      subagentHandler: async () => ({ outputText: 'Round attempt' }),
-      profileHandler: async () => makeProfileResult(50, { speedupVsBase: 2.0 }),
-    });
-
-    const outcome = await strategy.execute(
-      host.context,
-      strategy.configSchema.parse({ maxRounds: 4 }),
-    );
-
-    expect(Stage2OutcomeSchema.parse(outcome)).toMatchObject({
-      kind: 'budget_exhausted',
-      bestCandidateRef: 'refs/multiops/candidates/cand-1',
-    });
-  });
-});
 
 describe('LeaderSubagentDualLoopStrategy policy helpers', () => {
   it('analyzeStagnation detects trailing W rounds below minGainThreshold', () => {
@@ -1916,40 +1791,6 @@ describe('Wave 2 DRDebug triage, KernelBrain multi-fidelity, and K-Search parall
 });
 
 
-describe('SingleHarnessBaselineStrategy fixed baseline', () => {
-  it('keeps the first valid sample as denominator for a later 5us candidate', async () => {
-    let profileCalls = 0;
-    const strategy = new SingleHarnessBaselineStrategy();
-    const host = createScriptedHost({
-      totalEvals: 10,
-      subagentHandler: async () => ({ outputText: 'optimized kernel' }),
-      profileHandler: async () => {
-        profileCalls += 1;
-        return makeProfileResult(profileCalls === 1 ? 10 : 5);
-      },
-    });
-    const config = strategy.configSchema.parse({ maxRounds: 2, localEvalQuotaPerRound: 3 });
-    const outcome = await strategy.execute(host.context, config);
-    expect(outcome.kind).toBe('candidate_ready');
-    if (outcome.kind !== 'candidate_ready') {
-      return;
-    }
-    expect(outcome.metricsSummary.medianLatencyUs).toBe(5);
-    expect(outcome.metricsSummary.speedupVsBase).toBe(2);
-    expect(outcome.metricsSummary.gainVsFirst).toBe(2);
-    const finalCandidateEvent = [...host.emittedEvents]
-      .reverse()
-      .find(
-        (event) =>
-          event.kind === 'candidate.committed' &&
-          event.metrics?.medianLatencyUs === 5,
-      );
-    expect(finalCandidateEvent?.metrics?.speedupVsBase).toBe(2);
-    expect(finalCandidateEvent?.metrics?.roofline?.speedup).toBe(2);
-    expect(finalCandidateEvent?.metrics?.roofline?.gainOpt).toBe(2);
-  });
-});
-
 describe('resolveStage2Config', () => {
   it('shares one resolver across defaults, explicit false and capability clamping', async () => {
     const { resolveStage2Config, createDefaultStage2Registry } = await import('../src/index.js');
@@ -1965,16 +1806,6 @@ describe('resolveStage2Config', () => {
       enableMultiFidelity: false,
     });
     expect(explicitOff.effective).toMatchObject({ enableMultiFidelity: false });
-
-    const baseline = resolveStage2Config(registry, 'baseline-single', {
-      parallelBranches: 4,
-      enableMultiFidelity: true,
-      unknownOption: 1,
-    });
-    expect(baseline.effective).not.toHaveProperty('parallelBranches');
-    expect(baseline.requested.parallelBranches).toBe(4);
-    expect(baseline.adjustments.join(';')).toContain('unsupported option');
-    expect(baseline.adjustments.join(';')).toContain('parallelBranches');
 
     const forge = resolveStage2Config(registry, 'forge-ascend-loop', {
       parallelBranches: 4,
@@ -2003,34 +1834,6 @@ describe('resolveStage2Config', () => {
 });
 
 describe('tool/infrastructure failure separation', () => {
-  it('baseline verify tool failure yields retryable tool_error without rollback or anti-pattern', async () => {
-    const strategy = new SingleHarnessBaselineStrategy();
-    const host = createScriptedHost({
-      totalEvals: 10,
-      subagentHandler: async () => ({ outputText: 'Edited kernel' }),
-      verifyHandler: async () => ({
-        ...makeDefaultVerifyResult(false),
-        failureSource: 'tool',
-        toolFailure: { phase: 'verify', reason: 'ssh: connect to host: Connection timed out' },
-      }),
-    });
-    const outcome = await strategy.execute(
-      host.context,
-      strategy.configSchema.parse({ maxRounds: 2, localEvalQuotaPerRound: 2 }),
-    );
-    expect(outcome).toMatchObject({
-      kind: 'failed',
-      errorCode: 'TOOLCHAIN_TOOL_ERROR',
-      retryable: true,
-    });
-    expect(host.rollbacks).toHaveLength(0);
-    expect(host.recordedAntiPatterns).toHaveLength(0);
-    expect(host.profileCallsWithOpts).toHaveLength(0);
-    expect(
-      host.emittedEvents.some((e) => e.kind === 'branch.rolled_back'),
-    ).toBe(false);
-  });
-
   it('subagent build tool failure emits tool_error and preserves the working tree', async () => {
     const host = createScriptedHost({
       subagentHandler: async () => ({ outputText: 'Edited kernel' }),

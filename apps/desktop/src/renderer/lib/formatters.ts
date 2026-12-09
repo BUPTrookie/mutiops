@@ -65,7 +65,6 @@ export function parseCandidateMetrics(raw: unknown): CandidateMetrics | undefine
 }
 
 export function formatStrategyShort(strategyId: string): string {
-  if (strategyId === 'baseline-single') return 'Single';
   if (strategyId === 'forge-ascend-loop') return 'Forge-Ascend DAG';
   if (strategyId === 'leader-subagent-dual-loop') return 'Dual-Loop';
   return strategyId;
@@ -74,6 +73,5 @@ export function formatStrategyShort(strategyId: string): string {
 export function formatStrategyDisplayName(strategyId: string, fallbackName?: string): string {
   if (strategyId === 'forge-ascend-loop') return 'Forge-Ascend DAG 双层优化';
   if (strategyId === 'leader-subagent-dual-loop') return 'Leader-Subagent 双循环演化';
-  if (strategyId === 'baseline-single') return '单基线策略 (Baseline Single)';
   return fallbackName ?? strategyId;
 }
