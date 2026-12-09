@@ -60,6 +60,7 @@ export const RPC_METHODS = {
   SYSTEM_HEALTH: 'system.health',
   SYSTEM_INFO: 'system.info',
   SYSTEM_REFRESH_HARNESSES: 'system.refreshHarnesses',
+  SYSTEM_LIST_DIRECTORIES: 'system.listDirectories',
   RAG_MECHANISMS_LIST: 'rag.mechanisms.list',
   RAG_MECHANISMS_OVERRIDE: 'rag.mechanisms.override',
 
@@ -322,6 +323,21 @@ export const SystemInfoResultSchema = z.object({
   detectedHarnesses: z.array(DetectedHarnessInfoSchema).optional(),
 });
 
+export const SystemListDirectoriesParamsSchema = z.object({
+  path: z.string().min(1).optional(),
+});
+export const SystemListDirectoriesResultSchema = z.object({
+  currentPath: z.string().min(1),
+  parentPath: z.string().min(1).optional(),
+  roots: z.array(z.string().min(1)),
+  directories: z.array(
+    z.object({
+      name: z.string().min(1),
+      path: z.string().min(1),
+    }),
+  ),
+});
+
 // 3. task.list
 export const TaskListParamsSchema = z.object({}).optional();
 export const TaskListResultSchema = z.object({
@@ -367,6 +383,7 @@ export const TaskCreateParamsSchema = z.object({
   enableStageSkills: z.boolean().optional(),
   stageSkills: StageSkillSelectionSchema.optional(),
   skillLibraryDir: z.string().min(1).optional(),
+  workspaceDir: z.string().min(1).optional(),
 });
 export const TaskCreateResultSchema = z.object({
   taskId: z.string().min(1),
@@ -988,6 +1005,10 @@ export const RPC_METHOD_SCHEMAS = {
   [RPC_METHODS.SYSTEM_REFRESH_HARNESSES]: {
     params: SystemRefreshHarnessesParamsSchema,
     result: SystemRefreshHarnessesResultSchema,
+  },
+  [RPC_METHODS.SYSTEM_LIST_DIRECTORIES]: {
+    params: SystemListDirectoriesParamsSchema,
+    result: SystemListDirectoriesResultSchema,
   },
   [RPC_METHODS.TASK_LIST]: {
     params: TaskListParamsSchema,

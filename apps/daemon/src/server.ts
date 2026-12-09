@@ -76,6 +76,7 @@ import {
   buildEnvironmentFingerprint,
   createToolchainPortFromConfig,
   DaemonConfigSchema,
+  expandHomePath,
   getDefaultDaemonConfig,
   type DaemonConfig,
   type DaemonConfigInput,
@@ -248,6 +249,25 @@ function execGitReadRefs(repoDir: string): Promise<Map<string, string>> {
       },
     );
   });
+}
+
+async function listDirectoryRoots(): Promise<string[]> {
+  if (process.platform !== 'win32') {
+    return ['/'];
+  }
+  const drives: string[] = [];
+  await Promise.all(
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map(async (letter) => {
+      const root = `${letter}:\\`;
+      try {
+        const stat = await fs.stat(root);
+        if (stat.isDirectory()) drives.push(root);
+      } catch {
+        // Drive does not exist or is not readable.
+      }
+    }),
+  );
+  return drives.sort();
 }
 
 function sanitizeTaskSlug(name: string): string {
@@ -1308,6 +1328,55 @@ export class MultiOpsDaemonServer {
         };
       }
 
+      case RPC_METHODS.SYSTEM_LIST_DIRECTORIES: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.SYSTEM_LIST_DIRECTORIES]['params']['parse']
+        >;
+        const requested = p.path?.trim()
+          ? path.resolve(expandHomePath(p.path.trim()))
+          : this.config.homeDir;
+        let stat;
+        try {
+          stat = await fs.stat(requested);
+        } catch (err) {
+          throw new RpcError(
+            JSON_RPC_ERROR_CODES.INVALID_PARAMS,
+            `Directory not found: ${requested}`,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+        if (!stat.isDirectory()) {
+          throw new RpcError(
+            JSON_RPC_ERROR_CODES.INVALID_PARAMS,
+            `Not a directory: ${requested}`,
+          );
+        }
+        let entries;
+        try {
+          entries = await fs.readdir(requested, { withFileTypes: true });
+        } catch (err) {
+          throw new RpcError(
+            JSON_RPC_ERROR_CODES.INVALID_PARAMS,
+            `Directory is not readable: ${requested}`,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+        const directories = entries
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => ({
+            name: entry.name,
+            path: path.join(requested, entry.name),
+          }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        const parent = path.dirname(requested);
+        return {
+          currentPath: requested,
+          ...(parent !== requested ? { parentPath: parent } : {}),
+          roots: await listDirectoryRoots(),
+          directories,
+        };
+      }
+
       case RPC_METHODS.RAG_MECHANISMS_LIST: {
         const p = params as ReturnType<
           (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.RAG_MECHANISMS_LIST]['params']['parse']
@@ -1385,6 +1454,46 @@ export class MultiOpsDaemonServer {
           p.taskId ??
           `task-${sanitizeTaskSlug(p.operatorName)}-${crypto.randomUUID().slice(0, 6)}`;
 
+        let workspaceDir: string | undefined;
+        let autoSkillLibraryDir: string | undefined;
+        if (p.workspaceDir !== undefined) {
+          const expanded = expandHomePath(p.workspaceDir.trim());
+          if (expanded.trim().length === 0) {
+            throw new RpcError(
+              JSON_RPC_ERROR_CODES.INVALID_PARAMS,
+              'workspaceDir must not resolve to an empty path',
+            );
+          }
+          workspaceDir = path.resolve(expanded);
+          await fs.mkdir(workspaceDir, { recursive: true });
+          const stat = await fs.stat(workspaceDir);
+          if (!stat.isDirectory()) {
+            throw new RpcError(
+              JSON_RPC_ERROR_CODES.INVALID_PARAMS,
+              `workspaceDir is not a directory: ${workspaceDir}`,
+            );
+          }
+          if (p.skillLibraryDir === undefined) {
+            for (const candidate of [
+              path.join(workspaceDir, '.agents', 'skills'),
+              path.join(workspaceDir, 'skills'),
+            ]) {
+              try {
+                if ((await fs.stat(candidate)).isDirectory()) {
+                  autoSkillLibraryDir = workspaceDir;
+                  break;
+                }
+              } catch {
+                // No workspace-local skill library.
+              }
+            }
+          }
+        }
+        const effectiveSkillLibraryDir =
+          p.skillLibraryDir !== undefined
+            ? path.resolve(expandHomePath(p.skillLibraryDir))
+            : autoSkillLibraryDir;
+
         const roleBindings = p.roleBindings ?? this.config.defaultRoleBindings;
         const effectiveBudget = p.budgetLimit ?? this.config.defaultBudgetLimit;
         const strategyId = p.stage2StrategyId ?? 'leader-subagent-dual-loop';
@@ -1438,6 +1547,7 @@ export class MultiOpsDaemonServer {
           config: {
             stage2StrategyId: strategyId,
             roleBindings,
+            ...(workspaceDir !== undefined ? { workspaceDir } : {}),
             budgetLimit: effectiveBudget,
             deliveryMode: p.deliveryMode ?? { kind: 'budget_optimal' },
             // Materialize the resolved effective values, not hardcoded defaults. Nested
@@ -1475,7 +1585,9 @@ export class MultiOpsDaemonServer {
             strategyOptions: resolvedEffective,
             enableStageSkills: p.enableStageSkills ?? true,
             ...(p.stageSkills !== undefined ? { stageSkills: p.stageSkills } : {}),
-            ...(p.skillLibraryDir !== undefined ? { skillLibraryDir: p.skillLibraryDir } : {}),
+            ...(effectiveSkillLibraryDir !== undefined
+              ? { skillLibraryDir: effectiveSkillLibraryDir }
+              : {}),
           },
           environment: buildEnvironmentFingerprint(this.config),
           createdAt: new Date().toISOString(),
@@ -1742,7 +1854,7 @@ export class MultiOpsDaemonServer {
         const p = params as ReturnType<
           (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_STAGE2_BRANCHES]['params']['parse']
         >;
-        await this.workspaceManager.loadTaskMeta(p.taskId);
+        const taskMeta = await this.workspaceManager.loadTaskMeta(p.taskId);
         const layout = this.workspaceManager.getLayout(p.taskId);
 
         const repoHeadPath = path.join(layout.stage2RepoDir, 'HEAD');
@@ -2008,7 +2120,7 @@ export class MultiOpsDaemonServer {
         const p = params as ReturnType<
           (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_DELIVERY_EXPORT]['params']['parse']
         >;
-        await this.workspaceManager.loadTaskMeta(p.taskId);
+        const taskMeta = await this.workspaceManager.loadTaskMeta(p.taskId);
         const layout = this.workspaceManager.getLayout(p.taskId);
         const deliveryFiles = await collectDeliveryFiles(layout.deliveryDir);
         if (deliveryFiles.length === 0) {
@@ -2038,6 +2150,25 @@ export class MultiOpsDaemonServer {
         }
 
         const copied = await copyDirectoryContents(layout.deliveryDir, targetDir);
+        const workspaceDir = taskMeta.config.workspaceDir;
+        if (workspaceDir !== undefined) {
+          const workspaceTarget = path.join(
+            workspaceDir,
+            `${sanitizeTaskSlug(taskMeta.operatorName)}-${p.taskId}`,
+          );
+          if (path.resolve(workspaceTarget) !== path.resolve(targetDir)) {
+            try {
+              await copyDirectoryContents(layout.deliveryDir, workspaceTarget);
+            } catch (err) {
+              process.stderr.write(
+                `[warn] workspace delivery sync failed for ${p.taskId}: ${
+                  err instanceof Error ? err.message : String(err)
+                }
+`,
+              );
+            }
+          }
+        }
         return {
           taskId: p.taskId,
           sourceDir: layout.deliveryDir,

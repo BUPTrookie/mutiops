@@ -190,6 +190,8 @@ export type Stage2StrategyOptionsInput = z.input<typeof Stage2StrategyOptionsSch
 export const TaskConfigSchema = z.object({
   stage2StrategyId: z.string().min(1).default('leader-subagent-dual-loop'),
   roleBindings: z.array(RoleHarnessBindingSchema).min(1),
+  /** User-selected workspace directory; empty means daemon homeDir. */
+  workspaceDir: z.string().min(1).optional(),
   budgetLimit: BudgetLimitSchema,
   deliveryMode: DeliveryModeSchema,
   enableRag: z.boolean().default(true),

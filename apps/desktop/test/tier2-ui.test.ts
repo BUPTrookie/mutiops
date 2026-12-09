@@ -350,7 +350,15 @@ describe('simplified create modal and detected harness picker', () => {
     expect(source).not.toContain('claude-sonnet-4-5');
     expect(source).toContain('例如：Softmax、RmsNorm 或自定义算子名称');
     expect(source).toContain('rows={4}');
-    expect(source).toContain('结构化输入张量（可选）');
+    expect(source).not.toContain('结构化输入张量');
+    expect(source).toContain('工作目录');
+    expect(source).toContain('当前未连接到后端 Daemon');
+    expect(source).toContain('双循环多分支（Dual-Loop）');
+    expect(source).toContain('ForgeKernel（M0 架构优先）');
+    expect(source).toContain('预算内求最优（默认）');
+    expect(source).toContain('策略与预算');
+    expect(source).toContain('专家与消融开关');
+    expect(source).toContain('directory-picker');
     expect(source).toContain('role-detected-summary');
     expect(source).toContain('harness.displayName');
     expect(source).toContain('探测本机 CLI 与模型中…');
@@ -471,8 +479,8 @@ describe('ForgeKernel phase 3 evidence extraction and controls', () => {
     expect(modal).toContain('generationStartMode');
     expect(modal).toContain('maxGenerations');
     expect(modal).toContain('enableM0HardFreeze');
-    expect(modal).toContain('clean-slate · 空骨架从零重写');
-    expect(modal).toContain('blackbox · 全员黑盒');
+    expect(modal).toContain('空骨架从零重写');
+    expect(modal).toContain('全员黑盒');
 
     const panel = await fs.readFile(
       path.resolve(root, '../src/renderer/components/Stage2WorkbenchPanel.tsx'),

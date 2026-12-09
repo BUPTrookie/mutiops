@@ -3,6 +3,7 @@ export interface MultiOpsDesktopBridge {
   readonly defaultDaemonUrl: string;
   copyText(text: string): Promise<boolean>;
   openPath(targetPath: string): Promise<string>;
+  selectDirectory?(defaultPath?: string): Promise<string | null>;
 }
 
 declare global {
@@ -40,6 +41,16 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   const ok = document.execCommand('copy');
   document.body.removeChild(textarea);
   return ok;
+}
+
+export async function selectDirectoryWithBridge(
+  defaultPath?: string,
+): Promise<string | null | undefined> {
+  const bridge = window.multiopsDesktop;
+  if (!bridge?.selectDirectory) {
+    return undefined;
+  }
+  return bridge.selectDirectory(defaultPath);
 }
 
 export async function openLocalPath(targetPath: string): Promise<string> {

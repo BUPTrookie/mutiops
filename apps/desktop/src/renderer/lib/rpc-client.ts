@@ -183,6 +183,7 @@ export const RPC_METHODS = {
   SYSTEM_HEALTH: 'system.health',
   SYSTEM_INFO: 'system.info',
   SYSTEM_REFRESH_HARNESSES: 'system.refreshHarnesses',
+  SYSTEM_LIST_DIRECTORIES: 'system.listDirectories',
   RAG_MECHANISMS_LIST: 'rag.mechanisms.list',
   RAG_MECHANISMS_OVERRIDE: 'rag.mechanisms.override',
   TASK_LIST: 'task.list',
@@ -275,6 +276,13 @@ export class RpcClientError extends Error {
 
 export type SystemHealthResult = RpcMethodResult<'system.health'>;
 export type SystemInfoResult = RpcMethodResult<'system.info'>;
+
+export interface SystemListDirectoriesResult {
+  currentPath: string;
+  parentPath?: string;
+  roots: string[];
+  directories: Array<{ name: string; path: string }>;
+}
 export type TaskListResult = RpcMethodResult<'task.list'>;
 export type TaskGetResult = RpcMethodResult<'task.get'>;
 export type TaskCreateParams = RpcMethodParams<'task.create'> & Stage2CreateOptions;
@@ -961,6 +969,13 @@ export class MultiOpsRpcClient {
 
   refreshHarnesses(): Promise<RpcMethodResult<'system.refreshHarnesses'>> {
     return this.call(RPC_METHODS.SYSTEM_REFRESH_HARNESSES);
+  }
+
+  listDirectories(path?: string): Promise<SystemListDirectoriesResult> {
+    return this.call(
+      RPC_METHODS.SYSTEM_LIST_DIRECTORIES,
+      path !== undefined ? { path } : {},
+    );
   }
 
   listHardwareMechanisms(params: {

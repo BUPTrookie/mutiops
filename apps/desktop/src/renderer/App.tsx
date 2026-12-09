@@ -1551,8 +1551,17 @@ export function App() {
       <CreateTaskModal
         open={createModalOpen}
         systemInfo={systemInfo}
+        connectionState={connectionState}
+        daemonUrl={daemonUrl}
         onClose={() => setCreateModalOpen(false)}
         onCreate={handleCreateTask}
+        onListDirectories={async (targetPath) => {
+          const client = clientRef.current;
+          if (!client) {
+            throw new Error('Daemon client is not connected');
+          }
+          return client.listDirectories(targetPath);
+        }}
         onRefreshHarnesses={async () => {
           const client = clientRef.current;
           if (!client) return;

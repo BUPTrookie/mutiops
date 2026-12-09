@@ -325,6 +325,7 @@ export function Stage2WorkbenchPanel({
               ? ` · 并行 ${task.meta.config.parallelBranches}`
               : ''}
             {task.meta.config.enableMultiFidelity === false ? ' · 单保真' : ''}
+            {task.meta.config.workspaceDir ? ` · 工作目录 ${task.meta.config.workspaceDir}` : ''}
           </div>
         </div>
 

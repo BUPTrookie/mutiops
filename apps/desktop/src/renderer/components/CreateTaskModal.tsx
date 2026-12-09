@@ -2,27 +2,30 @@ import { X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { formatStrategyDisplayName, formatStrategyShort } from '../lib/formatters';
 import type {
+  ConnectionState,
   DetectedHarnessInfo,
   DetectedModelInfo,
   RoleHarnessBinding,
   RuntimeProfile,
   SystemInfoResult,
+  SystemListDirectoriesResult,
   TaskCreateParams,
 } from '../lib/rpc-client';
+import { selectDirectoryWithBridge } from '../lib/desktop-bridge';
 import { budgetFromDefaults, mergeRoleDefaults, type RoleFormValue } from '../lib/task-form-defaults';
-import {
-  parseInitialInputsText,
-  parseInitialInputsTextResult,
-} from '../lib/task-inputs';
+import { parseInitialInputsText } from '../lib/task-inputs';
 
 export { parseInitialInputsText };
 
 export interface CreateTaskModalProps {
   open: boolean;
   systemInfo?: SystemInfoResult;
+  connectionState?: ConnectionState;
+  daemonUrl?: string;
   onClose: () => void;
   onCreate: (params: TaskCreateParams) => Promise<void>;
   onRefreshHarnesses?: () => Promise<void>;
+  onListDirectories?: (path?: string) => Promise<SystemListDirectoriesResult>;
 }
 
 type AgentRoleKey =
@@ -58,23 +61,34 @@ const EFFORT_LABELS: Readonly<Record<string, string>> = {
 };
 
 const STRATEGY_OPTION_LABELS: Readonly<Record<string, string>> = {
-  'leader-subagent-dual-loop':
-    'leader-subagent-dual-loop · 双循环多分支 (K-Search + AscendEvolve + RAG)',
-  'forge-ascend-loop':
-    'forge-ascend-loop · ForgeKernel M0 DAG 架构优先 (Roofline + RAG)',
+  'leader-subagent-dual-loop': '双循环多分支（Dual-Loop）',
+  'forge-ascend-loop': 'ForgeKernel（M0 架构优先）',
+};
+
+const STRATEGY_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  'leader-subagent-dual-loop': 'Leader 决策 + 多分支并行探索 + RAG',
+  'forge-ascend-loop': 'M0 架构硬冻结 + 黑盒封存跨代进化',
 };
 
 export function CreateTaskModal({
   open,
   systemInfo,
+  connectionState,
+  daemonUrl,
   onClose,
   onCreate,
   onRefreshHarnesses,
+  onListDirectories,
 }: CreateTaskModalProps) {
   const [operatorName, setOperatorName] = useState('');
   const [requirementPrompt, setRequirementPrompt] = useState('');
-  const dtype = 'FP16' as const;
-  const [shapesText, setShapesText] = useState('');
+  const [workspaceDir, setWorkspaceDir] = useState('');
+  const [directoryPickerOpen, setDirectoryPickerOpen] = useState(false);
+  const [directoryListing, setDirectoryListing] = useState<
+    SystemListDirectoriesResult | undefined
+  >();
+  const [directoryLoading, setDirectoryLoading] = useState(false);
+  const [directoryError, setDirectoryError] = useState<string | null>(null);
   const [refreshingHarnesses, setRefreshingHarnesses] = useState(false);
   const [customModelRoles, setCustomModelRoles] = useState<
     Partial<Record<AgentRoleKey, boolean>>
@@ -237,10 +251,40 @@ export function CreateTaskModal({
           .map((s) => s.name)
           .join('、')}${stageSkillList.length > 3 ? '…' : ''}`;
 
-  const inputValidation = parseInitialInputsTextResult(shapesText, dtype);
   const clampedParallelBranches = Math.min(6, Math.max(1, Math.round(parallelBranches || 1)));
   const clampedWindowW = Math.max(1, Math.round(stagnationWindowW || 2));
   const isForgeAscend = stage2StrategyId === 'forge-ascend-loop';
+  const daemonOffline = !systemInfo || connectionState === 'disconnected';
+
+  const loadDirectory = async (targetPath?: string): Promise<void> => {
+    if (!onListDirectories) {
+      setDirectoryError('当前环境没有目录浏览接口，请直接输入工作目录路径。');
+      return;
+    }
+    setDirectoryLoading(true);
+    setDirectoryError(null);
+    try {
+      const listing = await onListDirectories(targetPath);
+      setDirectoryListing(listing);
+    } catch (err) {
+      setDirectoryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDirectoryLoading(false);
+    }
+  };
+
+  const handleBrowseDirectory = async (): Promise<void> => {
+    const defaultPath = workspaceDir.trim() || systemInfo?.homeDir;
+    const selected = await selectDirectoryWithBridge(defaultPath);
+    if (selected === undefined) {
+      setDirectoryPickerOpen(true);
+      await loadDirectory(defaultPath);
+      return;
+    }
+    if (selected !== null) {
+      setWorkspaceDir(selected);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -303,7 +347,7 @@ export function CreateTaskModal({
       await onCreate({
         operatorName: operatorName.trim(),
         requirementPrompt: requirementPrompt.trim(),
-        initialInputs: inputValidation.specs,
+        ...(workspaceDir.trim() ? { workspaceDir: workspaceDir.trim() } : {}),
         stage2StrategyId,
         roleBindings,
         enableOuterLoop,
@@ -351,6 +395,12 @@ export function CreateTaskModal({
         <form onSubmit={(e) => void handleSubmit(e)}>
           <div className="modal-body">
             {error && <div className="banner-error">{error}</div>}
+            {daemonOffline && (
+              <div className="banner-error" style={{ fontWeight: 500 }}>
+                当前未连接到后端 Daemon（{daemonUrl ?? 'http://127.0.0.1:4210'}），因此无法检测本机
+                Harness、模型与 Skill。请先在终端启动 npm run dev:daemon:demo 后刷新。
+              </div>
+            )}
 
             <div className="modal-op-grid">
               <div>
@@ -363,6 +413,99 @@ export function CreateTaskModal({
                   required
                 />
               </div>
+            </div>
+
+            <div>
+              <label className="form-label">工作目录</label>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  className="input mono"
+                  style={{ flex: 1 }}
+                  value={workspaceDir}
+                  onChange={(e) => setWorkspaceDir(e.target.value)}
+                  placeholder={`留空使用默认工作目录 (${systemInfo?.homeDir ?? '~/.multiops'})`}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void handleBrowseDirectory()}
+                >
+                  浏览…
+                </button>
+              </div>
+              {directoryPickerOpen && (
+                <div className="directory-picker">
+                  <div className="directory-picker-head">
+                    <span className="mono" style={{ fontSize: 11 }}>
+                      {directoryListing?.currentPath ?? workspaceDir ?? '选择工作目录'}
+                    </span>
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={() => setDirectoryPickerOpen(false)}
+                    >
+                      关闭
+                    </button>
+                  </div>
+                  <div className="directory-picker-roots">
+                    {(directoryListing?.roots ?? []).map((root) => (
+                      <button
+                        key={root}
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void loadDirectory(root)}
+                      >
+                        {root}
+                      </button>
+                    ))}
+                    {directoryListing?.parentPath && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void loadDirectory(directoryListing.parentPath)}
+                      >
+                        上级
+                      </button>
+                    )}
+                  </div>
+                  <div className="directory-picker-list">
+                    {directoryLoading ? (
+                      <div className="text-muted" style={{ fontSize: 11 }}>
+                        加载中…
+                      </div>
+                    ) : directoryListing?.directories.length ? (
+                      directoryListing.directories.map((entry) => (
+                        <button
+                          key={entry.path}
+                          type="button"
+                          className="directory-picker-entry"
+                          onClick={() => void loadDirectory(entry.path)}
+                        >
+                          {entry.name}
+                        </button>
+                      ))
+                    ) : (
+                      <div className="text-muted" style={{ fontSize: 11 }}>
+                        当前目录没有子目录
+                      </div>
+                    )}
+                  </div>
+                  {directoryError && <div className="banner-error">{directoryError}</div>}
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!directoryListing}
+                    onClick={() => {
+                      if (directoryListing) {
+                        setWorkspaceDir(directoryListing.currentPath);
+                        setDirectoryPickerOpen(false);
+                      }
+                    }}
+                  >
+                    选择当前目录
+                  </button>
+                </div>
+              )}
             </div>
 
             <div>
@@ -379,12 +522,12 @@ export function CreateTaskModal({
 
             <div className="modal-section">
               <div className="modal-section-title role-section-title">
-                <span>5 角色异构 Harness 与模型配置</span>
+                <span>5 角色异构 Harness 与模型配置{daemonOffline ? '（未连接后端）' : ''}</span>
                 <button
                   type="button"
                   className="ghost-btn"
                   onClick={() => void handleRefreshHarnesses()}
-                  disabled={refreshingHarnesses || !onRefreshHarnesses}
+                  disabled={refreshingHarnesses || !onRefreshHarnesses || daemonOffline}
                 >
                   {refreshingHarnesses ? '探测本机 CLI 与模型中…' : '重新检测'}
                 </button>
@@ -590,42 +733,17 @@ export function CreateTaskModal({
 
             <details className="clean-details">
               <summary>
-                <span>自迭代策略与高级选项</span>
+                <span>策略与预算</span>
                 <span className="mono text-muted" style={{ fontSize: 11 }}>
-                  {formatStrategyShort(stage2StrategyId)} · W={clampedWindowW} · {clampedParallelBranches} 卡
-                  {enableMultiFidelity ? ' · 多保真' : ''}
-                  {enableFailureTriage ? ' · 分诊' : ''}
-                  {enableCrossBranchCrossover ? ' · 交叉' : ''}
+                  {(STRATEGY_OPTION_LABELS[stage2StrategyId] ?? formatStrategyShort(stage2StrategyId)).split('（')[0]} · {maxEvals} 次评测 · {maxWallClockSec}s
                 </span>
               </summary>
               <div className="clean-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div>
-                  <label className="form-label">结构化输入张量（可选）</label>
-                  <input
-                    className="input mono"
-                    value={shapesText}
-                    onChange={(e) => setShapesText(e.target.value)}
-                    placeholder="x: [128, 4096] float16, w: [4096] float32（留空则由 Stage 1 从描述解析）"
-                  />
-                  <div className="text-muted" style={{ fontSize: 11, marginTop: 4 }}>
-                    建议显式写 dtype；未写时回退 FP16。留空即由 Stage 1 从数学描述自动解析。
-                  </div>
-                  {inputValidation.errors.length > 0 && (
-                    <div className="text-muted" style={{ color: '#b42318', fontSize: 11, marginTop: 4 }}>
-                      {inputValidation.errors.slice(0, 3).map((err) => (
-                        <div key={`${err.inputName ?? 'input'}:${err.field}:${err.message}`}>
-                          {err.message}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
                 <div className="grid-2">
                   <div>
                     <label className="form-label">自迭代策略</label>
                     <select
-                      className="select mono"
+                      className="select"
                       value={stage2StrategyId}
                       onChange={(e) => setStage2StrategyId(e.target.value)}
                     >
@@ -636,113 +754,160 @@ export function CreateTaskModal({
                         </option>
                       ))}
                     </select>
+                    <div className="text-muted" style={{ fontSize: 11, marginTop: 4 }}>
+                      {STRATEGY_DESCRIPTIONS[stage2StrategyId] ?? ''}
+                    </div>
                   </div>
-
                   <div>
                     <label className="form-label">交付模式</label>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <select
-                        className="select mono"
-                        value={deliveryKind}
-                        onChange={(e) =>
-                          setDeliveryKind(e.target.value as 'budget_optimal' | 'explicit_target')
-                        }
-                      >
-                        <option value="budget_optimal">budget_optimal</option>
-                        <option value="explicit_target">explicit_target</option>
-                      </select>
-                      {deliveryKind === 'explicit_target' && (
-                        <>
-                          <input
-                            type="number"
-                            step="0.1"
-                            className="input mono"
-                            style={{ width: 90 }}
-                            value={targetSpeedup}
-                            onChange={(e) => setTargetSpeedup(Number(e.target.value))}
-                            placeholder="加速比"
-                          />
-                          <input
-                            type="number"
-                            step="1"
-                            className="input mono"
-                            style={{ width: 100 }}
-                            value={targetLatencyUs}
-                            onChange={(e) => setTargetLatencyUs(e.target.value)}
-                            placeholder="目标 μs"
-                          />
-                        </>
-                      )}
-                    </div>
+                    <select
+                      className="select"
+                      value={deliveryKind}
+                      onChange={(e) =>
+                        setDeliveryKind(e.target.value as 'budget_optimal' | 'explicit_target')
+                      }
+                    >
+                      <option value="budget_optimal">预算内求最优（默认）</option>
+                      <option value="explicit_target">达标即交付（指定目标加速比/耗时）</option>
+                    </select>
+                    {deliveryKind === 'explicit_target' && (
+                      <div className="grid-2" style={{ marginTop: 6 }}>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={1}
+                          step={0.1}
+                          value={targetSpeedup}
+                          onChange={(e) => setTargetSpeedup(Number(e.target.value) || 1)}
+                          placeholder="目标加速比"
+                        />
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={0}
+                          value={targetLatencyUs}
+                          onChange={(e) => setTargetLatencyUs(e.target.value)}
+                          placeholder="目标 μs（可选）"
+                        />
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                <div className="modal-params-grid">
+                <div className="grid-3">
                   <div>
-                    <label className="form-label">停滞窗口 W</label>
+                    <label className="form-label">评测次数上限</label>
                     <input
+                      className="input mono"
                       type="number"
                       min={1}
-                      className="input mono"
-                      value={stagnationWindowW}
-                      onChange={(e) => setStagnationWindowW(Number(e.target.value))}
-                    />
-                  </div>
-                  {supportsParallelBranches && (
-                    <div>
-                      <label className="form-label">并行分支数 (1–6)</label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={6}
-                        className="input mono"
-                        value={parallelBranches}
-                        onChange={(e) => setParallelBranches(Number(e.target.value))}
-                      />
-                    </div>
-                  )}
-                  <div>
-                    <label className="form-label">评测上限</label>
-                    <input
-                      type="number"
-                      min={1}
-                      className="input mono"
                       value={maxEvals}
-                      onChange={(e) => {
-                        editedBudgetRef.current = true;
-                        setMaxEvals(Number(e.target.value));
-                      }}
-                    />
-                  </div>
-                  <div>
-                    <label className="form-label">分支 K_max</label>
-                    <input
-                      type="number"
-                      min={1}
-                      className="input mono"
-                      value={maxBranchesK}
-                      onChange={(e) => {
-                        editedBudgetRef.current = true;
-                        setMaxBranchesK(Number(e.target.value));
-                      }}
+                      onChange={(e) => setMaxEvals(Number(e.target.value) || 1)}
                     />
                   </div>
                   <div>
                     <label className="form-label">超时 (s)</label>
                     <input
+                      className="input mono"
                       type="number"
                       min={10}
-                      className="input mono"
                       value={maxWallClockSec}
-                      onChange={(e) => {
-                        editedBudgetRef.current = true;
-                        setMaxWallClockSec(Number(e.target.value));
-                      }}
+                      onChange={(e) => setMaxWallClockSec(Number(e.target.value) || 10)}
+                    />
+                  </div>
+                  <div>
+                    <label className="form-label">并行分支数 (1–6)</label>
+                    <input
+                      className="input mono"
+                      type="number"
+                      min={1}
+                      max={6}
+                      value={parallelBranches}
+                      onChange={(e) => setParallelBranches(Number(e.target.value) || 1)}
+                      disabled={!supportsParallelBranches}
                     />
                   </div>
                 </div>
 
-                <div style={{ display: 'flex', gap: '8px 16px', flexWrap: 'wrap', fontSize: 12 }}>
+                {isForgeAscend && (
+                  <div className="grid-3">
+                    <div>
+                      <label className="form-label">Teacher 参考模式</label>
+                      <select
+                        className="select"
+                        value={referenceMode}
+                        onChange={(e) =>
+                          setReferenceMode(e.target.value === 'blackbox' ? 'blackbox' : 'source')
+                        }
+                      >
+                        <option value="source">允许读源码 / Student 黑盒</option>
+                        <option value="blackbox">全员黑盒（仅二进制 + 证据）</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="form-label">跨代起点</label>
+                      <select
+                        className="select"
+                        value={generationStartMode}
+                        onChange={(e) =>
+                          setGenerationStartMode(
+                            e.target.value === 'warm-start' ? 'warm-start' : 'clean-slate',
+                          )
+                        }
+                      >
+                        <option value="clean-slate">空骨架从零重写</option>
+                        <option value="warm-start">从上代最佳分叉</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="form-label">最大进化代数 (1–6)</label>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={1}
+                        max={6}
+                        value={maxGenerations}
+                        onChange={(e) =>
+                          setMaxGenerations(Math.min(6, Math.max(1, Number(e.target.value) || 1)))
+                        }
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </details>
+
+            <details className="clean-details">
+              <summary>
+                <span>专家与消融开关（默认已调优，一般无需修改）</span>
+                <span className="mono text-muted" style={{ fontSize: 11 }}>
+                  W={clampedWindowW} · K={maxBranchesK}
+                </span>
+              </summary>
+              <div className="clean-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div className="grid-2">
+                  <div>
+                    <label className="form-label">停滞窗口 W</label>
+                    <input
+                      className="input mono"
+                      type="number"
+                      min={1}
+                      value={stagnationWindowW}
+                      onChange={(e) => setStagnationWindowW(Number(e.target.value) || 1)}
+                    />
+                  </div>
+                  <div>
+                    <label className="form-label">分支上限 K_max</label>
+                    <input
+                      className="input mono"
+                      type="number"
+                      min={1}
+                      value={maxBranchesK}
+                      onChange={(e) => setMaxBranchesK(Number(e.target.value) || 1)}
+                    />
+                  </div>
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                   {supportsMultiFidelity && (
                     <label className="modal-check-label">
                       <input
@@ -759,7 +924,7 @@ export function CreateTaskModal({
                       checked={enableFailureTriage}
                       onChange={(e) => setEnableFailureTriage(e.target.checked)}
                     />
-                    DRDebug 连续修错分诊
+                    DRDebug 分诊
                   </label>
                   <label className="modal-check-label">
                     <input
@@ -775,7 +940,7 @@ export function CreateTaskModal({
                       checked={enableOuterLoop}
                       onChange={(e) => setEnableOuterLoop(e.target.checked)}
                     />
-                    外循环重构 (Outer Loop)
+                    外循环重构
                   </label>
                   <label className="modal-check-label">
                     <input
@@ -793,67 +958,15 @@ export function CreateTaskModal({
                     />
                     按阶段加载参考知识
                   </label>
-                  <div
-                    className="mono text-muted"
-                    style={{ fontSize: 11, lineHeight: 1.5, wordBreak: 'break-word' }}
-                    title={stageSkillList.map((s) => s.sourcePath).join('\n')}
-                  >
-                    {stageSkillOverview}
-                  </div>
                   {isForgeAscend && (
                     <>
-                      <div className="grid-2">
-                        <div>
-                          <label className="form-label">Teacher 参考模式 (referenceMode)</label>
-                          <select
-                            className="select"
-                            value={referenceMode}
-                            onChange={(e) =>
-                              setReferenceMode(e.target.value === 'blackbox' ? 'blackbox' : 'source')
-                            }
-                          >
-                            <option value="source">source · Teacher 可读参考源码 / Student 始终黑盒</option>
-                            <option value="blackbox">blackbox · 全员黑盒（仅二进制 + 证据）</option>
-                          </select>
-                        </div>
-                        <div>
-                          <label className="form-label">跨代起点 (generationStartMode)</label>
-                          <select
-                            className="select"
-                            value={generationStartMode}
-                            onChange={(e) =>
-                              setGenerationStartMode(
-                                e.target.value === 'warm-start' ? 'warm-start' : 'clean-slate',
-                              )
-                            }
-                          >
-                            <option value="clean-slate">clean-slate · 空骨架从零重写</option>
-                            <option value="warm-start">warm-start · 从上代最佳分叉</option>
-                          </select>
-                        </div>
-                        <div>
-                          <label className="form-label">跨代自进化代数 (maxGenerations)</label>
-                          <input
-                            className="input mono"
-                            type="number"
-                            min={1}
-                            max={6}
-                            value={maxGenerations}
-                            onChange={(e) =>
-                              setMaxGenerations(
-                                Math.min(6, Math.max(1, Number(e.target.value) || 1)),
-                              )
-                            }
-                          />
-                        </div>
-                      </div>
                       <label className="modal-check-label">
                         <input
                           type="checkbox"
                           checked={enableM0HardFreeze}
                           onChange={(e) => setEnableM0HardFreeze(e.target.checked)}
                         />
-                        M0 架构硬冻结 (enableM0HardFreeze)
+                        M0 架构硬冻结
                       </label>
                       <label className="modal-check-label">
                         <input
@@ -861,7 +974,7 @@ export function CreateTaskModal({
                           checked={enableM0AuditOnGreen}
                           onChange={(e) => setEnableM0AuditOnGreen(e.target.checked)}
                         />
-                        M0 绿灯架构审计 (enableM0AuditOnGreen)
+                        M0 绿灯架构审计
                       </label>
                       <label className="modal-check-label">
                         <input
@@ -869,10 +982,17 @@ export function CreateTaskModal({
                           checked={enableCompanionPackageExemption}
                           onChange={(e) => setEnableCompanionPackageExemption(e.target.checked)}
                         />
-                        伴生工程豁免 (enableCompanionPackageExemption)
+                        伴生工程豁免
                       </label>
                     </>
                   )}
+                </div>
+                <div
+                  className="mono text-muted"
+                  style={{ fontSize: 11, lineHeight: 1.5, wordBreak: 'break-word' }}
+                  title={stageSkillList.map((s) => s.sourcePath).join('\n')}
+                >
+                  {daemonOffline ? '后端未连接，无法加载 Skill' : stageSkillOverview}
                 </div>
               </div>
             </details>
@@ -885,7 +1005,7 @@ export function CreateTaskModal({
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={submitting || inputValidation.errors.length > 0}
+              disabled={submitting}
             >
               {submitting ? '创建中...' : '创建任务'}
             </button>

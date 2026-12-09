@@ -3281,7 +3281,7 @@ button {
 
 .modal-op-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 110px minmax(0, 1.6fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   align-items: start;
   min-width: 0;
@@ -3756,4 +3756,51 @@ button {
 
 .forge-monitor-verdict.verdict-alarm {
   color: #b91c1c;
+}
+
+.directory-picker {
+  margin-top: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-sidebar);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.directory-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.directory-picker-roots {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.directory-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.directory-picker-entry {
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  border-radius: 5px;
+  padding: 4px 6px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.directory-picker-entry:hover {
+  background: var(--surface-1);
 }

@@ -5,6 +5,7 @@ export interface MultiOpsDesktopBridge {
   readonly defaultDaemonUrl: string;
   copyText(text: string): Promise<boolean>;
   openPath(targetPath: string): Promise<string>;
+  selectDirectory(defaultPath?: string): Promise<string | null>;
 }
 
 function resolveDefaultDaemonUrl(): string {
@@ -29,6 +30,12 @@ const bridge: MultiOpsDesktopBridge = {
   },
   async openPath(targetPath: string): Promise<string> {
     return (await ipcRenderer.invoke('shell:openPath', targetPath)) as string;
+  },
+  async selectDirectory(defaultPath?: string): Promise<string | null> {
+    return (await ipcRenderer.invoke(
+      'dialog:selectDirectory',
+      defaultPath,
+    )) as string | null;
   },
 };
 

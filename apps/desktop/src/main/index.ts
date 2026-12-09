@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, clipboard, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DAEMON_URL = 'http://127.0.0.1:4210';
@@ -136,6 +136,20 @@ function registerIpcHandlers(): void {
   ipcMain.handle('clipboard:write', (_event, text: unknown) => {
     clipboard.writeText(typeof text === 'string' ? text : String(text ?? ''));
     return true;
+  });
+
+  ipcMain.handle('dialog:selectDirectory', async (_event, defaultPath: unknown) => {
+    const window = mainWindow;
+    const options = {
+      properties: ['openDirectory', 'createDirectory'] as const,
+      ...(typeof defaultPath === 'string' && defaultPath.trim().length > 0
+        ? { defaultPath: defaultPath.trim() }
+        : {}),
+    };
+    const result = window
+      ? await dialog.showOpenDialog(window, { ...options, properties: [...options.properties] })
+      : await dialog.showOpenDialog({ ...options, properties: [...options.properties] });
+    return result.canceled ? null : (result.filePaths[0] ?? null);
   });
 
   ipcMain.handle('shell:openPath', async (_event, targetPath: unknown) => {
