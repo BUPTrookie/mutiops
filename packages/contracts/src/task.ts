@@ -88,6 +88,10 @@ export const RuntimeProfileSchema = z.object({
   blockedArgs: z.array(z.string()).default([]),
   env: z.record(z.string()).optional(),
   modelFlag: z.string().min(1).optional(),
+  /** CLI flag pair used to pass reasoning effort, e.g. Claude Code `--effort`. */
+  reasoningEffortFlag: z.string().min(1).optional(),
+  /** Config key passed through `-c <key>=<value>`, e.g. Codex model_reasoning_effort. */
+  reasoningEffortConfigKey: z.string().min(1).optional(),
   briefDelivery: BriefDeliveryConfigSchema.optional(),
   mcpInjection: McpInjectionConfigSchema.optional(),
   permissionPolicy: PermissionPolicyConfigSchema.optional(),
@@ -111,6 +115,7 @@ export const RoleHarnessBindingSchema = z
     protocolDriver: ProtocolDriverTypeSchema.optional(),
     customProfile: RuntimeProfileSchema.optional(),
     model: z.string().min(1).optional(),
+    reasoningEffort: z.string().min(1).optional(),
     executableOverride: z.string().min(1).optional(),
     extraArgs: z.array(z.string()).optional(),
     envOverrides: z.record(z.string()).optional(),
@@ -225,6 +230,7 @@ export const DetectedModelInfoSchema = z.object({
   source: z.enum(['config', 'cache', 'env', 'probe', 'catalog']),
   isDefault: z.boolean().optional(),
   reasoningEffort: z.string().min(1).optional(),
+  supportedReasoningEfforts: z.array(z.string().min(1)).optional(),
 });
 
 export type DetectedModelInfo = z.infer<typeof DetectedModelInfoSchema>;
@@ -240,6 +246,8 @@ export const DetectedHarnessInfoSchema = z.object({
   executable: z.string().optional(),
   executablePath: z.string().optional(),
   defaultModel: z.string().optional(),
+  defaultReasoningEffort: z.string().min(1).optional(),
+  supportedReasoningEfforts: z.array(z.string().min(1)).optional(),
   models: z.array(DetectedModelInfoSchema).default([]),
   detectedFrom: z.array(z.string()).default([]),
   statusMessage: z.string().optional(),

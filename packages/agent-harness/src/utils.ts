@@ -302,6 +302,65 @@ export function buildModelCliArgs(profile: RuntimeProfile, modelOverride?: strin
   return [profile.modelFlag, model];
 }
 
+export interface ReasoningEffortCliDeclaration {
+  flag?: string;
+  configKey?: string;
+}
+
+function executableStem(executable: string | undefined): string {
+  const base = (executable ?? '').split(/[\\/]/).pop() ?? '';
+  return base.replace(/\.[^.]+$/, '').toLowerCase();
+}
+
+/**
+ * Infer the transport for reasoning effort when an older custom profile overrides a
+ * built-in preset but omits the declarative fields.
+ */
+export function inferReasoningEffortDeclaration(
+  profile: RuntimeProfile,
+): ReasoningEffortCliDeclaration {
+  const id = profile.profileId.toLowerCase();
+  const stem = executableStem(profile.executable);
+  if (id === 'claude-code' || stem === 'claude') {
+    return { flag: '--effort' };
+  }
+  if (id === 'codex' || id === 'codex-exec' || stem === 'codex') {
+    return { configKey: 'model_reasoning_effort' };
+  }
+  return {};
+}
+
+export function resolveReasoningEffortValue(
+  profile: RuntimeProfile,
+  reasoningEffortOverride?: string,
+): string | undefined {
+  const explicit = reasoningEffortOverride?.trim();
+  if (explicit) return explicit;
+  const configured = profile.protocolOptions?.reasoningEffort;
+  return typeof configured === 'string' && configured.trim()
+    ? configured.trim()
+    : undefined;
+}
+
+/**
+ * Build CLI arguments used to pass reasoning effort to a CLI runtime.
+ * Explicit profile declarations win; known profile families are inferred for legacy
+ * custom profiles that predate the declarative fields.
+ */
+export function buildReasoningEffortCliArgs(
+  profile: RuntimeProfile,
+  reasoningEffortOverride?: string,
+): string[] {
+  const effort = resolveReasoningEffortValue(profile, reasoningEffortOverride);
+  if (!effort) return [];
+  const inferred = inferReasoningEffortDeclaration(profile);
+  const flag = profile.reasoningEffortFlag ?? inferred.flag;
+  const configKey = profile.reasoningEffortConfigKey ?? inferred.configKey;
+  if (flag) return [flag, effort];
+  if (configKey) return ['-c', `${configKey}=${effort}`];
+  return [];
+}
+
 /**
  * Build CLI arguments for permission mode & disallowedTools according to RuntimeProfile.
  */

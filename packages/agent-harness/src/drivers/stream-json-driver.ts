@@ -20,6 +20,7 @@ import {
   AsyncEventQueue,
   buildModelCliArgs,
   buildPermissionCliArgs,
+  buildReasoningEffortCliArgs,
   buildResumeCliArgs,
   classifyErrorText,
   matchesAnyPattern,
@@ -104,6 +105,7 @@ class StreamJsonHarnessInstance implements AgentHarnessInstance {
     const args = [
       ...this.profile.fixedArgs,
       ...buildModelCliArgs(this.profile, envelope.modelOverride),
+      ...buildReasoningEffortCliArgs(this.profile),
       ...buildPermissionCliArgs(this.profile, envelope.permissionMode),
       ...buildResumeCliArgs(this.profile, envelope.resumeSessionId),
       ...brief.cliArgs,

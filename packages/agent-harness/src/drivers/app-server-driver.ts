@@ -19,8 +19,10 @@ import {
   AsyncEventQueue,
   buildModelCliArgs,
   buildPermissionCliArgs,
+  buildReasoningEffortCliArgs,
   classifyErrorText,
   matchesAnyPattern,
+  resolveReasoningEffortValue,
   summarizeValue,
   validateStructuredOutput,
 } from '../utils.js';
@@ -90,6 +92,7 @@ class AppServerHarnessInstance implements AgentHarnessInstance {
   ): Promise<AgentSessionHandle<TOutput>> {
     const dialect = getDialectHook(this.profile.dialectId);
     const transportFactory = resolveTransportFactory(this.options);
+    const reasoningEffort = resolveReasoningEffortValue(this.profile);
 
     const brief = await prepareBriefDelivery({
       config: this.profile.briefDelivery,
@@ -116,6 +119,7 @@ class AppServerHarnessInstance implements AgentHarnessInstance {
     const args = [
       ...this.profile.fixedArgs,
       ...buildModelCliArgs(this.profile, envelope.modelOverride),
+      ...buildReasoningEffortCliArgs(this.profile),
       ...buildPermissionCliArgs(this.profile, envelope.permissionMode),
       ...brief.cliArgs,
       ...mcp.cliArgs,
@@ -341,9 +345,14 @@ class AppServerHarnessInstance implements AgentHarnessInstance {
         });
         await rpc.notify('initialized', {});
 
+        const threadModel =
+          envelope.modelOverride ??
+          (typeof this.profile.protocolOptions?.model === 'string'
+            ? this.profile.protocolOptions.model
+            : undefined);
         const threadParams: Record<string, unknown> = {
           cwd: envelope.workingDirectory,
-          ...(envelope.modelOverride ? { model: envelope.modelOverride } : {}),
+          ...(threadModel ? { model: threadModel } : {}),
           sandbox:
             envelope.permissionMode === 'read_only'
               ? 'read-only'
@@ -403,6 +412,7 @@ class AppServerHarnessInstance implements AgentHarnessInstance {
           (await rpc.request<Record<string, unknown>>('turn/start', {
             threadId,
             input: [{ type: 'text', text: brief.promptText }],
+            ...(reasoningEffort ? { effort: reasoningEffort } : {}),
           })) ?? {};
         const turnObj =
           turnRes.turn && typeof turnRes.turn === 'object'
@@ -594,6 +604,7 @@ class AppServerHarnessInstance implements AgentHarnessInstance {
         await rpc.request('turn/start', {
           threadId,
           input: [{ type: 'text', text: guidance }],
+          ...(reasoningEffort ? { effort: reasoningEffort } : {}),
         });
       },
       respondToRequest: async (requestId: string, answer: unknown) => {

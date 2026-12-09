@@ -4,21 +4,22 @@ import {
   budgetFromDefaults,
   mergeRoleDefaults,
   mergeStageSkillRefresh,
+  type RoleFormValue,
 } from '../src/renderer/lib/task-form-defaults.js';
 
 type Role = 'stage1_design' | 'stage2_leader' | 'stage2_subagent' | 'stage3_verify' | 'coordinator';
 
-const initialRoles: Record<Role, { presetId: string; model: string }> = {
-  coordinator: { presetId: 'claude-code', model: 'sonnet' },
-  stage1_design: { presetId: 'claude-code', model: 'sonnet' },
-  stage2_leader: { presetId: 'direct-llm-api', model: 'gpt-4o' },
-  stage2_subagent: { presetId: 'qoder', model: 'qwen' },
-  stage3_verify: { presetId: 'workbuddy', model: 'deepseek' },
+const initialRoles: Record<Role, RoleFormValue> = {
+  coordinator: { presetId: 'claude-code', model: 'sonnet', reasoningEffort: 'medium' },
+  stage1_design: { presetId: 'claude-code', model: 'sonnet', reasoningEffort: 'medium' },
+  stage2_leader: { presetId: 'direct-llm-api', model: 'gpt-4o', reasoningEffort: 'high' },
+  stage2_subagent: { presetId: 'qoder', model: 'qwen', reasoningEffort: '' },
+  stage3_verify: { presetId: 'workbuddy', model: 'deepseek', reasoningEffort: '' },
 };
 
 const incomingBindings = [
-  { role: 'stage1_design', presetId: 'codex', model: 'gpt-5' },
-  { role: 'stage2_subagent', presetId: 'kimi', model: 'kimi-k2' },
+  { role: 'stage1_design', presetId: 'codex', model: 'gpt-5', reasoningEffort: 'high' },
+  { role: 'stage2_subagent', presetId: 'kimi', model: 'kimi-k2', reasoningEffort: 'xhigh' },
 ];
 
 const incomingBudget = { maxEvals: 99, maxBranchesK: 9, maxWallClockMs: 999_000 };
@@ -27,7 +28,7 @@ describe('modal late system.info application', () => {
   it('preserves edited roles and budget when a delayed response arrives', () => {
     const editedRoles = {
       ...initialRoles,
-      stage1_design: { presetId: 'claude-code', model: 'user-model' },
+      stage1_design: { presetId: 'claude-code', model: 'user-model', reasoningEffort: 'max' },
     };
     const editedBudget = { maxEvals: 7, maxBranchesK: 2, maxWallClockSec: 42 };
     const applied = applyLateSystemInfo(
@@ -46,7 +47,7 @@ describe('modal late system.info application', () => {
   it('fills only untouched fields independently', () => {
     const editedRoles = {
       ...initialRoles,
-      stage2_subagent: { presetId: 'qoder', model: 'user-edit' },
+      stage2_subagent: { presetId: 'qoder', model: 'user-edit', reasoningEffort: 'low' },
     };
     const applied = applyLateSystemInfo(
       {
@@ -69,7 +70,11 @@ describe('modal late system.info application', () => {
       },
       { bindings: incomingBindings, budget: incomingBudget },
     );
-    expect(budgetEdited.roles.stage1_design).toEqual({ presetId: 'codex', model: 'gpt-5' });
+    expect(budgetEdited.roles.stage1_design).toEqual({
+      presetId: 'codex',
+      model: 'gpt-5',
+      reasoningEffort: '',
+    });
     expect(budgetEdited.roles.stage2_leader).toEqual(initialRoles.stage2_leader);
     expect(budgetEdited.budget).toEqual({ maxEvals: 5, maxBranchesK: 2, maxWallClockSec: 30 });
   });
@@ -77,15 +82,31 @@ describe('modal late system.info application', () => {
   it('a new modal session re-seeds both roles and budget from the latest defaults', () => {
     const reseededRoles = mergeRoleDefaults(initialRoles, incomingBindings, false);
     const reseededBudget = budgetFromDefaults(incomingBudget);
-    expect(reseededRoles.stage1_design).toEqual({ presetId: 'codex', model: 'gpt-5' });
-    expect(reseededRoles.stage2_subagent).toEqual({ presetId: 'kimi', model: 'kimi-k2' });
+    expect(reseededRoles.stage1_design).toEqual({
+      presetId: 'codex',
+      model: 'gpt-5',
+      reasoningEffort: '',
+    });
+    expect(reseededRoles.stage2_subagent).toEqual({
+      presetId: 'kimi',
+      model: 'kimi-k2',
+      reasoningEffort: '',
+    });
     expect(reseededBudget).toEqual({ maxEvals: 99, maxBranchesK: 9, maxWallClockSec: 999 });
   });
 
-  it('never carries a model across a harness preset change', () => {
+  it('never carries a model or reasoning effort across a harness preset change', () => {
     const previous = {
-      stage2_leader: { presetId: 'claude-code', model: 'stale-claude-model' },
-      stage2_subagent: { presetId: 'qoder', model: 'keep-qoder-model' },
+      stage2_leader: {
+        presetId: 'claude-code',
+        model: 'stale-claude-model',
+        reasoningEffort: 'high',
+      },
+      stage2_subagent: {
+        presetId: 'qoder',
+        model: 'keep-qoder-model',
+        reasoningEffort: 'medium',
+      },
     };
     const merged = mergeRoleDefaults(
       previous,
@@ -95,10 +116,41 @@ describe('modal late system.info application', () => {
       ],
       false,
     );
-    expect(merged.stage2_leader).toEqual({ presetId: 'codex-exec', model: '' });
+    expect(merged.stage2_leader).toEqual({
+      presetId: 'codex-exec',
+      model: '',
+      reasoningEffort: '',
+    });
     expect(merged.stage2_subagent).toEqual({
       presetId: 'qoder',
       model: 'keep-qoder-model',
+      reasoningEffort: 'medium',
+    });
+  });
+
+  it('applies a daemon reasoning default when the harness itself is unchanged', () => {
+    const previous = {
+      stage1_design: {
+        presetId: 'claude-code',
+        model: 'sonnet',
+        reasoningEffort: '',
+      },
+    };
+    const merged = mergeRoleDefaults(
+      previous,
+      [
+        {
+          role: 'stage1_design',
+          presetId: 'claude-code',
+          reasoningEffort: 'high',
+        },
+      ],
+      false,
+    );
+    expect(merged.stage1_design).toEqual({
+      presetId: 'claude-code',
+      model: 'sonnet',
+      reasoningEffort: 'high',
     });
   });
 

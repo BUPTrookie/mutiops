@@ -17,6 +17,7 @@ import {
   AsyncEventQueue,
   classifyErrorText,
   createCombinedAbort,
+  resolveReasoningEffortValue,
   summarizeValue,
   validateStructuredOutput,
 } from '../utils.js';
@@ -26,6 +27,14 @@ interface RegisteredToolEntry {
   toolName: string;
   endpoint: ScopedMcpEndpoint;
 }
+
+const ANTHROPIC_REASONING_BUDGETS: Readonly<Record<string, number>> = {
+  low: 2_048,
+  medium: 8_192,
+  high: 16_384,
+  xhigh: 24_576,
+  max: 32_768,
+};
 
 function buildToolIndex(
   endpoints?: readonly ScopedMcpEndpoint[],
@@ -52,6 +61,7 @@ function resolveApiConfig(profile: RuntimeProfile, modelOverride?: string): {
   maxToolRounds: number;
   maxTokens: number;
   temperature?: number;
+  reasoningEffort?: string;
 } {
   const opts = profile.protocolOptions ?? {};
   const apiFormat =
@@ -92,6 +102,7 @@ function resolveApiConfig(profile: RuntimeProfile, modelOverride?: string): {
       : 4096;
   const temperature =
     typeof opts.temperature === 'number' ? opts.temperature : undefined;
+  const reasoningEffort = resolveReasoningEffortValue(profile);
 
   return {
     apiFormat,
@@ -101,6 +112,7 @@ function resolveApiConfig(profile: RuntimeProfile, modelOverride?: string): {
     maxToolRounds,
     maxTokens,
     temperature,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
   };
 }
 
@@ -286,6 +298,9 @@ class DirectLlmApiHarnessInstance implements AgentHarnessInstance {
               model: cfg.model,
               messages,
               ...(cfg.temperature !== undefined ? { temperature: cfg.temperature } : {}),
+              ...(cfg.reasoningEffort
+                ? { reasoning_effort: cfg.reasoningEffort }
+                : {}),
               ...(tools.length > 0 ? { tools } : {}),
               ...(envelope.outputSchema && tools.length === 0
                 ? { response_format: { type: 'json_object' } }
@@ -414,15 +429,31 @@ class DirectLlmApiHarnessInstance implements AgentHarnessInstance {
           }));
 
           for (let round = 0; round < cfg.maxToolRounds; round += 1) {
+            const thinkingBudget = cfg.reasoningEffort
+              ? ANTHROPIC_REASONING_BUDGETS[cfg.reasoningEffort.toLowerCase()]
+              : undefined;
+            const effectiveMaxTokens = thinkingBudget
+              ? Math.max(cfg.maxTokens, thinkingBudget + 2_048)
+              : cfg.maxTokens;
             const body: Record<string, unknown> = {
               model: cfg.model,
-              max_tokens: cfg.maxTokens,
+              max_tokens: effectiveMaxTokens,
               ...(envelope.staticBriefMarkdown.trim()
                 ? { system: envelope.staticBriefMarkdown }
                 : {}),
               messages,
               ...(tools.length > 0 ? { tools } : {}),
-              ...(cfg.temperature !== undefined ? { temperature: cfg.temperature } : {}),
+              ...(thinkingBudget
+                ? {
+                    thinking: {
+                      type: 'enabled',
+                      budget_tokens: thinkingBudget,
+                    },
+                  }
+                : {}),
+              ...(cfg.temperature !== undefined && !thinkingBudget
+                ? { temperature: cfg.temperature }
+                : {}),
             };
 
             const res = await fetchImpl(`${cfg.baseUrl}/v1/messages`, {

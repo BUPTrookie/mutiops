@@ -9,7 +9,7 @@ import type {
   SystemInfoResult,
   TaskCreateParams,
 } from '../lib/rpc-client';
-import { budgetFromDefaults, mergeRoleDefaults } from '../lib/task-form-defaults';
+import { budgetFromDefaults, mergeRoleDefaults, type RoleFormValue } from '../lib/task-form-defaults';
 import {
   parseInitialInputsText,
   parseInitialInputsTextResult,
@@ -40,12 +40,21 @@ const ROLE_LABELS: Record<AgentRoleKey, string> = {
   stage3_verify: '验收审计 (Stage 3)',
 };
 
-const DEFAULT_FALLBACK_BINDINGS: Record<AgentRoleKey, { presetId: string; model: string }> = {
-  coordinator: { presetId: 'claude-code', model: '' },
-  stage1_design: { presetId: 'claude-code', model: '' },
-  stage2_leader: { presetId: 'direct-llm-api', model: '' },
-  stage2_subagent: { presetId: 'qoder', model: '' },
-  stage3_verify: { presetId: 'workbuddy', model: '' },
+const DEFAULT_FALLBACK_BINDINGS: Record<AgentRoleKey, RoleFormValue> = {
+  coordinator: { presetId: 'claude-code', model: '', reasoningEffort: '' },
+  stage1_design: { presetId: 'claude-code', model: '', reasoningEffort: '' },
+  stage2_leader: { presetId: 'direct-llm-api', model: '', reasoningEffort: '' },
+  stage2_subagent: { presetId: 'qoder', model: '', reasoningEffort: '' },
+  stage3_verify: { presetId: 'workbuddy', model: '', reasoningEffort: '' },
+};
+
+const EFFORT_LABELS: Readonly<Record<string, string>> = {
+  low: 'low · 低',
+  medium: 'medium · 中',
+  high: 'high · 高',
+  xhigh: 'xhigh · 极高',
+  max: 'max · 最大',
+  ultra: 'ultra · 极限',
 };
 
 const STRATEGY_OPTION_LABELS: Readonly<Record<string, string>> = {
@@ -88,9 +97,9 @@ export function CreateTaskModal({
   );
   const [targetSpeedup, setTargetSpeedup] = useState(2.5);
   const [targetLatencyUs, setTargetLatencyUs] = useState('');
-  const [roleConfig, setRoleConfig] = useState<
-    Record<AgentRoleKey, { presetId: string; model: string }>
-  >(DEFAULT_FALLBACK_BINDINGS);
+  const [roleConfig, setRoleConfig] = useState<Record<AgentRoleKey, RoleFormValue>>(
+    DEFAULT_FALLBACK_BINDINGS,
+  );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const editedRolesRef = useRef(false);
@@ -249,6 +258,9 @@ export function CreateTaskModal({
           presetId: cfg.presetId,
           ...(preset ? { protocolDriver: preset.protocolDriver } : {}),
           ...(cfg.model.trim() ? { model: cfg.model.trim() } : {}),
+          ...(cfg.reasoningEffort.trim()
+            ? { reasoningEffort: cfg.reasoningEffort.trim() }
+            : {}),
         };
       },
     );
@@ -391,6 +403,22 @@ export function CreateTaskModal({
                   const knownModel = models.some((model) => model.id === cfg.model);
                   const isCustomModel =
                     customModelRoles[role] ?? (cfg.model !== '' && !knownModel);
+                  const effectiveModelId = cfg.model || detected?.defaultModel || '';
+                  const selectedModel = models.find(
+                    (model) => model.id === effectiveModelId,
+                  );
+                  const effortOptions =
+                    selectedModel?.supportedReasoningEfforts ??
+                    detected?.supportedReasoningEfforts ??
+                    [];
+                  const defaultEffort =
+                    selectedModel?.reasoningEffort ??
+                    detected?.defaultReasoningEffort ??
+                    '不覆盖';
+                  const unsupportedEffortText =
+                    cfg.presetId === 'antigravity'
+                      ? '随模型内置'
+                      : '不支持单独设置';
                   const harnessOptions = rolePresets(role);
                   const renderHarnessOption = (preset: RuntimeProfile) => {
                     const info = detectedByProfile.get(preset.profileId);
@@ -418,7 +446,7 @@ export function CreateTaskModal({
                           const presetId = e.target.value;
                           setRoleConfig((prev) => ({
                             ...prev,
-                            [role]: { presetId, model: '' },
+                            [role]: { presetId, model: '', reasoningEffort: '' },
                           }));
                           setCustomModelRoles((prev) => ({ ...prev, [role]: false }));
                         }}
@@ -443,15 +471,34 @@ export function CreateTaskModal({
                           onChange={(e) => {
                             editedRolesRef.current = true;
                             const value = e.target.value;
+                            const nextModel = value === '__custom__' ? cfg.model : value;
+                            const nextModelForEffort =
+                              value === '' ? detected?.defaultModel ?? '' : nextModel;
+                            const nextSelected = models.find(
+                              (model) => model.id === nextModelForEffort,
+                            );
+                            const nextEfforts =
+                              nextSelected?.supportedReasoningEfforts ??
+                              detected?.supportedReasoningEfforts ??
+                              [];
+                            const nextEffort =
+                              cfg.reasoningEffort &&
+                              nextEfforts.includes(cfg.reasoningEffort)
+                                ? cfg.reasoningEffort
+                                : '';
                             if (value === '__custom__') {
                               setCustomModelRoles((prev) => ({ ...prev, [role]: true }));
                             } else {
                               setCustomModelRoles((prev) => ({ ...prev, [role]: false }));
-                              setRoleConfig((prev) => ({
-                                ...prev,
-                                [role]: { ...prev[role], model: value },
-                              }));
                             }
+                            setRoleConfig((prev) => ({
+                              ...prev,
+                              [role]: {
+                                ...prev[role],
+                                model: nextModel,
+                                reasoningEffort: nextEffort,
+                              },
+                            }));
                           }}
                         >
                           <option value="">
@@ -483,6 +530,50 @@ export function CreateTaskModal({
                             }}
                             placeholder="输入任意模型 ID"
                           />
+                        )}
+                      </div>
+                      <div className="role-effort-picker">
+                        {effortOptions.length > 0 ? (
+                          <select
+                            className="select mono"
+                            value={cfg.reasoningEffort}
+                            onChange={(e) => {
+                              editedRolesRef.current = true;
+                              setRoleConfig((prev) => ({
+                                ...prev,
+                                [role]: {
+                                  ...prev[role],
+                                  reasoningEffort: e.target.value,
+                                },
+                              }));
+                            }}
+                            title={`可选思考强度；默认 ${defaultEffort}`}
+                          >
+                            <option value="">默认（{defaultEffort}）</option>
+                            {effortOptions.map((effort) => (
+                              <option key={effort} value={effort}>
+                                {EFFORT_LABELS[effort] ?? effort}
+                              </option>
+                            ))}
+                            {cfg.reasoningEffort &&
+                              !effortOptions.includes(cfg.reasoningEffort) && (
+                                <option value={cfg.reasoningEffort}>
+                                  {EFFORT_LABELS[cfg.reasoningEffort] ??
+                                    cfg.reasoningEffort}
+                                </option>
+                              )}
+                          </select>
+                        ) : (
+                          <select
+                            className="select mono"
+                            value={cfg.reasoningEffort}
+                            disabled
+                            title={unsupportedEffortText}
+                          >
+                            <option value={cfg.reasoningEffort}>
+                              {unsupportedEffortText}
+                            </option>
+                          </select>
                         )}
                       </div>
                     </div>

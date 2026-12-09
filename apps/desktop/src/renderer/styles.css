@@ -1763,7 +1763,7 @@ button {
 }
 
 .modal-card {
-  width: min(780px, 95vw);
+  width: min(980px, 95vw);
   max-height: 90vh;
   display: flex;
   flex-direction: column;
@@ -1819,9 +1819,22 @@ button {
 
 .role-config-row {
   display: grid;
-  grid-template-columns: 190px 1.2fr 1fr;
+  grid-template-columns:
+    minmax(150px, 180px)
+    minmax(120px, 1.15fr)
+    minmax(140px, 1.2fr)
+    minmax(110px, 0.8fr);
   gap: 8px;
   align-items: center;
+}
+
+.role-effort-picker {
+  min-width: 0;
+}
+
+.role-effort-picker > select {
+  width: 100%;
+  min-width: 0;
 }
 
 .role-config-label {

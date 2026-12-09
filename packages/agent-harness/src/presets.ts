@@ -3,6 +3,7 @@ import {
   type RoleHarnessBinding,
   type RuntimeProfile,
 } from '@multiops/contracts';
+import { inferReasoningEffortDeclaration } from './utils.js';
 
 const RAW_BUILTIN_PRESETS: readonly RuntimeProfile[] = [
   RuntimeProfileSchema.parse({
@@ -20,6 +21,7 @@ const RAW_BUILTIN_PRESETS: readonly RuntimeProfile[] = [
     ],
     blockedArgs: ['-p', '--print', '--output-format', '--input-format'],
     modelFlag: '--model',
+    reasoningEffortFlag: '--effort',
     briefDelivery: {
       mode: 'inline-flag',
       flag: '--append-system-prompt',
@@ -55,6 +57,7 @@ const RAW_BUILTIN_PRESETS: readonly RuntimeProfile[] = [
     executable: 'codex',
     fixedArgs: ['app-server', '--listen', 'stdio://'],
     blockedArgs: ['app-server', '--listen', '--model', '--sandbox'],
+    reasoningEffortConfigKey: 'model_reasoning_effort',
     briefDelivery: {
       mode: 'workspace-file',
       filename: 'AGENTS.md',
@@ -85,6 +88,7 @@ const RAW_BUILTIN_PRESETS: readonly RuntimeProfile[] = [
     ],
     blockedArgs: ['exec', '--json'],
     modelFlag: '--model',
+    reasoningEffortConfigKey: 'model_reasoning_effort',
     briefDelivery: {
       mode: 'workspace-file',
       filename: 'AGENTS.md',
@@ -599,8 +603,48 @@ export function sanitizeExtraArgs(
 }
 
 /**
+ * Remove an older reasoning-effort override from fixed/extra args so an explicit
+ * per-task selection is not passed twice to the same CLI.
+ */
+function stripReasoningEffortArgs(
+  args: readonly string[],
+  flag: string | undefined,
+  configKey: string | undefined,
+): string[] {
+  const out: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (flag) {
+      if (arg === flag) {
+        index += 1;
+        continue;
+      }
+      if (arg.startsWith(`${flag}=`)) continue;
+    }
+    if (configKey) {
+      if (
+        (arg === '-c' || arg === '--config') &&
+        (args[index + 1] ?? '').includes(`${configKey}=`)
+      ) {
+        index += 1;
+        continue;
+      }
+      if (
+        arg.startsWith(`${configKey}=`) ||
+        arg.startsWith(`-c${configKey}=`) ||
+        arg.startsWith(`--config=${configKey}=`)
+      ) {
+        continue;
+      }
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
+/**
  * Resolve a RoleHarnessBinding against built-in presets or custom RuntimeProfiles,
- * merging executableOverride, sanitized extraArgs, model, and envOverrides.
+ * merging executableOverride, sanitized extraArgs, model, reasoning effort, and envOverrides.
  */
 export function resolveRuntimeProfile(
   binding: RoleHarnessBinding,
@@ -636,12 +680,34 @@ export function resolveRuntimeProfile(
     ? sanitizeExtraArgs(binding.extraArgs, base.blockedArgs, base.fixedArgs)
     : [];
 
+  const baseReasoningEffort =
+    typeof base.protocolOptions?.reasoningEffort === 'string'
+      ? base.protocolOptions.reasoningEffort.trim()
+      : undefined;
+  const effectiveReasoningEffort =
+    binding.reasoningEffort?.trim() || baseReasoningEffort;
+  const inferredEffort = inferReasoningEffortDeclaration(base);
+  const effortFlag = base.reasoningEffortFlag ?? inferredEffort.flag;
+  const effortConfigKey =
+    base.reasoningEffortConfigKey ?? inferredEffort.configKey;
+  const fixedArgs = effectiveReasoningEffort
+    ? stripReasoningEffortArgs(base.fixedArgs, effortFlag, effortConfigKey)
+    : [...base.fixedArgs];
+  const extraArgs = effectiveReasoningEffort
+    ? stripReasoningEffortArgs(sanitizedExtraArgs, effortFlag, effortConfigKey)
+    : sanitizedExtraArgs;
+
+  const mergedProtocolOptionsValue = {
+    ...(base.protocolOptions ?? {}),
+    ...(binding.model !== undefined ? { model: binding.model } : {}),
+    ...(binding.reasoningEffort !== undefined
+      ? { reasoningEffort: binding.reasoningEffort }
+      : {}),
+  };
   const mergedProtocolOptions =
-    binding.model !== undefined
-      ? { ...(base.protocolOptions ?? {}), model: binding.model }
-      : base.protocolOptions
-        ? { ...base.protocolOptions }
-        : undefined;
+    Object.keys(mergedProtocolOptionsValue).length > 0
+      ? mergedProtocolOptionsValue
+      : undefined;
 
   const mergedEnv =
     base.env || binding.envOverrides
@@ -652,7 +718,13 @@ export function resolveRuntimeProfile(
     ...base,
     protocolDriver: binding.protocolDriver ?? base.protocolDriver,
     executable: binding.executableOverride ?? base.executable,
-    fixedArgs: [...base.fixedArgs, ...sanitizedExtraArgs],
+    ...(effortFlag && !base.reasoningEffortFlag
+      ? { reasoningEffortFlag: effortFlag }
+      : {}),
+    ...(effortConfigKey && !base.reasoningEffortConfigKey
+      ? { reasoningEffortConfigKey: effortConfigKey }
+      : {}),
+    fixedArgs: [...fixedArgs, ...extraArgs],
     env: mergedEnv,
     protocolOptions: mergedProtocolOptions,
   });

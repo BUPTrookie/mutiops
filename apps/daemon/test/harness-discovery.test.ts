@@ -32,7 +32,20 @@ describe('daemon local harness discovery', () => {
     );
     await fs.writeFile(
       path.join(userHome, '.codex', 'models_cache.json'),
-      JSON.stringify({ models: [{ slug: 'gpt-6.2-astra' }, { slug: 'gpt-6.2-sol' }] }),
+      JSON.stringify({
+        models: [
+          {
+            slug: 'gpt-6.2-astra',
+            default_reasoning_level: 'medium',
+            supported_reasoning_levels: ['low', 'medium', 'high'],
+          },
+          {
+            slug: 'gpt-6.2-sol',
+            default_reasoning_level: 'low',
+            supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh'],
+          },
+        ],
+      }),
       'utf8',
     );
     await fs.mkdir(path.join(userHome, '.claude'), { recursive: true });
@@ -40,6 +53,7 @@ describe('daemon local harness discovery', () => {
       path.join(userHome, '.claude', 'settings.json'),
       JSON.stringify({
         model: 'haiku',
+        effortLevel: 'xhigh',
         env: { ANTHROPIC_DEFAULT_HAIKU_MODEL: 'volcengine/deepseek-v4.1-flash' },
       }),
       'utf8',
@@ -65,15 +79,47 @@ describe('daemon local harness discovery', () => {
         id: 'volcengine/deepseek-v4.1-flash',
         isDefault: true,
       });
+      expect(claude.defaultReasoningEffort).toBe('xhigh');
+      expect(claude.supportedReasoningEfforts).toEqual([
+        'low',
+        'medium',
+        'high',
+        'xhigh',
+        'max',
+      ]);
       const codex = info.detectedHarnesses.find((entry) => entry.profileId === 'codex')!;
       expect(codex.defaultModel).toBe('gpt-6.2-sol');
       expect(codex.models[0]).toMatchObject({
         id: 'gpt-6.2-sol',
         isDefault: true,
         reasoningEffort: 'high',
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
       });
+      expect(codex.defaultReasoningEffort).toBe('high');
       expect(codex.detectedFrom.some((entry) => entry.startsWith(userHome))).toBe(true);
       expect(codex.detectedFrom.some((entry) => entry.startsWith(workspaceHome))).toBe(false);
+
+      const created = (await server.invokeMethod(RPC_METHODS.TASK_CREATE, {
+        taskId: 'task-reasoning-effort',
+        operatorName: 'RmsNorm',
+        requirementPrompt: 'Verify reasoning effort propagation.',
+        stage2StrategyId: 'baseline-single',
+        roleBindings: [
+          {
+            role: 'stage1_design',
+            instanceId: 'stage1-effort',
+            presetId: 'claude-code',
+            reasoningEffort: 'high',
+          },
+        ],
+      })) as { taskId: string };
+      expect(created.taskId).toBe('task-reasoning-effort');
+      const got = (await server.invokeMethod(RPC_METHODS.TASK_GET, {
+        taskId: 'task-reasoning-effort',
+      })) as {
+        meta: { config: { roleBindings: Array<{ reasoningEffort?: string }> } };
+      };
+      expect(got.meta.config.roleBindings[0]?.reasoningEffort).toBe('high');
 
       const refreshed = (await server.invokeMethod(
         RPC_METHODS.SYSTEM_REFRESH_HARNESSES,

@@ -9,6 +9,7 @@ import {
   AcpProtocolDriver,
   AppServerProtocolDriver,
   buildNativeResumeCommand,
+  buildReasoningEffortCliArgs,
   CrossHarnessDelegationTool,
   DefaultAgentHarnessRegistry,
   DelegationGuardError,
@@ -137,6 +138,53 @@ describe('presets, custom profiles, and driver registry', () => {
     expect(resolved.fixedArgs.filter((a) => a === '-p')).toHaveLength(1);
     expect(resolved.env?.ANTHROPIC_BASE_URL).toBe('https://proxy.example.com');
     expect(resolved.protocolOptions?.model).toBe('claude-sonnet-4-5');
+  });
+
+  it('resolves reasoning effort and suppresses stale fixed-arg overrides', () => {
+    const claude = resolveRuntimeProfile({
+      role: 'stage1_design',
+      instanceId: 'claude-effort',
+      presetId: 'claude-code',
+      reasoningEffort: 'high',
+    });
+    expect(claude.reasoningEffortFlag).toBe('--effort');
+    expect(claude.protocolOptions?.reasoningEffort).toBe('high');
+    expect(buildReasoningEffortCliArgs(claude)).toEqual(['--effort', 'high']);
+
+    const legacyCodex: RuntimeProfile = {
+      profileId: 'codex-exec',
+      displayName: 'Legacy Codex Exec',
+      protocolDriver: 'jsonl-cli',
+      executable: 'codex',
+      fixedArgs: [
+        'exec',
+        '--json',
+        '-c',
+        'model_reasoning_effort=medium',
+      ],
+      blockedArgs: ['exec', '--json'],
+      mcpInjection: { mode: 'unsupported' },
+    };
+    const codex = resolveRuntimeProfile(
+      {
+        role: 'stage2_subagent',
+        instanceId: 'legacy-codex-effort',
+        presetId: 'codex-exec',
+        model: 'gpt-6.2-sol',
+        reasoningEffort: 'xhigh',
+      },
+      [legacyCodex],
+    );
+    expect(codex.reasoningEffortConfigKey).toBe('model_reasoning_effort');
+    expect(codex.fixedArgs).not.toContain('model_reasoning_effort=medium');
+    expect(codex.protocolOptions).toMatchObject({
+      model: 'gpt-6.2-sol',
+      reasoningEffort: 'xhigh',
+    });
+    expect(buildReasoningEffortCliArgs(codex)).toEqual([
+      '-c',
+      'model_reasoning_effort=xhigh',
+    ]);
   });
 
   it('supports zero-code customProfile and custom ProtocolDriver registration', async () => {
@@ -573,7 +621,11 @@ describe('protocol drivers via ReplayTransport & injectable fetch', () => {
   });
 
   it('Stream-JSON driver parses Claude NDJSON, handles control_request, steer, and RESUME_REJECTED', async () => {
-    const profile = getBuiltinPreset('claude-code')!;
+    const baseProfile = getBuiltinPreset('claude-code')!;
+    const profile: RuntimeProfile = {
+      ...baseProfile,
+      protocolOptions: { ...baseProfile.protocolOptions, reasoningEffort: 'high' },
+    };
     let capturedTransport: ReplayTransport | undefined;
 
     const driver = new StreamJsonProtocolDriver({
@@ -666,6 +718,9 @@ describe('protocol drivers via ReplayTransport & injectable fetch', () => {
     });
     expect(capturedTransport?.spawnOptions.args).toContain('--strict-mcp-config');
     expect(capturedTransport?.spawnOptions.args).toContain('--disallowedTools');
+    expect(capturedTransport?.spawnOptions.args).toEqual(
+      expect.arrayContaining(['--effort', 'high']),
+    );
     expect(
       capturedTransport?.writtenJson.some(
         (m) => m.type === 'control_response',
@@ -698,8 +753,16 @@ describe('protocol drivers via ReplayTransport & injectable fetch', () => {
   });
 
   it('App-Server driver supports Codex JSON-RPC and ZCode unframed dialect', async () => {
-    const codexProfile = getBuiltinPreset('codex')!;
+    const codexProfile = resolveRuntimeProfile({
+      role: 'stage2_subagent',
+      instanceId: 'codex-high',
+      presetId: 'codex',
+      model: 'gpt-6.2-sol',
+      reasoningEffort: 'high',
+    });
     let codexTransport: ReplayTransport | undefined;
+    let codexThreadParams: Record<string, unknown> | undefined;
+    let codexTurnParams: Record<string, unknown> | undefined;
 
     const codexDriver = new AppServerProtocolDriver({
       transportFactory: (spawnOpts) => {
@@ -709,12 +772,14 @@ describe('protocol drivers via ReplayTransport & injectable fetch', () => {
             if (msg.method === 'initialize') {
               transport.pushStdoutJson({ jsonrpc: '2.0', id: msg.id, result: {} });
             } else if (msg.method === 'thread/start') {
+              codexThreadParams = msg.params as Record<string, unknown>;
               transport.pushStdoutJson({
                 jsonrpc: '2.0',
                 id: msg.id,
                 result: { thread: { id: 'thread-codex-1' } },
               });
             } else if (msg.method === 'turn/start') {
+              codexTurnParams = msg.params as Record<string, unknown>;
               transport.pushStdoutJson({
                 jsonrpc: '2.0',
                 id: msg.id,
@@ -778,6 +843,11 @@ describe('protocol drivers via ReplayTransport & injectable fetch', () => {
     expect(codexRes.outputText).toBe('Codex optimized tiling.');
     expect(codexTransport?.spawnOptions.env?.CODEX_HOME).toBeUndefined();
     expect(codexTransport?.spawnOptions.args).toContain('-c');
+    expect(codexTransport?.spawnOptions.args).toEqual(
+      expect.arrayContaining(['-c', 'model_reasoning_effort=high']),
+    );
+    expect(codexThreadParams).toMatchObject({ model: 'gpt-6.2-sol' });
+    expect(codexTurnParams).toMatchObject({ effort: 'high' });
 
     // ZCode unframed dialect (no "jsonrpc": "2.0" header on wire)
     const zcodeProfile = getBuiltinPreset('zcode')!;
@@ -1037,6 +1107,84 @@ describe('protocol drivers via ReplayTransport & injectable fetch', () => {
     ).result;
     expect(errRes.status).toBe('failed');
     expect(errRes.errorCode).toBe('RATE_LIMITED');
+  });
+
+  it('passes reasoning effort to OpenAI and maps Anthropic thinking budgets', async () => {
+    const openaiBodies: Array<Record<string, unknown>> = [];
+    const openaiProfile = resolveRuntimeProfile({
+      role: 'stage2_leader',
+      instanceId: 'llm-reasoning-openai',
+      presetId: 'direct-llm-api',
+      reasoningEffort: 'high',
+      envOverrides: { OPENAI_API_KEY: 'test-key' },
+    });
+    expect(openaiProfile.protocolOptions?.reasoningEffort).toBe('high');
+    const openaiDriver = new DirectLlmApiProtocolDriver({
+      fetchImpl: async (_url, init) => {
+        openaiBodies.push(
+          JSON.parse(String(init?.body)) as Record<string, unknown>,
+        );
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: 'done' } }],
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+    const openaiRes = await (
+      await openaiDriver
+        .createInstance('llm-reasoning-openai', openaiProfile)
+        .execute(createEnvelope())
+    ).result;
+    expect(openaiRes.status).toBe('completed');
+    expect(openaiBodies[0]).toMatchObject({ reasoning_effort: 'high' });
+
+    const anthropicBodies: Array<Record<string, unknown>> = [];
+    const anthropicResolved = resolveRuntimeProfile({
+      role: 'stage2_leader',
+      instanceId: 'llm-reasoning-anthropic',
+      presetId: 'direct-llm-api',
+      reasoningEffort: 'high',
+    });
+    const anthropicProfile: RuntimeProfile = {
+      ...anthropicResolved,
+      protocolOptions: {
+        ...anthropicResolved.protocolOptions,
+        apiFormat: 'anthropic',
+        apiKey: 'test-key',
+        maxTokens: 4096,
+        temperature: 0.2,
+        reasoningEffort: 'high',
+      },
+    };
+    const anthropicDriver = new DirectLlmApiProtocolDriver({
+      fetchImpl: async (_url, init) => {
+        anthropicBodies.push(
+          JSON.parse(String(init?.body)) as Record<string, unknown>,
+        );
+        return new Response(
+          JSON.stringify({
+            content: [{ type: 'text', text: 'done' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+    const anthropicRes = await (
+      await anthropicDriver
+        .createInstance('llm-reasoning-anthropic', anthropicProfile)
+        .execute(createEnvelope())
+    ).result;
+    expect(anthropicRes.status).toBe('completed');
+    expect(anthropicBodies[0]).toMatchObject({
+      thinking: { type: 'enabled', budget_tokens: 16_384 },
+    });
+    expect(anthropicBodies[0]?.max_tokens).toBe(18_432);
+    expect(anthropicBodies[0]).not.toHaveProperty('temperature');
   });
 });
 
@@ -1350,9 +1498,16 @@ describe('HarnessSessionRegistry, native resume commands, and cross-harness dele
     ]);
 
     const workDir = await makeTempDir('multiops-codex-exec-');
+    const codexExecResolved = resolveRuntimeProfile({
+      role: 'stage2_subagent',
+      instanceId: 'codex-exec-1',
+      presetId: 'codex-exec',
+      reasoningEffort: 'xhigh',
+    });
+    let codexExecTransport: ReplayTransport | undefined;
     const codexExecDriver = new JsonlCliProtocolDriver({
-      transportFactory: (spawnOpts) =>
-        new ReplayTransport(spawnOpts, {
+      transportFactory: (spawnOpts) => {
+        const t = new ReplayTransport(spawnOpts, {
           autoCloseOnStdinClose: false,
           onCloseStdin: (t) => {
             t.pushStdoutJson({ type: 'thread.started', thread_id: 'codex-exec-thread-1' });
@@ -1375,12 +1530,15 @@ describe('HarnessSessionRegistry, native resume commands, and cross-harness dele
             });
             t.finish(0);
           },
-        }),
+        });
+        codexExecTransport = t;
+        return t;
+      },
     });
 
     const OutputSchema = z.object({ ok: z.boolean() });
     const handle = await codexExecDriver
-      .createInstance('codex-exec-1', codexExecProfile)
+      .createInstance('codex-exec-1', codexExecResolved)
       .execute(
         createEnvelope({
           workingDirectory: workDir,
@@ -1397,6 +1555,9 @@ describe('HarnessSessionRegistry, native resume commands, and cross-harness dele
     expect(res.providerSessionId).toBe('codex-exec-thread-1');
     expect(res.structuredOutput).toEqual({ ok: true });
     expect(res.usage).toEqual({ inputTokens: 120, outputTokens: 5, cachedTokens: 80 });
+    expect(codexExecTransport?.spawnOptions.args).toEqual(
+      expect.arrayContaining(['-c', 'model_reasoning_effort=xhigh']),
+    );
     expect(seenEvents).toEqual([
       'session.started',
       'tool.started',

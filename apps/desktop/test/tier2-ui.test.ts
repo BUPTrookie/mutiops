@@ -360,6 +360,11 @@ describe('simplified create modal and detected harness picker', () => {
     expect(source).toContain('detected?.models');
     expect(source).toContain('自定义模型 ID...');
     expect(source).toContain('setCustomModelRoles');
+    expect(source).toContain('role-effort-picker');
+    expect(source).toContain('supportedReasoningEfforts');
+    expect(source).toContain('随模型内置');
+    expect(source).toContain('不支持单独设置');
+    expect(source).toContain('reasoningEffort');
   });
 });
 

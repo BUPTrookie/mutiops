@@ -9,12 +9,14 @@
 export interface RoleFormValue {
   presetId: string;
   model: string;
+  reasoningEffort: string;
 }
 
 export interface RoleBindingDefaults {
   role: string;
   presetId?: string;
   model?: string;
+  reasoningEffort?: string;
 }
 
 export interface BudgetFormValues {
@@ -69,9 +71,12 @@ export function mergeRoleDefaults<K extends string>(
     const presetChanged =
       binding.presetId !== undefined &&
       binding.presetId !== next[role].presetId;
-    // A harness change must never carry the previous harness's model id across.
+    // A harness change must never carry the previous harness's model or effort across.
     const model = binding.model ?? (presetChanged ? '' : next[role].model);
-    next[role] = { presetId, model };
+    const reasoningEffort = presetChanged
+      ? ''
+      : binding.reasoningEffort ?? next[role].reasoningEffort ?? '';
+    next[role] = { presetId, model, reasoningEffort };
   }
   return next;
 }

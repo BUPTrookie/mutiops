@@ -44,8 +44,9 @@ export interface ResolveHarnessExecutableOptions {
 
 const CACHE_TTL_MS = 30_000;
 const PROBE_CACHE_TTL_MS = 30 * 60_000;
-const DEFAULT_LIVE_PROBE_TIMEOUT_MS = 12_000;
+const DEFAULT_LIVE_PROBE_TIMEOUT_MS = 25_000;
 const REGISTRY_PATH_TTL_MS = 60_000;
+const REGISTRY_PROXY_TTL_MS = 60_000;
 const DIRECTORY_LISTING_TTL_MS = 30_000;
 const cache = new Map<string, { at: number; result: DetectedHarnessInfo[] }>();
 const directoryFileCache = new Map<
@@ -57,6 +58,9 @@ const directoryChildCache = new Map<
   { at: number; children: string[] }
 >();
 let registryPathCache: { at: number; dirs: string[] } | undefined;
+let windowsProxyCache:
+  | { at: number; env: { HTTP_PROXY?: string; HTTPS_PROXY?: string } }
+  | undefined;
 
 interface ProbeCacheEntry {
   at: number;
@@ -342,6 +346,128 @@ async function refreshRegistryPathCache(
   };
 }
 
+function parseRegistryValueOutput(
+  output: string | undefined,
+  valueName: string,
+): string | undefined {
+  if (!output) return undefined;
+  const pattern = new RegExp(
+    `\\s${valueName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s+REG_[A-Z_]+\\s+(.+)$`,
+    'i',
+  );
+  for (const rawLine of output.split(/\r?\n/)) {
+    const match = pattern.exec(rawLine.trim());
+    if (match?.[1]) return match[1].trim();
+  }
+  return undefined;
+}
+
+function readRegistryValueAsync(
+  key: string,
+  valueName: string,
+): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        'reg.exe',
+        ['query', key, '/v', valueName],
+        { windowsHide: true, timeout: 4_000, encoding: 'utf8' },
+        (error, stdout) => {
+          if (error) {
+            resolve(undefined);
+            return;
+          }
+          resolve(parseRegistryValueOutput(stdout, valueName));
+        },
+      );
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+export interface WindowsProxyConfig {
+  httpProxy?: string;
+  httpsProxy?: string;
+}
+
+/**
+ * Parse the standard Windows ProxyServer forms: `host:port` or
+ * `http=host:port;https=host:port`.
+ */
+export function parseWindowsProxyServer(raw: string): WindowsProxyConfig {
+  const value = raw.trim().replace(/^"+/, '').replace(/"+$/, '');
+  if (!value) return {};
+  const withScheme = (candidate: string): string => {
+    const trimmed = candidate.trim();
+    return /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
+      ? trimmed
+      : `http://${trimmed}`;
+  };
+  if (!value.includes('=')) {
+    const proxy = withScheme(value);
+    return { httpProxy: proxy, httpsProxy: proxy };
+  }
+  const entries = new Map<string, string>();
+  for (const entry of value.split(';')) {
+    const separator = entry.indexOf('=');
+    if (separator <= 0) continue;
+    const key = entry.slice(0, separator).trim().toLowerCase();
+    const proxyValue = entry.slice(separator + 1).trim();
+    if (proxyValue) entries.set(key, proxyValue);
+  }
+  const http = entries.get('http') ?? entries.get('https');
+  const https = entries.get('https') ?? entries.get('http');
+  return {
+    ...(http ? { httpProxy: withScheme(http) } : {}),
+    ...(https ? { httpsProxy: withScheme(https) } : {}),
+  };
+}
+
+async function resolveWindowsProxyEnv(
+  allowHostRegistry: boolean,
+): Promise<{ HTTP_PROXY?: string; HTTPS_PROXY?: string }> {
+  if (!allowHostRegistry || process.platform !== 'win32') return {};
+  if (
+    windowsProxyCache &&
+    Date.now() - windowsProxyCache.at < REGISTRY_PROXY_TTL_MS
+  ) {
+    return windowsProxyCache.env;
+  }
+  const internetSettings =
+    'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+  const [enabledRaw, serverRaw] = await Promise.all([
+    readRegistryValueAsync(internetSettings, 'ProxyEnable'),
+    readRegistryValueAsync(internetSettings, 'ProxyServer'),
+  ]);
+  const enabled = /^(?:0x)?1$/i.test(enabledRaw?.trim() ?? '');
+  const parsed = enabled && serverRaw ? parseWindowsProxyServer(serverRaw) : {};
+  const env = {
+    ...(parsed.httpProxy ? { HTTP_PROXY: parsed.httpProxy } : {}),
+    ...(parsed.httpsProxy ? { HTTPS_PROXY: parsed.httpsProxy } : {}),
+  };
+  windowsProxyCache = { at: Date.now(), env };
+  return env;
+}
+
+async function resolveLiveProbeEnv(
+  env: NodeJS.ProcessEnv,
+  allowHostRegistry: boolean,
+): Promise<NodeJS.ProcessEnv> {
+  if (envLookup(env, 'HTTP_PROXY') || envLookup(env, 'HTTPS_PROXY')) {
+    return env;
+  }
+  const proxy = await resolveWindowsProxyEnv(allowHostRegistry);
+  if (!proxy.HTTP_PROXY && !proxy.HTTPS_PROXY) return env;
+  return {
+    ...env,
+    ...proxy,
+    ...(envLookup(env, 'NO_PROXY')
+      ? {}
+      : { NO_PROXY: '127.0.0.1,localhost,::1' }),
+  };
+}
+
 function windowsProgramSearchDirs(
   localAppDataDirs: readonly string[],
   command: string,
@@ -526,7 +652,12 @@ function addModel(
   seen: Set<string>,
   id: string | undefined,
   source: DetectedModelInfo['source'],
-  options: { label?: string; isDefault?: boolean; reasoningEffort?: string } = {},
+  options: {
+    label?: string;
+    isDefault?: boolean;
+    reasoningEffort?: string;
+    supportedReasoningEfforts?: string[];
+  } = {},
 ): void {
   const trimmed = id?.trim();
   if (!trimmed || seen.has(trimmed)) return;
@@ -539,7 +670,64 @@ function addModel(
     ...(options.reasoningEffort
       ? { reasoningEffort: options.reasoningEffort }
       : {}),
+    ...(options.supportedReasoningEfforts &&
+    options.supportedReasoningEfforts.length > 0
+      ? { supportedReasoningEfforts: options.supportedReasoningEfforts }
+      : {}),
   });
+}
+
+function parseReasoningEffortLevels(value: unknown): string[] {
+  const efforts: string[] = [];
+  const seen = new Set<string>();
+  const push = (candidate: unknown): void => {
+    if (typeof candidate !== 'string') return;
+    const effort = candidate.trim();
+    if (!effort || seen.has(effort)) return;
+    seen.add(effort);
+    efforts.push(effort);
+  };
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string') {
+        push(item);
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        push(rec.effort ?? rec.level ?? rec.value);
+      }
+    }
+  } else if (value && typeof value === 'object') {
+    for (const item of Object.values(value as Record<string, unknown>)) {
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        push(rec.effort ?? rec.level ?? rec.value ?? rec.id);
+      } else {
+        push(item);
+      }
+    }
+  }
+  return efforts;
+}
+
+function modelReasoningMetadata(rec: Record<string, unknown>): {
+  reasoningEffort?: string;
+  supportedReasoningEfforts?: string[];
+} {
+  const reasoningEffort =
+    stringSetting(rec.default_reasoning_level) ??
+    stringSetting(rec.defaultReasoningLevel) ??
+    stringSetting(rec.reasoning_effort) ??
+    stringSetting(rec.reasoningEffort);
+  const supported = parseReasoningEffortLevels(
+    rec.supported_reasoning_levels ??
+      rec.supportedReasoningLevels ??
+      rec.supportedReasoningEfforts ??
+      rec.efforts,
+  );
+  return {
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(supported.length > 0 ? { supportedReasoningEfforts: supported } : {}),
+  };
 }
 
 function collectJsonModels(
@@ -576,13 +764,16 @@ function collectJsonModels(
                   : typeof rec.description === 'string'
                     ? rec.description
                     : undefined,
+            ...modelReasoningMetadata(rec),
           },
         );
       }
     }
   } else if (value && typeof value === 'object') {
     const rec = value as Record<string, unknown>;
-    if (typeof rec.model === 'string') addModel(models, seen, rec.model, source);
+    if (typeof rec.model === 'string') {
+      addModel(models, seen, rec.model, source, modelReasoningMetadata(rec));
+    }
     if (Array.isArray(rec.models)) {
       collectJsonModels(rec.models, models, seen, source);
     }
@@ -682,6 +873,10 @@ function detectClaude(
     stringSetting(settings.model) ??
     envValue(env, 'ANTHROPIC_MODEL', 'CLAUDE_MODEL') ??
     stringSetting(settingsEnv.ANTHROPIC_MODEL);
+  const defaultReasoningEffort =
+    stringSetting(localSettings.effortLevel) ??
+    stringSetting(settings.effortLevel) ??
+    envValue(env, 'CLAUDE_CODE_EFFORT_LEVEL');
   const resolvedDefault =
     configuredModel !== undefined && defaults.has(configuredModel)
       ? defaults.get(configuredModel)
@@ -727,6 +922,8 @@ function detectClaude(
     ...(profile.executable ? { executable: profile.executable } : {}),
     ...(executablePath ? { executablePath } : {}),
     ...(resolvedDefault ? { defaultModel: resolvedDefault } : {}),
+    ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     models,
     detectedFrom,
     ...(!available
@@ -795,6 +992,19 @@ function detectCodex(
       if (added) models.unshift(added);
     }
   }
+  const defaultReasoningEffort =
+    topEffort ??
+    models.find((model) => model.isDefault)?.reasoningEffort ??
+    models.find((model) => model.reasoningEffort)?.reasoningEffort;
+  const aggregatedEfforts = Array.from(
+    new Set(
+      models.flatMap((model) => model.supportedReasoningEfforts ?? []),
+    ),
+  );
+  const supportedReasoningEfforts =
+    aggregatedEfforts.length > 0
+      ? aggregatedEfforts
+      : ['low', 'medium', 'high', 'xhigh'];
   if (executablePath) detectedFrom.push(executablePath);
   return {
     profileId: profile.profileId,
@@ -804,6 +1014,8 @@ function detectCodex(
     ...(profile.executable ? { executable: profile.executable } : {}),
     ...(executablePath ? { executablePath } : {}),
     ...(topModel ? { defaultModel: topModel } : {}),
+    ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+    supportedReasoningEfforts,
     models,
     detectedFrom,
     ...(!available
@@ -1028,16 +1240,11 @@ function detectAntigravity(
     });
     if (!configuredModel) detectedFrom.push('env:ANTIGRAVITY_MODEL');
   }
-  if (models.length === 0) {
-    for (const model of ['gemini-2.5-pro', 'gemini-2.5-flash']) {
-      addModel(models, seen, model, 'catalog');
-    }
-  }
   if (executablePath) detectedFrom.push(executablePath);
   const statusMessage = !available
     ? `Executable not found: ${profile.executable ?? profile.profileId}`
-    : models.every((model) => model.source === 'catalog')
-      ? '点击重新检测可探测实时模型列表'
+    : models.length === 0
+      ? '尚未拉取实时模型列表，请点击「重新检测」'
       : undefined;
   return {
     profileId: profile.profileId,
@@ -1089,6 +1296,8 @@ function genericDetect(
 ): DetectedHarnessInfo {
   const detectedFrom: string[] = [];
   const jsonCandidates: string[] = [];
+  let defaultReasoningEffort: string | undefined;
+  let supportedReasoningEfforts: string[] | undefined;
   const id = profile.profileId;
   const standardConfigs: Record<string, string[]> = {
     qoder: ['.qoder-cli/settings.json', '.qoder-cli/models.json'],
@@ -1179,6 +1388,12 @@ function genericDetect(
     }
   }
   if (id === 'direct-llm-api') {
+    supportedReasoningEfforts = ['low', 'medium', 'high'];
+    defaultReasoningEffort = envValue(
+      env,
+      'MULTIOPS_LLM_REASONING_EFFORT',
+      'OPENAI_REASONING_EFFORT',
+    );
     const directEnvModel = envValue(env, 'MULTIOPS_LLM_MODEL', 'OPENAI_MODEL');
     for (const [key, value] of Object.entries(profile.env ?? {})) {
       if (/MODEL/i.test(key) && value) addModel(models, seen, value, 'config');
@@ -1202,6 +1417,8 @@ function genericDetect(
     ...(profile.executable ? { executable: profile.executable } : {}),
     ...(executablePath ? { executablePath } : {}),
     ...(defaultModel ? { defaultModel } : {}),
+    ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+    ...(supportedReasoningEfforts ? { supportedReasoningEfforts } : {}),
     models,
     detectedFrom,
     ...(!available
@@ -1293,6 +1510,9 @@ function normalizeProbeModels(value: unknown): DetectedModelInfo[] {
       label: stringSetting(rec.label),
       isDefault: rec.isDefault === true,
       reasoningEffort: stringSetting(rec.reasoningEffort),
+      supportedReasoningEfforts: parseReasoningEffortLevels(
+        rec.supportedReasoningEfforts,
+      ),
     });
   }
   return models;
@@ -1350,14 +1570,13 @@ function mergeLiveProbe(
       label: model.label,
       isDefault: model.isDefault,
       reasoningEffort: model.reasoningEffort,
+      supportedReasoningEfforts: model.supportedReasoningEfforts,
     });
   }
   if (!result.detectedFrom.includes(spec.marker)) {
     result.detectedFrom.push(spec.marker);
   }
-  if (
-    result.statusMessage === '点击重新检测可探测实时模型列表'
-  ) {
+  if (result.statusMessage?.startsWith('尚未拉取实时模型列表')) {
     delete result.statusMessage;
   }
   if (!result.defaultModel) {
@@ -1533,6 +1752,9 @@ export async function discoverHarnessesAndModelsAsync(
   await refreshRegistryPathCache(env, allowHostRegistry);
   const probeLiveCli =
     opts.probeLiveCli ?? envLookup(env, 'VITEST') !== 'true';
+  const probeEnv = probeLiveCli
+    ? await resolveLiveProbeEnv(env, allowHostRegistry)
+    : env;
   const timeoutMs = opts.liveProbeTimeoutMs ?? DEFAULT_LIVE_PROBE_TIMEOUT_MS;
   const execProbe = opts.execProbe ?? defaultExecProbe;
   const results = discoverHarnessesAndModels(profiles, opts);
@@ -1548,7 +1770,7 @@ export async function discoverHarnessesAndModelsAsync(
       if (!result?.available || !result.executablePath) return undefined;
       const output = await execProbe(result.executablePath, spec.args, {
         timeoutMs,
-        env,
+        env: probeEnv,
       });
       if (!output) return undefined;
       const models = spec.parse(output);

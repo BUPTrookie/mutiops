@@ -7,6 +7,7 @@ import {
   discoverHarnessesAndModelsAsync,
   getBuiltinPreset,
   listBuiltinPresets,
+  parseWindowsProxyServer,
   resolveHarnessExecutable,
 } from '../src/index.js';
 
@@ -54,8 +55,22 @@ describe('local harness discovery', () => {
       path.join(home, '.codex', 'models_cache.json'),
       JSON.stringify({
         models: [
-          { slug: 'gpt-6.2-astra', display_name: 'Astra' },
-          { slug: 'gpt-6.2-sol' },
+          {
+            slug: 'gpt-6.2-astra',
+            display_name: 'Astra',
+            default_reasoning_level: 'medium',
+            supported_reasoning_levels: ['low', 'medium', { effort: 'high' }],
+          },
+          {
+            slug: 'gpt-6.2-sol',
+            default_reasoning_level: 'low',
+            supported_reasoning_levels: [
+              { effort: 'low' },
+              { effort: 'medium' },
+              { effort: 'high' },
+              { effort: 'xhigh' },
+            ],
+          },
           { id: 'gpt-6.2-astra' },
         ],
       }),
@@ -88,7 +103,16 @@ describe('local harness discovery', () => {
       id: 'gpt-6.2-sol',
       isDefault: true,
       reasoningEffort: 'high',
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
     });
+    expect(codex.models.find((model) => model.id === 'gpt-6.2-astra')).toMatchObject({
+      reasoningEffort: 'medium',
+      supportedReasoningEfforts: ['low', 'medium', 'high'],
+    });
+    expect(codex.defaultReasoningEffort).toBe('high');
+    expect(codex.supportedReasoningEfforts).toEqual(
+      expect.arrayContaining(['low', 'medium', 'high', 'xhigh']),
+    );
     expect(codex.models.map((model) => model.id)).toEqual(
       expect.arrayContaining(['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.2-astra']),
     );
@@ -107,7 +131,10 @@ describe('local harness discovery', () => {
     const profiles = listBuiltinPresets();
     const detected = discoverHarnessesAndModels(profiles, {
       homeDir: home,
-      env: { OPENAI_API_KEY: 'sk-test' },
+      env: {
+        OPENAI_API_KEY: 'sk-test',
+        OPENAI_REASONING_EFFORT: 'medium',
+      },
       forceRefresh: true,
       resolveExecutable: () => undefined,
     });
@@ -115,6 +142,8 @@ describe('local harness discovery', () => {
     const direct = detected.find((entry) => entry.profileId === 'direct-llm-api')!;
     expect(direct.available).toBe(true);
     expect(direct.models.length).toBeGreaterThan(0);
+    expect(direct.defaultReasoningEffort).toBe('medium');
+    expect(direct.supportedReasoningEfforts).toEqual(['low', 'medium', 'high']);
     const claude = detected.find((entry) => entry.profileId === 'claude-code')!;
     expect(claude.available).toBe(false);
     expect(claude.models.map((model) => model.id)).toEqual(
@@ -159,7 +188,7 @@ describe('local harness discovery', () => {
     );
     await fs.writeFile(
       path.join(configDir, 'settings.local.json'),
-      JSON.stringify({ model: 'sonnet' }),
+      JSON.stringify({ model: 'sonnet', effortLevel: 'xhigh' }),
       'utf8',
     );
     const detected = discoverHarnessesAndModels([getBuiltinPreset('claude-code')!], {
@@ -174,6 +203,14 @@ describe('local harness discovery', () => {
       id: 'real/sonnet-model',
       isDefault: true,
     });
+    expect(claude.defaultReasoningEffort).toBe('xhigh');
+    expect(claude.supportedReasoningEfforts).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
     expect(claude.detectedFrom.some((entry) => entry.endsWith('settings.local.json'))).toBe(true);
   });
 
@@ -261,6 +298,40 @@ describe('local harness discovery', () => {
     expect(
       opencode.models.find((model) => model.id === 'micuapi-native/gemini-4-neon-high'),
     ).toMatchObject({ label: 'Gemini 4 Neon (High)' });
+  });
+
+  it('returns an honest Antigravity placeholder instead of stale catalog models', async () => {
+    const home = await tempHome();
+    const detected = discoverHarnessesAndModels([getBuiltinPreset('antigravity')!], {
+      homeDir: home,
+      env: {},
+      forceRefresh: true,
+      resolveExecutable: () => 'C:/fake/agy.exe',
+    });
+    expect(detected[0]?.models).toEqual([]);
+    expect(detected[0]?.supportedReasoningEfforts).toBeUndefined();
+    expect(detected[0]?.statusMessage).toContain('尚未拉取实时模型列表');
+    expect(detected[0]?.statusMessage).toContain('重新检测');
+  });
+
+  it('parses Windows system proxy strings without host-environment access', () => {
+    expect(parseWindowsProxyServer('proxy.corp.example:8080')).toEqual({
+      httpProxy: 'http://proxy.corp.example:8080',
+      httpsProxy: 'http://proxy.corp.example:8080',
+    });
+    expect(
+      parseWindowsProxyServer(
+        'http=proxy.corp.example:8080;https=secure.corp.example:8443',
+      ),
+    ).toEqual({
+      httpProxy: 'http://proxy.corp.example:8080',
+      httpsProxy: 'http://secure.corp.example:8443',
+    });
+    expect(parseWindowsProxyServer('https=secure.corp.example:8443')).toEqual({
+      httpProxy: 'http://secure.corp.example:8443',
+      httpsProxy: 'http://secure.corp.example:8443',
+    });
+    expect(parseWindowsProxyServer('')).toEqual({});
   });
 
   it('resolves quoted/expanded Windows PATH and generic user install dirs', async () => {
@@ -356,6 +427,7 @@ describe('local harness discovery', () => {
       return undefined;
     };
     const calls: string[] = [];
+    const probeTimeouts: number[] = [];
     const detected = await discoverHarnessesAndModelsAsync(profiles, {
       homeDir: home,
       env: {},
@@ -363,8 +435,9 @@ describe('local harness discovery', () => {
       probeLiveCli: true,
       cacheFilePath,
       resolveExecutable,
-      execProbe: async (executablePath, args) => {
+      execProbe: async (executablePath, args, probeOptions) => {
         calls.push(`${executablePath} ${args.join(' ')}`);
+        probeTimeouts.push(probeOptions.timeoutMs);
         if (executablePath.includes('agy')) {
           return [
             'Fetching available models...',
@@ -385,6 +458,7 @@ describe('local harness discovery', () => {
         'C:/fake/opencode.exe models',
       ]),
     );
+    expect(probeTimeouts).toEqual([25_000, 25_000]);
     const agy = detected.find((entry) => entry.profileId === 'antigravity')!;
     expect(agy.models.map((model) => model.id)).toEqual([
       'gemini-4-neon-high',
