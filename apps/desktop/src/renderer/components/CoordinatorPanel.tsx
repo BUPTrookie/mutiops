@@ -1,4 +1,4 @@
-import { ArrowRight, Sparkles } from 'lucide-react';
+import { ArrowRight } from 'lucide-react';
 import { useMemo } from 'react';
 import {
   formatDurationMs,
@@ -108,7 +108,6 @@ export function CoordinatorPanel({
   onRequestBriefing,
   onNavigateTab,
 }: CoordinatorPanelProps) {
-  const coordBinding = task.meta.config.roleBindings.find((b) => b.role === 'coordinator');
   const stateMeta = TASK_STATE_META[task.checkpoint.state];
   const best = task.checkpoint.bestCandidate;
 
@@ -118,49 +117,47 @@ export function CoordinatorPanel({
     );
   }, [briefings]);
 
-  const isGenerating = busyAction === 'coordinator:brief';
-
   const branchCount = Math.max(task.checkpoint.budgetUsage.branchesCreated, branches.length);
 
   return (
     <div className="stage-stack">
-      {/* Lightweight Single-line Status Strip */}
-      <div className="status-strip">
-        <div className="status-strip-info">
-          <span className={`badge tone-${stateMeta.tone}`}>{stateMeta.label}</span>
-          <span className="mono text-secondary">
-            {task.checkpoint.budgetUsage.evalsUsed}/{task.meta.config.budgetLimit.maxEvals} evals
-          </span>
-          <span className="mono text-secondary">
-            {branchCount}/{task.meta.config.budgetLimit.maxBranchesK} 分支
-          </span>
-          <span className="mono text-secondary">
-            {formatDurationMs(task.checkpoint.budgetUsage.wallClockElapsedMs)}
-          </span>
-          {best && (
-            <span className="mono" style={{ color: '#047857', fontWeight: 600 }}>
-              {formatLatencyUs(best.metrics.medianLatencyUs)} ({formatSpeedup(best.metrics.speedupVsBase)} · η{' '}
-              {formatPct(best.metrics.etaHw)})
-            </span>
-          )}
-          {coordBinding?.presetId && (
-            <span className="mono text-muted">
-              {coordBinding.presetId}
-              {coordBinding.model ? ` · ${coordBinding.model}` : ''}
-            </span>
-          )}
-        </div>
-
-        <button
-          type="button"
-          className="btn btn-primary btn-sm"
-          disabled={busyAction !== null}
-          onClick={() => void onRequestBriefing()}
-        >
-          <Sparkles size={12} />
-          {isGenerating ? '生成中...' : '生成汇报'}
-        </button>
-      </div>
+      {/* Compact status table */}
+      <table className="coordinator-status-table">
+        <thead>
+          <tr>
+            <th>状态</th>
+            <th>评测次数</th>
+            <th title="Stage 2 已创建并探索的候选架构分支数">
+              并行分支
+            </th>
+            <th title="任务从启动到当前实际经过的时间，不是 CPU 时间">
+              墙钟耗时
+            </th>
+            <th>最佳性能</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>
+              <span className={`badge tone-${stateMeta.tone}`}>{stateMeta.label}</span>
+            </td>
+            <td className="mono">
+              {task.checkpoint.budgetUsage.evalsUsed}/{task.meta.config.budgetLimit.maxEvals}
+            </td>
+            <td className="mono">
+              {branchCount}/{task.meta.config.budgetLimit.maxBranchesK}
+            </td>
+            <td className="mono">
+              {formatDurationMs(task.checkpoint.budgetUsage.wallClockElapsedMs)}
+            </td>
+            <td className="mono coordinator-status-performance">
+              {best
+                ? `${formatLatencyUs(best.metrics.medianLatencyUs)} · ${formatSpeedup(best.metrics.speedupVsBase)} · η ${formatPct(best.metrics.etaHw)}`
+                : '—'}
+            </td>
+          </tr>
+        </tbody>
+      </table>
 
       {/* Clean Briefing Timeline */}
       {sortedBriefings.length === 0 ? (
@@ -168,18 +165,9 @@ export function CoordinatorPanel({
           <div style={{ fontWeight: 600, color: '#0d0d0d', marginBottom: 4 }}>
             暂无总控汇报
           </div>
-          <div style={{ fontSize: 12.5, color: '#5d5d66', marginBottom: 14 }}>
-            里程碑推进或门禁退回时会自动汇总；也可以点击右上角「生成汇报」或在下方提问。
+          <div style={{ fontSize: 12.5, color: '#5d5d66' }}>
+            里程碑推进或门禁退回时会自动汇总；也可以使用下方快捷问题或直接对话提问。
           </div>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={busyAction !== null}
-            onClick={() => void onRequestBriefing()}
-          >
-            <Sparkles size={12} />
-            生成首份汇报
-          </button>
         </div>
       ) : (
         <div className="briefing-timeline">

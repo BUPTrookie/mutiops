@@ -713,6 +713,27 @@ export function App() {
     setSessions((prev) => prev.map((s) => (s.dispatchId === dispatchId ? res.session : s)));
   };
 
+  const handleUpdateRoleBinding = async (params: {
+    role: AgentRoleKey;
+    model?: string;
+    reasoningEffort?: string;
+  }) => {
+    if (!selectedTaskId) return;
+    const client = clientRef.current;
+    if (!client) return;
+    const res = await client.updateRoleBinding({
+      taskId: selectedTaskId,
+      role: params.role,
+      ...(params.model !== undefined ? { model: params.model } : {}),
+      ...(params.reasoningEffort !== undefined
+        ? { reasoningEffort: params.reasoningEffort }
+        : {}),
+    });
+    setSelectedTask((prev) =>
+      prev && prev.taskId === selectedTaskId ? { ...prev, meta: res.meta } : prev,
+    );
+  };
+
   const handleAbortSession = async (dispatchId: string) => {
     const client = clientRef.current!;
     const res = await client.abortSession({ dispatchId });
@@ -1422,6 +1443,7 @@ export function App() {
                     taskId={selectedTaskId}
                     allowedRoles={stageAllowedRoles}
                     roleBindings={selectedTask.meta.config.roleBindings}
+                    detectedHarnesses={systemInfo?.detectedHarnesses ?? []}
                     sessions={sessions}
                     transcriptsByDispatch={transcriptsByDispatch}
                     loadingDispatchId={loadingTranscriptId}
@@ -1440,6 +1462,7 @@ export function App() {
                       }))
                     }
                     onSendMessage={handleSendSessionMessage}
+                    onUpdateRoleBinding={handleUpdateRoleBinding}
                     onAbortSession={handleAbortSession}
                     onRespondRequest={handleRespondSessionRequest}
                     onHandoffToUser={handleHandoffToUser}

@@ -16,6 +16,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { copyToClipboard, isElectronEnv, openLocalPath } from '../lib/desktop-bridge';
 import { formatDurationMs } from '../lib/formatters';
 import type {
+  DetectedHarnessInfo,
   ManagedSessionRecord,
   RoleHarnessBinding,
   SessionHandoffToUserResult,
@@ -47,6 +48,7 @@ export interface StageAgentChatProps {
   taskId?: string;
   allowedRoles: AgentRoleKey[];
   roleBindings: RoleHarnessBinding[];
+  detectedHarnesses?: DetectedHarnessInfo[];
   sessions: ManagedSessionRecord[];
   transcriptsByDispatch: Record<string, SessionTranscriptEntry[]>;
   loadingDispatchId?: string | null;
@@ -55,6 +57,11 @@ export interface StageAgentChatProps {
   onSelectRole: (role: AgentRoleKey) => void;
   onSelectDispatchId: (dispatchId: string) => void;
   onSendMessage: (dispatchId: string, message: string) => Promise<void>;
+  onUpdateRoleBinding?: (params: {
+    role: AgentRoleKey;
+    model?: string;
+    reasoningEffort?: string;
+  }) => Promise<void>;
   onAbortSession: (dispatchId: string) => Promise<void>;
   onRespondRequest: (dispatchId: string, requestId: string, answer: unknown) => Promise<void>;
   onHandoffToUser: (dispatchId: string) => Promise<SessionHandoffToUserResult>;
@@ -269,6 +276,7 @@ export function StageAgentChat({
   taskId,
   allowedRoles,
   roleBindings,
+  detectedHarnesses = [],
   sessions,
   transcriptsByDispatch,
   loadingDispatchId,
@@ -277,6 +285,7 @@ export function StageAgentChat({
   onSelectRole,
   onSelectDispatchId,
   onSendMessage,
+  onUpdateRoleBinding,
   onAbortSession,
   onRespondRequest,
   onHandoffToUser,
@@ -297,6 +306,9 @@ export function StageAgentChat({
   const [locallyResolvedReqIds, setLocallyResolvedReqIds] = useState<Record<string, boolean>>({});
   const [respondingReqId, setRespondingReqId] = useState<string | null>(null);
   const [cliWorking, setCliWorking] = useState(false);
+  const [selectedModel, setSelectedModel] = useState('');
+  const [selectedEffort, setSelectedEffort] = useState('');
+  const [savingBinding, setSavingBinding] = useState(false);
 
   const feedRef = useRef<HTMLDivElement | null>(null);
 
@@ -337,6 +349,36 @@ export function StageAgentChat({
     [roleBindings, effectiveRole],
   );
 
+  const harnessPresetId = activeSession?.presetId ?? activeBinding?.presetId ?? '';
+  const detectedHarness = useMemo(
+    () => detectedHarnesses.find((h) => h.profileId === harnessPresetId),
+    [detectedHarnesses, harnessPresetId],
+  );
+  const modelOptions = detectedHarness?.models ?? [];
+  const effectiveModelId = selectedModel || detectedHarness?.defaultModel || '';
+  const selectedModelInfo = modelOptions.find((model) => model.id === effectiveModelId);
+  const effortOptions =
+    selectedModelInfo?.supportedReasoningEfforts ??
+    detectedHarness?.supportedReasoningEfforts ??
+    [];
+
+  useEffect(() => {
+    setSelectedModel(activeBinding?.model ?? '');
+    setSelectedEffort(activeBinding?.reasoningEffort ?? '');
+  }, [taskId, effectiveRole, activeBinding?.model, activeBinding?.reasoningEffort]);
+
+  const handleModelChange = (value: string) => {
+    setSelectedModel(value);
+    const modelInfo = modelOptions.find((model) => model.id === value);
+    const nextEfforts =
+      modelInfo?.supportedReasoningEfforts ??
+      detectedHarness?.supportedReasoningEfforts ??
+      [];
+    if (selectedEffort && !nextEfforts.includes(selectedEffort)) {
+      setSelectedEffort('');
+    }
+  };
+
   const rawEntries = activeSession ? transcriptsByDispatch[activeSession.dispatchId] ?? [] : [];
   const groupedItems = useMemo(() => groupTranscriptEntries(rawEntries), [rawEntries]);
 
@@ -367,18 +409,20 @@ export function StageAgentChat({
     Boolean(fallbackSubmit?.busy) ||
     (!canUseLiveSession && !canUseFallback);
 
-  const harnessLabel = useMemo(() => {
-    const preset = activeSession?.presetId ?? activeBinding?.presetId ?? '—';
-    const model = activeBinding?.model;
-    return model ? `${preset} · ${model}` : preset;
-  }, [activeBinding, activeSession?.presetId]);
-
   const handleSend = async () => {
     const msg = composerText.trim();
     if (!msg || composerDisabled) return;
     setActionError(null);
     setSending(true);
     try {
+      if (onUpdateRoleBinding) {
+        setSavingBinding(true);
+        await onUpdateRoleBinding({
+          role: effectiveRole,
+          model: selectedModel,
+          reasoningEffort: selectedEffort,
+        });
+      }
       if (canUseLiveSession && activeSession) {
         await onSendMessage(activeSession.dispatchId, msg);
       } else if (fallbackSubmit) {
@@ -388,6 +432,7 @@ export function StageAgentChat({
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
+      setSavingBinding(false);
       setSending(false);
     }
   };
@@ -468,10 +513,6 @@ export function StageAgentChat({
                 </button>
               );
             })}
-
-            <span className="stage-chat-harness mono" title={harnessLabel}>
-              {harnessLabel}
-            </span>
 
             {roleSessions.length > 1 && activeSession && (
               <select
@@ -801,6 +842,53 @@ export function StageAgentChat({
           />
 
           <div className="drawer-composer-actions">
+            <div className="composer-harness-controls">
+              <span
+                className="composer-harness-name mono"
+                title="当前 Harness；模型与思考强度在下一条消息生效"
+              >
+                {harnessPresetId || '—'}
+              </span>
+              <select
+                className="composer-config-select mono"
+                aria-label="模型"
+                title="模型（下一条消息生效）"
+                value={selectedModel}
+                disabled={composerDisabled || savingBinding || modelOptions.length === 0}
+                onChange={(e) => handleModelChange(e.target.value)}
+              >
+                <option value="">默认模型</option>
+                {modelOptions.map((model) => (
+                  <option key={model.id} value={model.id}>
+                    {model.label && model.label !== model.id ? `${model.id} · ${model.label}` : model.id}
+                  </option>
+                ))}
+                {selectedModel && !modelOptions.some((model) => model.id === selectedModel) && (
+                  <option value={selectedModel}>{selectedModel}</option>
+                )}
+              </select>
+              {effortOptions.length > 0 && (
+                <select
+                  className="composer-config-select mono"
+                  aria-label="思考强度"
+                  title="思考强度（下一条消息生效）"
+                  value={selectedEffort}
+                  disabled={composerDisabled || savingBinding}
+                  onChange={(e) => setSelectedEffort(e.target.value)}
+                >
+                  <option value="">默认思考强度</option>
+                  {effortOptions.map((effort) => (
+                    <option key={effort} value={effort}>
+                      {effort}
+                    </option>
+                  ))}
+                  {selectedEffort && !effortOptions.includes(selectedEffort) && (
+                    <option value={selectedEffort}>{selectedEffort}</option>
+                  )}
+                </select>
+              )}
+            </div>
+
             {isRunning && activeSession && (
               <button
                 type="button"

@@ -1,6 +1,7 @@
 import {
   AgentCommsKindSchema,
   AgentCommsMessageSchema,
+  AgentRoleSchema,
   HardwareMechanismEntrySchema,
   BudgetLimitSchema,
   BudgetUsageSchema,
@@ -69,6 +70,7 @@ export const RPC_METHODS = {
   TASK_LIST: 'task.list',
   TASK_GET: 'task.get',
   TASK_CREATE: 'task.create',
+  TASK_UPDATE_ROLE_BINDING: 'task.updateRoleBinding',
   TASK_COMMS_LIST: 'task.comms.list',
   TASK_COMMS_SEND: 'task.comms.send',
   TASK_EVENTS: 'task.events',
@@ -399,6 +401,18 @@ export const TaskCreateResultSchema = z.object({
   taskId: z.string().min(1),
   meta: TaskMetaSchema,
   checkpoint: TaskCheckpointSchema,
+});
+
+// 5a. task.updateRoleBinding
+export const TaskUpdateRoleBindingParamsSchema = z.object({
+  taskId: z.string().min(1),
+  role: AgentRoleSchema,
+  model: z.string().optional(),
+  reasoningEffort: z.string().optional(),
+});
+export const TaskUpdateRoleBindingResultSchema = z.object({
+  taskId: z.string().min(1),
+  meta: TaskMetaSchema,
 });
 
 // 5b. task.comms
@@ -1036,6 +1050,10 @@ export const RPC_METHOD_SCHEMAS = {
   [RPC_METHODS.TASK_CREATE]: {
     params: TaskCreateParamsSchema,
     result: TaskCreateResultSchema,
+  },
+  [RPC_METHODS.TASK_UPDATE_ROLE_BINDING]: {
+    params: TaskUpdateRoleBindingParamsSchema,
+    result: TaskUpdateRoleBindingResultSchema,
   },
   [RPC_METHODS.TASK_COMMS_LIST]: {
     params: TaskCommsListParamsSchema,

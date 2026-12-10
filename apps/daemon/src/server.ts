@@ -1577,6 +1577,43 @@ export class MultiOpsDaemonServer {
         };
       }
 
+      case RPC_METHODS.TASK_UPDATE_ROLE_BINDING: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_UPDATE_ROLE_BINDING]['params']['parse']
+        >;
+        const meta = await this.workspaceManager.updateTaskMeta(p.taskId, (current) => {
+          const index = current.config.roleBindings.findIndex(
+            (binding) => binding.role === p.role,
+          );
+          if (index < 0) {
+            throw new RpcError(
+              JSON_RPC_ERROR_CODES.INVALID_PARAMS,
+              `Role "${p.role}" is not configured for task "${p.taskId}"`,
+            );
+          }
+          const nextBinding: RoleHarnessBinding = {
+            ...current.config.roleBindings[index]!,
+          };
+          if (p.model !== undefined) {
+            const model = p.model.trim();
+            if (model) nextBinding.model = model;
+            else delete nextBinding.model;
+          }
+          if (p.reasoningEffort !== undefined) {
+            const reasoningEffort = p.reasoningEffort.trim();
+            if (reasoningEffort) nextBinding.reasoningEffort = reasoningEffort;
+            else delete nextBinding.reasoningEffort;
+          }
+          const roleBindings = [...current.config.roleBindings];
+          roleBindings[index] = nextBinding;
+          return {
+            ...current,
+            config: { ...current.config, roleBindings },
+          };
+        });
+        return { taskId: p.taskId, meta };
+      }
+
       case RPC_METHODS.TASK_CREATE: {
         const p = params as ReturnType<
           (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_CREATE]['params']['parse']

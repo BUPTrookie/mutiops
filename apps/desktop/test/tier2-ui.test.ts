@@ -525,7 +525,7 @@ describe('ForgeKernel phase 3 evidence extraction and controls', () => {
 });
 
 describe('coordinator briefing compact display', () => {
-  it('renders milestone reports as a single completion line', async () => {
+  it('renders a status table and keeps milestone reports to one completion line', async () => {
     const fs = await import('node:fs/promises');
     const path = await import('node:path');
     const { fileURLToPath } = await import('node:url');
@@ -534,9 +534,34 @@ describe('coordinator briefing compact display', () => {
       path.resolve(root, '../src/renderer/components/CoordinatorPanel.tsx'),
       'utf8',
     );
+    expect(source).toContain('coordinator-status-table');
+    expect(source).toContain('并行分支');
+    expect(source).toContain('墙钟耗时');
+    expect(source).not.toContain('生成汇报');
+    expect(source).not.toContain('生成首份汇报');
     expect(source).toContain('isCompactMilestone');
     expect(source).toContain('briefing-item-compact');
     expect(source).toContain('阶段已完成');
     expect(source).toContain("briefing.kind === 'milestone_report'");
+  });
+
+  it('puts harness, model and reasoning effort beside the composer send button', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const root = path.dirname(fileURLToPath(import.meta.url));
+    const source = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/StageAgentChat.tsx'),
+      'utf8',
+    );
+    expect(source).toContain('composer-harness-controls');
+    expect(source).toContain('composer-config-select');
+    expect(source).toContain('onUpdateRoleBinding');
+    expect(source).toContain('默认思考强度');
+    expect(source).not.toContain('stage-chat-harness');
+
+    const app = await fs.readFile(path.resolve(root, '../src/renderer/App.tsx'), 'utf8');
+    expect(app).toContain('client.updateRoleBinding');
+    expect(app).toContain('detectedHarnesses={systemInfo?.detectedHarnesses');
   });
 });

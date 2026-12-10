@@ -125,6 +125,59 @@ describe('workspace directory RPC', () => {
     expect(persisted.requirementPrompt).toBe(prompt);
   }, 30_000);
 
+  it('updates a task role binding model and reasoning effort', async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-role-binding-'));
+    dirs.push(home);
+    const { server } = await startDaemonServer({
+      config: getDefaultDaemonConfig({
+        homeDir: home,
+        host: '127.0.0.1',
+        port: 0,
+        toolchainMode: 'mock',
+        demoMode: true,
+        npuDeviceIds: [0],
+      }),
+    });
+    servers.push(server);
+
+    await server.invokeMethod(RPC_METHODS.TASK_CREATE, {
+      taskId: 'task-role-binding',
+      operatorName: 'RmsNorm',
+    });
+    const updated = (await server.invokeMethod(RPC_METHODS.TASK_UPDATE_ROLE_BINDING, {
+      taskId: 'task-role-binding',
+      role: 'coordinator',
+      model: 'volcengine/deepseek-v4.1-flash',
+      reasoningEffort: 'high',
+    })) as {
+      meta: {
+        config: {
+          roleBindings: Array<{ role: string; model?: string; reasoningEffort?: string }>;
+        };
+      };
+    };
+    const coordinator = updated.meta.config.roleBindings.find(
+      (binding) => binding.role === 'coordinator',
+    );
+    expect(coordinator).toMatchObject({
+      model: 'volcengine/deepseek-v4.1-flash',
+      reasoningEffort: 'high',
+    });
+
+    const cleared = (await server.invokeMethod(RPC_METHODS.TASK_UPDATE_ROLE_BINDING, {
+      taskId: 'task-role-binding',
+      role: 'coordinator',
+      model: '',
+      reasoningEffort: '',
+    })) as {
+      meta: { config: { roleBindings: Array<{ role: string; model?: string }> } };
+    };
+    const clearedCoordinator = cleared.meta.config.roleBindings.find(
+      (binding) => binding.role === 'coordinator',
+    );
+    expect(clearedCoordinator?.model).toBeUndefined();
+  }, 30_000);
+
   it('decodes non-ASCII picker output and exposes the picker RPC through a mock', async () => {
     const chinesePath = 'D:\\代码\\昇腾算子\\测试目录';
     const base64 = Buffer.from(chinesePath, 'utf8').toString('base64');

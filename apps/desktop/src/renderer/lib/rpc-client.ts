@@ -190,6 +190,7 @@ export const RPC_METHODS = {
   TASK_LIST: 'task.list',
   TASK_GET: 'task.get',
   TASK_CREATE: 'task.create',
+  TASK_UPDATE_ROLE_BINDING: 'task.updateRoleBinding',
   TASK_COMMS_LIST: 'task.comms.list',
   TASK_COMMS_SEND: 'task.comms.send',
   TASK_EVENTS: 'task.events',
@@ -298,6 +299,8 @@ export type TaskListResult = RpcMethodResult<'task.list'>;
 export type TaskGetResult = RpcMethodResult<'task.get'>;
 export type TaskCreateParams = RpcMethodParams<'task.create'> & Stage2CreateOptions;
 export type TaskCreateResult = RpcMethodResult<'task.create'>;
+export type TaskUpdateRoleBindingParams = RpcMethodParams<'task.updateRoleBinding'>;
+export type TaskUpdateRoleBindingResult = RpcMethodResult<'task.updateRoleBinding'>;
 export type TaskEventsResult = RpcMethodResult<'task.events'>;
 export type TaskStage1RunParams = RpcMethodParams<'task.stage1.run'>;
 export type TaskStage1RunResult = RpcMethodResult<'task.stage1.run'>;
@@ -1024,6 +1027,12 @@ export class MultiOpsRpcClient {
 
   createTask(params: TaskCreateParams): Promise<TaskCreateResult> {
     return this.call(RPC_METHODS.TASK_CREATE, params);
+  }
+
+  updateRoleBinding(
+    params: TaskUpdateRoleBindingParams,
+  ): Promise<TaskUpdateRoleBindingResult> {
+    return this.call(RPC_METHODS.TASK_UPDATE_ROLE_BINDING, params);
   }
 
   listAgentComms(

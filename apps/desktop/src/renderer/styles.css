@@ -905,6 +905,44 @@ button {
   font-size: 12px;
 }
 
+.coordinator-status-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.coordinator-status-table th,
+.coordinator-status-table td {
+  padding: 7px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-subtle);
+  white-space: nowrap;
+}
+
+.coordinator-status-table th {
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--surface-1);
+}
+
+.coordinator-status-table th:last-child,
+.coordinator-status-table td:last-child {
+  border-right: none;
+}
+
+.coordinator-status-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.coordinator-status-performance {
+  color: #047857;
+  font-weight: 600;
+  white-space: normal;
+}
+
 .section-block {
   display: flex;
   flex-direction: column;
@@ -1314,15 +1352,6 @@ button {
   gap: 6px;
   flex-wrap: wrap;
   min-width: 0;
-}
-
-.stage-chat-harness {
-  font-size: 11px;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 190px;
 }
 
 .stage-chat-tools {
@@ -1737,6 +1766,32 @@ button {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.composer-harness-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.composer-harness-name {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-config-select {
+  max-width: 150px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text-primary);
+  font-size: 10.5px;
+  padding: 3px 4px;
 }
 
 .send-circle-btn {
