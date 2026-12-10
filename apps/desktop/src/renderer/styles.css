@@ -980,6 +980,16 @@ button {
   padding-bottom: 0;
 }
 
+.briefing-item-compact {
+  gap: 0;
+  padding-bottom: 10px;
+}
+
+.briefing-complete-text {
+  font-weight: 600;
+  color: #047857;
+}
+
 .briefing-item-meta {
   display: flex;
   align-items: center;

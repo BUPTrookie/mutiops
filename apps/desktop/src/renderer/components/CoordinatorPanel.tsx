@@ -184,10 +184,29 @@ export function CoordinatorPanel({
       ) : (
         <div className="briefing-timeline">
           {sortedBriefings.map((briefing) => {
+            const isCompactMilestone = briefing.kind === 'milestone_report';
             const actionTargets = inferTargetTabs(
               briefing,
               briefing.recommendedActions.join(' '),
             );
+
+            if (isCompactMilestone) {
+              const state = TASK_STATE_META[briefing.triggerState];
+              return (
+                <article key={briefing.briefingId} className="briefing-item briefing-item-compact">
+                  <div className="briefing-item-meta">
+                    <span className="briefing-kind-tag">里程碑汇报</span>
+                    <span className={`badge tone-${state?.tone ?? 'slate'}`}>
+                      {state?.label ?? briefing.triggerState}
+                    </span>
+                    <span className="briefing-complete-text">阶段已完成</span>
+                    <span className="mono text-muted" style={{ marginLeft: 'auto' }}>
+                      {formatTimeShort(briefing.createdAt)}
+                    </span>
+                  </div>
+                </article>
+              );
+            }
 
             return (
               <article key={briefing.briefingId} className="briefing-item">

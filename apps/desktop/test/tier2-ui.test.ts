@@ -523,3 +523,20 @@ describe('ForgeKernel phase 3 evidence extraction and controls', () => {
     expect(panel).toContain('Correctness Monitor');
   });
 });
+
+describe('coordinator briefing compact display', () => {
+  it('renders milestone reports as a single completion line', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const root = path.dirname(fileURLToPath(import.meta.url));
+    const source = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/CoordinatorPanel.tsx'),
+      'utf8',
+    );
+    expect(source).toContain('isCompactMilestone');
+    expect(source).toContain('briefing-item-compact');
+    expect(source).toContain('阶段已完成');
+    expect(source).toContain("briefing.kind === 'milestone_report'");
+  });
+});
