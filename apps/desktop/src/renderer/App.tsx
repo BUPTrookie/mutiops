@@ -1352,7 +1352,6 @@ export function App() {
                       {activeTab === 'coordinator' && (
                         <CoordinatorPanel
                           task={selectedTask}
-                          branches={branches}
                           briefings={briefings}
                           busyAction={busyAction}
                           onRequestBriefing={handleRequestCoordinatorBriefing}

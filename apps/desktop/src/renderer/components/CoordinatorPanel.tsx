@@ -1,17 +1,13 @@
 import { ArrowRight } from 'lucide-react';
 import { useMemo } from 'react';
 import {
-  formatDurationMs,
-  formatLatencyUs,
   formatPct,
-  formatSpeedup,
   formatTimeShort,
   TASK_STATE_META,
 } from '../lib/formatters';
 import type {
   CoordinatorBriefing,
   CoordinatorBriefingKind,
-  Stage2BranchSummary,
   TaskGetResult,
 } from '../lib/rpc-client';
 
@@ -19,7 +15,6 @@ export type WorkbenchTab = 'coordinator' | 'stage1' | 'stage2' | 'stage3';
 
 export interface CoordinatorPanelProps {
   task: TaskGetResult;
-  branches: Stage2BranchSummary[];
   briefings: CoordinatorBriefing[];
   busyAction: string | null;
   onRequestBriefing: (question?: string) => Promise<void>;
@@ -102,13 +97,11 @@ function renderSummaryParagraphs(markdown: string) {
 
 export function CoordinatorPanel({
   task,
-  branches,
   briefings,
   busyAction,
   onRequestBriefing,
   onNavigateTab,
 }: CoordinatorPanelProps) {
-  const stateMeta = TASK_STATE_META[task.checkpoint.state];
   const best = task.checkpoint.bestCandidate;
 
   const sortedBriefings = useMemo(() => {
@@ -117,47 +110,63 @@ export function CoordinatorPanel({
     );
   }, [briefings]);
 
-  const branchCount = Math.max(task.checkpoint.budgetUsage.branchesCreated, branches.length);
+  const roofline = best?.metrics.roofline;
+  const profiling = best?.metrics.profiling;
+  const componentShares = profiling
+    ? [
+        { id: 'aic-cube', label: 'AIC Cube', value: profiling.cubeUtil },
+        { id: 'aiv-vector', label: 'AIV Vector', value: profiling.vectorUtil },
+        { id: 'scalar', label: 'Scalar', value: profiling.scalarRatio },
+        { id: 'mte', label: 'MTE 搬运', value: profiling.mteRatio },
+        { id: 'bubble', label: '流水气泡', value: profiling.bubbleRatio },
+      ]
+    : [];
 
   return (
     <div className="stage-stack">
-      {/* Compact status table */}
-      <table className="coordinator-status-table">
-        <thead>
-          <tr>
-            <th>状态</th>
-            <th>评测次数</th>
-            <th title="Stage 2 已创建并探索的候选架构分支数">
-              并行分支
-            </th>
-            <th title="任务从启动到当前实际经过的时间，不是 CPU 时间">
-              墙钟耗时
-            </th>
-            <th>最佳性能</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>
-              <span className={`badge tone-${stateMeta.tone}`}>{stateMeta.label}</span>
-            </td>
-            <td className="mono">
-              {task.checkpoint.budgetUsage.evalsUsed}/{task.meta.config.budgetLimit.maxEvals}
-            </td>
-            <td className="mono">
-              {branchCount}/{task.meta.config.budgetLimit.maxBranchesK}
-            </td>
-            <td className="mono">
-              {formatDurationMs(task.checkpoint.budgetUsage.wallClockElapsedMs)}
-            </td>
-            <td className="mono coordinator-status-performance">
-              {best
-                ? `${formatLatencyUs(best.metrics.medianLatencyUs)} · ${formatSpeedup(best.metrics.speedupVsBase)} · η ${formatPct(best.metrics.etaHw)}`
-                : '—'}
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      {/* Performance summary aligned to the right */}
+      <div className="coordinator-perf-panel">
+        <div className="coordinator-perf-metrics">
+          <div className="coordinator-perf-metric" title="MFU：当前算子实际算力利用率">
+            <span className="coordinator-perf-label">MFU</span>
+            <span className="coordinator-perf-value mono">
+              {roofline ? formatPct(roofline.computeUtil) : '—'}
+            </span>
+          </div>
+          <div className="coordinator-perf-metric" title="MBU：当前算子实际内存带宽利用率">
+            <span className="coordinator-perf-label">MBU</span>
+            <span className="coordinator-perf-value mono">
+              {roofline ? formatPct(roofline.bandwidthUtil) : '—'}
+            </span>
+          </div>
+        </div>
+
+        <details className="coordinator-perf-expand">
+          <summary>元件耗时占比</summary>
+          <div className="coordinator-perf-breakdown">
+            {componentShares.length === 0 ? (
+              <div className="text-muted">暂无 AIC / AIV 元件级 profiling 数据</div>
+            ) : (
+              <>
+                {componentShares.map((share) => (
+                  <div key={share.id} className="coordinator-perf-row">
+                    <span>{share.label}</span>
+                    <div className="coordinator-perf-bar">
+                      <span style={{ width: `${Math.max(0, Math.min(1, share.value)) * 100}%` }} />
+                    </div>
+                    <span className="mono">{formatPct(share.value)}</span>
+                  </div>
+                ))}
+                {profiling && (
+                  <div className="coordinator-perf-bottleneck">
+                    主瓶颈：<span className="mono">{profiling.primaryBottleneck}</span>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </details>
+      </div>
 
       {/* Clean Briefing Timeline */}
       {sortedBriefings.length === 0 ? (

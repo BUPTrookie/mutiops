@@ -905,42 +905,97 @@ button {
   font-size: 12px;
 }
 
-.coordinator-status-table {
-  width: 100%;
-  border-collapse: collapse;
+.coordinator-perf-panel {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 18px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.coordinator-perf-metrics {
+  display: flex;
+  align-items: flex-end;
+  gap: 24px;
+}
+
+.coordinator-perf-metric {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+}
+
+.coordinator-perf-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.coordinator-perf-value {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.15;
+  color: #047857;
+}
+
+.coordinator-perf-expand {
+  position: relative;
   font-size: 11.5px;
+}
+
+.coordinator-perf-expand summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.coordinator-perf-breakdown {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 30;
+  width: 290px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
+  background: #ffffff;
+  box-shadow: 0 8px 24px rgba(13, 13, 13, 0.12);
+}
+
+.coordinator-perf-row {
+  display: grid;
+  grid-template-columns: 82px minmax(0, 1fr) 48px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.coordinator-perf-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
   overflow: hidden;
 }
 
-.coordinator-status-table th,
-.coordinator-status-table td {
-  padding: 7px 10px;
-  text-align: left;
-  border-bottom: 1px solid var(--border-subtle);
-  white-space: nowrap;
+.coordinator-perf-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: #047857;
 }
 
-.coordinator-status-table th {
-  font-weight: 600;
-  color: var(--text-secondary);
-  background: var(--surface-1);
-}
-
-.coordinator-status-table th:last-child,
-.coordinator-status-table td:last-child {
-  border-right: none;
-}
-
-.coordinator-status-table tbody tr:last-child td {
-  border-bottom: none;
-}
-
-.coordinator-status-performance {
-  color: #047857;
-  font-weight: 600;
-  white-space: normal;
+.coordinator-perf-bottleneck {
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 10.5px;
 }
 
 .section-block {

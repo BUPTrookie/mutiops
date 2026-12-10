@@ -525,7 +525,7 @@ describe('ForgeKernel phase 3 evidence extraction and controls', () => {
 });
 
 describe('coordinator briefing compact display', () => {
-  it('renders a status table and keeps milestone reports to one completion line', async () => {
+  it('shows MFU/MBU with expandable component shares and keeps milestone reports compact', async () => {
     const fs = await import('node:fs/promises');
     const path = await import('node:path');
     const { fileURLToPath } = await import('node:url');
@@ -534,9 +534,16 @@ describe('coordinator briefing compact display', () => {
       path.resolve(root, '../src/renderer/components/CoordinatorPanel.tsx'),
       'utf8',
     );
-    expect(source).toContain('coordinator-status-table');
-    expect(source).toContain('并行分支');
-    expect(source).toContain('墙钟耗时');
+    expect(source).toContain('coordinator-perf-panel');
+    expect(source).toContain('MFU');
+    expect(source).toContain('MBU');
+    expect(source).toContain('元件耗时占比');
+    expect(source).toContain('AIC Cube');
+    expect(source).toContain('AIV Vector');
+    expect(source).toContain('formatPct(roofline.computeUtil)');
+    expect(source).not.toContain('coordinator-status-table');
+    expect(source).not.toContain('并行分支');
+    expect(source).not.toContain('墙钟耗时');
     expect(source).not.toContain('生成汇报');
     expect(source).not.toContain('生成首份汇报');
     expect(source).toContain('isCompactMilestone');
