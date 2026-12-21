@@ -846,3 +846,197 @@ describe('coordinator briefing compact display', () => {
     expect(chat).toContain('e.defaultPrevented');
   });
 });
+
+describe('Agent Mesh Phase M3 workbench wiring', () => {
+  it('routes mesh projects into MeshWorkbench, subscribes to event.mesh and exposes mesh fields in task summaries', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const root = path.dirname(fileURLToPath(import.meta.url));
+
+    const app = await fs.readFile(path.resolve(root, '../src/renderer/App.tsx'), 'utf8');
+    expect(app).toContain("import { MeshWorkbench } from './components/MeshWorkbench'");
+    expect(app).toContain(
+      "import { MeshSpawnModal, type MeshSpawnInput } from './components/MeshSpawnModal'",
+    );
+    expect(app).toContain('NOTIFICATION_METHODS.EVENT_MESH');
+    expect(app).toContain('applyMeshEvent');
+    expect(app).toContain('selectedTaskIsMesh');
+    expect(app).toContain('(selectedTask.meta.config.executionMode ?? \'workflow\') === \'mesh\'');
+    expect(app).toContain('<MeshWorkbench');
+    expect(app).toContain('onRefresh={handleMeshRefresh}');
+    expect(app).toContain('client.meshSnapshot');
+    expect(app).toContain('client.meshPost');
+    expect(app).toContain('client.meshSpawnMember');
+    expect(app).toContain('client.meshStopMember');
+    expect(app).toContain('client.meshPause');
+    expect(app).toContain('client.meshResume');
+    expect(app).toContain("event.kind.startsWith('gate.')");
+    expect(app).toContain("event.kind.startsWith('member.')");
+    expect(app).toContain('isMeshSession(session)');
+    // Legacy workflow tabs/chat stay mounted for non-mesh projects.
+    expect(app).toContain('fallbackSubmit={chatFallbackSubmit}');
+    expect(app).toContain('规格契约');
+    expect(app).toContain('演进对比');
+    expect(app).toContain('复验交付');
+
+    const protocol = await fs.readFile(
+      path.resolve(root, '../../daemon/src/rpc-protocol.ts'),
+      'utf8',
+    );
+    expect(protocol).toContain("executionMode: ProjectExecutionModeSchema.default('workflow')");
+    expect(protocol).toContain("meshTemplate: MeshTemplateIdSchema.default('standard-operator')");
+    expect(protocol).toContain("kernelLanguage: z.string().min(1).default('ascendc')");
+    const server = await fs.readFile(path.resolve(root, '../../daemon/src/server.ts'), 'utf8');
+    expect(server).toContain('executionMode: meta.config.executionMode');
+    expect(server).toContain('meshTemplate: meta.config.meshTemplate');
+    expect(server).toContain('kernelLanguage: meta.config.kernelLanguage');
+  });
+
+  it('renders the three-column mesh workbench, sidebar roster and spawn modal', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const root = path.dirname(fileURLToPath(import.meta.url));
+
+    const app = await fs.readFile(path.resolve(root, '../src/renderer/App.tsx'), 'utf8');
+    expect(app).toContain('<TaskSidebar');
+    expect(app).toContain('meshSelected={selectedTaskIsMesh}');
+    expect(app).toContain('meshSnapshot={selectedTaskIsMesh ? meshSnapshot : undefined}');
+    expect(app).toContain('onOpenSpawnModal={() => setMeshSpawnModalOpen(true)}');
+    expect(app).toContain('<MeshSpawnModal');
+    expect(app).toContain('existingAgentIds={meshSnapshot?.members.map((member) => member.agentId) ?? []}');
+
+    const sidebar = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/TaskSidebar.tsx'),
+      'utf8',
+    );
+    expect(sidebar).toContain('# 公共留言板');
+    expect(sidebar).toContain('getPendingHumanQuestions');
+    expect(sidebar).toContain('formatMemberState');
+    expect(sidebar).toContain('mesh-unread-badge');
+    expect(sidebar).toContain('statusLine');
+    expect(sidebar).toContain('添加成员');
+    expect(sidebar).toContain('暂停全部');
+    expect(sidebar).toContain('恢复全部');
+    expect(sidebar).toContain("task.executionMode === 'mesh'");
+    expect(sidebar).toContain('task-mode-badge mesh');
+    expect(sidebar).toContain('mesh-member-state');
+
+    const workbench = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/MeshWorkbench.tsx'),
+      'utf8',
+    );
+    expect(workbench).toContain('mesh-gate-bar');
+    expect(workbench).toContain('mesh-candidates');
+    expect(workbench).toContain('mesh-question-banner');
+    expect(workbench).toContain('buildHumanQuestionReplyPayload');
+    expect(workbench).toContain('mesh-composer-reply');
+    expect(workbench).toContain('公共留言板');
+    expect(workbench).toContain('mesh-composer');
+    expect(workbench).toContain('mesh-mention-chip');
+    expect(workbench).toContain('实时执行流');
+    expect(workbench).toContain('停止成员');
+    expect(workbench).toContain('groupMeshTranscriptsByAgent');
+    expect(workbench).toContain("const QUICK_MENTIONS = ['coordinator', 'spec', 'coder-1', 'verifier', 'all']");
+    expect(workbench).toContain('@coordinator');
+    expect(workbench).toContain('@all');
+    expect(workbench).toContain('Esc 暂停');
+    expect(workbench).toContain('event.defaultPrevented');
+    expect(workbench).toContain('mesh-ref-badge');
+    expect(workbench).toContain('权威门禁');
+
+    const spawn = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/MeshSpawnModal.tsx'),
+      'utf8',
+    );
+    for (const token of [
+      'agentId',
+      'roleSummary',
+      'brief',
+      'branchId',
+      'harnessPresetId',
+      'reasoningEffort',
+      'detectedHarnesses',
+      'supportedReasoningEfforts',
+      'coder-2',
+      'Escape',
+      'mergeRoleDefaults',
+      'modal-backdrop',
+    ]) {
+      expect(spawn).toContain(token);
+    }
+
+    const client = await fs.readFile(
+      path.resolve(root, '../src/renderer/lib/rpc-client.ts'),
+      'utf8',
+    );
+    for (const token of [
+      'MESH_SNAPSHOT',
+      'MESH_ROSTER',
+      'MESH_POST',
+      'MESH_MEMBER_SPAWN',
+      'MESH_MEMBER_STOP',
+      'MESH_PAUSE',
+      'MESH_RESUME',
+      'EVENT_MESH',
+      'meshSnapshot',
+      'meshRoster',
+      'meshPost',
+      'meshSpawnMember',
+      'meshStopMember',
+      'meshPause',
+      'meshResume',
+    ]) {
+      expect(client).toContain(token);
+    }
+
+    const css = await fs.readFile(path.resolve(root, '../src/renderer/styles.css'), 'utf8');
+    for (const token of [
+      '.mode-switch',
+      '.sidebar-mesh',
+      '.mesh-workbench',
+      '.mesh-gate-bar',
+      '.mesh-question-banner',
+      '.mesh-composer',
+      '.mesh-transcript',
+      '.mesh-mention',
+    ]) {
+      expect(css).toContain(token);
+    }
+  });
+
+  it('defaults CreateTaskModal to mesh with language/template selectors and keeps workflow options', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const root = path.dirname(fileURLToPath(import.meta.url));
+    const modal = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/CreateTaskModal.tsx'),
+      'utf8',
+    );
+    expect(modal).toContain("useState<'mesh' | 'workflow'>('mesh')");
+    expect(modal).toContain('Agent Mesh 自由协作（默认）');
+    expect(modal).toContain('旧版固定流程编排（兼容）');
+    expect(modal).toContain('协作模式与内核语言');
+    expect(modal).toContain('kernelLanguages');
+    expect(modal).toContain('FALLBACK_KERNEL_LANGUAGES');
+    expect(modal).toContain('团队模板');
+    expect(modal).toContain('standard-operator');
+    expect(modal).toContain('forgekernel-blackbox');
+    expect(modal).toContain('标准算子团队（@coordinator / @spec / @coder-1 / @verifier）');
+    expect(modal).toContain('ForgeKernel 黑盒自进化团队（coder 零源码泄漏 + 封存基线）');
+    expect(modal).toContain('Teacher 参考模式');
+    expect(modal).toContain('source · 允许参考源码');
+    expect(modal).toContain('blackbox · 全员黑盒');
+    expect(modal).toContain('@coordinator · 总控');
+    expect(modal).toContain('@spec · 规格');
+    expect(modal).toContain('@coder-1 · 算子实现');
+    expect(modal).toContain('@verifier · 验收审计');
+    expect(modal).toContain('4 成员默认编队与 Harness 配置');
+    expect(modal).toContain('5 角色异构 Harness 与模型配置');
+    expect(modal).toContain('executionMode === \'workflow\' && (');
+    expect(modal).toContain('双循环多分支（Dual-Loop）');
+    expect(modal).toContain('ForgeKernel（M0 架构优先）');
+  });
+});

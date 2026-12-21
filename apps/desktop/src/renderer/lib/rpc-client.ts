@@ -29,8 +29,23 @@ import type {
   HardwareMechanismEntry,
   HardwareMechanismDraft,
   HumanGateDecision,
+  MeshCandidateRecord,
+  MeshChannel,
+  MeshDelivery,
+  MeshEvent,
+  MeshMessage,
+  MeshMessageRef,
+  MeshMessageRefKind,
+  MeshRouterConfig,
+  MeshSpecVersionSummary,
+  MeshTemplateId,
   PrimaryBottleneck,
   ProfilingBottleneckSummary,
+  ProjectExecutionMode,
+  ProjectMember,
+  ProjectMemberInput,
+  ProjectMemberPermissions,
+  ProjectMemberState,
   RagKnowledgeSnippet,
   RagRefactorCase,
   RoleHarnessBinding,
@@ -95,8 +110,23 @@ export type {
   HardwareMechanismEntry,
   HardwareMechanismDraft,
   HumanGateDecision,
+  MeshCandidateRecord,
+  MeshChannel,
+  MeshDelivery,
+  MeshEvent,
+  MeshMessage,
+  MeshMessageRef,
+  MeshMessageRefKind,
+  MeshRouterConfig,
+  MeshSpecVersionSummary,
+  MeshTemplateId,
   PendingAssistanceRequest,
   PrimaryBottleneck,
+  ProjectExecutionMode,
+  ProjectMember,
+  ProjectMemberInput,
+  ProjectMemberPermissions,
+  ProjectMemberState,
   ProfilingBottleneckSummary,
   RagKnowledgeSnippet,
   RagRefactorCase,
@@ -263,6 +293,13 @@ export const RPC_METHODS = {
   RAG_STATS: 'rag.stats',
   COORDINATOR_LIST_BRIEFINGS: 'coordinator.listBriefings',
   COORDINATOR_REQUEST_BRIEFING: 'coordinator.requestBriefing',
+  MESH_SNAPSHOT: 'mesh.snapshot',
+  MESH_ROSTER: 'mesh.roster',
+  MESH_POST: 'mesh.post',
+  MESH_MEMBER_SPAWN: 'mesh.member.spawn',
+  MESH_MEMBER_STOP: 'mesh.member.stop',
+  MESH_PAUSE: 'mesh.pause',
+  MESH_RESUME: 'mesh.resume',
   SUBSCRIBE_TASK: 'subscribe.task',
   UNSUBSCRIBE_TASK: 'unsubscribe.task',
 } as const satisfies Record<string, RpcMethod>;
@@ -271,6 +308,7 @@ export const NOTIFICATION_METHODS = {
   EVENT_WORKFLOW: 'event.workflow',
   EVENT_SESSION: 'event.session',
   SESSION_STREAM: 'event.session_stream',
+  EVENT_MESH: 'event.mesh',
   EVENT_ASSISTANCE_REQUESTED: 'event.assistance_requested',
   EVENT_ASSISTANCE_RESOLVED: 'event.assistance_resolved',
   COORDINATOR_BRIEFING: 'event.coordinator_briefing',
@@ -328,6 +366,21 @@ export type EventAgentMessageNotification = Extract<
   DaemonNotification,
   { method: 'event.agent_message' }
 >;
+export type EventMeshNotification = Extract<DaemonNotification, { method: 'event.mesh' }>;
+export type EventMeshNotificationParams = EventMeshNotification['params'];
+export type MeshSnapshotParams = RpcMethodParams<'mesh.snapshot'>;
+export type MeshSnapshotResult = RpcMethodResult<'mesh.snapshot'>;
+export type MeshRosterResult = RpcMethodResult<'mesh.roster'>;
+export type MeshPostParams = RpcMethodParams<'mesh.post'>;
+export type MeshPostResult = RpcMethodResult<'mesh.post'>;
+export type MeshMemberSpawnParams = RpcMethodParams<'mesh.member.spawn'>;
+export type MeshMemberSpawnResult = RpcMethodResult<'mesh.member.spawn'>;
+export type MeshMemberStopParams = RpcMethodParams<'mesh.member.stop'>;
+export type MeshMemberStopResult = RpcMethodResult<'mesh.member.stop'>;
+export type MeshPauseParams = RpcMethodParams<'mesh.pause'>;
+export type MeshPauseResult = RpcMethodResult<'mesh.pause'>;
+export type MeshResumeParams = RpcMethodParams<'mesh.resume'>;
+export type MeshResumeResult = RpcMethodResult<'mesh.resume'>;
 export type TaskCollaborationSnapshotParams = RpcMethodParams<'task.collaboration.snapshot'>;
 export type TaskCollaborationSnapshotResult = RpcMethodResult<'task.collaboration.snapshot'>;
 export type TaskCollaborationListParams = RpcMethodParams<'task.collaboration.list'>;
@@ -1347,6 +1400,44 @@ export class MultiOpsRpcClient {
       },
       0,
     );
+  }
+
+  meshSnapshot(
+    projectId: string,
+    options: { afterSeq?: number; limit?: number } = {},
+  ): Promise<MeshSnapshotResult> {
+    return this.call(RPC_METHODS.MESH_SNAPSHOT, {
+      projectId,
+      ...(options.afterSeq !== undefined ? { afterSeq: options.afterSeq } : {}),
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    });
+  }
+
+  meshRoster(projectId: string): Promise<MeshRosterResult> {
+    return this.call(RPC_METHODS.MESH_ROSTER, { projectId });
+  }
+
+  meshPost(params: MeshPostParams): Promise<MeshPostResult> {
+    return this.call(RPC_METHODS.MESH_POST, params);
+  }
+
+  meshSpawnMember(params: MeshMemberSpawnParams): Promise<MeshMemberSpawnResult> {
+    return this.call(RPC_METHODS.MESH_MEMBER_SPAWN, params);
+  }
+
+  meshStopMember(params: MeshMemberStopParams): Promise<MeshMemberStopResult> {
+    return this.call(RPC_METHODS.MESH_MEMBER_STOP, params);
+  }
+
+  meshPause(projectId: string, reason?: string): Promise<MeshPauseResult> {
+    return this.call(RPC_METHODS.MESH_PAUSE, {
+      projectId,
+      ...(reason !== undefined && reason.length > 0 ? { reason } : {}),
+    });
+  }
+
+  meshResume(projectId: string): Promise<MeshResumeResult> {
+    return this.call(RPC_METHODS.MESH_RESUME, { projectId });
   }
 
   async subscribeTask(taskId: string, afterSeq?: number): Promise<SubscribeTaskResult> {

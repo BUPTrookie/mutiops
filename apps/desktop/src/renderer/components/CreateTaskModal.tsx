@@ -11,7 +11,7 @@ import type {
   TaskCreateParams,
 } from '../lib/rpc-client';
 import { isElectronEnv } from '../lib/desktop-bridge';
-import { buildTaskCreateParams } from '../lib/task-create-payload';
+import { buildTaskCreateParams, MESH_ROLE_KEYS } from '../lib/task-create-payload';
 import { mergeRoleDefaults, type RoleFormValue } from '../lib/task-form-defaults';
 import { parseInitialInputsText } from '../lib/task-inputs';
 
@@ -42,6 +42,23 @@ const ROLE_LABELS: Record<AgentRoleKey, string> = {
   stage2_subagent: '算子执行 (Stage 2 Subagent)',
   stage3_verify: '验收审计 (Stage 3)',
 };
+
+const MESH_ROLE_LABELS: Partial<Record<AgentRoleKey, string>> = {
+  coordinator: '@coordinator · 总控',
+  stage1_design: '@spec · 规格',
+  stage2_subagent: '@coder-1 · 算子实现',
+  stage3_verify: '@verifier · 验收审计',
+};
+
+const FALLBACK_KERNEL_LANGUAGES: Array<{
+  id: string;
+  displayName: string;
+  description?: string;
+  isDefault?: boolean;
+}> = [
+  { id: 'ascendc', displayName: 'Ascend C', description: 'C++ 算子（abi-so）', isDefault: true },
+  { id: 'tilelang', displayName: 'TileLang', description: 'TileLang Python DSL', isDefault: false },
+];
 
 const DEFAULT_FALLBACK_BINDINGS: Record<AgentRoleKey, RoleFormValue> = {
   coordinator: { presetId: 'claude-code', model: '', reasoningEffort: '' },
@@ -81,6 +98,11 @@ export function CreateTaskModal({
   onPickDirectory,
 }: CreateTaskModalProps) {
   const [operatorName, setOperatorName] = useState('');
+  const [executionMode, setExecutionMode] = useState<'mesh' | 'workflow'>('mesh');
+  const [meshTemplate, setMeshTemplate] = useState<'standard-operator' | 'forgekernel-blackbox'>(
+    'standard-operator',
+  );
+  const [kernelLanguage, setKernelLanguage] = useState('ascendc');
   const [workspaceDir, setWorkspaceDir] = useState('');
   const [pickingDirectory, setPickingDirectory] = useState(false);
   const [directoryError, setDirectoryError] = useState<string | null>(null);
@@ -238,6 +260,14 @@ export function CreateTaskModal({
   const clampedParallelBranches = Math.min(6, Math.max(1, Math.round(parallelBranches || 1)));
   const clampedWindowW = Math.max(1, Math.round(stagnationWindowW || 2));
   const isForgeAscend = stage2StrategyId === 'forge-ascend-loop';
+  const kernelLanguageChoices = systemInfo?.kernelLanguages?.length
+    ? systemInfo.kernelLanguages.map((language) => ({
+        id: language.id,
+        displayName: language.displayName,
+        description: language.description,
+        isDefault: language.isDefault,
+      }))
+    : FALLBACK_KERNEL_LANGUAGES;
   const daemonOffline = !systemInfo || connectionState === 'disconnected';
   const canPickDirectory =
     Boolean(onPickDirectory) && (!daemonOffline || isElectronEnv());
@@ -271,9 +301,30 @@ export function CreateTaskModal({
       return;
     }
 
+    const effectiveStrategyId =
+      executionMode === 'mesh'
+        ? meshTemplate === 'forgekernel-blackbox'
+          ? 'forge-ascend-loop'
+          : 'leader-subagent-dual-loop'
+        : stage2StrategyId;
+    const effectiveStrategyInfo = systemInfo?.stage2Strategies?.find(
+      (strategy) => strategy.id === effectiveStrategyId,
+    );
+    const effectiveSupportsParallelBranches =
+      executionMode === 'mesh'
+        ? effectiveStrategyInfo?.execution?.parallelBranches ?? true
+        : supportsParallelBranches;
+    const effectiveSupportsMultiFidelity =
+      executionMode === 'mesh'
+        ? effectiveStrategyInfo?.execution?.multiFidelity ?? true
+        : supportsMultiFidelity;
+
     const params = buildTaskCreateParams({
       operatorName,
       ...(workspaceDir.trim() ? { workspaceDir } : {}),
+      executionMode,
+      meshTemplate,
+      kernelLanguage,
       stage2StrategyId,
       roleConfig,
       presets,
@@ -285,8 +336,8 @@ export function CreateTaskModal({
       enableMultiFidelity,
       enableFailureTriage,
       enableCrossBranchCrossover,
-      supportsParallelBranches,
-      supportsMultiFidelity,
+      supportsParallelBranches: effectiveSupportsParallelBranches,
+      supportsMultiFidelity: effectiveSupportsMultiFidelity,
       referenceMode,
       generationStartMode,
       maxGenerations,
@@ -385,8 +436,112 @@ export function CreateTaskModal({
             </div>
 
             <div className="modal-section">
+              <div className="modal-section-title">
+                <span>协作模式与内核语言</span>
+              </div>
+              <div className="mode-switch" role="group" aria-label="协作模式">
+                <button
+                  type="button"
+                  className={`mode-switch-btn${executionMode === 'mesh' ? ' active' : ''}`}
+                  onClick={() => setExecutionMode('mesh')}
+                >
+                  Agent Mesh 自由协作（默认）
+                </button>
+                <button
+                  type="button"
+                  className={`mode-switch-btn${executionMode === 'workflow' ? ' active' : ''}`}
+                  onClick={() => setExecutionMode('workflow')}
+                >
+                  旧版固定流程编排（兼容）
+                </button>
+              </div>
+              <div className="grid-2" style={{ marginTop: 12 }}>
+                <div>
+                  <label className="form-label">内核语言</label>
+                  <select
+                    className="select mono"
+                    value={kernelLanguage}
+                    onChange={(e) => setKernelLanguage(e.target.value)}
+                  >
+                    {kernelLanguageChoices.map((language) => (
+                      <option key={language.id} value={language.id}>
+                        {language.displayName}
+                        {language.description ? ` · ${language.description}` : ''}
+                      </option>
+                    ))}
+                    {!kernelLanguageChoices.some((language) => language.id === kernelLanguage) && (
+                      <option value={kernelLanguage}>{kernelLanguage}</option>
+                    )}
+                  </select>
+                </div>
+                {executionMode === 'mesh' && (
+                  <div>
+                    <label className="form-label">团队模板</label>
+                    <select
+                      className="select"
+                      value={meshTemplate}
+                      onChange={(e) =>
+                        setMeshTemplate(
+                          e.target.value === 'forgekernel-blackbox'
+                            ? 'forgekernel-blackbox'
+                            : 'standard-operator',
+                        )
+                      }
+                    >
+                      <option value="standard-operator">
+                        标准算子团队（@coordinator / @spec / @coder-1 / @verifier）
+                      </option>
+                      <option value="forgekernel-blackbox">
+                        ForgeKernel 黑盒自进化团队（coder 零源码泄漏 + 封存基线）
+                      </option>
+                    </select>
+                  </div>
+                )}
+              </div>
+              {executionMode === 'mesh' && meshTemplate === 'forgekernel-blackbox' && (
+                <div style={{ marginTop: 10 }}>
+                  <label className="form-label">Teacher 参考模式</label>
+                  <div className="mode-switch" role="group" aria-label="Teacher 参考模式">
+                    <button
+                      type="button"
+                      className={`mode-switch-btn${referenceMode === 'source' ? ' active' : ''}`}
+                      onClick={() => setReferenceMode('source')}
+                    >
+                      source · 允许参考源码
+                    </button>
+                    <button
+                      type="button"
+                      className={`mode-switch-btn${referenceMode === 'blackbox' ? ' active' : ''}`}
+                      onClick={() => setReferenceMode('blackbox')}
+                    >
+                      blackbox · 全员黑盒
+                    </button>
+                  </div>
+                  <div className="text-muted" style={{ fontSize: 11, marginTop: 4 }}>
+                    ForgeKernel 黑盒模板默认封存基线，并隔离 coder 对 frozen / sealed 参考源码的访问；
+                    Teacher 参考模式决定是否允许读取源码参考。
+                  </div>
+                </div>
+              )}
+              {executionMode === 'mesh' && (
+                <div
+                  className="text-muted"
+                  style={{ fontSize: 11.5, marginTop: 8, lineHeight: 1.5 }}
+                >
+                  Agent Mesh 会创建 @coordinator / @spec / @coder-1 / @verifier 四个常驻成员，
+                  通过公共留言板与私信协作，并支持运行中动态添加成员。
+                </div>
+              )}
+            </div>
+
+            <div className="modal-section">
               <div className="modal-section-title role-section-title">
-                <span>5 角色异构 Harness 与模型配置{daemonOffline ? '（未连接后端）' : ''}</span>
+                <span>
+                  {executionMode === 'mesh'
+                    ? '4 成员默认编队与 Harness 配置'
+                    : '5 角色异构 Harness 与模型配置'}
+                  {daemonOffline ? '（未连接后端）' : ''}
+                </span>
                 <button
                   type="button"
                   className="ghost-btn"
@@ -409,7 +564,10 @@ export function CreateTaskModal({
                 </div>
               )}
               <div className="role-config-grid">
-                {(Object.keys(ROLE_LABELS) as AgentRoleKey[]).map((role) => {
+                {(executionMode === 'mesh'
+                  ? MESH_ROLE_KEYS
+                  : (Object.keys(ROLE_LABELS) as AgentRoleKey[])
+                ).map((role) => {
                   const cfg = roleConfig[role];
                   const detected = detectedByProfile.get(cfg.presetId);
                   const models: DetectedModelInfo[] = detected?.models ?? [];
@@ -438,7 +596,11 @@ export function CreateTaskModal({
                   );
                   return (
                     <div key={role} className="role-config-row">
-                      <span className="role-config-label">{ROLE_LABELS[role]}</span>
+                      <span className="role-config-label">
+                        {executionMode === 'mesh'
+                          ? MESH_ROLE_LABELS[role] ?? ROLE_LABELS[role]
+                          : ROLE_LABELS[role]}
+                      </span>
                       <select
                         className="select mono"
                         value={cfg.presetId}
@@ -564,6 +726,8 @@ export function CreateTaskModal({
               </div>
             </div>
 
+            {executionMode === 'workflow' && (
+              <>
             <details className="clean-details">
               <summary>
                 <span>策略配置</span>
@@ -809,6 +973,8 @@ export function CreateTaskModal({
                 </div>
               </div>
             </details>
+              </>
+            )}
           </div>
 
           <div className="modal-footer">

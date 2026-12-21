@@ -11,7 +11,15 @@ import {
 } from './components/CodeWorkbenchOverlay';
 import { CoordinatorPanel, type WorkbenchTab } from './components/CoordinatorPanel';
 import { CreateTaskModal } from './components/CreateTaskModal';
+import { MeshSpawnModal, type MeshSpawnInput } from './components/MeshSpawnModal';
+import { MeshWorkbench } from './components/MeshWorkbench';
 import { mergeStageSkillRefresh } from './lib/task-form-defaults';
+import {
+  applyMeshEvent,
+  isMeshSession,
+  type MeshComposerPayload,
+  type MeshWorkbenchView,
+} from './lib/mesh-workbench';
 import {
   DEFAULT_DRAWER_WIDTH,
   MAX_DRAWER_WIDTH,
@@ -46,6 +54,8 @@ import {
   type EventCollaborationNotificationParams,
   type HumanRespondAssistanceParams,
   type ManagedSessionRecord,
+  type MeshPostParams,
+  type MeshSnapshotResult,
   type PendingAssistanceRequest,
   type SessionTranscriptEntry,
   type Stage2BranchSummary,
@@ -208,6 +218,9 @@ export function App() {
   const [assistanceQueue, setAssistanceQueue] = useState<PendingAssistanceRequest[]>([]);
 
   const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [meshSnapshot, setMeshSnapshot] = useState<MeshSnapshotResult | undefined>();
+  const [meshView, setMeshView] = useState<MeshWorkbenchView>({ kind: 'board' });
+  const [meshSpawnModalOpen, setMeshSpawnModalOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [commsRefreshToken, setCommsRefreshToken] = useState(0);
@@ -224,6 +237,7 @@ export function App() {
   const stage2StateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stage2SnapshotSeqRef = useRef<number>(-1);
   const stage2RequestTokenRef = useRef<number>(0);
+  const meshRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const scheduleStage2StateRefresh = useCallback((taskId: string) => {
     if (stage2StateTimerRef.current !== null) {
@@ -251,6 +265,34 @@ export function App() {
               stage2SnapshotSeqRef.current = res.snapshotSeq;
             }
             setStage2State(res);
+          }
+        })
+        .catch(() => undefined);
+    }, 150);
+  }, []);
+
+  const refreshMeshSnapshot = useCallback(async (projectId: string) => {
+    const client = clientRef.current;
+    if (!client) return;
+    const snapshot = await client.meshSnapshot(projectId, { limit: 500 });
+    if (selectedTaskIdRef.current === projectId) {
+      setMeshSnapshot(snapshot);
+    }
+  }, []);
+
+  const scheduleMeshSnapshotRefresh = useCallback((projectId: string) => {
+    if (meshRefreshTimerRef.current !== null) {
+      clearTimeout(meshRefreshTimerRef.current);
+    }
+    meshRefreshTimerRef.current = setTimeout(() => {
+      meshRefreshTimerRef.current = null;
+      const client = clientRef.current;
+      if (!client || selectedTaskIdRef.current !== projectId) return;
+      void client
+        .meshSnapshot(projectId, { limit: 500 })
+        .then((snapshot) => {
+          if (selectedTaskIdRef.current === projectId) {
+            setMeshSnapshot(snapshot);
           }
         })
         .catch(() => undefined);
@@ -345,6 +387,22 @@ export function App() {
     setDelivery(delivRes);
     setSessions(sessRes.sessions);
     setBriefings(mergeBriefings([], briefRes.briefings));
+
+    if ((taskDetail.meta.config.executionMode ?? 'workflow') === 'mesh') {
+      void client
+        .meshSnapshot(taskId, { limit: 500 })
+        .then((snapshot) => {
+          if (
+            selectedTaskIdRef.current === taskId &&
+            loadToken === stage2RequestTokenRef.current
+          ) {
+            setMeshSnapshot(snapshot);
+          }
+        })
+        .catch(() => undefined);
+    } else {
+      setMeshSnapshot(undefined);
+    }
 
     if (taskDetail.pendingAssistance && taskDetail.pendingAssistance.length > 0) {
       setAssistanceQueue((prev) => {
@@ -467,6 +525,14 @@ export function App() {
         if (envelope.type === 'state.transitioned' || envelope.type === 'budget.updated') {
           void refreshGlobalState().catch(() => undefined);
         }
+      } else if (notif.method === NOTIFICATION_METHODS.EVENT_MESH) {
+        const { projectId, event } = notif.params;
+        if (projectId === selectedTaskIdRef.current) {
+          setMeshSnapshot((prev) => applyMeshEvent(prev, event));
+          if (event.kind.startsWith('gate.') || event.kind.startsWith('member.')) {
+            scheduleMeshSnapshotRefresh(projectId);
+          }
+        }
       } else if (notif.method === NOTIFICATION_METHODS.EVENT_SESSION) {
         const { session } = notif.params;
         if (!session.taskId || session.taskId === selectedTaskIdRef.current) {
@@ -566,11 +632,15 @@ export function App() {
         clearTimeout(stage2StateTimerRef.current);
         stage2StateTimerRef.current = null;
       }
+      if (meshRefreshTimerRef.current !== null) {
+        clearTimeout(meshRefreshTimerRef.current);
+        meshRefreshTimerRef.current = null;
+      }
       unsubState();
       unsubNotif();
       client.disconnect();
     };
-  }, [connectAndBootstrap, daemonUrl, refreshGlobalState, scheduleStage2StateRefresh]);
+  }, [connectAndBootstrap, daemonUrl, refreshGlobalState, scheduleMeshSnapshotRefresh, scheduleStage2StateRefresh]);
 
   // Load task details when selection changes
   useEffect(() => {
@@ -579,6 +649,13 @@ export function App() {
       clearTimeout(stage2StateTimerRef.current);
       stage2StateTimerRef.current = null;
     }
+    if (meshRefreshTimerRef.current !== null) {
+      clearTimeout(meshRefreshTimerRef.current);
+      meshRefreshTimerRef.current = null;
+    }
+    setMeshSnapshot(undefined);
+    setMeshView({ kind: 'board' });
+    setMeshSpawnModalOpen(false);
     loadedTranscriptsRef.current.clear();
     setSelectedDispatchByRole({});
     setStage2RolePinned(false);
@@ -613,6 +690,11 @@ export function App() {
       void client.unsubscribeTask(selectedTaskId).catch(() => undefined);
     };
   }, [selectedTaskId, loadTaskDetails]);
+
+  const selectedTaskIsMesh =
+    selectedTask !== null &&
+    selectedTask.taskId === selectedTaskId &&
+    (selectedTask.meta.config.executionMode ?? 'workflow') === 'mesh';
 
   const stageAllowedRoles = useMemo<AgentRoleKey[]>(() => {
     if (activeTab === 'coordinator') return ['coordinator'];
@@ -691,6 +773,35 @@ export function App() {
       });
   }, [activeStageSession, selectedTaskId]);
 
+  // Fetch transcripts for live mesh member sessions when a mesh project is selected
+  useEffect(() => {
+    if (!selectedTaskIsMesh || !selectedTaskId) return;
+    const client = clientRef.current;
+    if (!client) return;
+    const meshSessions = sessions.filter((session) => isMeshSession(session));
+    for (const session of meshSessions) {
+      const dispatchId = session.dispatchId;
+      if (loadedTranscriptsRef.current.has(dispatchId)) continue;
+      loadedTranscriptsRef.current.add(dispatchId);
+      void client
+        .getSessionTranscript({
+          taskId: selectedTaskId,
+          dispatchId,
+          afterIndex: 0,
+        })
+        .then((res) => {
+          if (selectedTaskIdRef.current !== selectedTaskId) return;
+          setTranscriptsByDispatch((prev) => ({
+            ...prev,
+            [dispatchId]: mergeTranscriptEntries(prev[dispatchId] ?? [], res.entries),
+          }));
+        })
+        .catch(() => {
+          loadedTranscriptsRef.current.delete(dispatchId);
+        });
+    }
+  }, [selectedTaskIsMesh, selectedTaskId, sessions]);
+
   const handleChangeDaemonUrl = (newUrl: string) => {
     const cleaned = newUrl.trim();
     if (!cleaned) return;
@@ -717,6 +828,77 @@ export function App() {
     await refreshGlobalState();
     setSelectedTaskId(created.taskId);
     setActiveTab('stage1');
+  };
+
+  const handleMeshPost = async (payload: MeshComposerPayload): Promise<void> => {
+    if (!selectedTaskId) return;
+    const projectId = selectedTaskId;
+    const client = clientRef.current!;
+    const params: MeshPostParams = {
+      projectId,
+      channel: payload.channel,
+      body: payload.body,
+      ...(payload.subject ? { subject: payload.subject } : {}),
+      ...(payload.replyToMessageId ? { replyToMessageId: payload.replyToMessageId } : {}),
+      ...(payload.channel === 'direct' ? { to: payload.to } : {}),
+    };
+    await withBusy('mesh:post', () => client.meshPost(params));
+    await refreshMeshSnapshot(projectId).catch(() => undefined);
+  };
+
+  const handleMeshSpawn = async (input: MeshSpawnInput): Promise<void> => {
+    if (!selectedTaskId) return;
+    const projectId = selectedTaskId;
+    const client = clientRef.current!;
+    await withBusy('mesh:spawn', () =>
+      client.meshSpawnMember({
+        projectId,
+        agentId: input.agentId,
+        roleSummary: input.roleSummary,
+        brief: input.brief,
+        ...(input.harnessPresetId ? { harnessPresetId: input.harnessPresetId } : {}),
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+        ...(input.branchId ? { branchId: input.branchId } : {}),
+      }),
+    );
+    await refreshMeshSnapshot(projectId).catch(() => undefined);
+    if (selectedTaskIdRef.current === projectId) {
+      setMeshView({ kind: 'member', agentId: input.agentId });
+    }
+  };
+
+  const handleMeshStop = async (agentId: string): Promise<void> => {
+    if (!selectedTaskId) return;
+    const projectId = selectedTaskId;
+    const client = clientRef.current!;
+    await withBusy('mesh:stop', () =>
+      client.meshStopMember({ projectId, agentId, reason: '由用户停止' }),
+    );
+    await refreshMeshSnapshot(projectId).catch(() => undefined);
+  };
+
+  const handleMeshPause = async (): Promise<void> => {
+    if (!selectedTaskId) return;
+    const projectId = selectedTaskId;
+    const client = clientRef.current!;
+    await withBusy('mesh:pause', () => client.meshPause(projectId, '用户手动暂停'));
+    await refreshMeshSnapshot(projectId).catch(() => undefined);
+  };
+
+  const handleMeshResume = async (): Promise<void> => {
+    if (!selectedTaskId) return;
+    const projectId = selectedTaskId;
+    const client = clientRef.current!;
+    await withBusy('mesh:resume', () => client.meshResume(projectId));
+    await refreshMeshSnapshot(projectId).catch(() => undefined);
+  };
+
+  const handleMeshRefresh = () => {
+    if (!selectedTaskId) return;
+    void refreshMeshSnapshot(selectedTaskId).catch((err) => {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    });
   };
 
   const startStage1RunInBackground = (requirementPrompt?: string) => {
@@ -1631,6 +1813,14 @@ export function App() {
             selectedTaskId={selectedTaskId}
             onSelectTask={setSelectedTaskId}
             onOpenCreateModal={openCreateModal}
+            meshSelected={selectedTaskIsMesh}
+            meshSnapshot={selectedTaskIsMesh ? meshSnapshot : undefined}
+            meshView={meshView}
+            onSelectMeshView={setMeshView}
+            onOpenSpawnModal={() => setMeshSpawnModalOpen(true)}
+            onPauseMesh={handleMeshPause}
+            onResumeMesh={handleMeshResume}
+            meshBusy={busyAction?.startsWith('mesh:') ?? false}
           />
         )}
 
@@ -1678,6 +1868,22 @@ export function App() {
                       : undefined
                 }
               >
+                {selectedTaskIsMesh ? (
+                  <MeshWorkbench
+                    task={selectedTask}
+                    snapshot={meshSnapshot}
+                    view={meshView}
+                    onSelectView={setMeshView}
+                    transcriptsByDispatch={transcriptsByDispatch}
+                    onPostMessage={handleMeshPost}
+                    onStopMember={handleMeshStop}
+                    onPause={handleMeshPause}
+                    onResume={handleMeshResume}
+                    onRefresh={handleMeshRefresh}
+                    busy={busyAction?.startsWith('mesh:') ?? false}
+                  />
+                ) : (
+                  <>
                 <nav className="tabs-bar" aria-label="工作阶段切换">
                   <button
                     type="button"
@@ -1841,6 +2047,8 @@ export function App() {
                     onToggleOverviewCollapsed={() => setStageOverviewCollapsed((v) => !v)}
                   />
                 </div>
+                  </>
+                )}
               </div>
 
               {/* 4px Vertical Splitter between Stage/Chat and Code/Diff */}
@@ -1968,6 +2176,14 @@ export function App() {
             prev ? { ...prev, detectedHarnesses: result.detectedHarnesses } : prev,
           );
         }}
+      />
+
+      <MeshSpawnModal
+        open={meshSpawnModalOpen && selectedTaskIsMesh}
+        systemInfo={systemInfo}
+        existingAgentIds={meshSnapshot?.members.map((member) => member.agentId) ?? []}
+        onClose={() => setMeshSpawnModalOpen(false)}
+        onSubmit={handleMeshSpawn}
       />
 
       <AssistanceModal
