@@ -8,6 +8,9 @@ import {
   type AccuracyCaseResult,
   type AccuracyPolicy,
   type AccuracyResult,
+  type BaselineAccuracyStatus,
+  type BaselineBenchmarkResult,
+  type BaselineRevision,
   type BinaryInspectionResult,
   type FidelityRung,
   type FrozenSpecContract,
@@ -26,6 +29,12 @@ import {
   parseAscendSassDisassembly,
 } from './artifact-inspector.js';
 import { buildCaseManifest, type ManifestCase } from './case-manifest.js';
+import { buildPythonSealedBundleFromDir } from './python-baseline-harness.js';
+import {
+  computePythonSourceSha256,
+  isPythonCallableContract,
+  resolvePythonEntryPoint,
+} from './python-invocation.js';
 import { computeSourceSetSha256 } from './runner-driver.js';
 import type {
   AscendToolchainPort,
@@ -39,6 +48,7 @@ import type {
   InitProjectResult,
   ProfileRequest,
   ProfileResult,
+  RuntimeBaselineSpec,
   VerifyRequest,
   VerifyResult,
 } from './ports.js';
@@ -581,16 +591,22 @@ interface OptimizationSignals {
   explicitLatencyUs?: number;
 }
 
-function parseOptimizationSignals(files: readonly SourceFileEntry[]): OptimizationSignals {
+function parseOptimizationSignals(
+  files: readonly SourceFileEntry[],
+  comment: '//' | '#' = '//',
+): OptimizationSignals {
+  const mark = comment === '//' ? '\\/\\/' : '#';
   const combined = files.map((f) => f.content).join('\n');
-  const latencyMatch = /\/\/\s*MOCK_LATENCY_US\s*:\s*([0-9]+(?:\.[0-9]+)?)/.exec(combined);
+  const latencyMatch = new RegExp(
+    `${mark}\\s*MOCK_LATENCY_US\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)`,
+  ).exec(combined);
   const parsedLatency = latencyMatch?.[1] ? Number(latencyMatch[1]) : undefined;
 
   return {
-    doubleBuffer: /\/\/\s*OPT:\s*DOUBLE_BUFFER\b/.test(combined),
-    tilingAlign: /\/\/\s*OPT:\s*TILING_ALIGN\b/.test(combined),
-    pipelineOverlap: /\/\/\s*OPT:\s*PIPELINE_OVERLAP\b/.test(combined),
-    archRefactor: /\/\/\s*OPT:\s*ARCH_REFACTOR\b/.test(combined),
+    doubleBuffer: new RegExp(`${mark}\\s*OPT:\\s*DOUBLE_BUFFER\\b`).test(combined),
+    tilingAlign: new RegExp(`${mark}\\s*OPT:\\s*TILING_ALIGN\\b`).test(combined),
+    pipelineOverlap: new RegExp(`${mark}\\s*OPT:\\s*PIPELINE_OVERLAP\\b`).test(combined),
+    archRefactor: new RegExp(`${mark}\\s*OPT:\\s*ARCH_REFACTOR\\b`).test(combined),
     explicitLatencyUs:
       parsedLatency !== undefined && Number.isFinite(parsedLatency) && parsedLatency > 0
         ? parsedLatency
@@ -676,6 +692,12 @@ function computeMockProfiling(
   };
 }
 
+function mockRevisionLatencyUs(revision: BaselineRevision, candidateLatencyUs: number): number {
+  const seed = Number.parseInt(createHash('sha256').update(revision.revisionId).digest('hex').slice(0, 8), 16);
+  const factor = 0.8 + (seed % 1201) / 1000;
+  return Math.round(candidateLatencyUs * factor * 1000) / 1000;
+}
+
 /**
  * Deterministic mock implementation of AscendToolchainPort for Windows/macOS/CI development
  * without physical Ascend NPU hardware. Reuses real `evaluateDoubleGolden` and
@@ -702,6 +724,43 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
     const startedMs = this.now();
 
     const snakeName = toSnakeCase(req.contract.operatorName);
+    if (isPythonCallableContract(req.contract)) {
+      const entry = resolvePythonEntryPoint(req.contract);
+      const backendId = req.contract.executionPlan?.language.id ?? 'python';
+      const kernelRelPath = entry.sourceRelPath;
+      const filesToWrite: Array<{ relPath: string; content: string }> = [
+        {
+          relPath: kernelRelPath,
+          content: `"""${req.contract.operatorName} ${backendId} kernel (mock workspace)."""\n\n# [PLACEHOLDER: m0_kernel_architecture]\ndef ${entry.symbol}(inputs, outputs, attrs, *, stream=None):\n    raise NotImplementedError("mock ${backendId} kernel skeleton")\n`,
+        },
+      ];
+      await fs.mkdir(path.join(req.workDir, 'op_kernel'), { recursive: true });
+      const overwrite = req.overwrite ?? true;
+      const generatedFiles: string[] = [];
+      for (const file of filesToWrite) {
+        throwIfAborted(req.signal);
+        const absPath = path.join(req.workDir, file.relPath);
+        if (overwrite || !(await fileExists(absPath))) {
+          await fs.mkdir(path.dirname(absPath), { recursive: true });
+          await fs.writeFile(absPath, file.content, 'utf8');
+        }
+        generatedFiles.push(file.relPath);
+      }
+      return {
+        ok: true,
+        projectDir: req.workDir,
+        operatorName: req.contract.operatorName,
+        generatedFiles,
+        kernelSourceRelPath: kernelRelPath,
+        tilingHeaderRelPath: '',
+        cmakeRelPath: '',
+        invocationAdapter: 'python-callable',
+        entryPoint: entry.entryPoint,
+        durationMs: Math.max(1, this.now() - startedMs),
+        message: `Initialized ${backendId} (python-callable) mock project for ${req.contract.operatorName}`,
+      };
+    }
+
     const kernelRelPath = `op_kernel/${snakeName}.cpp`;
     const tilingRelPath = `op_host/${snakeName}_tiling.h`;
     const cmakeRelPath = 'CMakeLists.txt';
@@ -753,6 +812,9 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
   async build(req: BuildRequest): Promise<BuildResult> {
     throwIfAborted(req.signal);
     const startedMs = this.now();
+    if (req.contract && isPythonCallableContract(req.contract)) {
+      return this.buildPythonMock(req, startedMs);
+    }
 
     const kernelFiles = await collectDirFiles(req.workDir, 'op_kernel', ['.cpp', '.cc', '.c']);
     const hostFiles = await collectDirFiles(req.workDir, 'op_host', ['.h', '.hpp', '.cpp']);
@@ -818,6 +880,80 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
     };
   }
 
+  private async buildPythonMock(req: BuildRequest, startedMs: number): Promise<BuildResult> {
+    const entry = resolvePythonEntryPoint(req.contract!);
+    const sourceSha256 = await computePythonSourceSha256(req.workDir);
+    const files = await collectDirFiles(req.workDir, 'op_kernel', ['.py']);
+    const diagnostics: BuildDiagnostic[] = [];
+    if (sourceSha256 === undefined) {
+      diagnostics.push({
+        severity: 'error',
+        file: entry.sourceRelPath,
+        code: 'PYTHON_SOURCE_NOT_FOUND',
+        message: `No Python kernel sources found under ${path.join(req.workDir, 'op_kernel')}`,
+      });
+      return {
+        ok: false,
+        exitCode: 1,
+        durationMs: Math.max(1, this.now() - startedMs),
+        artifactKind: 'python-source',
+        diagnostics,
+        rawLog: `[mock-python-build] ERROR: ${diagnostics[0]!.message}`,
+        failureSource: 'candidate',
+      };
+    }
+    const combined = files.map((f) => f.content).join('\n');
+    const buildError = /#\s*MOCK_BUILD_ERROR(?:\s*:\s*(.+))?/.exec(combined);
+    if (buildError) {
+      diagnostics.push({
+        severity: 'error',
+        file: entry.sourceRelPath,
+        code: 'PYTHON_BUILD_ERROR',
+        message: buildError[1]?.trim() || 'Simulated python source build error',
+      });
+    } else if (!new RegExp(`def\\s+${entry.symbol}\\s*\\(`).test(combined)) {
+      diagnostics.push({
+        severity: 'error',
+        file: entry.sourceRelPath,
+        code: 'PYTHON_ENTRY_POINT_MISSING',
+        message: `Python entry point ${entry.symbol} is not defined`,
+      });
+    }
+    if (diagnostics.length > 0) {
+      return {
+        ok: false,
+        exitCode: 1,
+        durationMs: Math.max(1, this.now() - startedMs),
+        artifactKind: 'python-source',
+        diagnostics,
+        rawLog: `[mock-python-build] Build failed:\n${diagnostics.map((d) => `${d.file}: error [${d.code}]: ${d.message}`).join('\n')}`,
+        failureSource: 'candidate',
+      };
+    }
+    const buildOutDir = path.join(req.workDir, 'build');
+    await fs.mkdir(buildOutDir, { recursive: true });
+    const artifactPath = path.join(buildOutDir, 'multiops_python_manifest.json');
+    const manifest = {
+      kind: 'python-source',
+      backendId: req.contract!.executionPlan?.language.id ?? 'python',
+      entryPoint: entry.entryPoint,
+      sourceSha256,
+      files: files.map((f) => ({ path: f.relPath, sha256: createHash('sha256').update(f.content).digest('hex') })),
+    };
+    await fs.writeFile(artifactPath, JSON.stringify(manifest, null, 2), 'utf8');
+    return {
+      ok: true,
+      exitCode: 0,
+      durationMs: Math.max(1, this.now() - startedMs),
+      ccacheHitRate: 0,
+      artifactKind: 'python-source',
+      sourceSha256,
+      artifactPath,
+      diagnostics: [],
+      rawLog: `[mock-python-build] Build succeeded (${files.length} python file(s), sourceSha256=${sourceSha256.slice(0, 16)})`,
+    };
+  }
+
   async buildSealedRelease(
     req: BuildRequest,
     _opts?: { stripDebug?: boolean },
@@ -825,6 +961,38 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
     const build = await this.build(req);
     if (!build.ok) {
       return { ok: false, buildLog: build.rawLog, reason: 'Mock build failed' };
+    }
+    if (req.contract && isPythonCallableContract(req.contract)) {
+      const bundle = await buildPythonSealedBundleFromDir({
+        sourceDir: req.workDir,
+        contract: req.contract,
+        manifestSha256: req.contract.frozenFiles.manifestSha256,
+      });
+      if (!bundle.ok) {
+        return {
+          ok: false,
+          sealKind: 'source-bundle',
+          backendId: req.contract.executionPlan?.language.id ?? 'python',
+          buildLog: build.rawLog,
+          reason: bundle.reason,
+        };
+      }
+      const bundlePath = path.join(req.workDir, 'build', 'multiops_sealed_source_bundle.json');
+      await fs.mkdir(path.dirname(bundlePath), { recursive: true });
+      await fs.writeFile(bundlePath, bundle.bytes);
+      const entry = resolvePythonEntryPoint(req.contract);
+      return {
+        ok: true,
+        sealKind: 'source-bundle',
+        backendId: req.contract.executionPlan?.language.id ?? 'python',
+        sourceManifestSha256: bundle.bundle.frozenManifestSha256,
+        soPath: bundlePath,
+        soSha256: bundle.sha256,
+        soBytes: bundle.bytes.byteLength,
+        abiVersion: 'python-callable-1',
+        entryPoint: entry.entryPoint,
+        buildLog: `${build.rawLog}\n[mock-sealed] kind=source-bundle sourceSha256=${bundle.bundle.sourceSha256}`,
+      };
     }
     const soPath = path.join(req.workDir, 'build', 'libmultiops_op.so');
     await fs.mkdir(path.dirname(soPath), { recursive: true });
@@ -848,6 +1016,10 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
     soPath: string,
     opts?: { allowDisasm?: boolean },
   ): Promise<BinaryInspectionResult> {
+    const ext = path.extname(soPath).toLowerCase();
+    if (ext === '.py' || path.basename(soPath).includes('source_bundle')) {
+      return buildWaivedBinaryInspection('Python source artifact has no binary disassembly', 'none');
+    }
     if (opts?.allowDisasm === false) {
       return buildWaivedBinaryInspection('Disassembly disabled by caller', 'none');
     }
@@ -911,6 +1083,9 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
   async verifyAccuracyAndMemory(req: VerifyRequest): Promise<VerifyResult> {
     throwIfAborted(req.signal);
     const startedMs = this.now();
+    if (isPythonCallableContract(req.contract)) {
+      return this.verifyPythonMock(req, startedMs);
+    }
 
     const kernelFiles = await collectDirFiles(req.workDir, 'op_kernel', ['.cpp', '.cc', '.c']);
     if (kernelFiles.length === 0) {
@@ -1003,9 +1178,361 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
     };
   }
 
+  private async verifyPythonMock(req: VerifyRequest, startedMs: number): Promise<VerifyResult> {
+    const files = await collectDirFiles(req.workDir, 'op_kernel', ['.py']);
+    const sourceSha256 = await computePythonSourceSha256(req.workDir);
+    const backendId = req.contract.executionPlan?.language.id ?? 'python';
+    const entry = resolvePythonEntryPoint(req.contract);
+    const isSmoke = req.smokeOnly === true || req.maxRung === 'rung1_smoke';
+    const achievedRung: FidelityRung = isSmoke ? 'rung1_smoke' : 'rung2_full_verify';
+    const manifestCases = await loadMockFrozenCases(req);
+    const expectedCaseIds = manifestCases?.map((c) => c.caseId) ?? [];
+    if (sourceSha256 === undefined) {
+      const reason = `No Python kernel sources found under ${path.join(req.workDir, 'op_kernel')}`;
+      const accuracy: AccuracyResult = {
+        passed: false,
+        cases: [],
+        worstMaxRelError: 0,
+        worstMaxAbsError: 0,
+        worstRmse: 0,
+        worstAbsErrorBalance: 0,
+        failedCaseIds: [],
+        executedCaseIds: [],
+        toolFailure: false,
+        error: reason,
+      };
+      return {
+        ok: false,
+        accuracy,
+        sanitizer: {
+          passed: false,
+          zeroError: false,
+          issueCount: 1,
+          issues: [{ kind: 'other', message: reason }],
+          rawSummary: reason,
+          completed: false,
+          executedCaseIds: [],
+        },
+        achievedRung,
+        durationMs: Math.max(1, this.now() - startedMs),
+        rawLog: `[mock-python-verify] ${reason}`,
+        failureSource: 'candidate',
+        failurePhase: 'verify',
+        verificationEvidence: {
+          schemaVersion: '1.0',
+          accuracy: {
+            status: 'failed',
+            expectedCaseIds,
+            executedCaseIds: [],
+            exitCode: 1,
+            device: 'mock',
+            backendId,
+            invocationAdapter: 'python-callable',
+            artifactKind: 'python-source',
+            manifestSha256: req.contract.frozenFiles.manifestSha256,
+            toolFailure: false,
+            failureReason: reason,
+          },
+        },
+      };
+    }
+    const combined = files.map((f) => f.content).join('\n');
+    const hasError = /#\s*MOCK_ACCURACY_FAIL(?:\s*:\s*(.+))?/.exec(combined);
+    const injection: AccuracyInjectionMode = {
+      fail: hasError !== null || !new RegExp(`def\\s+${entry.symbol}\\s*\\(`).test(combined),
+      injectNan: hasError?.[1]?.toLowerCase().includes('nan') === true,
+    };
+    const { accuracy: accuracy0, executedCaseIds } = evaluateCasesWithDoubleGolden(
+      req.contract.accuracyPolicy,
+      injection,
+      isSmoke,
+      manifestCases,
+    );
+    const accuracy: AccuracyResult = {
+      ...accuracy0,
+      sourceSha256,
+      invocationAdapter: 'python-callable',
+      backendId,
+      runtimeFingerprint: `mock:${backendId}`,
+    };
+    const sanitizerUnavailable = req.contract.executionPlan?.sanitizer.mode === 'unavailable';
+    const skipSanitizer = isSmoke || req.skipSanitizer === true || req.runSanitizer === false || sanitizerUnavailable;
+    const sanitizer: SanitizerResult = sanitizerUnavailable
+      ? {
+          passed: true,
+          zeroError: true,
+          issueCount: 0,
+          issues: [],
+          rawSummary: `msSanitizer not applicable: ${req.contract.executionPlan?.sanitizer.reason ?? backendId}`,
+          completed: false,
+          executedCaseIds: [],
+          applicable: false,
+        }
+      : skipSanitizer
+        ? {
+            passed: true,
+            zeroError: true,
+            issueCount: 0,
+            issues: [],
+            rawSummary: 'msSanitizer skipped by request',
+            completed: false,
+            executedCaseIds: [],
+          }
+        : {
+            ...parseSanitizerResult(files),
+            completed: true,
+            completedSummary: 'Mock python sanitizer unavailable (plan required)',
+            executedCaseIds: [...executedCaseIds],
+            passed: false,
+            zeroError: false,
+          };
+    const sanitizerOk = req.contract.accuracyPolicy.requireSanitizerZeroError
+      ? sanitizer.zeroError && sanitizer.passed
+      : sanitizer.passed;
+    const ok = accuracy.passed && sanitizerOk;
+    const verificationEvidence: VerificationEvidence = {
+      schemaVersion: '1.0',
+      accuracy: {
+        status: accuracy.passed ? 'passed' : 'failed',
+        expectedCaseIds,
+        executedCaseIds,
+        exitCode: 0,
+        device: 'mock',
+        sourceSha256,
+        manifestSha256: req.contract.frozenFiles.manifestSha256,
+        backendId,
+        invocationAdapter: 'python-callable',
+        artifactKind: 'python-source',
+        runtimeFingerprint: `mock:${backendId}`,
+        measurementMethod: 'isolated_python_worker',
+        toolFailure: false,
+      },
+      sanitizer: {
+        status: sanitizerUnavailable
+          ? 'not_applicable'
+          : skipSanitizer
+            ? 'skipped'
+            : sanitizer.zeroError
+              ? 'passed'
+              : 'failed',
+        expectedCaseIds,
+        executedCaseIds: sanitizer.executedCaseIds ?? [],
+        exitCode: 0,
+        device: 'mock',
+        sourceSha256,
+        manifestSha256: req.contract.frozenFiles.manifestSha256,
+        backendId,
+        invocationAdapter: 'python-callable',
+        artifactKind: 'python-source',
+        runtimeFingerprint: `mock:${backendId}`,
+        applicability: sanitizerUnavailable ? 'unavailable' : 'required',
+        toolFailure: false,
+        ...(sanitizerUnavailable
+          ? { completedSummary: `not applicable: ${req.contract.executionPlan?.sanitizer.reason ?? backendId}` }
+          : {}),
+      },
+    };
+    const deviceTag = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? 'mock';
+    return {
+      ok,
+      accuracy,
+      sanitizer,
+      achievedRung,
+      durationMs: Math.max(1, this.now() - startedMs),
+      rawLog:
+        `[mock-python-verify][NPU=${deviceTag}][rung=${achievedRung}][backend=${backendId}] ` +
+        `sourceSha256=${sourceSha256.slice(0, 16)} passed=${accuracy.passed} sanitizer=${sanitizerUnavailable ? 'not_applicable' : skipSanitizer ? 'skipped' : sanitizer.zeroError ? 'passed' : 'failed'}`,
+      verificationEvidence,
+      failureSource: ok ? undefined : 'candidate',
+    };
+  }
+
+  private mockBaselineBenchmarks(
+    req: ProfileRequest,
+    backendId: string,
+    candidateLatencyUs: number,
+  ): BaselineBenchmarkResult[] | undefined {
+    const specs = req.competitorBaselines ?? [];
+    if (specs.length === 0) {
+      return undefined;
+    }
+    const cache = req.baselineAccuracyCache ?? {};
+    const repeatRuns = Math.max(1, req.repeatRuns ?? 5);
+    const jitterPattern = [-0.012, -0.004, 0, 0.006, 0.014];
+    return specs.map((spec): BaselineBenchmarkResult => {
+      const revision = spec.revision;
+      const cached = cache[revision.revisionId];
+      const accuracyStatus: BaselineAccuracyStatus = cached?.status ?? 'unverified';
+      const common = {
+        baselineId: revision.baselineId,
+        revisionId: revision.revisionId,
+        label: revision.label,
+        kind: revision.kind,
+        candidateLatencyUs,
+        accuracyStatus,
+        ...(cached?.note !== undefined ? { accuracyNote: cached.note } : {}),
+      };
+      if (revision.kind === 'recorded') {
+        const recorded = revision.recordedLatencyUs;
+        if (recorded === undefined || !(recorded > 0)) {
+          return {
+            ...common,
+            status: 'error',
+            samplesUs: [],
+            confirmed: false,
+            evidenceKind: 'paired',
+            error: 'recorded baseline has no positive latencyUs',
+          };
+        }
+        return {
+          ...common,
+          status: 'recorded',
+          samplesUs: [],
+          confirmed: false,
+          evidenceKind: 'recorded',
+          latencyUs: recorded,
+          speedupVsBaseline: recorded / candidateLatencyUs,
+          measurementMethod: 'recorded',
+        };
+      }
+      const latencyUs = revision.recordedLatencyUs ?? mockRevisionLatencyUs(revision, candidateLatencyUs);
+      const samplesUs = Array.from({ length: repeatRuns }, (_unused, i) => {
+        const jitter = jitterPattern[i % jitterPattern.length] ?? 0;
+        return Math.round(latencyUs * (1 + jitter) * 1000) / 1000;
+      });
+      return {
+        ...common,
+        status: 'measured',
+        samplesUs,
+        confirmed: true,
+        evidenceKind: 'paired',
+        latencyUs,
+        speedupVsBaseline: latencyUs / candidateLatencyUs,
+        order: ['candidate', 'baseline'],
+        measurementMethod: 'mock_paired_worker',
+        runtimeFingerprint: `mock:${backendId}`,
+        baselineRuntimeFingerprint: `mock:${revision.runtimeProfileId ?? revision.baselineId}`,
+      };
+    });
+  }
+
+  private async benchmarkPythonMock(req: ProfileRequest, startedMs: number): Promise<ProfileResult> {
+    const files = await collectDirFiles(req.workDir, 'op_kernel', ['.py']);
+    const sourceSha256 = await computePythonSourceSha256(req.workDir);
+    if (files.length === 0 || sourceSha256 === undefined) {
+      throw new Error(`Cannot profile: no python sources found in ${path.join(req.workDir, 'op_kernel')}`);
+    }
+
+    const backendId = req.contract.executionPlan?.language.id ?? 'python';
+    const entry = resolvePythonEntryPoint(req.contract);
+    const pPeak = req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec;
+    const bPeak = req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec;
+    const theoreticalFloorUs = Math.max(
+      1.0,
+      Math.max(
+        req.contract.theoreticalCost.ops / pPeak,
+        req.contract.theoreticalCost.minBytes / bPeak,
+      ) * 1e6,
+    );
+    const defaultBaseUs = Math.round(theoreticalFloorUs * 5.0 * 1000) / 1000;
+
+    const optSignals = parseOptimizationSignals(files, '#');
+    const profiling = computeMockProfiling(
+      optSignals,
+      req.contract.theoreticalCost.dominantUnit,
+      defaultBaseUs,
+    );
+
+    const tBaseUs = req.baselineLatencyUs ?? defaultBaseUs;
+    const tFirstUs = req.firstCandidateLatencyUs ?? defaultBaseUs;
+    const roofline = computeRooflineMetrics({
+      ops: req.contract.theoreticalCost.ops,
+      minBytes: req.contract.theoreticalCost.minBytes,
+      tBaseUs,
+      tFirstUs,
+      tBestUs: profiling.medianLatencyUs,
+      pPeakOpsPerSec: pPeak,
+      bPeakBytesPerSec: bPeak,
+    });
+
+    const warmupRuns = req.warmupRuns ?? 2;
+    const repeatRuns = req.repeatRuns ?? 5;
+    const jitterPattern = [-0.015, -0.005, 0, 0.008, 0.02];
+    const samplesUs: number[] = [];
+    for (let i = 0; i < repeatRuns; i += 1) {
+      const jitter = jitterPattern[i % jitterPattern.length] ?? 0;
+      samplesUs.push(Math.round(profiling.medianLatencyUs * (1 + jitter) * 1000) / 1000);
+    }
+
+    const manifestCases = await loadMockFrozenCases(req);
+    const expectedCaseIds = manifestCases?.map((c) => c.caseId) ?? [];
+    const primaryCaseId =
+      manifestCases?.find((c) => c.category === 'normal')?.caseId ??
+      manifestCases?.[0]?.caseId;
+    const caseMediansUs = Object.fromEntries(
+      expectedCaseIds.map((id) => [id, profiling.medianLatencyUs]),
+    );
+    const baselineBenchmarks = this.mockBaselineBenchmarks(
+      req,
+      backendId,
+      profiling.medianLatencyUs,
+    );
+    const deviceTag = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? 'mock';
+
+    return {
+      ok: true,
+      profiling,
+      roofline,
+      samplesUs,
+      timing: {
+        protocolVersion: 'python-callable-1',
+        method: 'mock_host_sync',
+        ...(primaryCaseId !== undefined ? { primaryCaseId } : {}),
+        samplesUs,
+        caseMediansUs,
+        warmupRuns,
+        repeatRuns,
+      },
+      perCaseLatenciesUs: caseMediansUs,
+      primaryShapeLatencyUs: profiling.medianLatencyUs,
+      achievedRung: 'rung3_profile',
+      warmupRuns,
+      repeatRuns,
+      durationMs: Math.max(1, this.now() - startedMs),
+      rawLog:
+        `[mock-python-msprof][NPU=${deviceTag}][backend=${backendId}][entry=${entry.entryPoint}] ` +
+        `median=${profiling.medianLatencyUs}us speedup=${roofline.speedup.toFixed(3)}x ` +
+        `etaHw=${roofline.etaHw.toFixed(3)} bottleneck=${profiling.primaryBottleneck}`,
+      ...(baselineBenchmarks !== undefined ? { baselineBenchmarks } : {}),
+      verificationEvidence: {
+        schemaVersion: '1.0',
+        profiling: {
+          status: 'passed',
+          expectedCaseIds,
+          executedCaseIds: expectedCaseIds,
+          exitCode: 0,
+          device: 'mock',
+          sourceSha256,
+          manifestSha256: req.contract.frozenFiles.manifestSha256,
+          artifactKind: 'python-source',
+          backendId,
+          invocationAdapter: 'python-callable',
+          runtimeFingerprint: `mock:${backendId}`,
+          measurementMethod: 'mock_host_sync',
+          toolFailure: false,
+          validMeasurements: true,
+          measuredCaseIds: expectedCaseIds,
+        },
+      },
+    };
+  }
+
   async benchmarkAndProfile(req: ProfileRequest): Promise<ProfileResult> {
     throwIfAborted(req.signal);
     const startedMs = this.now();
+    if (isPythonCallableContract(req.contract)) {
+      return this.benchmarkPythonMock(req, startedMs);
+    }
 
     const kernelFiles = await collectDirFiles(req.workDir, 'op_kernel', ['.cpp', '.cc', '.c']);
     if (kernelFiles.length === 0) {
@@ -1064,6 +1591,11 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
     const primaryCaseId =
       manifestCases?.find((c) => c.category === 'normal')?.caseId ??
       manifestCases?.[0]?.caseId;
+    const baselineBenchmarks = this.mockBaselineBenchmarks(
+      req,
+      req.contract.executionPlan?.language.id ?? 'ascendc',
+      profiling.medianLatencyUs,
+    );
     return {
       ok: true,
       profiling,
@@ -1085,6 +1617,7 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
       repeatRuns,
       durationMs: Math.max(1, this.now() - startedMs),
       rawLog,
+      ...(baselineBenchmarks !== undefined ? { baselineBenchmarks } : {}),
       verificationEvidence: {
         schemaVersion: '1.0',
         profiling: {
@@ -1114,6 +1647,7 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
     const build = await this.build({
       workDir: req.cleanDir,
       operatorName: req.contract.operatorName,
+      contract: req.contract,
       clean: true,
       useCcache: false,
       timeoutMs: req.timeoutMs,
@@ -1182,6 +1716,12 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
       repeatRuns: req.repeatRuns,
       timeoutMs: req.timeoutMs,
       deviceEnv: req.deviceEnv,
+      ...(req.competitorBaselines !== undefined
+        ? { competitorBaselines: req.competitorBaselines }
+        : {}),
+      ...(req.baselineAccuracyCache !== undefined
+        ? { baselineAccuracyCache: req.baselineAccuracyCache }
+        : {}),
       signal: req.signal,
     });
 

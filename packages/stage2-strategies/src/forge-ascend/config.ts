@@ -37,8 +37,6 @@ const BaseForgeAscendConfigSchema = z.object({
   maxBranchesK: z.number().int().positive().default(4),
   maxTotalRounds: z.number().int().positive().default(12),
   localEvalQuotaPerRound: z.number().int().positive().default(4),
-  leaderTimeoutMs: z.number().int().positive().default(180_000),
-  subagentTimeoutMs: z.number().int().positive().default(240_000),
   pPeakOpsPerSec: z
     .number()
     .positive()

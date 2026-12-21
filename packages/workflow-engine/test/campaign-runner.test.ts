@@ -138,14 +138,14 @@ describe('Forge cross-generation campaign runner', () => {
     await fs.rm(taskDir, { recursive: true, force: true }).catch(() => undefined);
   });
 
-  it('stops before the next generation when the reserve threshold would starve promotion', async () => {
-    let runs = 0;
+  it('runs every configured generation even when usage exceeds advisory budget ceilings', async () => {
+    const inputs: CampaignGenerationInput[] = [];
     const result = await runForgeCampaign({
       taskId: 'task-campaign-budget',
-      budgetLimit: { maxEvals: 10, maxWallClockMs: 300_000, maxBranchesK: 4 },
+      budgetLimit: { maxEvals: 10, maxWallClockMs: 100, maxBranchesK: 4 },
       campaignBudget: { maxGenerations: 3 },
       runGeneration: async (input) => {
-        runs += 1;
+        inputs.push(input);
         return {
           outcome: candidateOutcome('task-campaign-budget', input.genId),
           bestCandidateRef: `refs/candidates/${input.genId}`,
@@ -155,11 +155,48 @@ describe('Forge cross-generation campaign runner', () => {
           wallClockMs: 5000,
         };
       },
+      buildSealedRelease: async ({ genId }): Promise<SealedBuildResult> => ({
+        ok: true,
+        soPath: `/tmp/${genId}/libmultiops_op.so`,
+        soSha256: `${genId}-sha`.padEnd(64, '0'),
+        soBytes: 128,
+        abiVersion: '2',
+        entryPoint: 'kernel',
+        buildLog: 'ok',
+      }),
+      sealGeneration: async (input) => seedSealed(input.genId),
+      benchmarkAgainstSealed: async () => ({ paired: paired(1.5) }),
     });
-    expect(runs).toBe(1);
-    expect(result.state.generations).toHaveLength(1);
-    expect(result.state.stopReason).toBe('budget_reserve_threshold');
-    expect(result.state.status).toBe('stopped');
+    expect(inputs.map((entry) => entry.genIndex)).toEqual([0, 1, 2]);
+    expect(result.state.generations).toHaveLength(3);
+    expect(result.state.generations.map((entry) => entry.evalsUsed)).toEqual([8, 8, 8]);
+    expect(result.state.status).toBe('completed');
+    expect(result.state.stopReason).toBe('max_generations_reached');
+  });
+
+  it('preserves the generation stopOutcome when no candidate is ready', async () => {
+    const taskDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-campaign-stop-'));
+    const escalated: Stage2Outcome = {
+      kind: 'escalated_to_coordinator',
+      feedbackId: 'fb-gen-1',
+      fromRole: 'stage2_subagent',
+      category: 'test_manifest',
+      reason: 'Manifest output shapes mismatch input T',
+      suggestedActions: ['Reopen Stage 1 and add outputShapes'],
+    };
+    const result = await runForgeCampaign({
+      taskId: 'task-campaign-stop-outcome',
+      campaignBudget: { maxGenerations: 2 },
+      runGeneration: async () => ({
+        outcome: escalated,
+        evalsUsed: 1,
+        wallClockMs: 50,
+      }),
+    });
+    expect(result.state.stopReason).toBe('no_candidate_ready');
+    expect(result.stopOutcome).toEqual(escalated);
+    expect(result.bestOutcome).toBeUndefined();
+    await fs.rm(taskDir, { recursive: true, force: true }).catch(() => undefined);
   });
 
   it('supports warm-start mode and remains backward compatible at maxGenerations=1', async () => {

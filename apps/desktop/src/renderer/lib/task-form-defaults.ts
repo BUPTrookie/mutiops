@@ -2,7 +2,7 @@
  * Pure form-state helpers shared by `CreateTaskModal` and `App`.
  *
  * Opening the modal refreshes `system.info` asynchronously. Skill overview, preset list and
- * local harness detection may be merged globally; daemon defaults for roles/budget may fill a
+ * local harness detection may be merged globally; daemon defaults for roles may fill a
  * form only while the corresponding user edit flag is clean.
  */
 
@@ -32,18 +32,6 @@ const LOCAL_HARNESS_PREFERENCE = [
   'antigravity',
   'opencode',
 ] as const;
-
-export interface BudgetFormValues {
-  maxEvals: number;
-  maxBranchesK: number;
-  maxWallClockSec: number;
-}
-
-export interface BudgetDefaults {
-  maxEvals: number;
-  maxBranchesK: number;
-  maxWallClockMs: number;
-}
 
 export interface StageSkillRefreshable {
   stageSkills: unknown;
@@ -120,32 +108,4 @@ export function mergeRoleDefaults<K extends string>(
     next[role] = { presetId, model, reasoningEffort };
   }
   return next;
-}
-
-export function budgetFromDefaults(defaults: BudgetDefaults): BudgetFormValues {
-  return {
-    maxEvals: defaults.maxEvals,
-    maxBranchesK: defaults.maxBranchesK,
-    maxWallClockSec: Math.round(defaults.maxWallClockMs / 1000),
-  };
-}
-
-export interface LateSystemInfoApplication<K extends string> {
-  roles: Record<K, RoleFormValue>;
-  budget: BudgetFormValues;
-  rolesEdited: boolean;
-  budgetEdited: boolean;
-}
-
-/** Apply a late `system.info` without overwriting fields the user already edited. */
-export function applyLateSystemInfo<K extends string>(
-  state: LateSystemInfoApplication<K>,
-  incoming: { bindings: readonly RoleBindingDefaults[]; budget: BudgetDefaults },
-): LateSystemInfoApplication<K> {
-  return {
-    roles: mergeRoleDefaults(state.roles, incoming.bindings, state.rolesEdited),
-    budget: state.budgetEdited ? state.budget : budgetFromDefaults(incoming.budget),
-    rolesEdited: state.rolesEdited,
-    budgetEdited: state.budgetEdited,
-  };
 }

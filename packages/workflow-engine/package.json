@@ -19,6 +19,7 @@
   "dependencies": {
     "@multiops/ascend-toolchain": "*",
     "@multiops/contracts": "*",
+    "@multiops/kernel-language": "*",
     "@multiops/rag-engine": "*",
     "@multiops/stage1-design": "*",
     "@multiops/stage2-spi": "*",

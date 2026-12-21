@@ -3,6 +3,7 @@ import fs, { constants as fsConstants } from 'node:fs/promises';
 import path from 'node:path';
 import {
   buildCaseManifest,
+  computePythonSourceSha256,
   computeSourceSetSha256,
   DEFAULT_ASCEND_910B_BPEAK_BYTES_PER_SEC,
   DEFAULT_ASCEND_910B_PPEAK_OPS_PER_SEC,
@@ -17,8 +18,10 @@ import {
   RejectionDiagnosticSchema,
   type AntiPatternDraft,
   type CandidateMetrics,
+  type CaseExecutionEvidence,
   type Dtype,
   type EnvironmentFingerprint,
+  type ExecutionPlan,
   type FailureClass,
   type FrozenSpecContract,
   type PrimaryBottleneck,
@@ -220,6 +223,10 @@ interface EvidenceGateOutcome {
  * - msSanitizer must report a recognized completion summary and an executed case list;
  * - the `.so` fingerprint bound into the evidence must match the artifact Stage 3 built.
  * Missing, skipped or `unavailable` evidence fails closed and never satisfies Stage 3.
+ *
+ * A frozen `python-callable` execution plan replaces the `.so`/ABI identity checks with
+ * source-set identity: backend id, adapter, artifact kind and runtime fingerprint must all
+ * agree with the plan across stages.
  */
 async function evaluateVerificationEvidence(params: {
   evidence: VerificationEvidence | undefined;
@@ -236,6 +243,7 @@ async function evaluateVerificationEvidence(params: {
   verifyRan: boolean;
   verifyFailed: boolean;
   sanitizerFailed: boolean;
+  plan: ExecutionPlan | undefined;
 }): Promise<EvidenceGateOutcome> {
   const {
     evidence,
@@ -252,9 +260,16 @@ async function evaluateVerificationEvidence(params: {
     verifyRan,
     verifyFailed,
     sanitizerFailed,
+    plan,
   } = params;
   const gates: RejectionGate[] = [];
   let toolFailureReason: string | undefined;
+  const rejectEvidence = (reason: string): void => {
+    gates.push('verification_evidence');
+    toolFailureReason = toolFailureReason ?? reason;
+  };
+  const pythonPlan =
+    plan !== undefined && plan.invocation.adapter === 'python-callable' ? plan : undefined;
 
   if (!verifyRan) {
     if (buildOk) {
@@ -269,57 +284,104 @@ async function evaluateVerificationEvidence(params: {
     };
   }
 
-  const normalCandidates = [
-    await sha256OfFile(path.join(cleanDir, '.multiops-runner', 'driver', 'build', 'libmultiops_op.so')),
-    await sha256OfFile(artifactPath),
-  ].filter((sha): sha is string => sha !== undefined);
-  const sanitizerCandidates = [
-    await sha256OfFile(
-      path.join(cleanDir, '.multiops-runner', 'driver', 'build_san', 'libmultiops_op.so'),
-    ),
-  ].filter((sha): sha is string => sha !== undefined);
-  const compareSha = (
-    bound: string | undefined,
-    candidates: readonly string[],
-    role: string,
-  ): void => {
-    if (bound === undefined) {
-      if (requireRealEvidence) {
-        gates.push('verification_evidence');
-        toolFailureReason = toolFailureReason ?? `${role} evidence is missing the artifact SHA-256`;
-      }
-      return;
-    }
-    if (candidates.length > 0 && !candidates.includes(bound)) {
-      gates.push('verification_evidence');
-      toolFailureReason =
-        toolFailureReason ?? `${role} artifact SHA-256 does not match the runner-built artifact`;
-    }
-  };
-  compareSha(evidence?.accuracy?.artifactSha256, normalCandidates, 'accuracy');
-  compareSha(evidence?.sanitizer?.artifactSha256, sanitizerCandidates, 'sanitizer');
-  compareSha(evidence?.profiling?.artifactSha256, normalCandidates, 'profiling');
-  if (requireRealEvidence && normalCandidates.length === 0) {
-    gates.push('verification_evidence');
-    toolFailureReason = toolFailureReason ?? 'no runner-built binary is available to re-check';
-  }
-  if (requireRealEvidence && sanitizerCandidates.length === 0) {
-    gates.push('verification_evidence');
-    toolFailureReason =
-      toolFailureReason ?? 'no runner-built sanitizer binary is available to re-check';
-  }
-  if (requireRealEvidence) {
-    const artifactFiles: Array<[string, string]> = [
-      ['normal', path.join(cleanDir, '.multiops-runner', 'driver', 'build', 'libmultiops_op.so')],
-      [
-        'sanitizer',
-        path.join(cleanDir, '.multiops-runner', 'driver', 'build_san', 'libmultiops_op.so'),
-      ],
+  if (pythonPlan !== undefined) {
+    const stages: Array<[string, CaseExecutionEvidence | undefined]> = [
+      ['accuracy', evidence?.accuracy],
+      ['sanitizer', evidence?.sanitizer],
+      ['profiling', evidence?.profiling],
     ];
-    for (const [role, target] of artifactFiles) {
-      if ((await fileSize(target)) === 0) {
-        gates.push('verification_evidence');
-        toolFailureReason = toolFailureReason ?? `${role} built artifact is zero bytes`;
+    const fingerprints = new Set<string>();
+    for (const [role, stage] of stages) {
+      if (stage === undefined) {
+        continue;
+      }
+      if (
+        stage.invocationAdapter !== undefined &&
+        stage.invocationAdapter !== 'python-callable'
+      ) {
+        rejectEvidence(`${role} evidence reports adapter "${stage.invocationAdapter}" but the frozen plan is python-callable`);
+      }
+      if (stage.artifactKind !== undefined && stage.artifactKind !== 'python-source') {
+        rejectEvidence(`${role} evidence binds artifact kind "${stage.artifactKind}" but the frozen plan seals python-source`);
+      }
+      if (stage.backendId !== undefined && stage.backendId !== pythonPlan.language.id) {
+        rejectEvidence(`${role} evidence reports backend "${stage.backendId}" but the frozen plan selects "${pythonPlan.language.id}"`);
+      }
+      if (
+        stage.runtimeFingerprint !== undefined &&
+        stage.runtimeFingerprint.trim().length === 0
+      ) {
+        rejectEvidence(`${role} evidence reports an empty runtime fingerprint`);
+      }
+      if (requireRealEvidence) {
+        if (stage.invocationAdapter === undefined) {
+          rejectEvidence(`${role} evidence is missing the invocation adapter`);
+        }
+        if (stage.artifactKind === undefined) {
+          rejectEvidence(`${role} evidence is missing the artifact kind`);
+        }
+        if (stage.backendId === undefined) {
+          rejectEvidence(`${role} evidence is missing the backend id`);
+        }
+        if (stage.runtimeFingerprint === undefined || stage.runtimeFingerprint.trim().length === 0) {
+          rejectEvidence(`${role} evidence is missing the runtime fingerprint`);
+        }
+      }
+      if (stage.runtimeFingerprint !== undefined) {
+        fingerprints.add(stage.runtimeFingerprint);
+      }
+    }
+    if (fingerprints.size > 1) {
+      rejectEvidence(
+        `verification stages report inconsistent runtime fingerprints [${[...fingerprints].join(', ')}]`,
+      );
+    }
+  } else {
+    const normalCandidates = [
+      await sha256OfFile(path.join(cleanDir, '.multiops-runner', 'driver', 'build', 'libmultiops_op.so')),
+      await sha256OfFile(artifactPath),
+    ].filter((sha): sha is string => sha !== undefined);
+    const sanitizerCandidates = [
+      await sha256OfFile(
+        path.join(cleanDir, '.multiops-runner', 'driver', 'build_san', 'libmultiops_op.so'),
+      ),
+    ].filter((sha): sha is string => sha !== undefined);
+    const compareSha = (
+      bound: string | undefined,
+      candidates: readonly string[],
+      role: string,
+    ): void => {
+      if (bound === undefined) {
+        if (requireRealEvidence) {
+          rejectEvidence(`${role} evidence is missing the artifact SHA-256`);
+        }
+        return;
+      }
+      if (candidates.length > 0 && !candidates.includes(bound)) {
+        rejectEvidence(`${role} artifact SHA-256 does not match the runner-built artifact`);
+      }
+    };
+    compareSha(evidence?.accuracy?.artifactSha256, normalCandidates, 'accuracy');
+    compareSha(evidence?.sanitizer?.artifactSha256, sanitizerCandidates, 'sanitizer');
+    compareSha(evidence?.profiling?.artifactSha256, normalCandidates, 'profiling');
+    if (requireRealEvidence && normalCandidates.length === 0) {
+      rejectEvidence('no runner-built binary is available to re-check');
+    }
+    if (requireRealEvidence && sanitizerCandidates.length === 0) {
+      rejectEvidence('no runner-built sanitizer binary is available to re-check');
+    }
+    if (requireRealEvidence) {
+      const artifactFiles: Array<[string, string]> = [
+        ['normal', path.join(cleanDir, '.multiops-runner', 'driver', 'build', 'libmultiops_op.so')],
+        [
+          'sanitizer',
+          path.join(cleanDir, '.multiops-runner', 'driver', 'build_san', 'libmultiops_op.so'),
+        ],
+      ];
+      for (const [role, target] of artifactFiles) {
+        if ((await fileSize(target)) === 0) {
+          rejectEvidence(`${role} built artifact is zero bytes`);
+        }
       }
     }
   }
@@ -336,6 +398,7 @@ async function evaluateVerificationEvidence(params: {
       toolFailureReason ?? 'verification evidence is missing a frozen manifest SHA-256 for a stage';
   }
   if (
+    pythonPlan === undefined &&
     requireRealEvidence &&
     [
       evidence?.accuracy?.artifactSha256,
@@ -372,7 +435,13 @@ async function evaluateVerificationEvidence(params: {
     evidence?.sanitizer?.abiVersion,
     evidence?.profiling?.abiVersion,
   ];
-  if (requireRealEvidence && abiVersions.some((v) => v === undefined)) {
+  if (pythonPlan !== undefined && abiVersions.some((v) => v !== undefined)) {
+    rejectEvidence('python-callable evidence must not bind an Ascend C ABI version');
+  } else if (
+    pythonPlan === undefined &&
+    requireRealEvidence &&
+    abiVersions.some((v) => v === undefined)
+  ) {
     gates.push('verification_evidence');
     toolFailureReason = toolFailureReason ?? 'verification evidence is missing the actual ABI version';
   } else {
@@ -399,7 +468,10 @@ async function evaluateVerificationEvidence(params: {
       evidence?.accuracy?.sourceSha256 ??
       evidence?.sanitizer?.sourceSha256 ??
       evidence?.profiling?.sourceSha256;
-    const actualSourceSha = await computeSourceSetSha256(cleanSourceDir);
+    const actualSourceSha =
+      pythonPlan !== undefined
+        ? await computePythonSourceSha256(cleanSourceDir)
+        : await computeSourceSetSha256(cleanSourceDir);
     const presentSourceShas = stageSourceShas.filter(
       (entry): entry is [string, string] => entry[1] !== undefined,
     );
@@ -531,32 +603,52 @@ async function evaluateVerificationEvidence(params: {
     gates.push('verification_evidence');
     toolFailureReason = toolFailureReason ?? 'full verify produced no sanitizer evidence';
   } else {
-    if (sanitizer.status !== 'passed' && !(sanitizer.status === 'failed' && sanitizerFailed)) {
-      gates.push('verification_evidence');
-      if (sanitizer.status === 'unavailable' || sanitizer.status === 'skipped') {
+    // A plan that declares the sanitizer unavailable waives the run, but only when the
+    // evidence itself reports `not_applicable` with matching applicability and no tooling fault.
+    const sanitizerWaived =
+      sanitizer.status === 'not_applicable' &&
+      sanitizer.applicability === 'unavailable' &&
+      plan?.sanitizer.mode === 'unavailable' &&
+      sanitizer.toolFailure !== true;
+    if (sanitizerWaived) {
+      if (
+        sanitizer.completedSummary === undefined ||
+        sanitizer.completedSummary.trim().length === 0
+      ) {
+        rejectEvidence('waived sanitizer evidence lacks the reason it was not applicable');
+      }
+    } else {
+      if (sanitizer.status !== 'passed' && !(sanitizer.status === 'failed' && sanitizerFailed)) {
+        gates.push('verification_evidence');
+        if (
+          sanitizer.status === 'unavailable' ||
+          sanitizer.status === 'skipped' ||
+          sanitizer.status === 'not_applicable'
+        ) {
+          toolFailureReason =
+            toolFailureReason ??
+            `sanitizer evidence status is ${sanitizer.status}${
+              sanitizer.failureReason !== undefined ? ` (${sanitizer.failureReason})` : ''
+            }`;
+        }
+      }
+      if (sanitizer.exitCode !== 0 && sanitizer.status !== 'failed') {
+        gates.push('verification_evidence');
+        toolFailureReason =
+          toolFailureReason ?? `sanitizer exited with code ${sanitizer.exitCode}`;
+      }
+      if (sanitizer.completedSummary === undefined || sanitizer.completedSummary.trim().length === 0) {
+        gates.push('verification_evidence');
+        toolFailureReason =
+          toolFailureReason ?? 'sanitizer evidence lacks a recognized completion summary';
+      }
+      const sanDiff = diffExecutedCaseIds(expectedCaseIds, sanitizer.executedCaseIds);
+      if (!sanDiff.ok) {
+        gates.push('verification_evidence');
         toolFailureReason =
           toolFailureReason ??
-          `sanitizer evidence status is ${sanitizer.status}${
-            sanitizer.failureReason !== undefined ? ` (${sanitizer.failureReason})` : ''
-          }`;
+          `sanitizer did not execute the full frozen case set (missing=[${sanDiff.missing.join(',')}], unexpected=[${sanDiff.unexpected.join(',')}])`;
       }
-    }
-    if (sanitizer.exitCode !== 0 && sanitizer.status !== 'failed') {
-      gates.push('verification_evidence');
-      toolFailureReason =
-        toolFailureReason ?? `sanitizer exited with code ${sanitizer.exitCode}`;
-    }
-    if (sanitizer.completedSummary === undefined || sanitizer.completedSummary.trim().length === 0) {
-      gates.push('verification_evidence');
-      toolFailureReason =
-        toolFailureReason ?? 'sanitizer evidence lacks a recognized completion summary';
-    }
-    const sanDiff = diffExecutedCaseIds(expectedCaseIds, sanitizer.executedCaseIds);
-    if (!sanDiff.ok) {
-      gates.push('verification_evidence');
-      toolFailureReason =
-        toolFailureReason ??
-        `sanitizer did not execute the full frozen case set (missing=[${sanDiff.missing.join(',')}], unexpected=[${sanDiff.unexpected.join(',')}])`;
     }
     if (sanitizer.toolFailure === true) {
       gates.push('verification_evidence');
@@ -1034,7 +1126,9 @@ export class Stage3VerificationRunner {
         bPeakBytesPerSec: input.bPeakBytesPerSec,
         warmupRuns: input.warmupRuns,
         repeatRuns: input.repeatRuns,
-        timeoutMs: input.buildTimeoutMs,
+        // Clean build + double-golden + sanitizer + bench share one operation deadline;
+        // on a contended remote NPU the default 300s is routinely not enough.
+        timeoutMs: input.buildTimeoutMs ?? 900_000,
         signal: input.signal,
       },
       `stage3-clean-build:${frozenContract.taskId}:attempt-${input.attempt}`,
@@ -1107,6 +1201,7 @@ export class Stage3VerificationRunner {
       verifyRan: deterministicResult.verify !== undefined,
       verifyFailed: failedGates.has('double_golden'),
       sanitizerFailed: failedGates.has('ms_sanitizer'),
+      plan: frozenContract.executionPlan,
     });
     for (const gate of evidenceOutcome.additionalGates) {
       failedGates.add(gate);
@@ -1229,7 +1324,7 @@ export class Stage3VerificationRunner {
           }),
           mcpEndpoints: [],
           outputSchema: SemanticAuditVerdictSchema,
-          timeoutMs: input.auditTimeoutMs ?? 180_000,
+          ...(input.auditTimeoutMs !== undefined ? { timeoutMs: input.auditTimeoutMs } : {}),
           abortSignal: abortController.signal,
         };
 

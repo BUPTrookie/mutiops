@@ -90,6 +90,8 @@ export interface CampaignRunResult {
   bestOutcome?: Stage2Outcome;
   bestGeneration?: GenerationRecord;
   monitorStatus?: CorrectnessMonitorStatus;
+  /** True terminal failure/block outcome when the campaign stops without a deliverable candidate. */
+  stopOutcome?: Stage2Outcome;
 }
 
 function genIdFor(index: number): string {
@@ -152,42 +154,18 @@ export class CampaignOrchestrator {
       status: 'running',
     });
 
-    let spentEvals = 0;
-    let spentWallClockMs = 0;
     let previousSealed: SealedRef | undefined;
     let previousInspection: BinaryInspectionResult | undefined;
     let bestOutcome: Stage2Outcome | undefined;
     let bestGeneration: GenerationRecord | undefined;
     let monitorStatus: CorrectnessMonitorStatus | undefined;
+    let stopOutcome: Stage2Outcome | undefined;
 
     const emit = async (event: Stage2DomainEvent): Promise<void> => {
       await deps.emitEvent?.(event);
     };
 
     for (let genIndex = 0; genIndex < budget.maxGenerations; genIndex += 1) {
-      if (genIndex > 0) {
-        const remainingEvals = deps.budgetLimit.maxEvals - spentEvals;
-        const remainingWall =
-          deps.budgetLimit.maxWallClockMs - spentWallClockMs;
-        if (
-          remainingEvals <
-            budget.perGenerationReserve.maxEvals +
-              budget.promotionReserve.maxEvals ||
-          remainingWall <
-            budget.perGenerationReserve.maxWallClockMs +
-              budget.promotionReserve.maxWallClockMs
-        ) {
-          state.status = 'stopped';
-          state.stopReason = 'budget_reserve_threshold';
-          await emit({
-            kind: 'campaign.stopped',
-            campaignId,
-            reason: 'budget_reserve_threshold',
-          });
-          break;
-        }
-      }
-
       const genId = genIdFor(genIndex);
       const startedAt = now().toISOString();
       const record: GenerationRecord = {
@@ -231,8 +209,9 @@ export class CampaignOrchestrator {
         record.status = 'stopped';
         record.completedAt = now().toISOString();
         record.wallClockMs = Math.max(1, Date.now() - generationStart);
+        const message = err instanceof Error ? err.message : String(err);
         state.status = 'failed';
-        state.stopReason = err instanceof Error ? err.message : String(err);
+        state.stopReason = message;
         await persistCampaign(deps, state);
         await emit({
           kind: 'campaign.stopped',
@@ -244,6 +223,12 @@ export class CampaignOrchestrator {
           ...(bestOutcome ? { bestOutcome } : {}),
           ...(bestGeneration ? { bestGeneration } : {}),
           ...(monitorStatus ? { monitorStatus } : {}),
+          stopOutcome: {
+            kind: 'failed',
+            errorCode: 'CAMPAIGN_EXCEPTION',
+            retryable: false,
+            message,
+          },
         };
       }
 
@@ -252,8 +237,6 @@ export class CampaignOrchestrator {
         result.wallClockMs ?? 0,
         generationStart ? Date.now() - generationStart : 0,
       );
-      spentEvals += record.evalsUsed;
-      spentWallClockMs += record.wallClockMs;
       record.completedAt = now().toISOString();
       record.bestCandidateRef = result.bestCandidateRef;
       record.bestLatencyUs = result.bestLatencyUs;
@@ -283,6 +266,15 @@ export class CampaignOrchestrator {
             campaignId,
             reason: 'correctness_monitor_alarm',
           });
+          stopOutcome = {
+            kind: 'failed',
+            errorCode: 'CAMPAIGN_CORRECTNESS_ALARM',
+            retryable: false,
+            message:
+              monitorStatus.alarms.length > 0
+                ? `Correctness monitor alarm: ${monitorStatus.alarms.join('; ')}`
+                : 'Correctness monitor alarm stopped the campaign',
+          };
           break;
         }
       }
@@ -297,6 +289,15 @@ export class CampaignOrchestrator {
           campaignId,
           reason: 'no_candidate_ready',
         });
+        stopOutcome =
+          result.outcome.kind !== 'candidate_ready'
+            ? result.outcome
+            : {
+                kind: 'failed',
+                errorCode: 'CAMPAIGN_MISSING_CANDIDATE_REF',
+                retryable: false,
+                message: 'Generation returned candidate_ready without a candidate reference',
+              };
         break;
       }
 
@@ -460,6 +461,7 @@ export class CampaignOrchestrator {
       ...(bestOutcome ? { bestOutcome } : {}),
       ...(bestGeneration ? { bestGeneration } : {}),
       ...(monitorStatus ? { monitorStatus } : {}),
+      ...(stopOutcome ? { stopOutcome } : {}),
     };
   }
 }

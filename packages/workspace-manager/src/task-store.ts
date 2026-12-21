@@ -61,6 +61,12 @@ export class TaskWorkspaceLayout {
   readonly stage2DispatchesDir: string;
   readonly stage3Dir: string;
   readonly deliveryDir: string;
+  /** Collaboration v2 host-managed mailbox directory (`stage2/collaboration`). */
+  readonly collaborationDir: string;
+  /** Per-task SQLite database for collaboration v2 records. */
+  readonly collaborationDbFile: string;
+  /** Controlled root directory for collaboration artifacts (v2 blobs and legacy files). */
+  readonly collaborationArtifactsDir: string;
 
   constructor(baseDir: string, taskId: string) {
     assertSafeIdentifier(taskId, 'taskId');
@@ -81,6 +87,9 @@ export class TaskWorkspaceLayout {
     this.stage2DispatchesDir = path.join(this.stage2Dir, 'dispatches');
     this.stage3Dir = path.join(this.taskDir, 'stage3');
     this.deliveryDir = path.join(this.taskDir, 'delivery');
+    this.collaborationDir = path.join(this.stage2Dir, 'collaboration');
+    this.collaborationDbFile = path.join(this.collaborationDir, 'collaboration.sqlite');
+    this.collaborationArtifactsDir = path.join(this.collaborationDir, 'artifacts');
   }
 
   /** Return the Stage 3 clean-build directory path for a given verification attempt (>= 1). */

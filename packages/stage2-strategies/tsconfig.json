@@ -4,10 +4,21 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "include": ["src/**/*.ts"],
+  "include": [
+    "src/**/*.ts"
+  ],
   "references": [
-    { "path": "../contracts" },
-    { "path": "../stage2-spi" },
-    { "path": "../ascend-toolchain" }
+    {
+      "path": "../contracts"
+    },
+    {
+      "path": "../stage2-spi"
+    },
+    {
+      "path": "../ascend-toolchain"
+    },
+    {
+      "path": "../kernel-language"
+    }
   ]
 }

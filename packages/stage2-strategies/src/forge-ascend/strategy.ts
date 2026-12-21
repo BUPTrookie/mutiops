@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   RefactorExperienceDraftSchema,
   RunSummarySchema,
+  Stage2CoordinatorFeedbackEventSchema,
   type CandidateMetrics,
   type FailureClass,
   type HardwareMechanismEntry,
@@ -521,7 +522,7 @@ export class ForgeAscendLoopStrategy implements Stage2StrategyPlugin<ForgeAscend
     'maxFruitlessReopens','enableM0AuditOnGreen','enableCompanionPackageExemption',
     'maxTotalRounds','parallelBranches','maxDebugRetries','minGainPct','referenceMode',
     'generationStartMode','enableM0HardFreeze','maxGenerations','stepRatio','noiseFloorPct',
-    'generationIndex','localEvalQuotaPerRound','leaderTimeoutMs','subagentTimeoutMs',
+    'generationIndex','localEvalQuotaPerRound',
     'initialSealedRef','initialRefInspection',
   ];
   readonly capabilities: Stage2StrategyCapabilities = {
@@ -774,19 +775,6 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       if (this.isInterrupted(ctx)) {
         await this.saveCheckpoint(ctx, state);
         return { kind: 'interrupted', checkpointSaved: true };
-      }
-
-      const budgetSnap = ctx.budget.getSnapshot();
-      if (budgetSnap.exhausted || !ctx.budget.hasEvalBudget(1)) {
-        await this.saveCheckpoint(ctx, state);
-        return {
-          kind: 'budget_exhausted',
-          bestCandidateRef: state.globalBest?.candidateRef,
-          candidateId: state.globalBest?.candidateId,
-          branchId: state.globalBest?.branchId,
-          metrics: state.globalBest?.metrics,
-          summary: `Evaluation budget exhausted after ${state.currentRound} round(s) (remainingEvals=${budgetSnap.remainingEvals}).`,
-        };
       }
 
       let readyBatch = pickReadyDecisionBatch(state.decisions);
@@ -1232,7 +1220,6 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
         staticBriefMarkdown: leaderStaticBrief,
         perTurnPrompt,
         outputSchema: DistilledDagOutputSchema,
-        timeoutMs: config.leaderTimeoutMs,
         abortSignal: ctx.abortSignal,
       },
       {
@@ -1325,7 +1312,6 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
             : {}),
         }),
         outputSchema: M0AuditOutputSchema,
-        timeoutMs: config.leaderTimeoutMs,
         abortSignal: ctx.abortSignal,
       },
       {
@@ -1544,13 +1530,10 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       reopenPrice?: import('@multiops/contracts').ReopenPrice;
     },
   ): Promise<void> {
-    const budgetSnap = ctx.budget.getSnapshot();
-    const effectiveMaxBranches = Math.min(config.maxBranchesK, budgetSnap.maxBranchesK);
     const currentBranchesCount = state.initializedBranches.length;
     const canForkBranch =
       Boolean(opts.newBranchName) &&
-      currentBranchesCount < effectiveMaxBranches &&
-      budgetSnap.remainingBranchesK > 0 &&
+      currentBranchesCount < config.maxBranchesK &&
       !state.initializedBranches.includes(opts.newBranchName!);
 
     let targetBranchId = state.activeBranchId;
@@ -1740,7 +1723,6 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
           .filter(Boolean)
           .join('\n\n'),
         outputSchema: MetaDiagnoseOutputSchema,
-        timeoutMs: config.leaderTimeoutMs,
         abortSignal: ctx.abortSignal,
       },
       {
@@ -1847,6 +1829,42 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
       return { kind: 'continue_loop' };
     }
 
+    if (parsed.diagnosisClass === 'REPORT_COORDINATOR') {
+      const suggestedActions =
+        parsed.suggestedActions && parsed.suggestedActions.length > 0
+          ? parsed.suggestedActions
+          : [
+              'Inspect coordinator feedback and decide whether to revise the frozen specification',
+              'Reopen Stage 1, adjust the spec/test manifest, then re-freeze and resume Stage 2',
+            ];
+      const feedback = Stage2CoordinatorFeedbackEventSchema.parse({
+        kind: 'coordinator.feedback',
+        feedbackId: `fb-${ctx.taskId}-forge-r${ctx.stageRevision}-${state.currentRound + 1}-${Date.now().toString(36)}`,
+        fromRole: 'stage2_leader',
+        category: parsed.feedbackCategory ?? 'strategy_blocked',
+        summary: parsed.reason,
+        ...(parsed.feedbackDetails !== undefined ? { details: parsed.feedbackDetails } : {}),
+        branchId: state.activeBranchId,
+        blocking: true,
+        suggestedActions,
+        createdAt: new Date().toISOString(),
+      });
+      await ctx.state.emitEvent(feedback);
+      return {
+        kind: 'outcome',
+        outcome: {
+          kind: 'escalated_to_coordinator',
+          feedbackId: feedback.feedbackId,
+          fromRole: feedback.fromRole,
+          category: feedback.category,
+          reason: feedback.summary,
+          ...(feedback.details !== undefined ? { details: feedback.details } : {}),
+          branchId: state.activeBranchId,
+          suggestedActions: feedback.suggestedActions,
+        },
+      };
+    }
+
     if (parsed.diagnosisClass === 'CONVERGE') {
       if (state.globalBest && (!ctx.reworkDiagnostic || state.reworkResolvedInRevision)) {
         return {
@@ -1944,7 +1962,7 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
 
       const branchCandidate =
         parsed.newBranchName ??
-        (state.initializedBranches.length < Math.min(config.maxBranchesK, budgetSnap.maxBranchesK)
+        (state.initializedBranches.length < config.maxBranchesK
           ? `arch-${state.nextBranchIndex}`
           : undefined);
 
@@ -2132,7 +2150,6 @@ async execute(ctx: Stage2HostContext, rawConfig: ForgeAscendConfig): Promise<Sta
             hasInjectableMcp,
           }),
           mcpEndpoints: [mcpRelay],
-          timeoutMs: config.subagentTimeoutMs,
           abortSignal: ctx.abortSignal,
         },
         {

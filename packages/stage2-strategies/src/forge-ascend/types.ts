@@ -11,6 +11,7 @@ import {
   RefactorExperienceDraftSchema,
   ReopenPriceSchema,
   SealedRefSchema,
+  Stage2CoordinatorFeedbackCategorySchema,
   TriageActionSchema,
 } from '@multiops/contracts';
 import {
@@ -295,6 +296,7 @@ export const MetaDiagnoseOutputSchema = z.object({
     'CONVERGE',
     'INFEASIBLE_STOP',
     'REQUEST_HUMAN',
+    'REPORT_COORDINATOR',
   ]),
   reason: z.string().min(1),
   reopenIds: z
@@ -327,6 +329,13 @@ export const MetaDiagnoseOutputSchema = z.object({
     .array(z.string())
     .nullish()
     .transform((v) => v ?? undefined),
+  feedbackCategory: Stage2CoordinatorFeedbackCategorySchema.nullish().transform(
+    (v) => v ?? undefined,
+  ),
+  feedbackDetails: z
+    .string()
+    .nullish()
+    .transform((v) => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined)),
 });
 
 export type MetaDiagnoseOutput = z.infer<typeof MetaDiagnoseOutputSchema>;

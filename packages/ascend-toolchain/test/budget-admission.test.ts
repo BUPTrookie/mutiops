@@ -4,7 +4,6 @@ import path from 'node:path';
 import { DEFAULT_ACCURACY_POLICY_BY_DTYPE, type FrozenSpecContract } from '@multiops/contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  BudgetExhaustedError,
   BudgetTracker,
   MeteredToolchainService,
   MockAscendToolchainRunner,
@@ -143,7 +142,7 @@ describe('budget reservation and admission', () => {
     env.budget.dispose();
   });
 
-  it('blocks new admissions at the ceiling but lets the admitted operation finish', async () => {
+  it('counts admissions past the advisory ceiling without rejecting work', async () => {
     const env = await setupBudget(1, 1);
     const metered = new MeteredToolchainService({
       port: env.inner,
@@ -154,26 +153,30 @@ describe('budget reservation and admission', () => {
       workDir: env.workDir,
       contract: env.contract,
     });
-    await expect(
-      metered.verifyAccuracyAndMemory({ workDir: env.workDir, contract: env.contract }),
-    ).rejects.toBeInstanceOf(BudgetExhaustedError);
+    const second = metered.verifyAccuracyAndMemory({
+      workDir: env.workDir,
+      contract: env.contract,
+    });
     await expect(first).resolves.toMatchObject({ ok: true });
-    expect(env.budget.getSnapshot().usedEvals).toBe(1);
+    await expect(second).resolves.toMatchObject({ ok: true });
+    expect(env.budget.getSnapshot().usedEvals).toBe(2);
+    expect(env.budget.getSnapshot().exhausted).toBe(false);
     env.budget.dispose();
   });
 
-  it('holds quota for Stage 3 so Stage 2 cannot consume the final reservation', () => {
+  it('tracks holds and reservations for Stage 3 without blocking admission', () => {
     const budget = new BudgetTracker({ maxEvals: 3, maxWallClockMs: 60_000, maxBranchesK: 2 });
     budget.holdEval('stage3-clean-build', 1);
-    expect(budget.hasEvalBudget(3)).toBe(false);
-    expect(budget.hasEvalBudget(2)).toBe(true);
+    expect(budget.hasEvalBudget(3)).toBe(true);
+    expect(budget.getAvailableEvals()).toBe(2);
     const first = budget.reserve('op-1');
     const second = budget.reserve('op-2');
-    expect(budget.hasEvalBudget(1)).toBe(false);
+    expect(budget.getAvailableEvals()).toBe(0);
+    expect(budget.hasEvalBudget(1)).toBe(true);
     second.cancel();
     first.start();
     expect(budget.getSnapshot().usedEvals).toBe(1);
-    expect(budget.hasEvalBudget(1)).toBe(true); // only the reserved Stage 3 eval remains
+    expect(budget.getAvailableEvals()).toBe(1);
     budget.dispose();
   });
 });
@@ -249,7 +252,7 @@ describe('budget reservation and admission', () => {
     env.budget.dispose();
   });
 
-  it('admits only one MCP verify under local quota 1 and never charges non-eval tools', async () => {
+  it('records multiple concurrent MCP evals past advisory local quota and never charges non-eval tools', async () => {
     const env = await setupBudget(4, 1);
     const proxy = new SlowProxy(env.inner, 40);
     const dispatcher = new (await import('../src/index.js')).ScopedMcpToolDispatcher({
@@ -267,12 +270,14 @@ describe('budget reservation and admission', () => {
       dispatcher.invoke('ascend_verify', {}),
       dispatcher.invoke('ascend_verify', {}),
     ]);
-    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
-    const rejected = results.find((r) => r.status === 'rejected');
-    expect(rejected?.status === 'rejected' && String(rejected.reason)).toContain('Local dispatch eval quota');
-    expect(env.budget.getSnapshot().usedEvals).toBe(1);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(2);
+    expect(proxy.verifyCalls).toBe(2);
+    expect(env.budget.getSnapshot().usedEvals).toBe(2);
+    expect(dispatcher.getQuotaStatus().localEvalsUsed).toBe(2);
+    expect(dispatcher.getQuotaStatus().remainingLocalQuota).toBe(0);
 
     const before = dispatcher.getEvalBudgetConsumed();
+    expect(before).toBe(2);
     const build = await dispatcher.invoke('ascend_build', {});
     await dispatcher.invoke('ascend_rag_query', { queryText: 'UB alignment' }).catch(() => undefined);
     expect(build).toBeDefined();
@@ -303,7 +308,7 @@ class IdentitySwapProxy extends SlowProxy {
 }
 
 describe('multi-fidelity verification admission', () => {
-  it('runs R1 + R2 under one charge and lets the final R2 complete', async () => {
+  it('runs R1 + R2 under one charge past advisory maxEvals without aborting', async () => {
     const env = await setupBudget(1, 1);
     const proxy = new SlowProxy(env.inner, 1);
     const metered = new MeteredToolchainService({
@@ -319,8 +324,9 @@ describe('multi-fidelity verification admission', () => {
     expect(result.evalsConsumed).toBe(1);
     expect(proxy.verifyCalls).toBe(2);
     expect(env.budget.getSnapshot().usedEvals).toBe(1);
-    expect(env.budget.getSnapshot().exhaustedReason).toBe('evals');
-    // Exhaustion must not have cancelled this chain.
+    expect(env.budget.getSnapshot().exhausted).toBe(false);
+    expect(env.budget.getSnapshot().exhaustedReason).toBeUndefined();
+    // Advisory usage must not cancel this chain.
     expect(env.budget.signal.aborted).toBe(false);
     env.budget.dispose();
   });

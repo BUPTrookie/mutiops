@@ -79,7 +79,7 @@ export function formatFrozenContractMarkdown(
 
   const deliveryText =
     contract.deliveryMode.kind === 'budget_optimal'
-      ? 'budget_optimal (maximize speedup / hardware utilization within budget)'
+      ? 'budget_optimal (maximize speedup / hardware utilization)'
       : `explicit_target (targetSpeedup=${contract.deliveryMode.targetSpeedup ?? 'n/a'}, targetLatencyUs=${contract.deliveryMode.targetLatencyUs ?? 'n/a'})`;
 
   return [

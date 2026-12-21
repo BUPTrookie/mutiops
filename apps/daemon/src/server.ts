@@ -29,6 +29,7 @@ import {
   isTerminalState,
   TaskMetaSchema,
   type AgentRole,
+  type HumanGateDecision,
   type RoleHarnessBinding,
   type RuntimeProfile,
   type Stage2DomainEvent,
@@ -36,6 +37,11 @@ import {
   type TaskMeta,
   type WorkflowEventEnvelope,
 } from '@multiops/contracts';
+import {
+  hasKernelLanguage,
+  listKernelLanguages,
+  validateKernelLanguageOptions,
+} from '@multiops/kernel-language';
 import { createEmbeddingProviderFromEnv, LocalHybridRagEngine } from '@multiops/rag-engine';
 import {
   DRAFT_FILENAME,
@@ -67,6 +73,7 @@ import {
 } from '@multiops/workflow-engine';
 import {
   CANDIDATE_REF_PREFIX,
+  CollaborationStoreError,
   readJsonFile,
   Stage2GitWorkspace,
   TaskWorkspaceManager,
@@ -83,6 +90,7 @@ import {
   type DaemonConfigInput,
 } from './config.js';
 import { CoordinatorReporter } from './coordinator-reporter.js';
+import { DaemonCollaborationService } from './collaboration-service.js';
 import {
   createDemoHarnessRegistry,
   wrapHarnessRegistryWithSessionTracking,
@@ -100,6 +108,7 @@ import {
   RPC_METHODS,
   type PendingAssistanceRequest,
   type RpcMethod,
+  type Stage2CollabResolveGateReceipt,
   type TaskSummary,
 } from './rpc-protocol.js';
 import {
@@ -139,6 +148,8 @@ export interface MultiOpsDaemonServerOptions {
   rendererDir?: string;
   /** Native folder picker; injectable so tests never open a real desktop dialog. */
   folderPicker?: FolderPicker;
+  /** Injectable collaboration v2 sqlite availability probe (simulates runtimes without node:sqlite). */
+  collaborationSqliteAvailable?: () => boolean;
 }
 
 export interface DaemonListenAddress {
@@ -174,6 +185,78 @@ interface WsClientContext {
 
 function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
   return typeof err === 'object' && err !== null && 'code' in err;
+}
+
+/** Projection reads that can fail transiently while a checkpoint is being renamed into place. */
+const TASK_SUMMARY_TRANSIENT_READ_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EMFILE', 'ENFILE']);
+
+const STAGE2_STARTABLE_STATES = new Set<TaskLifecycleState>([
+  'S2_SPEC_FROZEN',
+  'S3_SELF_ITERATING',
+  'S5_REJECTED_REWORK',
+  'S6_VERIFYING',
+]);
+
+function matchesFreezeIntent(message: string): boolean {
+  const text = message.trim();
+  if (/^(?:请|帮我)?\s*(?:确认[吧呀。!！\s]*$|冻结|确认冻结|确认规格|锁定规格|freeze|confirm)/i.test(text)) {
+    return true;
+  }
+  return text.length <= 30 && /(?:冻结规格|确认冻结|锁定规格)/.test(text);
+}
+
+function matchesRegenerateIntent(message: string): boolean {
+  return /重新生成|重新设计|重跑|重做|再生成|regenerate/i.test(message);
+}
+
+function matchesStartIntent(message: string): boolean {
+  return /^(?:请|帮我)?\s*(?:继续|恢复|续跑|断点恢复|开始|启动|运行|进入|resume|continue|start|run|go)/i.test(
+    message.trim(),
+  );
+}
+
+function isPureStartCommand(message: string): boolean {
+  const text = message.trim();
+  return (
+    /^(?:请|帮我)?\s*(?:继续|恢复|续跑|断点恢复|开始|启动|运行)(?:吧|啊|呀|一下)?(?:演进|迭代|阶段\s*2|stage\s*2|任务|流程|执行|工作)?[。.!！\s]*$/i.test(
+      text,
+    ) ||
+    /^(?:please\s+)?(?:resume|continue|start|run|go(?:\s+on)?)[\s.!]*$/i.test(text)
+  );
+}
+
+function looksLikeQuestion(message: string): boolean {
+  const text = message.trim();
+  return (
+    /[?？]$/.test(text) ||
+    /^(?:请问|为什么|为何|怎么|如何|解释|说明|能不能|是否|what\b|why\b|how\b|explain\b)/i.test(text)
+  );
+}
+
+function stripStartPrefix(message: string): string {
+  return message
+    .trim()
+    .replace(
+      /^(?:请|帮我)?\s*(?:继续|恢复|续跑|断点恢复|开始|启动|运行|resume|continue|start|run|go)[:：,，。!！\s]*/i,
+      '',
+    )
+    .trim();
+}
+
+function matchesStage1EditIntent(message: string): boolean {
+  return /(?:重新打开|重开|回退到|回到|修订|修改|编辑|调整|更新|reopen|revise|edit|modify|update)\s*(?:stage\s*1|s1|阶段\s*[一1]|规格契约|规格|契约|spec)/i.test(
+    message,
+  );
+}
+
+function extractStage1RevisionFeedback(message: string): string {
+  return message
+    .trim()
+    .replace(
+      /^(?:请|帮我|麻烦)?\s*(?:先)?\s*(?:重新打开(?:一下)?|重开|回退到|回到|修订|修改|编辑|调整|更新|reopen|revise|edit|modify|update)\s*(?:stage\s*1|s1|阶段\s*[一1]|规格契约|规格|契约|spec)?(?:[:：,，。.!！\s]+|$)/i,
+      '',
+    )
+    .trim();
 }
 
 function setCorsHeaders(res: ServerResponse): void {
@@ -508,6 +591,7 @@ export class MultiOpsDaemonServer {
   readonly mcpRelayServer: HttpMcpRelayServer;
   readonly eventHub: WorkflowEventHub;
   readonly coordinatorReporter: CoordinatorReporter;
+  readonly collaborationService: DaemonCollaborationService;
   readonly engine: DurableWorkflowEngine;
   readonly stageSkillLoader: StageSkillLoader;
 
@@ -543,6 +627,22 @@ export class MultiOpsDaemonServer {
 
     this.workspaceManager =
       options.workspaceManager ?? new TaskWorkspaceManager(this.config.homeDir);
+
+    this.collaborationService = new DaemonCollaborationService({
+      workspaceManager: this.workspaceManager,
+      ...(options.collaborationSqliteAvailable !== undefined
+        ? { isSqliteAvailable: options.collaborationSqliteAvailable }
+        : {}),
+      onEvent: ({ payload, legacyMessage }) => {
+        this.broadcastNotification(NOTIFICATION_METHODS.EVENT_COLLABORATION, payload);
+        if (legacyMessage) {
+          this.broadcastNotification(NOTIFICATION_METHODS.EVENT_AGENT_MESSAGE, {
+            taskId: payload.taskId,
+            message: legacyMessage,
+          });
+        }
+      },
+    });
 
     this.ragEngine =
       options.ragEngine ??
@@ -707,6 +807,14 @@ export class MultiOpsDaemonServer {
       armWallClockTimer: true,
       environmentDefaults: buildEnvironmentFingerprint(this.config),
       onHumanAssistanceRequest: (req) => this.handleHumanAssistanceRequest(req),
+      // Stage 2 execution chain runs on the durable v2 mailbox when the daemon has
+      // node:sqlite; otherwise the strategy keeps the legacy v1 JSONL mailbox.
+      collaborationStoreProvider: (taskId) =>
+        this.collaborationService.stage2CollaborationV2Enabled
+          ? this.collaborationService.getCollaborationStore(taskId)
+          : undefined,
+      onCollaborationActivity: (taskId, info) =>
+        this.collaborationService.notifyEngineWrites(taskId, info.runId).catch(() => undefined),
       onAgentMessage: (taskId, message) => {
         this.broadcastNotification(NOTIFICATION_METHODS.EVENT_AGENT_MESSAGE, {
           taskId,
@@ -914,6 +1022,7 @@ export class MultiOpsDaemonServer {
     }
 
     this.address = undefined;
+    this.collaborationService.close();
     await this.mcpRelayServer.close().catch(() => undefined);
   }
 
@@ -1241,6 +1350,27 @@ export class MultiOpsDaemonServer {
         data: { kind: 'git_diff_error', command: err.command },
       };
     }
+    if (err instanceof CollaborationStoreError) {
+      const data = { kind: 'collaboration', collaborationCode: err.code };
+      switch (err.code) {
+        case 'CONFLICT':
+          return { code: JSON_RPC_ERROR_CODES.CONFLICT, message: err.message, data };
+        case 'NOT_FOUND':
+          return { code: JSON_RPC_ERROR_CODES.NOT_FOUND, message: err.message, data };
+        case 'VALIDATION':
+          return { code: JSON_RPC_ERROR_CODES.INVALID_PARAMS, message: err.message, data };
+        case 'FORBIDDEN':
+          return { code: JSON_RPC_ERROR_CODES.FORBIDDEN, message: err.message, data };
+        case 'UNAVAILABLE':
+          return {
+            code: JSON_RPC_ERROR_CODES.INVALID_STATE,
+            message: err.message,
+            data: { ...data, legacyFallback: true },
+          };
+        case 'CORRUPTED':
+          return { code: JSON_RPC_ERROR_CODES.INTERNAL_ERROR, message: err.message, data };
+      }
+    }
     if (isErrnoException(err) && err.code === 'ENOENT') {
       return {
         code: JSON_RPC_ERROR_CODES.NOT_FOUND,
@@ -1435,6 +1565,18 @@ export class MultiOpsDaemonServer {
           defaultBudgetLimit: this.config.defaultBudgetLimit,
           stageSkills: await this.stageSkillLoader.listAvailable(),
           detectedHarnesses: this.getDetectedHarnesses(),
+          kernelLanguages: listKernelLanguages().map((descriptor) => ({
+            id: descriptor.id,
+            displayName: descriptor.displayName,
+            revision: descriptor.revision,
+            description: descriptor.description,
+            invocationAdapter: descriptor.invocation.adapter,
+            sanitizerMode: descriptor.sanitizer.mode,
+            sealingMode: descriptor.sealing.mode,
+            runtimeProfileId: descriptor.runtimeProfileId,
+            isDefault: descriptor.id === 'ascendc',
+          })),
+          collaboration: this.collaborationService.getCapability(),
         };
       }
 
@@ -1564,6 +1706,7 @@ export class MultiOpsDaemonServer {
             pendingForTask.push(entry.request);
           }
         }
+        const tokenUsage = await this.sessionStore.aggregateTaskTokenUsage(p.taskId);
 
         return {
           taskId: snap.taskId,
@@ -1571,9 +1714,10 @@ export class MultiOpsDaemonServer {
           meta: snap.taskMeta,
           checkpoint: snap.checkpoint,
           ...(stage1Draft ? { stage1Draft } : {}),
-          ...(frozenSpec ? { frozenSpec } : {}),
+          ...(frozenSpec && snap.checkpoint.state !== 'S1_SPEC_DESIGNING' ? { frozenSpec } : {}),
           ...(deliveryReport ? { deliveryReport } : {}),
           ...(pendingForTask.length > 0 ? { pendingAssistance: pendingForTask } : {}),
+          tokenUsage,
         };
       }
 
@@ -1664,11 +1808,20 @@ export class MultiOpsDaemonServer {
 
         const roleBindings = p.roleBindings ?? this.config.defaultRoleBindings;
         const effectiveBudget = p.budgetLimit ?? this.config.defaultBudgetLimit;
+        const requestedStrategyOptions: Record<string, unknown> = {
+          ...(p.strategyOptions ?? {}),
+        };
+        if (
+          requestedStrategyOptions.maxBranchesK === undefined &&
+          p.budgetLimit?.maxBranchesK !== undefined
+        ) {
+          requestedStrategyOptions.maxBranchesK = p.budgetLimit.maxBranchesK;
+        }
         const strategyId = p.stage2StrategyId ?? 'leader-subagent-dual-loop';
         let resolvedStage2: ReturnType<typeof resolveStage2Config>;
         try {
           resolvedStage2 = resolveStage2Config(this.strategyRegistry, strategyId, {
-            strategyOptions: p.strategyOptions,
+            strategyOptions: requestedStrategyOptions,
             enableRag: p.enableRag,
             enableOuterLoop: p.enableOuterLoop,
             stagnationWindowW: p.stagnationWindowW,
@@ -1679,7 +1832,6 @@ export class MultiOpsDaemonServer {
             maxDebugRetries: p.maxDebugRetries,
             enableM0AuditOnGreen: p.enableM0AuditOnGreen,
             enableCompanionPackageExemption: p.enableCompanionPackageExemption,
-            maxBranchesK: effectiveBudget.maxBranchesK,
           }, 'strict');
         } catch (err) {
           throw new RpcError(
@@ -1706,6 +1858,24 @@ export class MultiOpsDaemonServer {
           typeof resolvedMaterialized[key] === 'number'
             ? (resolvedMaterialized[key] as number)
             : fallback;
+        const kernelLanguage = p.kernelLanguage ?? 'ascendc';
+        if (!hasKernelLanguage(kernelLanguage)) {
+          throw new RpcError(
+            JSON_RPC_ERROR_CODES.INVALID_PARAMS,
+            `Unknown kernel language "${kernelLanguage}" (available: ${listKernelLanguages()
+              .map((descriptor) => descriptor.id)
+              .join(', ')})`,
+          );
+        }
+        try {
+          validateKernelLanguageOptions(kernelLanguage, p.kernelLanguageOptions);
+        } catch (err) {
+          throw new RpcError(
+            JSON_RPC_ERROR_CODES.INVALID_PARAMS,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+
         const taskMeta: TaskMeta = TaskMetaSchema.parse({
           schemaVersion: '1.0',
           taskId,
@@ -1714,6 +1884,13 @@ export class MultiOpsDaemonServer {
           ...(p.initialInputs ? { initialInputs: p.initialInputs } : {}),
           config: {
             stage2StrategyId: strategyId,
+            kernelLanguage,
+            ...(p.kernelLanguageOptions !== undefined
+              ? { kernelLanguageOptions: p.kernelLanguageOptions }
+              : {}),
+            ...(p.competitorBaselines !== undefined
+              ? { competitorBaselines: p.competitorBaselines }
+              : {}),
             roleBindings,
             ...(workspaceDir !== undefined ? { workspaceDir } : {}),
             budgetLimit: effectiveBudget,
@@ -1798,6 +1975,71 @@ export class MultiOpsDaemonServer {
         };
       }
 
+      case RPC_METHODS.TASK_COLLABORATION_SNAPSHOT: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_COLLABORATION_SNAPSHOT]['params']['parse']
+        >;
+        return this.collaborationService.snapshot(p);
+      }
+
+      case RPC_METHODS.TASK_COLLABORATION_LIST: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_COLLABORATION_LIST]['params']['parse']
+        >;
+        return this.collaborationService.list(p);
+      }
+
+      case RPC_METHODS.TASK_COLLABORATION_SEND: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_COLLABORATION_SEND]['params']['parse']
+        >;
+        return this.collaborationService.send(p);
+      }
+
+      case RPC_METHODS.TASK_COLLABORATION_ARTIFACT: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_COLLABORATION_ARTIFACT]['params']['parse']
+        >;
+        return this.collaborationService.readArtifact(p);
+      }
+
+      case RPC_METHODS.TASK_COLLABORATION_INTERACTIONS: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_COLLABORATION_INTERACTIONS]['params']['parse']
+        >;
+        return this.collaborationService.interactions(p);
+      }
+
+      case RPC_METHODS.TASK_COLLABORATION_ANSWER_QUESTION: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_COLLABORATION_ANSWER_QUESTION]['params']['parse']
+        >;
+        return this.collaborationService.answerQuestion(p);
+      }
+
+      case RPC_METHODS.TASK_COLLABORATION_RESOLVE_GATE: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_COLLABORATION_RESOLVE_GATE]['params']['parse']
+        >;
+        const result = await this.collaborationService.resolveGate(p);
+        const assistanceResolved = this.resolvePendingAssistanceFromGate(result.receipt, {
+          decision: p.decision,
+          ...(p.instruction !== undefined ? { instruction: p.instruction } : {}),
+          ...(p.selectedAction !== undefined ? { selectedAction: p.selectedAction } : {}),
+          ...(result.gate?.resolution?.instruction !== undefined
+            ? { resolvedInstruction: result.gate.resolution.instruction }
+            : {}),
+        });
+        return { ...result, assistanceResolved };
+      }
+
+      case RPC_METHODS.TASK_COLLABORATION_POST_STEERING: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_COLLABORATION_POST_STEERING]['params']['parse']
+        >;
+        return this.collaborationService.postSteering(p);
+      }
+
       case RPC_METHODS.TASK_EVENTS: {
         const p = params as ReturnType<
           (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_EVENTS]['params']['parse']
@@ -1828,9 +2070,9 @@ export class MultiOpsDaemonServer {
           maxAutoRepairRounds: p.maxAutoRepairRounds,
           modelOverride: p.modelOverride,
         });
-        await this.runSerializedForTask(p.taskId, () =>
+        this.scheduleMilestoneBriefing(p.taskId, () =>
           this.coordinatorReporter.handleStage1DraftReady(p.taskId),
-        ).catch(() => undefined);
+        );
         return {
           taskId: p.taskId,
           draft: res.draft,
@@ -1849,9 +2091,9 @@ export class MultiOpsDaemonServer {
           maxAutoRepairRounds: p.maxAutoRepairRounds,
           modelOverride: p.modelOverride,
         });
-        await this.runSerializedForTask(p.taskId, () =>
+        this.scheduleMilestoneBriefing(p.taskId, () =>
           this.coordinatorReporter.handleStage1DraftReady(p.taskId, { revised: true }),
-        ).catch(() => undefined);
+        );
         return {
           taskId: p.taskId,
           draft: res.draft,
@@ -1866,14 +2108,27 @@ export class MultiOpsDaemonServer {
           (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_STAGE1_FREEZE]['params']['parse']
         >;
         const res = await this.engine.confirmAndFreezeSpec(p.taskId, p.overrides);
-        await this.runSerializedForTask(p.taskId, () =>
+        this.scheduleMilestoneBriefing(p.taskId, () =>
           this.coordinatorReporter.handleSpecFrozen(p.taskId, res.manifestSha256),
-        ).catch(() => undefined);
+        );
         return {
           taskId: p.taskId,
           frozenDir: res.frozenDir,
           manifestSha256: res.manifestSha256,
           checkpoint: res.checkpoint,
+        };
+      }
+
+      case RPC_METHODS.TASK_STAGE1_REOPEN: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.TASK_STAGE1_REOPEN]['params']['parse']
+        >;
+        const res = await this.reopenStage1Task(p.taskId, p.reason);
+        return {
+          taskId: p.taskId,
+          checkpoint: res.checkpoint,
+          reopenedFromState: res.reopenedFromState,
+          archivedDirs: res.archivedDirs,
         };
       }
 
@@ -2461,7 +2716,25 @@ export class MultiOpsDaemonServer {
           };
         }
 
+        const shouldPauseWorkflow =
+          session.role === 'stage1_design' ||
+          session.role === 'stage2_leader' ||
+          session.role === 'stage2_subagent';
+        const pauseTaskId =
+          shouldPauseWorkflow && session.taskId && this.engine.isTaskActive(session.taskId)
+            ? session.taskId
+            : undefined;
+        const pausePromise = pauseTaskId
+          ? this.engine.interruptTask(pauseTaskId, reason).catch(() => undefined)
+          : undefined;
+
         await active.handle.abort(reason).catch(() => undefined);
+        if (pausePromise) {
+          await Promise.race([
+            pausePromise,
+            new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+          ]);
+        }
         await Promise.race([
           active.handle.result.catch(() => undefined),
           new Promise<void>((resolve) => setTimeout(resolve, 1000)),
@@ -2624,13 +2897,11 @@ export class MultiOpsDaemonServer {
         const p = params as ReturnType<
           (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.COORDINATOR_REQUEST_BRIEFING]['params']['parse']
         >;
-        const briefing = await this.runSerializedForTask(p.taskId, () =>
-          this.coordinatorReporter.generateBriefing(
-            p.taskId,
-            p.question !== undefined
-              ? { kind: 'user_qa_reply', userQuestion: p.question }
-              : { kind: 'on_demand_summary' },
-          ),
+        const briefing = await this.coordinatorReporter.generateBriefing(
+          p.taskId,
+          p.question !== undefined
+            ? { kind: 'user_qa_reply', userQuestion: p.question }
+            : { kind: 'on_demand_summary' },
         );
         return { briefing };
       }
@@ -2733,6 +3004,64 @@ export class MultiOpsDaemonServer {
     return resultPromise;
   }
 
+  /**
+   * Coordinator milestone briefings invoke a model harness and can take tens of seconds.
+   * Run them off the event/RPC critical path so state transitions, interrupts and stage
+   * RPCs never wait for briefing generation. Waits briefly for the checkpoint to advance
+   * past the triggering event so the briefing reads an up-to-date snapshot even when a
+   * transient state (such as S5_REJECTED_REWORK) is advanced again immediately.
+   */
+  private scheduleMilestoneBriefing(
+    taskId: string,
+    generate: () => Promise<unknown>,
+    minCheckpointSeq?: number,
+  ): void {
+    setImmediate(() => {
+      void (async () => {
+        if (minCheckpointSeq !== undefined) {
+          await this.waitForCheckpointSeq(taskId, minCheckpointSeq);
+        }
+        await generate();
+      })().catch(() => undefined);
+    });
+  }
+
+  private async waitForCheckpointSeq(
+    taskId: string,
+    minSeq: number,
+    timeoutMs = 3_000,
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+        if (checkpoint.lastSeq >= minSeq) return;
+      } catch {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  private async waitForStage2FeedbackSettled(taskId: string, timeoutMs = 2_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+        if (
+          checkpoint.state === 'S4_INTERRUPTED' ||
+          checkpoint.state === 'S1_SPEC_DESIGNING' ||
+          isTerminalState(checkpoint.state)
+        ) {
+          return;
+        }
+      } catch {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+  }
+
   private createCoordinatedWorkspaceManager(
     base: TaskWorkspaceManager,
   ): TaskWorkspaceManager {
@@ -2751,39 +3080,66 @@ export class MultiOpsDaemonServer {
             eventWithoutSeq: Parameters<TaskWorkspaceManager['appendEvent']>[1],
           ) =>
             this.runSerializedForTask(taskId, async () => {
-              if (eventWithoutSeq.type === 'state.transitioned') {
-                const payload =
-                  eventWithoutSeq.payload && typeof eventWithoutSeq.payload === 'object'
-                    ? (eventWithoutSeq.payload as Record<string, unknown>)
-                    : {};
-                const toState = payload['to'] as TaskLifecycleState | undefined;
-                if (toState && MILESTONE_TRANSITION_STATES.has(toState)) {
-                  await this.coordinatorReporter
-                    .handleLifecycleTransition(taskId, toState, payload, {
-                      skipHarness: this.closing,
-                    })
-                    .catch(() => undefined);
-                }
-              }
-
+              const payload =
+                eventWithoutSeq.payload && typeof eventWithoutSeq.payload === 'object'
+                  ? (eventWithoutSeq.payload as Record<string, unknown>)
+                  : {};
               const envelope = await target.appendEvent(taskId, eventWithoutSeq);
               this.eventHub.publish(envelope);
 
+              if (eventWithoutSeq.type === 'state.transitioned') {
+                const toState = payload['to'] as TaskLifecycleState | undefined;
+                if (toState && MILESTONE_TRANSITION_STATES.has(toState)) {
+                  this.scheduleMilestoneBriefing(
+                    taskId,
+                    () =>
+                      this.coordinatorReporter.handleLifecycleTransition(
+                        taskId,
+                        toState,
+                        payload,
+                        { skipHarness: this.closing },
+                      ),
+                    envelope.seq,
+                  );
+                }
+              }
+
               if (
                 eventWithoutSeq.type === 'stage2.domain' &&
-                eventWithoutSeq.payload &&
-                typeof eventWithoutSeq.payload === 'object' &&
-                (eventWithoutSeq.payload as { kind?: string }).kind === 'outer_loop.triggered'
+                payload['kind'] === 'outer_loop.triggered'
               ) {
-                await this.coordinatorReporter
-                  .handleOuterLoopTriggered(
-                    taskId,
-                    eventWithoutSeq.payload as Extract<
-                      Stage2DomainEvent,
-                      { kind: 'outer_loop.triggered' }
-                    >,
-                  )
-                  .catch(() => undefined);
+                this.scheduleMilestoneBriefing(
+                  taskId,
+                  () =>
+                    this.coordinatorReporter.handleOuterLoopTriggered(
+                      taskId,
+                      eventWithoutSeq.payload as Extract<
+                        Stage2DomainEvent,
+                        { kind: 'outer_loop.triggered' }
+                      >,
+                    ),
+                  envelope.seq,
+                );
+              }
+
+              if (
+                eventWithoutSeq.type === 'stage2.domain' &&
+                payload['kind'] === 'coordinator.feedback'
+              ) {
+                const feedbackEvent = eventWithoutSeq.payload as Extract<
+                  Stage2DomainEvent,
+                  { kind: 'coordinator.feedback' }
+                >;
+                this.scheduleMilestoneBriefing(
+                  taskId,
+                  async () => {
+                    if (feedbackEvent.blocking !== false) {
+                      await this.waitForStage2FeedbackSettled(taskId);
+                    }
+                    await this.coordinatorReporter.handleCoordinatorFeedback(taskId, feedbackEvent);
+                  },
+                  envelope.seq,
+                );
               }
 
               return envelope;
@@ -2811,6 +3167,52 @@ export class MultiOpsDaemonServer {
         ? { mcpRelayUrl: this.mcpRelayServer.getAddress()!.baseUrl }
         : {}),
     };
+  }
+
+  /**
+   * Bridge a durable gate resolution to a live in-memory human-assistance wait. The
+   * strategy blocks on `requestHumanAssistance({requestId: gateId})`; resolving that
+   * promise (and announcing `event.assistance_resolved`) lets the running strategy act on
+   * the winning durable decision instead of waiting forever.
+   */
+  private resolvePendingAssistanceFromGate(
+    receipt: Stage2CollabResolveGateReceipt,
+    requested: {
+      decision: HumanGateDecision;
+      instruction?: string;
+      selectedAction?: string;
+      resolvedInstruction?: string;
+    },
+  ): boolean {
+    const pending = this.pendingAssistance.get(receipt.gateId);
+    if (!pending) return false;
+    this.pendingAssistance.delete(receipt.gateId);
+    const declared: string = receipt.won ? requested.decision : receipt.decision;
+    const decision: HumanGateDecision =
+      declared === 'resume' || declared === 'abort' || declared === 'override_instruction'
+        ? declared
+        : requested.decision;
+    const instruction = receipt.won
+      ? requested.instruction
+      : (requested.resolvedInstruction ?? undefined);
+    const selectedAction = receipt.won ? requested.selectedAction : undefined;
+    const respondedAt = new Date().toISOString();
+    pending.resolve({
+      requestId: receipt.gateId,
+      decision,
+      ...(instruction !== undefined ? { instruction } : {}),
+      ...(selectedAction !== undefined ? { selectedAction } : {}),
+      respondedAt,
+    });
+    this.broadcastNotification(NOTIFICATION_METHODS.EVENT_ASSISTANCE_RESOLVED, {
+      requestId: receipt.gateId,
+      taskId: pending.request.taskId,
+      decision,
+      ...(instruction !== undefined ? { instruction } : {}),
+      ...(selectedAction !== undefined ? { selectedAction } : {}),
+      respondedAt,
+    });
+    return true;
   }
 
   private handleHumanAssistanceRequest(
@@ -2848,6 +3250,7 @@ export class MultiOpsDaemonServer {
     });
   }
 
+  /** Project every task directory into a `task.list` row (see `readTaskSummary` for skips). */
   private async listAllTasksSafe(): Promise<TaskSummary[]> {
     const tasksDir = path.join(this.config.homeDir, 'tasks');
     let entries;
@@ -2865,13 +3268,35 @@ export class MultiOpsDaemonServer {
       if (!entry.isDirectory()) {
         continue;
       }
-      const taskId = entry.name;
+      const summary = await this.readTaskSummary(entry.name);
+      if (summary !== undefined) {
+        summaries.push(summary);
+      }
+    }
+
+    summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return summaries;
+  }
+
+  /**
+   * Build one `task.list` row from `task_meta.json` + `checkpoint.json`.
+   *
+   * A checkpoint is replaced by an atomic temp-file rename, and on Windows that rename can
+   * collide with a reader that has the file open (`EBUSY`/`EPERM`/`EACCES`/`EMFILE` under load).
+   * Dropping the row on the first error would make a live task disappear from `task.list`, so
+   * transient I/O errors are retried a bounded number of times. Missing files (`ENOENT`) stay a
+   * hard miss, which is how incomplete or non-task subdirectories are skipped by design.
+   */
+  private async readTaskSummary(taskId: string): Promise<TaskSummary | undefined> {
+    const attempts = 3;
+
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
       try {
         const [meta, checkpoint] = await Promise.all([
           this.workspaceManager.loadTaskMeta(taskId),
           this.workspaceManager.loadCheckpoint(taskId),
         ]);
-        summaries.push({
+        return {
           taskId,
           operatorName: meta.operatorName,
           state: checkpoint.state,
@@ -2883,14 +3308,17 @@ export class MultiOpsDaemonServer {
           ...(checkpoint.bestCandidate ? { bestCandidate: checkpoint.bestCandidate } : {}),
           createdAt: meta.createdAt,
           updatedAt: checkpoint.updatedAt,
-        });
-      } catch {
-        // Skip incomplete or non-task subdirectories
+        };
+      } catch (err) {
+        const transient =
+          isErrnoException(err) && TASK_SUMMARY_TRANSIENT_READ_CODES.has(err.code ?? '');
+        if (!transient || attempt === attempts) {
+          return undefined;
+        }
+        await new Promise((resolve) => setTimeout(resolve, attempt * 15));
       }
     }
-
-    summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    return summaries;
+    return undefined;
   }
 
   private schedulePersistTaskSessions(taskId: string): void {
@@ -2979,13 +3407,385 @@ export class MultiOpsDaemonServer {
     );
   }
 
+  private startBackgroundTaskRun(
+    taskId: string,
+    opts?: Parameters<DurableWorkflowEngine['runFromCurrentState']>[1],
+  ): boolean {
+    if (this.backgroundRuns.has(taskId)) return false;
+    const runPromise = this.engine
+      .runFromCurrentState(taskId, opts)
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        this.backgroundRuns.delete(taskId);
+      });
+    this.backgroundRuns.set(taskId, runPromise);
+    return true;
+  }
+
+  private startBackgroundStage1(
+    taskId: string,
+    kind: 'run' | 'revise',
+    payload: { requirementPrompt?: string; feedback?: string },
+  ): boolean {
+    if (this.backgroundRuns.has(taskId)) return false;
+    const runPromise = (async () => {
+      if (kind === 'run') {
+        await this.engine.runStage1(taskId, {
+          ...(payload.requirementPrompt ? { requirementPrompt: payload.requirementPrompt } : {}),
+        });
+      } else {
+        await this.engine.reviseStage1Draft(taskId, payload.feedback ?? '');
+      }
+      this.scheduleMilestoneBriefing(taskId, () =>
+        this.coordinatorReporter.handleStage1DraftReady(taskId, { revised: kind === 'revise' }),
+      );
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        this.backgroundRuns.delete(taskId);
+      });
+    this.backgroundRuns.set(taskId, runPromise);
+    return true;
+  }
+
+  private clearPendingAssistanceForTask(
+    taskId: string,
+    decision: HumanAssistanceResponse['decision'] = 'abort',
+  ): number {
+    let cleared = 0;
+    const respondedAt = new Date().toISOString();
+    for (const [requestId, pending] of [...this.pendingAssistance.entries()]) {
+      if (pending.request.taskId !== taskId) continue;
+      this.pendingAssistance.delete(requestId);
+      pending.resolve({ requestId, decision, respondedAt });
+      this.broadcastNotification(NOTIFICATION_METHODS.EVENT_ASSISTANCE_RESOLVED, {
+        requestId,
+        taskId,
+        decision,
+        respondedAt,
+      });
+      cleared += 1;
+    }
+    return cleared;
+  }
+
+  private async reopenStage1Task(
+    taskId: string,
+    reason?: string,
+  ): Promise<{
+    checkpoint: Awaited<ReturnType<DurableWorkflowEngine['reopenStage1ForRevision']>>['checkpoint'];
+    reopenedFromState: Awaited<
+      ReturnType<DurableWorkflowEngine['reopenStage1ForRevision']>
+    >['reopenedFromState'];
+    archivedDirs: string[];
+  }> {
+    await this.workspaceManager.loadTaskMeta(taskId);
+    const effectiveReason = reason?.trim() || 'Stage 1 reopened for specification revision';
+    this.clearPendingAssistanceForTask(taskId, 'abort');
+    if (this.engine.isTaskActive(taskId)) {
+      await this.engine.interruptTask(taskId, effectiveReason);
+    }
+    const background = this.backgroundRuns.get(taskId);
+    if (background) {
+      await background.catch(() => undefined);
+    }
+    this.collaborationService.releaseTaskStore(taskId);
+    const result = await this.engine.reopenStage1ForRevision(taskId, { reason: effectiveReason });
+    return {
+      checkpoint: result.checkpoint,
+      reopenedFromState: result.reopenedFromState,
+      archivedDirs: result.archivedDirs,
+    };
+  }
+
+  private async reopenStage1FromChat(
+    taskId: string,
+    message: string,
+    opts?: { revise?: boolean },
+  ): Promise<{ command: string; reply: string }> {
+    try {
+      const result = await this.reopenStage1Task(
+        taskId,
+        'Reopening Stage 1 for specification revision from chat',
+      );
+      const wasAlreadyStage1 =
+        result.reopenedFromState === 'S1_SPEC_DESIGNING' && result.archivedDirs.length === 0;
+      const feedback = extractStage1RevisionFeedback(message);
+      const shouldRevise = opts?.revise === true && feedback.length > 0;
+      if (shouldRevise) {
+        const started = this.startBackgroundStage1(taskId, 'revise', { feedback });
+        if (!started) {
+          return {
+            command: 'stage1.reopen',
+            reply: '已回到 Stage 1，但规格草案正在更新中，请稍候当前修订完成。',
+          };
+        }
+        return {
+          command: 'stage1.reopen',
+          reply: wasAlreadyStage1
+            ? '已在 Stage 1，正在按你的意见更新规格草案。完成后请核对并重新冻结。'
+            : `已重新打开 Stage 1（原状态 ${result.reopenedFromState}），旧 Stage 2/3 产物已归档；正在按你的意见更新规格草案，完成后请核对并重新冻结。`,
+        };
+      }
+      return {
+        command: 'stage1.reopen',
+        reply: wasAlreadyStage1
+          ? '当前已在 Stage 1_SPEC_DESIGNING，可直接在「规格契约」中发送修订意见。'
+          : `已重新打开 Stage 1（原状态 ${result.reopenedFromState}），旧 Stage 2/3 产物已归档。请发送具体修订意见，确认无误后重新冻结规格。`,
+      };
+    } catch (err) {
+      return {
+        command: 'stage1.reopen',
+        reply: `重新打开 Stage 1 失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  private async startStage2FromChat(taskId: string, message: string): Promise<string> {
+    if (!this.startBackgroundTaskRun(taskId)) {
+      return '演进流程已经在运行中，请直接发送调整指令。';
+    }
+    const extra = isPureStartCommand(message) ? '' : message.trim();
+    if (extra) {
+      await this.engine.steerActiveStage2(taskId, { instruction: extra }).catch(() => undefined);
+    }
+    return extra
+      ? '已启动演进流程，并记录了你的调整要求。可继续在对话中下发指令，按 Esc 可停止当前 Agent 运行。'
+      : '已启动演进流程。可继续在对话中下发指令，按 Esc 可停止当前 Agent 运行。';
+  }
+
+  private async recoverInterruptedFromChat(
+    taskId: string,
+    message?: string,
+  ): Promise<{ command: string; reply: string }> {
+    try {
+      const recovered = await this.engine.recoverInterruptedTask(taskId);
+      const target = recovered.recoveredToState;
+      if (isTerminalState(target)) {
+        return { command: 'task.recover', reply: `已恢复任务检查点，当前处于终态 ${target}。` };
+      }
+      if (target === 'S1_SPEC_DESIGNING') {
+        if (this.backgroundRuns.has(taskId)) {
+          return {
+            command: 'task.recover',
+            reply: '已恢复到 S1_SPEC_DESIGNING，当前已有运行中的流程。',
+          };
+        }
+        const taskMeta = await this.workspaceManager.loadTaskMeta(taskId).catch(() => undefined);
+        const layout = this.workspaceManager.getLayout(taskId);
+        const draft = await this.readOptionalJson(
+          path.join(layout.stage1Dir, DRAFT_FILENAME),
+          Stage1DesignDraftSchema,
+        );
+        const requirement = taskMeta?.requirementPrompt?.trim();
+        const wantsResume = !message || matchesStartIntent(message) || !looksLikeQuestion(message);
+        if (!draft && requirement && wantsResume) {
+          const started = this.startBackgroundStage1(taskId, 'run', {
+            requirementPrompt: requirement,
+          });
+          return {
+            command: 'task.recover',
+            reply: started
+              ? '已从断点恢复到 S1_SPEC_DESIGNING 并继续生成规格草案。按 Esc 可再次停止 Agent。'
+              : '已恢复到 S1_SPEC_DESIGNING。',
+          };
+        }
+        return {
+          command: 'task.recover',
+          reply: '已恢复到 S1_SPEC_DESIGNING。请在「规格契约」中继续发送需求或修订意见。',
+        };
+      }
+      if (target === 'S4_INTERRUPTED') {
+        return {
+          command: 'task.recover',
+          reply: '任务仍处于 S4_INTERRUPTED，未能恢复到可执行状态，请查看任务日志。',
+        };
+      }
+      if (STAGE2_STARTABLE_STATES.has(target)) {
+        const started = this.startBackgroundTaskRun(taskId);
+        return {
+          command: 'task.recover',
+          reply: started
+            ? `已从断点恢复到 ${target} 并继续演进流程。按 Esc 可再次停止 Agent。`
+            : `已恢复到 ${target}，当前已有运行中的流程。`,
+        };
+      }
+      return { command: 'task.recover', reply: `已恢复到 ${target}。` };
+    } catch (err) {
+      return {
+        command: 'task.recover',
+        reply: `恢复任务失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  private async tryHandleIdleSessionControl(
+    record: ManagedSessionRecord,
+    message: string,
+  ): Promise<{ command: string; reply: string } | undefined> {
+    const taskId = record.taskId;
+    if (!taskId) return undefined;
+    if (
+      record.role !== 'stage1_design' &&
+      record.role !== 'stage2_leader' &&
+      record.role !== 'stage2_subagent'
+    ) {
+      return undefined;
+    }
+    const checkpoint = await this.workspaceManager.loadCheckpoint(taskId).catch(() => undefined);
+    if (!checkpoint || isTerminalState(checkpoint.state)) return undefined;
+    const state = checkpoint.state;
+
+    if (state === 'S4_INTERRUPTED') {
+      if (
+        record.role === 'stage1_design' &&
+        !looksLikeQuestion(message) &&
+        !matchesStartIntent(message)
+      ) {
+        return this.reopenStage1FromChat(taskId, message, { revise: true });
+      }
+      if (matchesStartIntent(message) || !looksLikeQuestion(message)) {
+        return this.recoverInterruptedFromChat(taskId, message);
+      }
+      return undefined;
+    }
+
+    if (record.role === 'stage1_design') {
+      if (state !== 'S1_SPEC_DESIGNING') {
+        if (STAGE2_STARTABLE_STATES.has(state)) {
+          if (matchesStartIntent(message)) {
+            const reply = await this.startStage2FromChat(taskId, message);
+            return { command: 'task.start', reply };
+          }
+          if (!looksLikeQuestion(message)) {
+            return this.reopenStage1FromChat(taskId, message, {
+              revise: !matchesStage1EditIntent(message) || extractStage1RevisionFeedback(message).length > 0,
+            });
+          }
+        }
+        return undefined;
+      }
+
+      const taskMeta = await this.workspaceManager.loadTaskMeta(taskId).catch(() => undefined);
+      if (!taskMeta) return undefined;
+      const layout = this.workspaceManager.getLayout(taskId);
+      const draft = await this.readOptionalJson(
+        path.join(layout.stage1Dir, DRAFT_FILENAME),
+        Stage1DesignDraftSchema,
+      ).catch(() => undefined);
+
+      if (matchesFreezeIntent(message)) {
+        if (!draft) {
+          return {
+            command: 'stage1.freeze',
+            reply:
+              '当前尚未生成规格草案，无法冻结。请直接发送算子需求与数学规格描述，我会开始 Stage 1 设计。',
+          };
+        }
+        if (this.backgroundRuns.has(taskId)) {
+          return {
+            command: 'stage1.freeze',
+            reply: 'Stage 1 仍在运行中，请等待当前轮次结束后再冻结规格（可按 Esc 停止当前轮次）。',
+          };
+        }
+        try {
+          const res = await this.engine.confirmAndFreezeSpec(taskId);
+          this.scheduleMilestoneBriefing(taskId, () =>
+            this.coordinatorReporter.handleSpecFrozen(taskId, res.manifestSha256),
+          );
+          return {
+            command: 'stage1.freeze',
+            reply: `规格契约已冻结（manifest ${res.manifestSha256.slice(0, 12)}…），任务进入 S2_SPEC_FROZEN。可在「演进对比」中继续对话启动演进。`,
+          };
+        } catch (err) {
+          return {
+            command: 'stage1.freeze',
+            reply: `冻结规格失败：${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }
+
+      if (matchesRegenerateIntent(message)) {
+        const prompt = taskMeta.requirementPrompt.trim();
+        if (!prompt) {
+          return {
+            command: 'stage1.run',
+            reply: '还没有可用的算子需求描述，请直接发送需求，我会开始 Stage 1 设计。',
+          };
+        }
+        if (!this.startBackgroundStage1(taskId, 'run', { requirementPrompt: prompt })) {
+          return { command: 'stage1.run', reply: 'Stage 1 设计仍在进行中，请稍候。' };
+        }
+        return {
+          command: 'stage1.run',
+          reply: '已开始重新生成规格草案。完成后可继续对话修订，或发送「冻结规格」。',
+        };
+      }
+
+      if (!draft) {
+        if (this.backgroundRuns.has(taskId)) {
+          return { command: 'stage1.run', reply: 'Stage 1 设计已在进行中，请稍候。' };
+        }
+        const prompt = isPureStartCommand(message)
+          ? taskMeta.requirementPrompt.trim()
+          : stripStartPrefix(message) || taskMeta.requirementPrompt.trim();
+        if (!prompt) {
+          return {
+            command: 'stage1.run',
+            reply:
+              '请描述算子需求与数学规格（数学公式、精度、形状与边界约束），我会据此开始 Stage 1 设计。',
+          };
+        }
+        if (!this.startBackgroundStage1(taskId, 'run', { requirementPrompt: prompt })) {
+          return { command: 'stage1.run', reply: 'Stage 1 设计已在进行中，请稍候。' };
+        }
+        return {
+          command: 'stage1.run',
+          reply:
+            '已收到需求，正在启动 Stage 1 设计并生成规格草案。生成后可继续对话修订，或发送「冻结规格」冻结契约。',
+        };
+      }
+
+      if (looksLikeQuestion(message)) return undefined;
+      if (!this.startBackgroundStage1(taskId, 'revise', { feedback: message.trim() })) {
+        return { command: 'stage1.revise', reply: '规格草案正在更新中，请等待当前修订完成。' };
+      }
+      return {
+        command: 'stage1.revise',
+        reply: '已收到修订意见，正在更新规格草案。完成后可继续对话修订，或发送「冻结规格」。',
+      };
+    }
+
+    if (this.backgroundRuns.has(taskId)) {
+      const res = await this.engine
+        .steerActiveStage2(taskId, { instruction: message })
+        .catch(() => undefined);
+      if (!res) {
+        return { command: 'stage2.steer', reply: '当前演进流程正忙，未能下发调整指令，请稍后重试。' };
+      }
+      return {
+        command: 'stage2.steer',
+        reply: res.delivered
+          ? '已将调整指令下发给当前演进策略。'
+          : '已记录你的调整指令，当前演进流程会在后续步骤中参考。',
+      };
+    }
+
+    if (STAGE2_STARTABLE_STATES.has(state) && !looksLikeQuestion(message)) {
+      const reply = await this.startStage2FromChat(taskId, message);
+      return { command: 'task.start', reply };
+    }
+    return undefined;
+  }
+
   private async handleSessionSendMessage(params: {
     taskId?: string;
     dispatchId: string;
     message: string;
   }): Promise<{
     accepted: true;
-    mode: 'steered' | 'resumed_turn' | 'restarted_with_message';
+    mode: 'steered' | 'resumed_turn' | 'restarted_with_message' | 'control_command';
     session: ManagedSessionRecord;
   }> {
     let record = this.sessionRegistry.get(params.dispatchId);
@@ -3018,6 +3818,32 @@ export class MultiOpsDaemonServer {
       });
       if (record.taskId) {
         await this.persistTaskSessionsNow(record.taskId);
+      }
+    }
+
+    if (record.ownershipState !== 'managed_running') {
+      const control = await this.tryHandleIdleSessionControl(record, params.message);
+      if (control) {
+        await this.appendAndBroadcastSessionEntry({
+          dispatchId: params.dispatchId,
+          taskId: record.taskId,
+          role: record.role,
+          kind: 'user_message',
+          content: params.message,
+        });
+        await this.appendAndBroadcastSessionEntry({
+          dispatchId: params.dispatchId,
+          taskId: record.taskId,
+          role: record.role,
+          kind: 'assistant_text',
+          content: control.reply,
+          meta: { controlCommand: control.command },
+        });
+        return {
+          accepted: true,
+          mode: 'control_command',
+          session: this.sessionRegistry.require(params.dispatchId),
+        };
       }
     }
 
@@ -3107,7 +3933,6 @@ export class MultiOpsDaemonServer {
       ...(resumeId ? { resumeSessionId: resumeId } : {}),
       staticBriefMarkdown,
       perTurnPrompt: params.message,
-      timeoutMs: 120_000,
       abortSignal: new AbortController().signal,
     });
 

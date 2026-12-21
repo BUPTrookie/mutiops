@@ -1,4 +1,5 @@
 import {
+  Stage2CoordinatorFeedbackEventSchema,
   TaskBriefSchema,
   type FidelityRungStats,
   type PrimaryBottleneck,
@@ -12,7 +13,14 @@ import {
   type AbortReason,
   type AgentSessionHandle,
   type BranchWorkspaceHandle,
+  type HumanAssistanceResponse,
   type HumanSteeringMessage,
+  type Stage2CollabClaimedSteering,
+  type Stage2CollabHumanGateEntry,
+  type Stage2CollabInteractionEntry,
+  type Stage2CollabPlannedSlot,
+  type Stage2CollabReportEntry,
+  type Stage2CollabResolveGateReceipt,
   type Stage2HostContext,
   type Stage2Outcome,
   type Stage2PublicSnapshot,
@@ -36,13 +44,22 @@ import {
   computeBranchPriority,
   guardLeaderDecision,
   LeaderDecisionSchema,
+  LeaderQuestionAnswerTurnSchema,
   synthesizeExperienceDraft,
   type BranchPoolEntry,
   type LeaderDecision,
   type LeaderPolicyState,
+  type LeaderQuestionAnswerTurn,
   type RoundHistoryEntry,
 } from './leader-policy.js';
-import { buildLeaderDecisionPrompt, buildLeaderStaticBrief } from './prompts.js';
+import {
+  buildLeaderAnswerPrompt,
+  buildLeaderDecisionPrompt,
+  buildLeaderStaticBrief,
+  type LeaderGateContextLine,
+  type LeaderQuestionContextLine,
+  type LeaderStudentReportLine,
+} from './prompts.js';
 import {
   queryInitialStaticSpecs,
   queryOuterLoopRefactorCases,
@@ -70,9 +87,62 @@ export interface LeaderStrategyCheckpoint {
   reworkResolvedInRevision: boolean;
   lastFeedback?: string;
   leaderProviderSessionId?: string;
+  /**
+   * 阶段3: dispatches parked on an unanswered Student question (or an open human gate).
+   * The durable mailbox is authoritative; this list only tells a restart which dispatches
+   * and waves to look at, so a pending question survives the process that created it.
+   */
+  parked?: ParkedInteractionRecord[];
 }
 
 const INITIAL_BRANCH_ID = 'arch-0';
+
+const PRIMARY_BOTTLENECK_VALUES = [
+  'compute_cube',
+  'compute_vector',
+  'memory_gm_ub',
+  'pipeline_bubble',
+  'sync_overhead',
+  'balanced',
+] as const;
+
+/** Leaders often decorate enums with prose ("memory_gm_ub: ..."); recover the bare enum value. */
+function normalizePrimaryBottleneck(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const lowered = value.trim().toLowerCase();
+  if ((PRIMARY_BOTTLENECK_VALUES as readonly string[]).includes(lowered)) {
+    return lowered;
+  }
+  return PRIMARY_BOTTLENECK_VALUES.find((candidate) => lowered.startsWith(candidate));
+}
+
+function coerceLeaderDecisionObject(obj: Record<string, unknown>): LeaderDecision | undefined {
+  const attempts: Array<Record<string, unknown>> = [obj];
+  // Leaders occasionally emit taskBrief as a free-form string; accept it as the objective.
+  if (typeof obj.taskBrief === 'string') {
+    attempts.push({ ...obj, taskBrief: { objective: obj.taskBrief } });
+  }
+  const draft = obj.experienceDraft;
+  if (typeof draft === 'object' && draft !== null) {
+    const normalized = normalizePrimaryBottleneck((draft as Record<string, unknown>).initialBottleneck);
+    if (normalized) {
+      const patchedDraft = { ...(draft as Record<string, unknown>), initialBottleneck: normalized };
+      attempts.push({ ...obj, experienceDraft: patchedDraft });
+      if (typeof obj.taskBrief === 'string') {
+        attempts.push({ ...obj, taskBrief: { objective: obj.taskBrief }, experienceDraft: patchedDraft });
+      }
+    }
+  }
+  for (const attempt of attempts) {
+    const parsed = LeaderDecisionSchema.safeParse(attempt);
+    if (parsed.success) {
+      return parsed.data;
+    }
+  }
+  return undefined;
+}
 
 function parseLeaderDecisionOutput(
   structuredOutput: unknown,
@@ -115,11 +185,268 @@ function parseLeaderDecisionOutput(
       if (parsed.success) {
         return parsed.data;
       }
+      if (typeof raw === 'object' && raw !== null) {
+        const coerced = coerceLeaderDecisionObject(raw as Record<string, unknown>);
+        if (coerced) {
+          return coerced;
+        }
+      }
     } catch {
       // Try next candidate
     }
   }
   return undefined;
+}
+
+function buildFallbackDesignDocument(
+  brief: TaskBrief,
+  meta: { round: number; action: LeaderDecision['action']; reason: string; guardNotes: readonly string[] },
+): string {
+  const lines = [
+    `# Stage 2 Leader Dispatch (Round ${meta.round})`,
+    `- Action: ${meta.action}`,
+    `- Branch: ${brief.branchId}`,
+    `- Loop Kind: ${brief.loopKind}`,
+    `- Objective: ${brief.objective}`,
+    '',
+    '## Rationale',
+    meta.reason,
+  ];
+  if (brief.architecturePlan) {
+    lines.push(
+      '',
+      '## Architecture Plan',
+      `- Tiling: ${brief.architecturePlan.tilingStrategy}`,
+      `- UB Layout & Reuse: ${brief.architecturePlan.ubLayoutAndReuse}`,
+      `- Pipeline: ${brief.architecturePlan.pipelineStages}`,
+      `- Sync: ${brief.architecturePlan.syncStrategy}`,
+      `- Compute: ${brief.architecturePlan.computeInstructions}`,
+    );
+  }
+  if (meta.guardNotes.length > 0) {
+    lines.push('', '## Guardrail Notes', ...meta.guardNotes.map((note) => `- ${note}`));
+  }
+  lines.push(
+    '',
+    '## Constraints',
+    ...(brief.constraints.length > 0
+      ? brief.constraints.map((constraint) => `- ${constraint}`)
+      : ['- Preserve frozen mathematical semantics and pass double-golden + msSanitizer.']),
+  );
+  return lines.join('\n');
+}
+
+/** What the Leader recorded about one dispatch (used for the document + mailbox metadata). */
+interface LeaderDispatchMeta {
+  action: LeaderDecision['action'];
+  reason: string;
+  guardApplied: boolean;
+  guardNotes: readonly string[];
+}
+
+/** One wave member: the branch, the (persisted) brief it must run and its durable slot. */
+interface WaveEntry {
+  branch: BranchPoolEntry;
+  brief: TaskBrief;
+  roundNum: number;
+  document: string;
+  dispatch: LeaderDispatchMeta;
+  /** Policy step of the wave this entry belongs to (mailbox recovery identity). */
+  stepId: string;
+  slot?: Stage2CollabPlannedSlot;
+}
+
+/** Outcome flags the wave loop accumulates while settling its entries. */
+interface WaveStatus {
+  interrupted: boolean;
+  fatal?: { errorCode: string; retryable: boolean; message: string };
+  toolFailure?: string;
+  successful: boolean;
+  degraded: string[];
+  /** Dispatches parked on a durable question (阶段3): still open, awaiting an answer. */
+  parked: string[];
+  /** Dispatches durably closed out of a park (abort, exhausted park budget). */
+  closed: string[];
+}
+
+/**
+ * Minimal durable-question checkpoint (阶段3): everything needed to find the same parked
+ * dispatch again after a restart, so a pending question is never dropped just because the
+ * in-memory wave loop is gone. The mailbox stays authoritative for the interaction state.
+ */
+export interface ParkedInteractionRecord {
+  stepId: string;
+  round: number;
+  branchId: string;
+  dispatchId: string;
+  assignmentId?: string;
+  questionMessageId: string;
+  target: 'leader' | 'human';
+  /** 1-based question ordinal already spent on this dispatch. */
+  continuation: number;
+  question?: string;
+  gateId?: string;
+  providerSessionId?: string;
+}
+
+const MAX_QUESTION_RESUMES = 2;
+const MAX_CONTINUATION = 3;
+/** How often one wave may chase parked interactions before it has to move on. */
+const MAX_DRAIN_PASSES = 4;
+
+/** One claimed Leader-target question plus the context the Leader needs to answer it. */
+interface ParkedQuestionClaim {
+  record: ParkedInteractionRecord;
+  deliveryId: string;
+  questionMessageId: string;
+  line: LeaderQuestionContextLine;
+}
+
+function parseLeaderAnswerTurnText(text: string): LeaderQuestionAnswerTurn | undefined {
+  const fence = /```(?:json|JSON)?\s*([\s\S]*?)```/.exec(text ?? '');
+  for (const candidate of [text ?? '', fence?.[1] ?? '']) {
+    const start = candidate.indexOf('{');
+    const end = candidate.lastIndexOf('}');
+    if (start < 0 || end <= start) continue;
+    try {
+      const parsed = LeaderQuestionAnswerTurnSchema.safeParse(JSON.parse(candidate.slice(start, end + 1)));
+      if (parsed.success) return parsed.data;
+    } catch {
+      // No JSON object on this answer turn: the question stays unanswered (never guessed).
+    }
+  }
+  return undefined;
+}
+
+/** Coerce a durable gate decision string onto the HumanAssistanceResponse vocabulary. */
+function normalizeGateDecision(
+  value: string | undefined,
+  fallback: HumanAssistanceResponse['decision'],
+): HumanAssistanceResponse['decision'] {
+  return value === 'resume' || value === 'abort' || value === 'override_instruction'
+    ? value
+    : fallback;
+}
+
+async function persistLeaderDispatch(
+  ctx: Stage2HostContext,
+  brief: TaskBrief,
+  round: number,
+  meta: LeaderDispatchMeta,
+  options: { mailbox?: boolean } = {},
+): Promise<{ brief: TaskBrief; document: string }> {
+  const leaderMessage =
+    brief.leaderMessage ?? `${brief.objective}\n\nLeader rationale: ${meta.reason}`;
+  const designDocument =
+    brief.designDocument ?? buildFallbackDesignDocument(brief, { round, ...meta });
+  const artifactContent = [
+    `# Stage 2 Leader Dispatch — Round ${round}`,
+    '',
+    `- Action: ${meta.action}`,
+    `- Branch: ${brief.branchId}`,
+    `- Loop Kind: ${brief.loopKind}`,
+    `- Brief ID: ${brief.briefId}`,
+    `- Base Candidate Ref: ${brief.baseCandidateRef ?? 'none (fresh branch)'}`,
+    ...(meta.guardApplied ? [`- Guardrail Notes: ${meta.guardNotes.join('; ')}`] : []),
+    '',
+    '## Direct Message to Student',
+    leaderMessage,
+    '',
+    '## Design Document & Architecture',
+    designDocument,
+    '',
+    '## Constraints',
+    brief.constraints.length > 0
+      ? brief.constraints.map((constraint) => `- ${constraint}`).join('\n')
+      : '- Preserve frozen mathematical semantics and pass double-golden + msSanitizer.',
+  ].join('\n');
+
+  if (ctx.collaborationV2 !== undefined) {
+    // The durable mailbox owns the document artifact and the Leader→Student message
+    // (`planWave` is the single write point), so the legacy JSONL writes are skipped:
+    // importing both would duplicate every Inbox entry.
+    return {
+      brief: TaskBriefSchema.parse({ ...brief, leaderMessage, designDocument }),
+      document: artifactContent,
+    };
+  }
+
+  const enriched = {
+    brief: TaskBriefSchema.parse({ ...brief, leaderMessage, designDocument }),
+    document: artifactContent,
+  };
+  if (!ctx.collaboration || options.mailbox === false) {
+    return enriched;
+  }
+
+  let artifact: { artifactId?: string; path?: string } = {};
+  let messageId: string | undefined;
+  if (ctx.collaboration) {
+    try {
+      const saved = await ctx.collaboration.saveArtifact({
+        kind: 'leader_dispatch',
+        name: `leader-dispatch-r${round}-${brief.branchId}`,
+        content: artifactContent,
+        extension: '.md',
+        metadata: {
+          briefId: brief.briefId,
+          branchId: brief.branchId,
+          round,
+          action: meta.action,
+          loopKind: brief.loopKind,
+          reason: meta.reason,
+          guardApplied: meta.guardApplied,
+          guardNotes: [...meta.guardNotes],
+        },
+      });
+      artifact = { artifactId: saved.artifactId, path: saved.path };
+    } catch {
+      artifact = {};
+    }
+
+    try {
+      const message = await ctx.collaboration.postMessage({
+        fromRole: 'stage2_leader',
+        toRole: 'stage2_subagent',
+        kind: 'brief',
+        branchId: brief.branchId,
+        subject: `Leader dispatch — round ${round} (${meta.action})`,
+        body: [
+          leaderMessage,
+          '',
+          `- Branch: ${brief.branchId}`,
+          `- Loop Kind: ${brief.loopKind}`,
+          `- Objective: ${brief.objective}`,
+          `- Design Artifact: ${artifact.path ?? 'unavailable'}`,
+        ].join('\n'),
+        metadata: {
+          channel: 'stage2_direct',
+          briefId: brief.briefId,
+          round,
+          action: meta.action,
+          loopKind: brief.loopKind,
+          guardApplied: meta.guardApplied,
+          guardNotes: [...meta.guardNotes],
+          ...(artifact.artifactId ? { artifactId: artifact.artifactId } : {}),
+          ...(artifact.path ? { artifactPath: artifact.path } : {}),
+        },
+      });
+      messageId = message.messageId;
+    } catch {
+      messageId = undefined;
+    }
+  }
+  void messageId;
+
+  return {
+    brief: TaskBriefSchema.parse({
+      ...brief,
+      leaderMessage,
+      designDocument,
+      ...(artifact.path ? { leaderArtifactPath: artifact.path } : {}),
+    }),
+    document: artifactContent,
+  };
 }
 
 function buildCrossoverHints(
@@ -173,7 +500,7 @@ export class LeaderSubagentDualLoopStrategy
     'enableOuterLoop','enableRag','enableMultiFidelity','enableFailureTriage',
     'enableCrossBranchCrossover','parallelBranches','maxDebugRetries',
     'stagnationWindowW','minGainThreshold','maxBranchesK',
-    'localEvalQuotaPerRound','maxTotalRounds','leaderTimeoutMs','subagentTimeoutMs',
+    'localEvalQuotaPerRound','maxTotalRounds',
   ];
   readonly capabilities: Stage2StrategyCapabilities = {
     supportsReworkResume: true,
@@ -191,10 +518,33 @@ export class LeaderSubagentDualLoopStrategy
   private readonly activeSessions = new Set<AgentSessionHandle>();
   private leaderSession: AgentSessionHandle | undefined;
   private readonly branchSessions = new Map<string, AgentSessionHandle>();
+  /** Host context of the current run; only used to reach the durable mailbox. */
+  private host: Stage2HostContext | undefined;
+  /** Gates this instance already announced (the durable row is the source of truth). */
+  private readonly announcedGates = new Set<string>();
   private aborted = false;
   private abortReason: AbortReason | undefined;
 
   async onHumanSteering(message: HumanSteeringMessage): Promise<void> {
+    const port = this.host?.collaborationV2;
+    if (port?.postSteering !== undefined) {
+      try {
+        await port.postSteering({
+          instruction: message.instruction,
+          // A branch-addressed note goes to exactly that Student, never to every branch.
+          targetRole: message.branchId !== undefined ? 'student' : 'leader',
+          ...(message.branchId !== undefined ? { branchId: message.branchId } : {}),
+          legacyMessageId: message.messageId,
+          requestId: `stage2|steering|${message.messageId}`,
+        });
+        // The note is now durable and will be claimed by exactly one turn: keep the v1 queue
+        // from injecting the same instruction a second time.
+        this.dropMemorySteering(message.messageId);
+        return;
+      } catch {
+        // Mailbox unavailable / no session for that branch yet: fall back to v1 routing.
+      }
+    }
     if (message.branchId !== undefined) {
       const session = this.branchSessions.get(message.branchId);
       if (session?.steer) {
@@ -268,6 +618,20 @@ export class LeaderSubagentDualLoopStrategy
     return queued;
   }
 
+  /** Drop a note the durable mailbox already owns (dedupe across the v1 queues). */
+  private dropMemorySteering(messageId: string): void {
+    const kept = this.pendingSteering.filter((entry) => entry.messageId !== messageId);
+    if (kept.length !== this.pendingSteering.length) {
+      this.pendingSteering.splice(0, this.pendingSteering.length, ...kept);
+    }
+    for (const [branchId, queue] of this.pendingBranchSteering) {
+      const next = queue.filter((entry) => entry.messageId !== messageId);
+      if (next.length === queue.length) continue;
+      if (next.length === 0) this.pendingBranchSteering.delete(branchId);
+      else this.pendingBranchSteering.set(branchId, next);
+    }
+  }
+
   private async saveCheckpoint(
     ctx: Stage2HostContext,
     state: LeaderStrategyCheckpoint,
@@ -315,6 +679,8 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
     this.activeSessions.clear();
     this.leaderSession = undefined;
     this.branchSessions.clear();
+    this.announcedGates.clear();
+    this.host = ctx;
 
     const loaded = await ctx.state.loadStrategyCheckpoint<LeaderStrategyCheckpoint>();
     const state = this.initializeState(ctx, loaded);
@@ -330,18 +696,16 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
       return activeBranchState.failure;
     }
 
-    // Seed initial parallel open branches when parallelBranches > 1 and budget/maxBranchesK permit.
+    // Seed initial parallel open branches when parallelBranches > 1 and strategy maxBranchesK permit.
     if (
       config.parallelBranches > 1 &&
       config.enableOuterLoop &&
       state.currentRound === 0 &&
       !ctx.reworkDiagnostic
     ) {
-      const budgetSnap = ctx.budget.getSnapshot();
-      const effectiveMaxBranches = Math.min(config.maxBranchesK, budgetSnap.maxBranchesK);
-      const desiredInitial = Math.min(config.parallelBranches, effectiveMaxBranches);
-      if (desiredInitial >= 2 && ctx.budget.hasEvalBudget(desiredInitial * 2)) {
-        while (state.branchPool.length < desiredInitial && ctx.budget.getSnapshot().remainingBranchesK > 0) {
+      const desiredInitial = Math.min(config.parallelBranches, config.maxBranchesK);
+      if (desiredInitial >= 2) {
+        while (state.branchPool.length < desiredInitial) {
           const branchName = `arch-${state.nextBranchIndex}`;
           state.nextBranchIndex += 1;
           const seeded = await this.ensureBranchReady(ctx, state, branchName);
@@ -362,42 +726,80 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
     const leaderHarness = ctx.harnesses.resolveForRole('stage2_leader');
     const leaderStaticBrief = buildLeaderStaticBrief(ctx, state.staticSpecs, config);
 
+    // 阶段3: parked dispatches of a previous incarnation are answered/resumed before any new
+    // wave is planned, so an already-delivered answer never waits for another round.
+    if (ctx.collaborationV2 !== undefined && (state.parked?.length ?? 0) > 0) {
+      const restart: WaveStatus = {
+        interrupted: false,
+        successful: false,
+        degraded: [],
+        parked: [],
+        closed: [],
+      };
+      const drained = await this.drainParkedInteractions(
+        ctx,
+        state,
+        config,
+        leaderHarness,
+        leaderStaticBrief,
+        restart,
+      );
+      const note = [
+        restart.degraded.length > 0
+          ? `Mailbox degraded (parked dispatch): ${restart.degraded.join('; ')}`
+          : undefined,
+        restart.parked.length > 0 ? `Still parked: ${restart.parked.join('; ')}` : undefined,
+        restart.closed.length > 0 ? `Closed parked: ${restart.closed.join('; ')}` : undefined,
+      ]
+        .filter((line) => line !== undefined)
+        .join(' | ');
+      if (note.length > 0) {
+        state.lastFeedback = [state.lastFeedback, note]
+          .filter((line) => line !== undefined && line.length > 0)
+          .join(' | ')
+          .slice(0, 900);
+      }
+      await this.saveCheckpoint(ctx, state);
+      if (drained.interrupted || restart.degraded.length > 0) {
+        return { kind: 'interrupted', checkpointSaved: true };
+      }
+    }
+
     while (state.roundsInRevision < config.maxTotalRounds) {
       if (this.isInterrupted(ctx)) {
         await this.saveCheckpoint(ctx, state);
         return { kind: 'interrupted', checkpointSaved: true };
       }
 
-      const budgetSnap = ctx.budget.getSnapshot();
-      if (budgetSnap.exhausted || !ctx.budget.hasEvalBudget(1)) {
-        await this.saveCheckpoint(ctx, state);
-        return {
-          kind: 'budget_exhausted',
-          bestCandidateRef: state.globalBest?.candidateRef,
-          candidateId: state.globalBest?.candidateId,
-          branchId: state.globalBest?.branchId,
-          metrics: state.globalBest?.metrics,
-          summary: `Evaluation budget exhausted after ${state.currentRound} round(s) (remainingEvals=${budgetSnap.remainingEvals}).`,
-        };
-      }
-
       // K-Search: recompute branch priorities and pick highest-scoring open branch.
       this.refreshPriorities(state);
+      const parkedBranchIds = new Set((state.parked ?? []).map((record) => record.branchId));
       let openBranches = state.branchPool
-        .filter((b) => b.status === 'open')
+        .filter((b) => b.status === 'open' && !parkedBranchIds.has(b.branchId))
         .sort((a, b) => b.priorityScore - a.priorityScore);
 
       if (openBranches.length === 0) {
         // Reopen best non-pruned (or best overall) branch so execution never deadlocks.
-        const fallback = [...state.branchPool].sort(
-          (a, b) => (a.bestLatencyUs ?? Infinity) - (b.bestLatencyUs ?? Infinity),
-        )[0];
+        const fallback = [...state.branchPool]
+          .filter((branch) => !parkedBranchIds.has(branch.branchId))
+          .sort((a, b) => (a.bestLatencyUs ?? Infinity) - (b.bestLatencyUs ?? Infinity))[0];
         if (fallback) {
           fallback.status = 'open';
           fallback.stagnationCount = 0;
           this.refreshPriorities(state);
           openBranches = [fallback];
         }
+      }
+
+      if (openBranches.length === 0) {
+        // Every runnable branch is durably parked. Stop without starting another Student;
+        // the answer or human gate resolution resumes the same dispatch from the checkpoint.
+        if (parkedBranchIds.size > 0 && state.currentRound < config.maxTotalRounds) {
+          state.lastFeedback = `Waiting for durable answers on: ${[...parkedBranchIds].join(', ')}`;
+          await this.saveCheckpoint(ctx, state);
+          return { kind: 'interrupted', checkpointSaved: true };
+        }
+        break;
       }
 
       state.activeBranchId = openBranches[0]?.branchId ?? state.activeBranchId;
@@ -409,13 +811,12 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
         state.activeBranchId,
       );
 
-      const effectiveMaxBranches = Math.min(config.maxBranchesK, budgetSnap.maxBranchesK);
+      const effectiveMaxBranches = config.maxBranchesK;
       let refactorCases: RagRefactorCase[] = state.lastRefactorCases;
       if (
         stagnation.isStagnant &&
         config.enableOuterLoop &&
-        state.branchPool.length < effectiveMaxBranches &&
-        budgetSnap.remainingBranchesK > 0
+        state.branchPool.length < effectiveMaxBranches
       ) {
         refactorCases = await queryOuterLoopRefactorCases(
           ctx,
@@ -437,6 +838,7 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
 
       let primaryBranch = activeBranch;
       let primaryBrief: TaskBrief;
+      let primaryLeaderDispatch: LeaderDispatchMeta | undefined;
       let canRunParallelAfterDecision =
         config.parallelBranches > 1 &&
         openBranches.length >= 2 &&
@@ -452,6 +854,17 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
           refactorCases,
         );
 
+        // 阶段3: durable steering is claimed for exactly this Leader round, and the parked
+        // questions/gates are shown as context only (reads never consume anything).
+        const durableSteering = await this.claimLeaderSteering(ctx, nextRound);
+        for (const note of durableSteering) {
+          if (note.legacyMessageId !== undefined) {
+            this.dropMemorySteering(note.legacyMessageId);
+          }
+        }
+        const openQuestions = await this.openQuestionLines(ctx, state);
+        const openGates = await this.pendingGateLines(ctx);
+
         const decisionResult = await this.invokeLeaderDecision(
           ctx,
           leaderHarness,
@@ -465,6 +878,20 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
           steeringBatch,
           nextRound,
           config,
+          { durableSteering, openQuestions, openGates },
+        );
+
+        await this.releaseLeaderSteering(
+          ctx,
+          durableSteering,
+          decisionResult.interrupted
+            ? decisionResult.harnessStarted === true
+              ? 'unknown'
+              : 'pending'
+            : 'acked',
+          decisionResult.interrupted
+            ? 'Leader decision turn was interrupted'
+            : 'steering injected into the Leader decision prompt',
         );
 
         if (decisionResult.interrupted) {
@@ -516,21 +943,66 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
             'Provide implementation hint',
             'Abort task',
           ];
-          await ctx.state.emitEvent({
-            kind: 'human.assistance_requested',
-            requestId,
+          // 阶段3: the request is a durable gate first, so the Inbox can answer it and a
+          // restart can see that the strategy is waiting on a human. Without a mailbox (or
+          // when the gate cannot be written) this stays the legacy blocking wait.
+          const gate = await this.openHumanGate(ctx, state, {
+            assistanceRequestId: requestId,
             reason: guarded.reason,
             suggestedActions,
-          });
-          const response = await ctx.state.requestHumanAssistance({
-            requestId,
             branchId: state.activeBranchId,
-            reason: guarded.reason,
-            suggestedActions,
-            contextSummary: state.lastFeedback,
           });
+          // A gate resolved before this turn ran again (offline Inbox answer) already holds
+          // the human decision: adopt it instead of blocking on a wait nobody will answer.
+          const preResolved = gate !== undefined && gate.status !== 'pending';
+          let response: HumanAssistanceResponse;
+          let durableDecision: HumanAssistanceResponse['decision'];
+          if (preResolved) {
+            durableDecision =
+              gate.decision === 'resume' || gate.decision === 'override_instruction'
+                ? gate.decision
+                : 'abort';
+            response = {
+              requestId,
+              decision: durableDecision,
+              ...(gate.instruction !== undefined ? { instruction: gate.instruction } : {}),
+              respondedAt: gate.resolvedAt ?? new Date().toISOString(),
+            };
+          } else {
+            await ctx.state.emitEvent({
+              kind: 'human.assistance_requested',
+              requestId,
+              reason: guarded.reason,
+              suggestedActions,
+            });
+            response = await ctx.state.requestHumanAssistance({
+              requestId,
+              branchId: state.activeBranchId,
+              reason: guarded.reason,
+              suggestedActions,
+              contextSummary: state.lastFeedback,
+            });
+            const receipt = await this.resolveHumanGateDurable(
+              ctx,
+              state,
+              requestId,
+              response.decision,
+              {
+                ...(response.instruction !== undefined
+                  ? { instruction: response.instruction }
+                  : {}),
+                ...(response.selectedAction !== undefined
+                  ? { selectedAction: response.selectedAction }
+                  : {}),
+              },
+            );
+            // The durable winner is authoritative when a concurrent responder won the CAS.
+            durableDecision = normalizeGateDecision(receipt?.decision, response.decision);
+          }
 
-          if (response.decision === 'abort') {
+          if (durableDecision === 'abort') {
+            // The gate is already resolved (by this turn or a concurrent responder); never
+            // leave it pending behind a blocked outcome.
             await this.saveCheckpoint(ctx, state);
             return {
               kind: 'blocked_needs_human',
@@ -539,7 +1011,13 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
             };
           }
 
-          if (response.decision === 'override_instruction' && response.instruction) {
+          if (
+            gate === undefined &&
+            durableDecision === 'override_instruction' &&
+            response.instruction
+          ) {
+            // A durable mailbox already turns the override into Leader steering; the
+            // in-memory queue is only the fallback when no gate could be written.
             this.pendingSteering.push({
               messageId: `assist-${requestId}`,
               taskId: ctx.taskId,
@@ -551,7 +1029,48 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
           continue;
         }
 
+        if (guarded.action === 'report_coordinator') {
+          const feedback = Stage2CoordinatorFeedbackEventSchema.parse({
+            kind: 'coordinator.feedback',
+            feedbackId: `fb-${ctx.taskId}-r${ctx.stageRevision}-${nextRound}-${Date.now().toString(36)}`,
+            fromRole: 'stage2_leader',
+            category: guarded.feedbackCategory ?? 'strategy_blocked',
+            summary: guarded.reason,
+            ...(guarded.feedbackDetails !== undefined
+              ? { details: guarded.feedbackDetails }
+              : {}),
+            branchId: state.activeBranchId,
+            blocking: true,
+            suggestedActions:
+              guarded.suggestedActions && guarded.suggestedActions.length > 0
+                ? guarded.suggestedActions
+                : [
+                    'Inspect coordinator feedback and decide whether to revise the frozen specification',
+                    'Reopen Stage 1, adjust the spec/test manifest, then re-freeze and resume Stage 2',
+                  ],
+            createdAt: new Date().toISOString(),
+          });
+          await ctx.state.emitEvent(feedback);
+          await this.saveCheckpoint(ctx, state);
+          return {
+            kind: 'escalated_to_coordinator',
+            feedbackId: feedback.feedbackId,
+            fromRole: feedback.fromRole,
+            category: feedback.category,
+            reason: feedback.summary,
+            ...(feedback.details !== undefined ? { details: feedback.details } : {}),
+            branchId: state.activeBranchId,
+            suggestedActions: feedback.suggestedActions,
+          };
+        }
+
         primaryBrief = guarded.taskBrief!;
+        primaryLeaderDispatch = {
+          action: guarded.action,
+          reason: guarded.reason,
+          guardApplied: guarded.guardApplied,
+          guardNotes: guarded.guardNotes,
+        };
 
         if (guarded.action === 'trigger_outer_refactor') {
           const fromBranchId = state.activeBranchId;
@@ -605,25 +1124,60 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
             currentOpen.length >= 2 &&
             !(ctx.reworkDiagnostic && !state.reworkResolvedInRevision);
         }
+
+        if (primaryLeaderDispatch) {
+          if (ctx.collaborationV2) {
+            // v2: only enrich the brief; `commitLeaderWave` below is the single write point.
+            primaryBrief = (
+              await persistLeaderDispatch(ctx, primaryBrief, nextRound, primaryLeaderDispatch, {
+                mailbox: false,
+              })
+            ).brief;
+          } else {
+            primaryBrief = (
+              await persistLeaderDispatch(ctx, primaryBrief, nextRound, primaryLeaderDispatch, {
+                mailbox: true,
+              })
+            ).brief;
+          }
+        }
       }
 
       // Build wave of 1 (serial) or up to min(parallelBranches, openBranches) (parallel Promise.allSettled).
       const remainingRounds = Math.max(1, config.maxTotalRounds - state.roundsInRevision);
       const maxWave = canRunParallelAfterDecision
-        ? Math.min(
-            config.parallelBranches,
-            remainingRounds,
-            Math.max(1, ctx.budget.getSnapshot().remainingEvals),
-          )
+        ? Math.min(config.parallelBranches, remainingRounds)
         : 1;
 
-      const waveBranches: Array<{ branch: BranchPoolEntry; brief: TaskBrief; roundNum: number }> = [
-        { branch: primaryBranch, brief: primaryBrief, roundNum: nextRound },
+      const waveStepId = `stage2.r${ctx.stageRevision}.round${nextRound}`;
+      const waveBranches: WaveEntry[] = [
+        {
+          branch: primaryBranch,
+          brief: primaryBrief,
+          roundNum: nextRound,
+          document: '',
+          stepId: waveStepId,
+          dispatch:
+            primaryLeaderDispatch ??
+            ({
+              action: 'dispatch_inner',
+              reason: activeBranch.pendingDebugResume
+                ? `DRDebug resume on ${activeBranch.branchId}`
+                : `Leader dispatch round ${nextRound}`,
+              guardApplied: false,
+              guardNotes: [],
+            } satisfies LeaderDispatchMeta),
+        },
       ];
 
       if (maxWave > 1) {
         const extraOpen = state.branchPool
-          .filter((b) => b.status === 'open' && b.branchId !== primaryBranch.branchId)
+          .filter(
+            (b) =>
+              b.status === 'open' &&
+              b.branchId !== primaryBranch.branchId &&
+              !parkedBranchIds.has(b.branchId),
+          )
           .sort((a, b) => b.priorityScore - a.priorityScore)
           .slice(0, maxWave - 1);
 
@@ -637,13 +1191,84 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
           const sibBrief = sib.pendingDebugResume
             ? this.buildDebugResumeBrief(ctx, sib, sibRound, config)
             : this.buildParallelSiblingBrief(ctx, state, sib, sibRound, refactorCases, config);
-          waveBranches.push({ branch: sibReady.branchState, brief: sibBrief, roundNum: sibRound });
+          waveBranches.push({
+            branch: sibReady.branchState,
+            brief: sibBrief,
+            roundNum: sibRound,
+            document: '',
+            stepId: waveStepId,
+            dispatch: {
+              action: 'dispatch_inner',
+              reason: sib.pendingDebugResume
+                ? `DRDebug resume on ${sib.branchId}`
+                : `Parallel exploration on ${sib.branchId}`,
+              guardApplied: false,
+              guardNotes: [],
+            },
+          });
+        }
+      }
+
+      // Every Leader brief path (main dispatch, outer-refactor sibling, debug resume and
+      // parallel wave) is committed through the durable mailbox before a harness starts.
+      const degradedDispatches: string[] = [];
+      const recoveredDispatches: string[] = [];
+      const runnable: WaveEntry[] = [];
+      const runnableIndex = new Map<WaveEntry, number>();
+      if (ctx.collaborationV2 !== undefined) {
+        for (const entry of waveBranches) {
+          const prepared = await persistLeaderDispatch(ctx, entry.brief, entry.roundNum, entry.dispatch, {
+            mailbox: false,
+          });
+          entry.brief = prepared.brief;
+          entry.document = prepared.document;
+        }
+        const committed = await this.commitLeaderWave(ctx, waveStepId, waveBranches);
+        if (committed.failed !== undefined) {
+          await this.saveCheckpoint(ctx, state);
+          return {
+            kind: 'interrupted',
+            checkpointSaved: true,
+          };
+        }
+        for (let idx = 0; idx < waveBranches.length; idx += 1) {
+          const entry = waveBranches[idx]!;
+          const slot = committed.slots.get(idx);
+          entry.slot = slot;
+          if (slot === undefined) {
+            continue;
+          }
+          // Read the dispatch back: the Student prompt must use the persisted brief and
+          // the persisted document path, not the in-memory composition.
+          const dispatchArtifact = slot.artifacts.find(
+            (artifact) => artifact.kind === 'leader_dispatch',
+          );
+          entry.brief = TaskBriefSchema.parse({
+            ...slot.brief,
+            ...(dispatchArtifact !== undefined ? { leaderArtifactPath: dispatchArtifact.path } : {}),
+          });
+          if (slot.settled) {
+            // A previous incarnation already finished this dispatch: never re-run it,
+            // but keep the recovered report visible to the Leader.
+            recoveredDispatches.push(
+              `round ${entry.roundNum} on ${entry.brief.branchId}: dispatch ${slot.dispatchId} already ${slot.state}`,
+            );
+            this.recordRecoveredDispatch(state, entry, slot);
+            continue;
+          }
+          runnableIndex.set(entry, runnable.length);
+          runnable.push(entry);
+        }
+      } else {
+        for (const entry of waveBranches) {
+          runnableIndex.set(entry, runnable.length);
+          runnable.push(entry);
         }
       }
 
       // Execute single or parallel wave via Promise.allSettled
-      const settledResults = await Promise.allSettled(
-        waveBranches.map((item, idx) => {
+      const waveResults = await Promise.allSettled(
+        runnable.map(async (item, idx) => {
           const branchWorkspace: BranchWorkspaceHandle = {
             branchId: item.branch.branchId,
             worktreePath: item.branch.worktreePath,
@@ -675,6 +1300,15 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
             };
           })();
 
+          // 阶段3: persistent steering for exactly this branch/dispatch. Claiming here (before
+          // `beginTurn`) means the note can only be injected by this Student, once.
+          const claimedSteering = await this.claimStudentSteering(ctx, item);
+          for (const note of claimedSteering) {
+            if (note.legacyMessageId !== undefined) {
+              this.dropMemorySteering(note.legacyMessageId);
+            }
+          }
+
           return runSubagentBrief(ctx, item.brief, config, {
             round: item.roundNum,
             branchWorkspace,
@@ -684,6 +1318,7 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
               ...(idx === 0 ? steeringBatch : []),
               ...this.consumeBranchSteering(item.branch.branchId),
             ],
+            ...(claimedSteering.length > 0 ? { claimedSteering } : {}),
             reworkDiagnostic:
               ctx.reworkDiagnostic && !state.reworkResolvedInRevision
                 ? ctx.reworkDiagnostic
@@ -696,8 +1331,7 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
             consecutiveDebugRetries: item.branch.consecutiveDebugRetries,
             canOuterRefactor:
               config.enableOuterLoop &&
-              state.branchPool.length < effectiveMaxBranches &&
-              ctx.budget.getSnapshot().remainingBranchesK > 0,
+              state.branchPool.length < effectiveMaxBranches,
             deadEndDirections: state.deadEndDirections,
             antiPatterns,
             crossoverHints,
@@ -707,14 +1341,31 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
             onSessionStarted: sessionHooks.onSessionStarted,
             onSessionEnded: sessionHooks.onSessionEnded,
             isAborted: () => this.aborted,
+            ...(item.slot !== undefined ? { dispatch: item.slot } : {}),
+            stepId: waveStepId,
           });
         }),
       );
 
-      let interruptedInWave = false;
-      let fatalInWave: { errorCode: string; retryable: boolean; message: string } | undefined;
-      let toolFailureInWave: string | undefined;
-      let successfulInWave = false;
+      // Map the executed results back onto plan order (skipped slots stay undefined).
+      const settledResults: Array<
+        PromiseSettledResult<RunSubagentBriefResult> | undefined
+      > = waveBranches.map(() => undefined);
+      for (const [entry, runIdx] of runnableIndex) {
+        const planIdx = waveBranches.indexOf(entry);
+        const result = waveResults[runIdx];
+        if (planIdx >= 0 && result !== undefined) {
+          settledResults[planIdx] = result;
+        }
+      }
+
+      const status: WaveStatus = {
+        interrupted: false,
+        successful: false,
+        degraded: degradedDispatches,
+        parked: [],
+        closed: [],
+      };
 
       // Fix the baseline in plan order over the whole wave, never by completion order.
       let waveBaseline:
@@ -722,8 +1373,8 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
         | undefined;
       if (ctx.toolchain.persistBaselineSample !== undefined) {
         for (let planIdx = 0; planIdx < waveBranches.length; planIdx += 1) {
-          const settledCandidate = settledResults[planIdx]!;
-          if (settledCandidate.status !== 'fulfilled') {
+          const settledCandidate = settledResults[planIdx];
+          if (settledCandidate === undefined || settledCandidate.status !== 'fulfilled') {
             continue;
           }
           const candidate = settledCandidate.value;
@@ -746,160 +1397,93 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
       }
 
       for (let idx = 0; idx < waveBranches.length; idx += 1) {
-        const item = waveBranches[idx]!;
-        const settled = settledResults[idx]!;
-
-        if (settled.status === 'rejected') {
-          const rejectedReason = settled.reason;
-          const budgetRejected =
-            rejectedReason instanceof Error &&
-            (rejectedReason.name === 'BudgetExhaustedError' ||
-              rejectedReason.message.includes('Budget exhausted'));
-          state.currentRound = Math.max(state.currentRound, item.roundNum);
-          state.roundsInRevision += 1;
-          item.branch.attempts += 1;
-          if (budgetRejected) {
-            // A single branch losing its admission must not become a timeout/DRDebug
-            // failure or pollute anti-patterns; sibling branches keep their outcomes.
-            continue;
-          }
-          item.branch.stagnationCount += 1;
-          state.triageHistory.push({
-            round: item.roundNum,
-            branchId: item.branch.branchId,
-            failureClass: 'timeout',
-            action: 'revert_and_replan',
-            summary: `Dispatch rejected: ${String(settled.reason)}`,
-          });
-          continue;
-        }
-
-        const subagentOutcome = settled.value;
-        if (subagentOutcome.interrupted || this.isInterrupted(ctx)) {
-          interruptedInWave = true;
-          continue;
-        }
-        if (subagentOutcome.fatalFailure) {
-          fatalInWave = subagentOutcome.fatalFailure;
-          continue;
-        }
-
-        if (subagentOutcome.summary.outcome === 'tool_error') {
-          toolFailureInWave ??=
-            subagentOutcome.summary.toolFailure?.reason ??
-            subagentOutcome.summary.changeSummary;
-          this.applySubagentOutcome(
-            ctx,
-            state,
-            item.branch,
-            item.brief,
-            item.roundNum,
-            subagentOutcome,
-            config,
-          );
-          continue;
-        }
-        successfulInWave = true;
-
-        const adjustedOutcome =
-          waveBaseline !== undefined &&
-          subagentOutcome.metrics !== undefined &&
-          subagentOutcome.profileLatencyUs !== undefined &&
-          subagentOutcome.profileLatencyUs > 0
-            ? (() => {
-                const fixedLatency = subagentOutcome.profileLatencyUs!;
-                const speedup = waveBaseline!.baselineLatencyUs / fixedLatency;
-                const gain = waveBaseline!.firstCandidateLatencyUs / fixedLatency;
-                const metrics = {
-                  ...subagentOutcome.metrics,
-                  speedupVsBase: speedup,
-                  gainVsFirst: gain,
-                  ...(subagentOutcome.metrics.roofline !== undefined
-                    ? {
-                        roofline: {
-                          ...subagentOutcome.metrics.roofline,
-                          speedup,
-                          gainOpt: gain,
-                        },
-                      }
-                    : {}),
-                };
-                return {
-                  ...subagentOutcome,
-                  metrics,
-                  ...(subagentOutcome.promotedSnapshot !== undefined
-                    ? {
-                        promotedSnapshot: {
-                          ...subagentOutcome.promotedSnapshot,
-                          metrics,
-                        },
-                      }
-                    : {}),
-                  summary: {
-                    ...subagentOutcome.summary,
-                    metrics: {
-                      accuracyPassed: metrics.accuracyPassed,
-                      sanitizerZeroError: metrics.sanitizerZeroError,
-                      medianLatencyUs: metrics.medianLatencyUs,
-                      speedupVsBase: metrics.speedupVsBase,
-                      gainVsFirst: metrics.gainVsFirst,
-                      etaHw: metrics.etaHw,
-                    },
-                  },
-                };
-              })()
-            : subagentOutcome;
-        if (
-          adjustedOutcome !== subagentOutcome &&
-          adjustedOutcome.metrics !== undefined &&
-          adjustedOutcome.promotedSnapshot !== undefined
-        ) {
-          const snapshot = adjustedOutcome.promotedSnapshot;
-          await ctx.state.emitEvent({
-            kind: 'candidate.committed',
-            branchId: snapshot.branchId,
-            candidateId: snapshot.candidateId,
-            candidateRef: snapshot.candidateRef,
-            metrics: adjustedOutcome.metrics,
-          });
-          await ctx.state.emitEvent({
-            kind: 'dispatch.completed',
-            dispatchId: adjustedOutcome.summary.dispatchId,
-            branchId: snapshot.branchId,
-            summary: adjustedOutcome.summary,
-          });
-        }
-        this.applySubagentOutcome(
+        await this.settleWaveEntry(
           ctx,
           state,
-          item.branch,
-          item.brief,
-          item.roundNum,
-          adjustedOutcome,
           config,
+          waveBranches[idx]!,
+          settledResults[idx],
+          waveBaseline,
+          status,
         );
       }
 
-      if (interruptedInWave) {
+      // 阶段3: a parked Student is answered and resumed on the SAME dispatch before the next
+      // Leader decision, while sibling dispatches that already settled stay untouched.
+      if (ctx.collaborationV2 !== undefined && (state.parked?.length ?? 0) > 0) {
+        const drained = await this.drainParkedInteractions(
+          ctx,
+          state,
+          config,
+          leaderHarness,
+          leaderStaticBrief,
+          status,
+        );
+        if (drained.interrupted) status.interrupted = true;
+      }
+
+      const parkNote =
+        status.parked.length > 0 || status.closed.length > 0
+          ? [
+              status.parked.length > 0
+                ? `Parked ${status.parked.length} dispatch(es) on Student questions: ${status.parked.join('; ')}`
+                : undefined,
+              status.closed.length > 0
+                ? `Closed ${status.closed.length} parked dispatch(es): ${status.closed.join('; ')}`
+                : undefined,
+            ]
+              .filter((line) => line !== undefined)
+              .join(' | ')
+          : undefined;
+
+      if (recoveredDispatches.length > 0) {
+        state.lastFeedback = [
+          state.lastFeedback,
+          `Recovered ${recoveredDispatches.length} settled dispatch(es) from the durable mailbox: ${recoveredDispatches.join('; ')}`,
+        ]
+          .filter((line) => line !== undefined && line.length > 0)
+          .join(' | ')
+          .slice(0, 900);
+      }
+
+      if (parkNote !== undefined) {
+        state.lastFeedback = [state.lastFeedback, parkNote]
+          .filter((line) => line !== undefined && line.length > 0)
+          .join(' | ')
+          .slice(0, 900);
+      }
+
+      if (status.degraded.length > 0) {
+        // Explicit degrade: the mailbox could not prove these Student reports, so pause
+        // the round on the checkpoint instead of planning on unproven dispatch state.
+        state.lastFeedback =
+          `Collaboration mailbox degraded (report commit failed): ${status.degraded.join('; ')}` +
+          (parkNote !== undefined ? ` | ${parkNote}` : '');
+        state.lastFeedback = state.lastFeedback.slice(0, 900);
         await this.saveCheckpoint(ctx, state);
         return { kind: 'interrupted', checkpointSaved: true };
       }
 
-      if (toolFailureInWave !== undefined && !successfulInWave && fatalInWave === undefined) {
+      if (status.interrupted) {
+        await this.saveCheckpoint(ctx, state);
+        return { kind: 'interrupted', checkpointSaved: true };
+      }
+
+      if (status.toolFailure !== undefined && !status.successful && status.fatal === undefined) {
         await this.saveCheckpoint(ctx, state);
         return {
           kind: 'failed',
           errorCode: 'TOOLCHAIN_TOOL_ERROR',
           retryable: true,
-          message: `Host tool failure: ${toolFailureInWave}. Current candidates are preserved; host evaluation is pending.`,
+          message: `Host tool failure: ${status.toolFailure}. Current candidates are preserved; host evaluation is pending.`,
         };
       }
 
-      if (fatalInWave) {
+      if (status.fatal !== undefined) {
         await this.saveCheckpoint(ctx, state);
         return {
           kind: 'failed',
-          ...fatalInWave,
+          ...status.fatal,
         };
       }
 
@@ -1027,6 +1611,7 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
       branchId: targetBrief.branchId,
       loopKind: targetBrief.loopKind,
       summary: subagentOutcome.summary,
+      ...(subagentOutcome.studentReport ? { studentReport: subagentOutcome.studentReport } : {}),
     });
 
     if (subagentOutcome.summary.outcome === 'tool_error') {
@@ -1213,6 +1798,9 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
         lastFeedback: ctx.reworkDiagnostic
           ? formatRejectionDiagnostic(ctx.reworkDiagnostic)
           : loaded.lastFeedback,
+        // A new revision is a new mailbox run: parks of the old revision belong to dispatches
+        // this run can no longer resume, so they are dropped instead of chased forever.
+        parked: [],
       };
     }
 
@@ -1292,6 +1880,1158 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
     return { ok: true, branchState };
   }
 
+  /**
+   * Commit one Leader wave through the durable mailbox (v2 only).
+   *
+   * `requestId`/`stepId` derive from the policy step (task + stage revision + round),
+   * so replaying the same wave returns the original assignment/dispatch/message/delivery
+   * ids and never creates a second dispatch. A commit failure is returned to the caller
+   * as an explicit degrade instead of starting a harness without a dispatch.
+   */
+  private async commitLeaderWave(
+    ctx: Stage2HostContext,
+    stepId: string,
+    entries: Array<{ branch: BranchPoolEntry; brief: TaskBrief; roundNum: number; document: string }>,
+  ): Promise<{ slots: Map<number, Stage2CollabPlannedSlot>; failed?: string }> {
+    const slots = new Map<number, Stage2CollabPlannedSlot>();
+    const port = ctx.collaborationV2;
+    if (port === undefined) return { slots };
+    try {
+      const wave = await port.planWave({
+        stepId,
+        requestId: `stage2|wave|${ctx.taskId}|${stepId}`,
+        slots: entries.map((entry) => ({
+          slot: entry.brief.branchId,
+          brief: entry.brief,
+          artifacts: [
+            {
+              kind: 'leader_dispatch',
+              name: `leader-dispatch-r${entry.roundNum}-${entry.brief.branchId}`,
+              content: entry.document,
+              mimeType: 'text/markdown',
+            },
+          ],
+        })),
+      });
+      for (let index = 0; index < entries.length; index += 1) {
+        const slot = wave.slots.find((candidate) => candidate.slot === entries[index]!.brief.branchId);
+        if (slot !== undefined) slots.set(index, slot);
+      }
+      return { slots };
+    } catch (err) {
+      return {
+        slots,
+        failed: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /** Keep recovered (never re-executed) dispatches visible in the round bookkeeping. */
+  private recordRecoveredDispatch(
+    state: LeaderStrategyCheckpoint,
+    entry: { brief: TaskBrief; roundNum: number },
+    slot: Stage2CollabPlannedSlot,
+  ): void {
+    state.currentRound = Math.max(state.currentRound, entry.roundNum);
+    // The durable report itself reaches the next Leader turn through
+    // `leaderStudentReports` (read back from the mailbox), so nothing is re-dispatched
+    // here and no duplicate harness work happens on resume.
+    void slot;
+  }
+
+  /**
+   * Settles one committed wave entry. 阶段3: a Student that parked on a question is recorded
+   * and returned here — the host must not evaluate, promote, roll back, learn an anti-pattern
+   * or register a dead end for a turn that asked instead of guessing. The same dispatch settles
+   * after its answer is delivered.
+   */
+  private async settleWaveEntry(
+    ctx: Stage2HostContext,
+    state: LeaderStrategyCheckpoint,
+    config: LeaderSubagentConfig,
+    item: WaveEntry,
+    settled: PromiseSettledResult<RunSubagentBriefResult> | undefined,
+    waveBaseline: { baselineLatencyUs: number; firstCandidateLatencyUs: number } | undefined,
+    status: WaveStatus,
+  ): Promise<void> {
+    if (settled === undefined) {
+      // Recovered slot whose dispatch is already settled: never re-executed here.
+      return;
+    }
+
+    if (settled.status === 'rejected') {
+      state.currentRound = Math.max(state.currentRound, item.roundNum);
+      state.roundsInRevision += 1;
+      item.branch.attempts += 1;
+      item.branch.stagnationCount += 1;
+      state.triageHistory.push({
+        round: item.roundNum,
+        branchId: item.branch.branchId,
+        failureClass: 'timeout',
+        action: 'revert_and_replan',
+        summary: `Dispatch rejected: ${String(settled.reason)}`,
+      });
+      return;
+    }
+
+    const subagentOutcome = settled.value;
+    if (subagentOutcome.collabDegrade !== undefined) {
+      status.degraded.push(
+        `round ${item.roundNum} on ${item.brief.branchId} (${subagentOutcome.collabDispatchId ?? 'dispatch?'}): ${subagentOutcome.collabDegrade.error}`,
+      );
+    }
+    if (subagentOutcome.questionPark !== undefined) {
+      this.recordParkedDispatch(state, item, subagentOutcome.questionPark, status);
+      return;
+    }
+    if (subagentOutcome.interrupted || this.isInterrupted(ctx)) {
+      status.interrupted = true;
+      return;
+    }
+    if (subagentOutcome.fatalFailure !== undefined) {
+      status.fatal = subagentOutcome.fatalFailure;
+      return;
+    }
+
+    if (subagentOutcome.summary.outcome === 'tool_error') {
+      status.toolFailure ??=
+        subagentOutcome.summary.toolFailure?.reason ?? subagentOutcome.summary.changeSummary;
+      this.applySubagentOutcome(
+        ctx,
+        state,
+        item.branch,
+        item.brief,
+        item.roundNum,
+        subagentOutcome,
+        config,
+      );
+      return;
+    }
+    status.successful = true;
+
+    const adjustedOutcome =
+      waveBaseline !== undefined &&
+      subagentOutcome.metrics !== undefined &&
+      subagentOutcome.profileLatencyUs !== undefined &&
+      subagentOutcome.profileLatencyUs > 0
+        ? (() => {
+            const fixedLatency = subagentOutcome.profileLatencyUs!;
+            const speedup = waveBaseline!.baselineLatencyUs / fixedLatency;
+            const gain = waveBaseline!.firstCandidateLatencyUs / fixedLatency;
+            const metrics = {
+              ...subagentOutcome.metrics,
+              speedupVsBase: speedup,
+              gainVsFirst: gain,
+              ...(subagentOutcome.metrics.roofline !== undefined
+                ? {
+                    roofline: {
+                      ...subagentOutcome.metrics.roofline,
+                      speedup,
+                      gainOpt: gain,
+                    },
+                  }
+                : {}),
+            };
+            return {
+              ...subagentOutcome,
+              metrics,
+              ...(subagentOutcome.promotedSnapshot !== undefined
+                ? {
+                    promotedSnapshot: {
+                      ...subagentOutcome.promotedSnapshot,
+                      metrics,
+                    },
+                  }
+                : {}),
+              summary: {
+                ...subagentOutcome.summary,
+                metrics: {
+                  accuracyPassed: metrics.accuracyPassed,
+                  sanitizerZeroError: metrics.sanitizerZeroError,
+                  medianLatencyUs: metrics.medianLatencyUs,
+                  speedupVsBase: metrics.speedupVsBase,
+                  gainVsFirst: metrics.gainVsFirst,
+                  etaHw: metrics.etaHw,
+                },
+              },
+            };
+          })()
+        : subagentOutcome;
+    if (
+      adjustedOutcome !== subagentOutcome &&
+      adjustedOutcome.metrics !== undefined &&
+      adjustedOutcome.promotedSnapshot !== undefined
+    ) {
+      const snapshot = adjustedOutcome.promotedSnapshot;
+      await ctx.state.emitEvent({
+        kind: 'candidate.committed',
+        branchId: snapshot.branchId,
+        candidateId: snapshot.candidateId,
+        candidateRef: snapshot.candidateRef,
+        metrics: adjustedOutcome.metrics,
+      });
+      await ctx.state.emitEvent({
+        kind: 'dispatch.completed',
+        dispatchId: adjustedOutcome.summary.dispatchId,
+        branchId: snapshot.branchId,
+        summary: adjustedOutcome.summary,
+      });
+    }
+    this.applySubagentOutcome(
+      ctx,
+      state,
+      item.branch,
+      item.brief,
+      item.roundNum,
+      adjustedOutcome,
+      config,
+    );
+  }
+
+  /**
+   * Keeps a parked dispatch in the checkpoint so a restart finds it. Deliberately no branch
+   * bookkeeping here: attempts, stagnation and history belong to the settled turn.
+   */
+  private recordParkedDispatch(
+    state: LeaderStrategyCheckpoint,
+    item: WaveEntry,
+    park: NonNullable<RunSubagentBriefResult['questionPark']>,
+    status: WaveStatus,
+  ): void {
+    state.currentRound = Math.max(state.currentRound, item.roundNum);
+    const parked = (state.parked ??= []);
+    const record: ParkedInteractionRecord = {
+      stepId: item.stepId,
+      round: item.roundNum,
+      branchId: park.branchId,
+      dispatchId: park.dispatchId,
+      assignmentId: park.assignmentId,
+      questionMessageId: park.questionMessageId,
+      target: park.target,
+      continuation: park.continuation,
+      ...(park.question !== undefined ? { question: park.question.slice(0, 1500) } : {}),
+      ...(park.gateId !== undefined ? { gateId: park.gateId } : {}),
+      ...(park.providerSessionId !== undefined
+        ? { providerSessionId: park.providerSessionId }
+        : {}),
+    };
+    const existing = parked.findIndex((entry) => entry.dispatchId === record.dispatchId);
+    if (existing >= 0) parked[existing] = record;
+    else parked.push(record);
+    status.parked.push(
+      `round ${item.roundNum} on ${park.branchId}: ${park.target}-target question ${park.questionMessageId} (${park.state})`,
+    );
+  }
+
+  private dropParkedRecord(state: LeaderStrategyCheckpoint, dispatchId: string): void {
+    if (state.parked === undefined) return;
+    const index = state.parked.findIndex((entry) => entry.dispatchId === dispatchId);
+    if (index >= 0) state.parked.splice(index, 1);
+  }
+
+  /** Claim the persistent steering addressed to exactly this Student dispatch. */
+  private async claimStudentSteering(
+    ctx: Stage2HostContext,
+    item: WaveEntry,
+  ): Promise<Stage2CollabClaimedSteering[]> {
+    const port = ctx.collaborationV2;
+    if (port?.claimSteering === undefined || item.slot === undefined) return [];
+    try {
+      return await port.claimSteering({
+        targetRole: 'student',
+        branchId: item.slot.branchId,
+        dispatchId: item.slot.dispatchId,
+        reason: `stage2 wave ${item.stepId} round ${item.roundNum}`,
+      });
+    } catch {
+      // A note that could not be claimed stays pending and is retried by a later turn.
+      return [];
+    }
+  }
+
+  /** Claim the persistent steering this Leader decision round must apply. */
+  private async claimLeaderSteering(
+    ctx: Stage2HostContext,
+    round: number,
+  ): Promise<Stage2CollabClaimedSteering[]> {
+    const port = ctx.collaborationV2;
+    if (port?.claimSteering === undefined) return [];
+    try {
+      return await port.claimSteering({
+        targetRole: 'leader',
+        reason: `stage2 leader decision round ${round}`,
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Settle claimed Leader steering by provability: injected and the turn settled → `acked`,
+   * the harness never started → `pending`, started but the turn was cut short → `unknown`.
+   */
+  private async releaseLeaderSteering(
+    ctx: Stage2HostContext,
+    notes: readonly Stage2CollabClaimedSteering[],
+    status: 'acked' | 'pending' | 'unknown',
+    reason: string,
+  ): Promise<void> {
+    const port = ctx.collaborationV2;
+    if (notes.length === 0 || port?.releaseSteering === undefined) return;
+    await port
+      .releaseSteering({
+        deliveryIds: notes.map((note) => note.deliveryId),
+        status,
+        reason,
+      })
+      .catch(() => undefined);
+  }
+
+  /**
+   * 阶段3: answer the questions the Leader may answer, wait on the gates only a human may
+   * answer, and resume the SAME dispatch. Bounded by the park budget: a park that cannot
+   * progress is settled durably instead of hanging the round.
+   */
+  private async drainParkedInteractions(
+    ctx: Stage2HostContext,
+    state: LeaderStrategyCheckpoint,
+    config: LeaderSubagentConfig,
+    leaderHarness: ReturnType<Stage2HostContext['harnesses']['resolveForRole']>,
+    leaderStaticBrief: string,
+    status: WaveStatus,
+  ): Promise<{ interrupted: boolean }> {
+    const port = ctx.collaborationV2;
+    if (port === undefined) return { interrupted: false };
+
+    for (let pass = 0; pass < MAX_DRAIN_PASSES; pass += 1) {
+      if ((state.parked?.length ?? 0) === 0) break;
+      if (this.isInterrupted(ctx)) return { interrupted: true };
+      let progressed = false;
+
+      const leaderRecords = (state.parked ?? []).filter((record) => record.target === 'leader');
+      if (leaderRecords.length > 0) {
+        const { claims, resumeOnly } = await this.claimOpenQuestions(ctx, state, leaderRecords, status);
+        let turn: LeaderQuestionAnswerTurn | undefined;
+        if (claims.length > 0) {
+          const authored = await this.authorLeaderAnswers(
+            ctx,
+            state,
+            leaderHarness,
+            leaderStaticBrief,
+            claims,
+          );
+          if (authored === 'interrupted') {
+            await this.releaseQuestionClaims(
+              ctx,
+              claims,
+              'unknown',
+              'Leader answer turn was interrupted',
+            );
+            return { interrupted: true };
+          }
+          turn = authored;
+        }
+        const resumable = await this.deliverLeaderAnswers(ctx, state, claims, turn, status);
+        for (const record of [...resumable, ...resumeOnly]) {
+          const outcome = await this.resumeParkedDispatch(ctx, state, config, record, status);
+          if (outcome === 'interrupted') return { interrupted: true };
+          progressed = progressed || outcome === 'advanced';
+        }
+      }
+
+      for (const record of [...(state.parked ?? [])].filter((entry) => entry.target === 'human')) {
+        const outcome = await this.settleHumanGateRecord(ctx, state, config, record, status);
+        if (outcome === 'interrupted') return { interrupted: true };
+        progressed = progressed || outcome === 'advanced';
+      }
+
+      if (!progressed) break;
+    }
+
+    return { interrupted: this.isInterrupted(ctx) };
+  }
+
+  /**
+   * Take ownership of the open Leader-target questions of these parks (a claim is required
+   * before answering) and find the parks that already have a durable answer queued.
+   */
+  private async claimOpenQuestions(
+    ctx: Stage2HostContext,
+    state: LeaderStrategyCheckpoint,
+    records: readonly ParkedInteractionRecord[],
+    status: WaveStatus,
+  ): Promise<{ claims: ParkedQuestionClaim[]; resumeOnly: ParkedInteractionRecord[] }> {
+    const port = ctx.collaborationV2;
+    const claims: ParkedQuestionClaim[] = [];
+    const resumeOnly: ParkedInteractionRecord[] = [];
+    if (
+      port?.readPendingInteractions === undefined ||
+      port.claimInteraction === undefined
+    ) {
+      status.degraded.push(
+        'parked questions cannot be answered: this mailbox has no claim/answer capability',
+      );
+      return { claims, resumeOnly };
+    }
+    for (const record of records) {
+      let open: Stage2CollabInteractionEntry[];
+      try {
+        open = await port.readPendingInteractions({
+          kinds: ['question'],
+          role: 'leader',
+          dispatchId: record.dispatchId,
+        });
+      } catch (err) {
+        status.degraded.push(
+          `open questions of ${record.dispatchId} could not be read: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        continue;
+      }
+      const entry =
+        open.find((item) => item.kind === 'question' && item.messageId === record.questionMessageId) ??
+        open.find((item) => item.kind === 'question');
+      const deliveryId = entry?.deliveryId;
+      const messageId = entry?.messageId ?? record.questionMessageId;
+      if (entry !== undefined && deliveryId !== undefined) {
+        try {
+          const claimed = await port.claimInteraction({
+            kind: 'question',
+            deliveryId,
+            dispatchId: record.dispatchId,
+            reason: 'stage2.leader_answer',
+          });
+          if (claimed.claimed) {
+            claims.push({
+              record,
+              deliveryId: claimed.deliveryId ?? deliveryId,
+              questionMessageId: messageId,
+              line: this.questionLine(record, entry),
+            });
+            continue;
+          }
+        } catch (err) {
+          status.degraded.push(
+            `claiming question ${messageId} failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          continue;
+        }
+      }
+      if (await this.hasQueuedAnswer(ctx, record)) {
+        // Answered elsewhere (human Inbox): only the resume is missing.
+        resumeOnly.push(record);
+      }
+    }
+    void state;
+    return { claims, resumeOnly };
+  }
+
+  /** One structured Leader turn answering every claimed question of this wave. */
+  private async authorLeaderAnswers(
+    ctx: Stage2HostContext,
+    state: LeaderStrategyCheckpoint,
+    leaderHarness: ReturnType<Stage2HostContext['harnesses']['resolveForRole']>,
+    leaderStaticBrief: string,
+    claims: readonly ParkedQuestionClaim[],
+  ): Promise<LeaderQuestionAnswerTurn | 'interrupted' | undefined> {
+    const branch =
+      state.branchPool.find((entry) => entry.branchId === claims[0]?.record.branchId) ??
+      state.branchPool.find((entry) => entry.status === 'open') ??
+      state.branchPool[0];
+    if (branch === undefined || branch.worktreePath.length === 0) return undefined;
+
+    const gates = await this.pendingGateLines(ctx);
+    const perTurnPrompt = buildLeaderAnswerPrompt({
+      round: state.currentRound,
+      questions: claims.map((claim) => claim.line),
+      ...(gates.length > 0 ? { gates } : {}),
+      budget: ctx.budget.getSnapshot(),
+      ...(state.globalBest !== undefined ? { globalBest: state.globalBest } : {}),
+    });
+
+    let capturedSession: AgentSessionHandle | undefined;
+    const { execResult } = await runHarnessTurn(
+      leaderHarness,
+      {
+        dispatchId: `leader-answer-${ctx.taskId}-r${ctx.stageRevision}-${state.currentRound}-${claims
+          .map((claim) => claim.record.dispatchId)
+          .join('+')}`.slice(0, 160),
+        role: 'stage2_leader',
+        workingDirectory: branch.worktreePath,
+        readOnlyPaths: [ctx.frozenDirReadOnlyPath],
+        permissionMode: 'workspace_write',
+        resumeSessionId: state.leaderProviderSessionId,
+        staticBriefMarkdown: leaderStaticBrief,
+        perTurnPrompt,
+        outputSchema: LeaderQuestionAnswerTurnSchema,
+        abortSignal: ctx.abortSignal,
+      },
+      {
+        onSessionStarted: (session) => {
+          capturedSession = session;
+          this.registerLeaderSession(session);
+        },
+        onSessionEnded: () => {
+          if (capturedSession !== undefined) this.unregisterSession(capturedSession);
+        },
+        isAborted: () => this.aborted,
+      },
+    );
+
+    if (execResult.providerSessionId && !execResult.resumeRejected) {
+      state.leaderProviderSessionId = execResult.providerSessionId;
+    } else if (execResult.resumeRejected) {
+      state.leaderProviderSessionId = undefined;
+    }
+    if (execResult.status === 'interrupted' || this.isInterrupted(ctx)) return 'interrupted';
+
+    const parsed = LeaderQuestionAnswerTurnSchema.safeParse(execResult.structuredOutput);
+    if (parsed.success) return parsed.data;
+    return parseLeaderAnswerTurnText(execResult.outputText ?? '');
+  }
+
+  /**
+   * Deliver what the Leader answered, release what it did not (never silently drop a
+   * question) and terminate what it explicitly aborted.
+   */
+  private async deliverLeaderAnswers(
+    ctx: Stage2HostContext,
+    state: LeaderStrategyCheckpoint,
+    claims: readonly ParkedQuestionClaim[],
+    turn: LeaderQuestionAnswerTurn | undefined,
+    status: WaveStatus,
+  ): Promise<ParkedInteractionRecord[]> {
+    const port = ctx.collaborationV2;
+    const resumable: ParkedInteractionRecord[] = [];
+    if (port?.deliverAnswerToDispatch === undefined) {
+      await this.releaseQuestionClaims(
+        ctx,
+        claims,
+        'pending',
+        'mailbox cannot deliver answers; the question stays open',
+      );
+      return resumable;
+    }
+    for (const claim of claims) {
+      const answer =
+        turn?.answers.find((entry) => entry.questionMessageId === claim.questionMessageId) ??
+        (claims.length === 1 ? turn?.answers[0] : undefined);
+      if (answer === undefined) {
+        if (turn?.decision === 'abort_dispatch') {
+          await this.releaseQuestionClaims(
+            ctx,
+            [claim],
+            'cancelled',
+            'Leader aborted the parked dispatch',
+          );
+          await this.closeParkedDispatch(
+            ctx,
+            state,
+            claim.record,
+            'cancelled',
+            'Leader declined to answer the parked question',
+            status,
+          );
+          continue;
+        }
+        await this.releaseQuestionClaims(
+          ctx,
+          [claim],
+          'pending',
+          'Leader gave no answer for this question',
+        );
+        continue;
+      }
+      try {
+        await port.deliverAnswerToDispatch({
+          questionMessageId: claim.questionMessageId,
+          dispatchId: claim.record.dispatchId,
+          answer: answer.answer,
+          answeredBy: 'leader',
+          metadata: { round: claim.record.round, continuation: claim.record.continuation },
+        });
+        await this.releaseQuestionClaims(
+          ctx,
+          [claim],
+          'acked',
+          'Leader answer was delivered durably',
+        );
+        resumable.push(claim.record);
+      } catch (err) {
+        // Answering is all-or-nothing: the claim goes back so it can be retried.
+        await this.releaseQuestionClaims(ctx, [claim], 'pending', 'answer delivery failed');
+        status.degraded.push(
+          `answer for ${claim.record.dispatchId} could not be delivered: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    return resumable;
+  }
+
+  private async releaseQuestionClaims(
+    ctx: Stage2HostContext,
+    claims: readonly ParkedQuestionClaim[],
+    status: 'acked' | 'pending' | 'unknown' | 'cancelled',
+    reason: string,
+  ): Promise<void> {
+    const port = ctx.collaborationV2;
+    if (port?.releaseInteraction === undefined || claims.length === 0) return;
+    for (const claim of claims) {
+      await port
+        .releaseInteraction({ deliveryId: claim.deliveryId, status, reason })
+        .catch(() => undefined);
+    }
+  }
+
+  /**
+   * Resume the parked attempt: rebuild the slot from the durable wave (never a fresh
+   * dispatch), re-run the Student on it with the next continuation and settle the result
+   * through the normal wave path (which may park it again, bounded by the park budget).
+   */
+  private async resumeParkedDispatch(
+    ctx: Stage2HostContext,
+    state: LeaderStrategyCheckpoint,
+    config: LeaderSubagentConfig,
+    record: ParkedInteractionRecord,
+    status: WaveStatus,
+  ): Promise<'advanced' | 'idle' | 'interrupted'> {
+    const port = ctx.collaborationV2;
+    if (port === undefined) return 'idle';
+
+    const resumesSpent = Math.max(0, record.continuation - 1);
+    if (resumesSpent >= MAX_QUESTION_RESUMES || record.continuation >= MAX_CONTINUATION) {
+      await this.closeParkedDispatch(
+        ctx,
+        state,
+        record,
+        'unknown',
+        `park budget exhausted after ${resumesSpent} resume(s)`,
+        status,
+      );
+      return 'advanced';
+    }
+
+    let slot: Stage2CollabPlannedSlot | undefined;
+    try {
+      const wave = await port.collectWave({ stepId: record.stepId });
+      slot = wave.slots.find((entry) => entry.dispatchId === record.dispatchId);
+    } catch (err) {
+      status.degraded.push(
+        `parked wave ${record.stepId} could not be re-read: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return 'idle';
+    }
+
+    if (slot === undefined || slot.settled) {
+      this.dropParkedRecord(state, record.dispatchId);
+      status.closed.push(
+        `${record.branchId} dispatch ${record.dispatchId} is ${slot?.state ?? 'missing'} in the mailbox; nothing was re-run`,
+      );
+      return 'advanced';
+    }
+
+    const branch = state.branchPool.find(
+      (entry) => entry.branchId === (slot?.branchId ?? record.branchId),
+    );
+    if (branch === undefined || branch.worktreePath.length === 0) {
+      await this.closeParkedDispatch(
+        ctx,
+        state,
+        record,
+        'unknown',
+        'parked branch workspace is gone',
+        status,
+      );
+      return 'advanced';
+    }
+
+    const dispatchArtifact = slot.artifacts.find((artifact) => artifact.kind === 'leader_dispatch');
+    const briefParse = TaskBriefSchema.safeParse({
+      ...slot.brief,
+      ...(dispatchArtifact !== undefined ? { leaderArtifactPath: dispatchArtifact.path } : {}),
+    });
+    if (!briefParse.success) {
+      await this.closeParkedDispatch(
+        ctx,
+        state,
+        record,
+        'unknown',
+        'the persisted dispatch brief is unreadable',
+        status,
+      );
+      return 'advanced';
+    }
+    const brief = briefParse.data;
+    this.dropParkedRecord(state, record.dispatchId);
+
+    const item: WaveEntry = {
+      branch,
+      brief,
+      roundNum: record.round,
+      document: '',
+      stepId: record.stepId,
+      dispatch: {
+        action: 'dispatch_inner',
+        reason: `Resumed parked dispatch (question ${record.questionMessageId})`,
+        guardApplied: false,
+        guardNotes: [],
+      },
+      slot,
+    };
+
+    let capturedSession: AgentSessionHandle | undefined;
+    let settled: PromiseSettledResult<RunSubagentBriefResult>;
+    try {
+      const value = await runSubagentBrief(ctx, brief, config, {
+        round: record.round,
+        branchWorkspace: {
+          branchId: branch.branchId,
+          worktreePath: branch.worktreePath,
+          baseCandidateRef: branch.baseCandidateRef,
+          headCandidateRef: branch.bestCandidate?.candidateRef,
+          createdAt: new Date().toISOString(),
+        },
+        bestCandidateOnBranch: branch.bestCandidate,
+        firstLatencyOnBranchUs: branch.firstLatencyUs,
+        pendingSteering: [],
+        continuation: record.continuation + 1,
+        ...(record.providerSessionId !== undefined
+          ? { resumeSessionId: record.providerSessionId }
+          : {}),
+        deadEndDirections: state.deadEndDirections,
+        antiPatterns: [],
+        crossoverHints: [],
+        rungStats: state.rungStats,
+        recentHistory: state.history,
+        lastFeedback: state.lastFeedback,
+        reworkDiagnostic:
+          ctx.reworkDiagnostic && !state.reworkResolvedInRevision ? ctx.reworkDiagnostic : undefined,
+        canOuterRefactor: false,
+        onSessionStarted: (session) => {
+          capturedSession = session;
+          this.registerBranchSession(branch.branchId, session);
+        },
+        onSessionEnded: () => {
+          if (capturedSession !== undefined) this.unregisterSession(capturedSession);
+        },
+        isAborted: () => this.aborted,
+        dispatch: slot,
+        stepId: record.stepId,
+      });
+      settled = { status: 'fulfilled', value };
+    } catch (err) {
+      settled = { status: 'rejected', reason: err instanceof Error ? err.message : String(err) };
+    }
+    if (this.isInterrupted(ctx)) return 'interrupted';
+
+    await this.settleWaveEntry(
+      ctx,
+      state,
+      config,
+      item,
+      settled,
+      undefined,
+      status,
+    );
+    await this.saveCheckpoint(ctx, state);
+    return 'advanced';
+  }
+
+  /**
+   * One parked `waiting_gate` dispatch: announce it, use the legacy human wait, then always
+   * resolve the durable gate (abort additionally closes the dispatch). The Leader never
+   * answers a human-targeted question itself.
+   */
+  private async settleHumanGateRecord(
+    ctx: Stage2HostContext,
+    state: LeaderStrategyCheckpoint,
+    config: LeaderSubagentConfig,
+    record: ParkedInteractionRecord,
+    status: WaveStatus,
+  ): Promise<'advanced' | 'idle' | 'interrupted'> {
+    const port = ctx.collaborationV2;
+    if (port?.readHumanGates === undefined) {
+      status.degraded.push(
+        `${record.dispatchId} waits on a human gate this mailbox cannot read`,
+      );
+      return 'idle';
+    }
+    let gates: Stage2CollabHumanGateEntry[];
+    try {
+      gates = await port.readHumanGates({ dispatchId: record.dispatchId });
+    } catch (err) {
+      status.degraded.push(
+        `human gate of ${record.dispatchId} could not be read: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return 'idle';
+    }
+    const gate =
+      gates.find((entry) => entry.gateId === record.gateId) ??
+      gates.find((entry) => entry.status === 'pending') ??
+      gates[0];
+
+    if (gate === undefined) {
+      if (await this.hasQueuedAnswer(ctx, record)) {
+        return await this.resumeParkedDispatch(ctx, state, config, record, status);
+      }
+      await this.closeParkedDispatch(
+        ctx,
+        state,
+        record,
+        'unknown',
+        'the parked human gate is no longer readable',
+        status,
+      );
+      return 'advanced';
+    }
+    if (gate.status !== 'pending') {
+      // Resolved while the strategy was gone (offline Inbox): honor the durable verdict —
+      // an abort/cancel terminates the parked dispatch instead of resuming it.
+      if (gate.decision === 'abort' || gate.status === 'cancelled') {
+        await this.closeParkedDispatch(
+          ctx,
+          state,
+          record,
+          'cancelled',
+          gate.decision === 'abort'
+            ? `human aborted gate ${gate.gateId}`
+            : `human gate ${gate.gateId} was cancelled`,
+          status,
+        );
+        return 'advanced';
+      }
+      if (gate.status === 'expired') {
+        await this.closeParkedDispatch(
+          ctx,
+          state,
+          record,
+          'unknown',
+          `human gate ${gate.gateId} expired while parked`,
+          status,
+        );
+        return 'advanced';
+      }
+      return await this.resumeParkedDispatch(ctx, state, config, record, status);
+    }
+
+    const reason = record.question ?? 'Student is blocked and needs a human decision.';
+    const suggestedActions =
+      gate.options.length > 0 ? gate.options : ['Provide the missing decision', 'Abort this dispatch'];
+    if (!this.announcedGates.has(gate.gateId)) {
+      this.announcedGates.add(gate.gateId);
+      await ctx.state.emitEvent({
+        kind: 'human.assistance_requested',
+        requestId: gate.gateId,
+        reason,
+        suggestedActions,
+      });
+    }
+
+    let response;
+    try {
+      response = await ctx.state.requestHumanAssistance({
+        requestId: gate.gateId,
+        branchId: record.branchId,
+        reason,
+        suggestedActions,
+        contextSummary: state.lastFeedback,
+      });
+    } catch (err) {
+      status.degraded.push(
+        `human wait for gate ${gate.gateId} failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return 'idle';
+    }
+
+    const receipt = await this.resolveHumanGateDurable(ctx, state, gate.gateId, response.decision, {
+      ...(response.instruction !== undefined ? { instruction: response.instruction } : {}),
+      ...(response.selectedAction !== undefined ? { selectedAction: response.selectedAction } : {}),
+    });
+    if (receipt === undefined) return 'idle';
+
+    if (normalizeGateDecision(receipt.decision, response.decision) === 'abort') {
+      await this.closeParkedDispatch(
+        ctx,
+        state,
+        record,
+        'cancelled',
+        `human aborted gate ${gate.gateId}`,
+        status,
+      );
+      return 'advanced';
+    }
+    // `override_instruction` steering is posted by the mailbox while resolving the gate,
+    // so the strategy must not inject the same instruction a second time.
+    return await this.resumeParkedDispatch(ctx, state, config, record, status);
+  }
+
+  /** Open (or replay) a durable human gate; a mailbox failure is surfaced, never swallowed. */
+  private async openHumanGate(
+    ctx: Stage2HostContext,
+    state: LeaderStrategyCheckpoint,
+    input: {
+      assistanceRequestId: string;
+      reason: string;
+      suggestedActions: string[];
+      branchId?: string;
+      dispatchId?: string;
+      sourceMessageId?: string;
+      contextSummary?: string;
+    },
+  ): Promise<Stage2CollabHumanGateEntry | undefined> {
+    const port = ctx.collaborationV2;
+    if (port?.createHumanGate === undefined) return undefined;
+    try {
+      return await port.createHumanGate(input);
+    } catch (err) {
+      this.noteMailboxDegrade(
+        state,
+        `human gate ${input.assistanceRequestId} could not be opened: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    }
+  }
+
+  /**
+   * Resolve a durable gate with the strategy's own idempotency key. Returns the durable
+   * receipt (the winner's decision wins on replay) or undefined when the mailbox could not
+   * settle it — the caller then stops instead of acting on a phantom answer.
+   */
+  private async resolveHumanGateDurable(
+    ctx: Stage2HostContext,
+    state: LeaderStrategyCheckpoint,
+    gateId: string,
+    decision: 'resume' | 'abort' | 'override_instruction',
+    extras: { instruction?: string; selectedAction?: string },
+  ): Promise<Stage2CollabResolveGateReceipt | undefined> {
+    const port = ctx.collaborationV2;
+    if (port?.resolveHumanGate === undefined) {
+      return {
+        gateId,
+        decision,
+        responder: 'human',
+        version: 0,
+        status: 'resolved',
+        won: true,
+        resumed: false,
+        replayed: false,
+      };
+    }
+    try {
+      return await port.resolveHumanGate({
+        gateId,
+        decision,
+        responder: 'human',
+        ...(extras.instruction !== undefined ? { instruction: extras.instruction } : {}),
+        ...(extras.selectedAction !== undefined ? { selectedAction: extras.selectedAction } : {}),
+        requestId: `stage2|resolve_gate|${gateId}|${decision}`,
+      });
+    } catch (err) {
+      this.noteMailboxDegrade(
+        state,
+        `human gate ${gateId} could not be resolved: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    }
+  }
+
+  /** Terminate a parked dispatch without ever re-dispatching it. */
+  private async closeParkedDispatch(
+    ctx: Stage2HostContext,
+    state: LeaderStrategyCheckpoint,
+    record: ParkedInteractionRecord,
+    outcome: 'cancelled' | 'failed' | 'unknown',
+    reason: string,
+    status: WaveStatus,
+  ): Promise<void> {
+    // A closed park consumed a Student attempt and a Leader turn without settling a candidate;
+    // charging it to the round budget is what stops a park -> abort -> re-dispatch cycle from
+    // running forever inside one revision.
+    state.roundsInRevision += 1;
+    this.dropParkedRecord(state, record.dispatchId);
+    const port = ctx.collaborationV2;
+    if (port?.closeParkedDispatch === undefined) {
+      status.degraded.push(
+        `parked dispatch ${record.dispatchId} has no durable close capability: ${reason}`,
+      );
+      return;
+    }
+    try {
+      const receipt = await port.closeParkedDispatch({
+        dispatchId: record.dispatchId,
+        outcome,
+        reason,
+      });
+      if (!receipt.committed) {
+        status.degraded.push(
+          `closing parked dispatch ${record.dispatchId} failed: ${receipt.error ?? outcome}`,
+        );
+      } else {
+        status.closed.push(
+          `${record.branchId} dispatch ${record.dispatchId} settled as ${outcome} (${reason})`,
+        );
+      }
+    } catch (err) {
+      status.degraded.push(
+        `closing parked dispatch ${record.dispatchId} threw: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  /** True when a durable answer is already queued for this parked dispatch (read-only). */
+  private async hasQueuedAnswer(
+    ctx: Stage2HostContext,
+    record: ParkedInteractionRecord,
+  ): Promise<boolean> {
+    const port = ctx.collaborationV2;
+    if (port?.readPendingInteractions === undefined) return false;
+    try {
+      const replies = await port.readPendingInteractions({
+        kinds: ['reply'],
+        role: 'student',
+        branchId: record.branchId,
+        dispatchId: record.dispatchId,
+      });
+      return (replies ?? []).some((entry) => entry.kind === 'reply' && entry.state === 'pending');
+    } catch {
+      return false;
+    }
+  }
+
+  /** Unanswered Student questions as Leader context (reads never consume anything). */
+  private async openQuestionLines(
+    ctx: Stage2HostContext,
+    state: LeaderStrategyCheckpoint,
+  ): Promise<LeaderQuestionContextLine[]> {
+    const port = ctx.collaborationV2;
+    if (port?.readPendingInteractions === undefined) return [];
+    let entries: Stage2CollabInteractionEntry[];
+    try {
+      entries = await port.readPendingInteractions({ kinds: ['question'], role: 'leader' });
+    } catch {
+      return [];
+    }
+    return entries
+      .filter((entry) => entry.kind === 'question' && entry.messageId !== undefined)
+      .slice(0, 6)
+      .map((entry) => {
+        const record = (state.parked ?? []).find(
+          (item) => item.questionMessageId === entry.messageId,
+        );
+        return this.questionLine(
+          record ?? {
+            stepId: '',
+            round: state.currentRound,
+            branchId: entry.branchId ?? '',
+            dispatchId: entry.dispatchId ?? '',
+            questionMessageId: entry.messageId ?? '',
+            target: 'leader',
+            continuation: 1,
+          },
+          entry,
+        );
+      });
+  }
+
+  /** Pending human gates as Leader context (the Leader must not answer them). */
+  private async pendingGateLines(ctx: Stage2HostContext): Promise<LeaderGateContextLine[]> {
+    const port = ctx.collaborationV2;
+    if (port?.readPendingInteractions === undefined) return [];
+    let entries: Stage2CollabInteractionEntry[];
+    try {
+      entries = await port.readPendingInteractions({ kinds: ['gate'] });
+    } catch {
+      return [];
+    }
+    return entries
+      .filter((entry) => entry.kind === 'gate' && (entry.gateId ?? '') !== '')
+      .slice(0, 6)
+      .map((entry) => ({
+        gateId: entry.gateId ?? '',
+        ...(entry.branchId !== undefined ? { branchId: entry.branchId } : {}),
+        ...(entry.dispatchId !== undefined ? { dispatchId: entry.dispatchId } : {}),
+        reason: entry.body.slice(0, 600),
+        status: entry.gate?.status,
+        ...(entry.gate !== undefined && entry.gate.options.length > 0
+          ? { options: entry.gate.options }
+          : {}),
+      }));
+  }
+
+  private questionLine(
+    record: ParkedInteractionRecord,
+    entry?: Stage2CollabInteractionEntry,
+  ): LeaderQuestionContextLine {
+    const question = entry?.question;
+    const body = entry?.body ?? '';
+    return {
+      questionMessageId: record.questionMessageId,
+      branchId: record.branchId,
+      dispatchId: record.dispatchId,
+      target: 'leader',
+      question: (question?.question ?? record.question ?? body).slice(0, 1500),
+      ...(question?.context !== undefined
+        ? { context: question.context.slice(0, 1200) }
+        : question === undefined && body.length > 0
+          ? { context: body.slice(0, 1200) }
+          : {}),
+      ...(question?.options !== undefined ? { options: question.options } : {}),
+      ...(question?.suggestedNextStep !== undefined
+        ? { suggestedNextStep: question.suggestedNextStep }
+        : {}),
+      continuation: record.continuation,
+    };
+  }
+
+  private noteMailboxDegrade(state: LeaderStrategyCheckpoint, message: string): void {
+    state.lastFeedback = [state.lastFeedback, `Collaboration mailbox degraded: ${message}`]
+      .filter((line) => line !== undefined && line.length > 0)
+      .join(' | ')
+      .slice(0, 900);
+  }
+
+  /** Read the Student reports back from the durable mailbox for the next Leader turn. */
+  private async leaderStudentReports(
+    ctx: Stage2HostContext,
+    state: LeaderStrategyCheckpoint,
+  ): Promise<readonly LeaderStudentReportLine[] | undefined> {
+    const port = ctx.collaborationV2;
+    if (port === undefined) return undefined;
+    let entries: Stage2CollabReportEntry[];
+    try {
+      entries = await port.readReports();
+    } catch {
+      return undefined;
+    }
+    const roundByBranch = new Map(
+      state.history.map((entry) => [entry.branchId, entry.round] as const),
+    );
+    return entries.slice(-5).map((entry) => {
+      const structured = entry.report;
+      const summary = entry.summary;
+      return {
+        round: roundByBranch.get(entry.slot),
+        branchId: entry.slot,
+        parseStatus: summary?.parseStatus ?? (structured !== undefined ? 'structured' : 'text_fallback'),
+        status: summary?.status ?? structured?.status,
+        leaderReport:
+          summary?.leaderReport ??
+          structured?.leaderReport ??
+          entry.textReport ??
+          entry.messageId,
+        changeSummary: summary?.changeSummary ?? structured?.changeSummary ?? '',
+        filesChanged: summary?.filesChanged ?? structured?.filesChanged ?? [],
+        openIssues: summary?.openIssues ?? structured?.openIssues ?? [],
+        ...(summary?.nextStep !== undefined ? { nextStep: summary.nextStep } : {}),
+        ...(entry.artifacts[0] !== undefined
+          ? { artifactId: entry.artifacts[0]!.artifactId, artifactPath: entry.artifacts[0]!.path }
+          : {}),
+        messageId: entry.messageId,
+        dispatchId: entry.dispatchId,
+        attemptNo: entry.attemptNo,
+      };
+    });
+  }
+
   private async invokeLeaderDecision(
     ctx: Stage2HostContext,
     leaderHarness: ReturnType<Stage2HostContext['harnesses']['resolveForRole']>,
@@ -1305,17 +3045,26 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
     steeringBatch: readonly HumanSteeringMessage[],
     round: number,
     config: LeaderSubagentConfig,
+    durable: {
+      durableSteering: readonly Stage2CollabClaimedSteering[];
+      openQuestions: readonly LeaderQuestionContextLine[];
+      openGates: readonly LeaderGateContextLine[];
+    } = { durableSteering: [], openQuestions: [], openGates: [] },
   ): Promise<
-    | { interrupted: true; fatalFailure?: never; decision?: never }
+    | { interrupted: true; harnessStarted?: boolean; fatalFailure?: never; decision?: never }
     | {
         interrupted: false;
+        harnessStarted?: boolean;
         fatalFailure: { errorCode: string; retryable: boolean; message: string };
         decision?: never;
       }
-    | { interrupted: false; fatalFailure?: never; decision: LeaderDecision }
+    | { interrupted: false; harnessStarted?: boolean; fatalFailure?: never; decision: LeaderDecision }
   > {
     const dispatchId = `leader-${ctx.taskId}-r${ctx.stageRevision}-${round}`;
     const recentHistory = state.history.slice(-Math.max(config.stagnationWindowW + 2, 5));
+    // With the durable mailbox the Leader reads Student reports back from the store
+    // instead of relying only on the checkpoint copy.
+    const directReports = await this.leaderStudentReports(ctx, state);
     const perTurnPrompt = buildLeaderDecisionPrompt({
       round,
       budget: ctx.budget.getSnapshot(),
@@ -1323,11 +3072,12 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
       activeBranchBest: activeBranch.bestCandidate,
       globalBest: state.globalBest,
       branchesCount: state.branchPool.length,
-      maxBranchesK: Math.min(config.maxBranchesK, ctx.budget.getSnapshot().maxBranchesK),
+      maxBranchesK: config.maxBranchesK,
       enableOuterLoop: config.enableOuterLoop,
       stagnation,
       recentHistory,
       allHistory: state.history,
+      ...(directReports !== undefined && directReports.length > 0 ? { directReports } : {}),
       contract: ctx.frozenContract,
       refactorCases,
       branchPool: state.branchPool,
@@ -1340,6 +3090,9 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
           ? ctx.reworkDiagnostic
           : undefined,
       pendingSteering: steeringBatch,
+      ...(durable.durableSteering.length > 0 ? { durableSteering: durable.durableSteering } : {}),
+      ...(durable.openQuestions.length > 0 ? { openQuestions: durable.openQuestions } : {}),
+      ...(durable.openGates.length > 0 ? { openGates: durable.openGates } : {}),
     });
 
     const canResume =
@@ -1354,12 +3107,11 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
         role: 'stage2_leader',
         workingDirectory: activeBranch.worktreePath,
         readOnlyPaths: [ctx.frozenDirReadOnlyPath],
-        permissionMode: 'read_only',
+        permissionMode: 'workspace_write',
         resumeSessionId: canResume ? state.leaderProviderSessionId : undefined,
         staticBriefMarkdown: leaderStaticBrief,
         perTurnPrompt,
         outputSchema: LeaderDecisionSchema,
-        timeoutMs: config.leaderTimeoutMs,
         abortSignal: ctx.abortSignal,
       },
       {
@@ -1384,7 +3136,9 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
     }
 
     if (execResult.status === 'interrupted' || this.isInterrupted(ctx)) {
-      return { interrupted: true };
+      // Provable injection state for the claimed steering: the harness only starts after the
+      // prompt (with its steering section) was handed over.
+      return { interrupted: true, harnessStarted: capturedSession !== undefined };
     }
 
     if (execResult.status === 'failed' || execResult.status === 'timeout') {
@@ -1397,6 +3151,12 @@ async execute(ctx: Stage2HostContext, rawConfig: LeaderSubagentConfig): Promise<
             message: execResult.errorMessage ?? 'Leader harness failed fatally',
           },
         };
+      }
+      if (execResult.status === 'failed' && execResult.errorCode === 'SCHEMA_VALIDATION_FAILED') {
+        const salvaged = parseLeaderDecisionOutput(undefined, execResult.outputText);
+        if (salvaged) {
+          return { interrupted: false, decision: salvaged };
+        }
       }
       return {
         interrupted: false,

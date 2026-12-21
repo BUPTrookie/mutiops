@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   BudgetTracker,
+  computePythonSourceSha256,
   computeSourceSetSha256,
   MeteredToolchainService,
   NpuDeviceLeaseManager,
@@ -25,6 +26,7 @@ import {
   type AgentRole,
   type DeliveryMode,
   type EnvironmentFingerprint,
+  type ExecutionPlan,
   type FrozenSpecContract,
   type HarnessCapabilities,
   type SanitizerResult,
@@ -126,9 +128,13 @@ function harnessRegistry(): AgentHarnessRegistry {
   };
 }
 
-function buildContract(taskId: string, deliveryMode: DeliveryMode = { kind: 'budget_optimal' }): FrozenSpecContract {
+function buildContract(
+  taskId: string,
+  deliveryMode: DeliveryMode = { kind: 'budget_optimal' },
+  executionPlan?: FrozenSpecContract['executionPlan'],
+): FrozenSpecContract {
   return {
-    schemaVersion: '1.0',
+    schemaVersion: executionPlan !== undefined ? '1.1' : '1.0',
     taskId,
     operatorName: 'VectorAdd',
     operatorCategory: 'elementwise',
@@ -147,6 +153,7 @@ function buildContract(taskId: string, deliveryMode: DeliveryMode = { kind: 'bud
       testCasesRelPath: 'test_cases.json',
       manifestSha256: 'placeholder',
     },
+    ...(executionPlan !== undefined ? { executionPlan } : {}),
   };
 }
 
@@ -210,6 +217,10 @@ interface EvidenceFixtureOptions {
   profilingExitCode?: number;
   zeroByteSanitizerArtifact?: boolean;
   upstreamFailedGates?: CleanBuildVerifyResult['failedGates'];
+  /** Freeze a tilelang python-callable plan and emit python-shaped evidence. */
+  pythonPlan?: boolean;
+  /** Declare the python plan as requiring a sanitizer run (waiver must not apply). */
+  pythonSanitizerRequired?: boolean;
 }
 
 class FakeCleanBuildPort implements AscendToolchainPort {
@@ -489,7 +500,22 @@ async function setupFixture(options: EvidenceFixtureOptions = {}) {
   const deliveryDir = path.join(tmpRoot, 'delivery');
   const stage2Dir = path.join(tmpRoot, 'stage2');
 
-  const contract = buildContract(taskId, options.deliveryMode);
+  const tilelangPlan: ExecutionPlan = {
+    planVersion: 1,
+    language: { id: 'tilelang', revision: '0.1.4' },
+    invocation: { adapter: 'python-callable', protocolVersion: 1, entryPoint: 'vector_add' },
+    sanitizer: {
+      mode: options.pythonSanitizerRequired === true ? 'required' : 'unavailable',
+      capabilityRevision: 'none',
+      reason: 'tilelang python-callable has no msSanitizer adapter',
+    },
+    sealing: { mode: 'source-bundle' },
+  };
+  const contract = buildContract(
+    taskId,
+    options.deliveryMode,
+    options.pythonPlan === true ? tilelangPlan : undefined,
+  );
   const freezeRes = await freezeSpecDirectory(frozenDir, {
     specContract: contract,
     goldenScriptContent: 'def compute_golden(x, y):\n    return x + y\n',
@@ -521,7 +547,18 @@ async function setupFixture(options: EvidenceFixtureOptions = {}) {
     '// vector add candidate\n',
     'utf8',
   );
-  const sourceSha = (await computeSourceSetSha256(branch.worktreePath)) ?? 'source-sha';
+  const pythonCandidate = options.pythonPlan === true;
+  if (pythonCandidate) {
+    await fs.writeFile(
+      path.join(branch.worktreePath, 'op_kernel', 'vector_add.py'),
+      'def vector_add(inputs, outputs, attrs, *, stream=None):\n    ...\n',
+      'utf8',
+    );
+  }
+  const sourceSha =
+    (pythonCandidate
+      ? await computePythonSourceSha256(branch.worktreePath)
+      : await computeSourceSetSha256(branch.worktreePath)) ?? 'source-sha';
   const snapshot = await gitWorkspace.commitCandidate('arch-0', {
     candidateId: 'cand-1',
     summary: 'VectorAdd candidate',
@@ -532,7 +569,50 @@ async function setupFixture(options: EvidenceFixtureOptions = {}) {
   budgets.push(budget);
   const meteredToolchain = new MeteredToolchainService({ port, leaseManager, budget });
 
-  const baseEvidence: VerificationEvidence = {
+  const pythonIdentity = {
+    device: 'npu:0',
+    sourceSha256: sourceSha,
+    manifestSha256: freezeRes.manifestSha256,
+    backendId: 'tilelang',
+    invocationAdapter: 'python-callable',
+    artifactKind: 'python-source',
+    runtimeFingerprint: 'tilelang:deadbeefcafebabe',
+  };
+  const pythonEvidence: VerificationEvidence = {
+    schemaVersion: '1.0',
+    accuracy: {
+      status: 'passed',
+      expectedCaseIds: ['c0', 'c1'],
+      executedCaseIds: ['c0', 'c1'],
+      exitCode: 0,
+      passed: true,
+      failedCaseIds: [],
+      measurementMethod: 'isolated_python_worker',
+      ...pythonIdentity,
+    },
+    sanitizer: {
+      status: 'not_applicable',
+      expectedCaseIds: ['c0', 'c1'],
+      executedCaseIds: [],
+      exitCode: 0,
+      applicability: 'unavailable',
+      completedSummary: 'not applicable: tilelang python-callable has no msSanitizer adapter',
+      measurementMethod: 'isolated_python_worker',
+      ...pythonIdentity,
+    },
+    profiling: {
+      status: 'passed',
+      expectedCaseIds: ['c0', 'c1'],
+      executedCaseIds: ['c0', 'c1'],
+      exitCode: 0,
+      validMeasurements: true,
+      measuredCaseIds: ['c0', 'c1'],
+      measurementMethod: 'npu_event',
+      ...pythonIdentity,
+    },
+  };
+
+  const legacyEvidence: VerificationEvidence = {
     schemaVersion: '1.0',
     accuracy: {
       status: 'passed',
@@ -571,6 +651,8 @@ async function setupFixture(options: EvidenceFixtureOptions = {}) {
       measuredCaseIds: ['c0', 'c1'],
     },
   };
+
+  const baseEvidence: VerificationEvidence = pythonCandidate ? pythonEvidence : legacyEvidence;
 
   const stage3Runner = new Stage3VerificationRunner({
     gitWorkspace,
@@ -1203,5 +1285,95 @@ describe('real Stage 3 binary/device/evidence completeness (recheck #3)', () => 
     const fx = await setupFixture({ kind: 'real-cann' });
     const result = await verifyWith(fx);
     expect(result.passed).toBe(true);
+  }, 30_000);
+});
+
+describe('python-callable plan-aware evidence gates', () => {
+  async function setupPython(options: EvidenceFixtureOptions = {}) {
+    const fx = await setupFixture({
+      pythonPlan: true,
+      kind: 'real-cann',
+      omitArtifact: true,
+      ...options,
+    });
+    return fx;
+  }
+
+  async function verifyPython(fx: Awaited<ReturnType<typeof setupPython>>) {
+    return fx.stage3Runner.verifyCandidate({
+      candidateRef: fx.snapshot.candidateRef,
+      attempt: 1,
+      frozenDir: fx.frozenDir,
+      stage3Dir: fx.stage3Dir,
+      deliveryDir: fx.deliveryDir,
+      expectedManifestSha256: fx.freezeRes.manifestSha256,
+      environment: TEST_ENVIRONMENT,
+    });
+  }
+
+  it('delivers on source-set identity with a plan-waived sanitizer and no .so artifact', async () => {
+    const fx = await setupPython();
+    const result = await verifyPython(fx);
+    expect(result.passed).toBe(true);
+  }, 30_000);
+
+  it('rejects evidence bound to a different backend than the frozen plan', async () => {
+    const fx = await setupPython();
+    fx.baseEvidence.accuracy = { ...fx.baseEvidence.accuracy!, backendId: 'ascendc' };
+    const result = await verifyPython(fx);
+    expect(result.passed).toBe(false);
+    if (!result.passed) {
+      expect(result.rejectionDiagnostic.failedGates).toContain('verification_evidence');
+    }
+  }, 30_000);
+
+  it('rejects python stages that omit the runtime fingerprint or artifact kind', async () => {
+    const fx = await setupPython();
+    fx.baseEvidence.profiling = {
+      ...fx.baseEvidence.profiling!,
+      runtimeFingerprint: undefined,
+      artifactKind: undefined,
+    };
+    const result = await verifyPython(fx);
+    expect(result.passed).toBe(false);
+    if (!result.passed) {
+      expect(result.rejectionDiagnostic.failedGates).toContain('verification_evidence');
+    }
+  }, 30_000);
+
+  it('rejects python evidence that mixes runtime fingerprints across stages', async () => {
+    const fx = await setupPython();
+    fx.baseEvidence.sanitizer = {
+      ...fx.baseEvidence.sanitizer!,
+      runtimeFingerprint: 'tilelang:other',
+    };
+    const result = await verifyPython(fx);
+    expect(result.passed).toBe(false);
+    if (!result.passed) {
+      expect(result.rejectionDiagnostic.failedGates).toContain('verification_evidence');
+    }
+  }, 30_000);
+
+  it('rejects .so/ABI-bound evidence under a python-callable plan', async () => {
+    const fx = await setupPython();
+    fx.baseEvidence.accuracy = {
+      ...fx.baseEvidence.accuracy!,
+      abiVersion: 2,
+      artifactSha256: fx.artifactSha,
+    };
+    const result = await verifyPython(fx);
+    expect(result.passed).toBe(false);
+    if (!result.passed) {
+      expect(result.rejectionDiagnostic.failedGates).toContain('verification_evidence');
+    }
+  }, 30_000);
+
+  it('rejects not_applicable sanitizer evidence when the plan requires a sanitizer run', async () => {
+    const fx = await setupPython({ pythonSanitizerRequired: true });
+    const result = await verifyPython(fx);
+    expect(result.passed).toBe(false);
+    if (!result.passed) {
+      expect(result.rejectionDiagnostic.failedGates).toContain('verification_evidence');
+    }
   }, 30_000);
 });

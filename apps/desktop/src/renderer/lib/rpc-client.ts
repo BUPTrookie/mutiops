@@ -2,6 +2,19 @@ import type {
   BudgetLimit,
   CampaignState,
   BinaryInspectionResult,
+  CollaborationArtifact,
+  CollaborationArtifactRef,
+  CollaborationDelivery,
+  CollaborationDeliveryStatus,
+  CollaborationDispatchAttempt,
+  CollaborationEvent,
+  CollaborationGate,
+  CollaborationMessage,
+  CollaborationMessageKind,
+  CollaborationMessageOrigin,
+  CollaborationRun,
+  CollaborationSender,
+  CollaborationTarget,
   CoordinatorBriefing,
   CoordinatorBriefingKind,
   DeliveryMode,
@@ -15,6 +28,7 @@ import type {
   FrozenSpecContract,
   HardwareMechanismEntry,
   HardwareMechanismDraft,
+  HumanGateDecision,
   PrimaryBottleneck,
   ProfilingBottleneckSummary,
   RagKnowledgeSnippet,
@@ -40,6 +54,7 @@ import type {
   SessionTranscriptEntry,
   SessionTranscriptKind,
   TaskSummary,
+  TokenUsage,
 } from '@multiops/daemon';
 import type {
   Stage1ConfirmOverrides,
@@ -54,6 +69,19 @@ export type {
   BudgetLimit,
   CampaignState,
   BinaryInspectionResult,
+  CollaborationArtifact,
+  CollaborationArtifactRef,
+  CollaborationDelivery,
+  CollaborationDeliveryStatus,
+  CollaborationDispatchAttempt,
+  CollaborationEvent,
+  CollaborationGate,
+  CollaborationMessage,
+  CollaborationMessageKind,
+  CollaborationMessageOrigin,
+  CollaborationRun,
+  CollaborationSender,
+  CollaborationTarget,
   CoordinatorBriefing,
   CoordinatorBriefingKind,
   DaemonNotification,
@@ -66,6 +94,7 @@ export type {
   FrozenSpecContract,
   HardwareMechanismEntry,
   HardwareMechanismDraft,
+  HumanGateDecision,
   PendingAssistanceRequest,
   PrimaryBottleneck,
   ProfilingBottleneckSummary,
@@ -89,6 +118,7 @@ export type {
   TaskMeta,
   TaskSummary,
   TensorSpec,
+  TokenUsage,
   TriageAction,
   VerificationReport,
   WorkflowEventEnvelope,
@@ -193,10 +223,19 @@ export const RPC_METHODS = {
   TASK_UPDATE_ROLE_BINDING: 'task.updateRoleBinding',
   TASK_COMMS_LIST: 'task.comms.list',
   TASK_COMMS_SEND: 'task.comms.send',
+  TASK_COLLABORATION_SNAPSHOT: 'task.collaboration.snapshot',
+  TASK_COLLABORATION_LIST: 'task.collaboration.list',
+  TASK_COLLABORATION_SEND: 'task.collaboration.send',
+  TASK_COLLABORATION_ARTIFACT: 'task.collaboration.artifact',
+  TASK_COLLABORATION_INTERACTIONS: 'task.collaboration.interactions',
+  TASK_COLLABORATION_ANSWER_QUESTION: 'task.collaboration.answerQuestion',
+  TASK_COLLABORATION_RESOLVE_GATE: 'task.collaboration.resolveGate',
+  TASK_COLLABORATION_POST_STEERING: 'task.collaboration.postSteering',
   TASK_EVENTS: 'task.events',
   TASK_STAGE1_RUN: 'task.stage1.run',
   TASK_STAGE1_REVISE: 'task.stage1.revise',
   TASK_STAGE1_FREEZE: 'task.stage1.freeze',
+  TASK_STAGE1_REOPEN: 'task.stage1.reopen',
   TASK_RUN: 'task.run',
   TASK_INTERRUPT: 'task.interrupt',
   TASK_RECOVER: 'task.recover',
@@ -236,6 +275,7 @@ export const NOTIFICATION_METHODS = {
   EVENT_ASSISTANCE_RESOLVED: 'event.assistance_resolved',
   COORDINATOR_BRIEFING: 'event.coordinator_briefing',
   EVENT_AGENT_MESSAGE: 'event.agent_message',
+  EVENT_COLLABORATION: 'event.collaboration',
 } as const;
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
@@ -278,6 +318,46 @@ export class RpcClientError extends Error {
 
 export type SystemHealthResult = RpcMethodResult<'system.health'>;
 export type SystemInfoResult = RpcMethodResult<'system.info'>;
+export type CollaborationCapability = NonNullable<SystemInfoResult['collaboration']>;
+export type EventCollaborationNotification = Extract<
+  DaemonNotification,
+  { method: 'event.collaboration' }
+>;
+export type EventCollaborationNotificationParams = EventCollaborationNotification['params'];
+export type EventAgentMessageNotification = Extract<
+  DaemonNotification,
+  { method: 'event.agent_message' }
+>;
+export type TaskCollaborationSnapshotParams = RpcMethodParams<'task.collaboration.snapshot'>;
+export type TaskCollaborationSnapshotResult = RpcMethodResult<'task.collaboration.snapshot'>;
+export type TaskCollaborationListParams = RpcMethodParams<'task.collaboration.list'>;
+export type TaskCollaborationListResult = RpcMethodResult<'task.collaboration.list'>;
+export type TaskCollaborationSendParams = RpcMethodParams<'task.collaboration.send'>;
+export type TaskCollaborationSendResult = RpcMethodResult<'task.collaboration.send'>;
+export type TaskCollaborationArtifactParams = RpcMethodParams<'task.collaboration.artifact'>;
+export type TaskCollaborationArtifactResult = RpcMethodResult<'task.collaboration.artifact'>;
+export type TaskCollaborationInteractionsParams =
+  RpcMethodParams<'task.collaboration.interactions'>;
+export type TaskCollaborationInteractionsResult =
+  RpcMethodResult<'task.collaboration.interactions'>;
+export type TaskCollaborationAnswerQuestionParams =
+  RpcMethodParams<'task.collaboration.answerQuestion'>;
+export type TaskCollaborationAnswerQuestionResult =
+  RpcMethodResult<'task.collaboration.answerQuestion'>;
+export type TaskCollaborationResolveGateParams = RpcMethodParams<'task.collaboration.resolveGate'>;
+export type TaskCollaborationResolveGateResult = RpcMethodResult<'task.collaboration.resolveGate'>;
+export type TaskCollaborationPostSteeringParams =
+  RpcMethodParams<'task.collaboration.postSteering'>;
+export type TaskCollaborationPostSteeringResult =
+  RpcMethodResult<'task.collaboration.postSteering'>;
+export type Stage2CollabInteractionEntry =
+  TaskCollaborationInteractionsResult['interactions'][number];
+export type Stage2CollabHumanGateEntry = NonNullable<Stage2CollabInteractionEntry['gate']>;
+export type Stage2CollabInteractionKind = Stage2CollabInteractionEntry['kind'];
+export type Stage2CollabInteractionState = Stage2CollabInteractionEntry['state'];
+export type Stage2CollabResolveGateReceipt = TaskCollaborationResolveGateResult['receipt'];
+export type Stage2CollabAnswerReceipt = TaskCollaborationAnswerQuestionResult['receipt'];
+export type Stage2CollabSteeringReceipt = TaskCollaborationPostSteeringResult['receipt'];
 
 export interface SystemListDirectoriesResult {
   currentPath: string;
@@ -308,6 +388,8 @@ export type TaskStage1ReviseParams = RpcMethodParams<'task.stage1.revise'>;
 export type TaskStage1ReviseResult = RpcMethodResult<'task.stage1.revise'>;
 export type TaskStage1FreezeParams = RpcMethodParams<'task.stage1.freeze'>;
 export type TaskStage1FreezeResult = RpcMethodResult<'task.stage1.freeze'>;
+export type TaskStage1ReopenParams = RpcMethodParams<'task.stage1.reopen'>;
+export type TaskStage1ReopenResult = RpcMethodResult<'task.stage1.reopen'>;
 export type TaskRunParams = RpcMethodParams<'task.run'>;
 export type TaskRunResult = RpcMethodResult<'task.run'>;
 export type TaskInterruptResult = RpcMethodResult<'task.interrupt'>;
@@ -465,7 +547,7 @@ export type UnsubscribeTaskResult = RpcMethodResult<'unsubscribe.task'>;
 interface PendingRpcCall {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 const WS_OPEN = 1;
@@ -794,7 +876,9 @@ export class MultiOpsRpcClient {
 
   private rejectAllPending(err: Error): void {
     for (const [id, entry] of this.pending.entries()) {
-      clearTimeout(entry.timer);
+      if (entry.timer !== undefined) {
+        clearTimeout(entry.timer);
+      }
       this.pending.delete(id);
       entry.reject(err);
     }
@@ -815,7 +899,9 @@ export class MultiOpsRpcClient {
         return;
       }
       this.pending.delete(id);
-      clearTimeout(entry.timer);
+      if (entry.timer !== undefined) {
+        clearTimeout(entry.timer);
+      }
 
       if ('error' in parsed && parsed.error && typeof parsed.error === 'object') {
         const errObj = parsed.error as { code?: number; message?: string; data?: unknown };
@@ -867,15 +953,19 @@ export class MultiOpsRpcClient {
 
     const id = this.nextId++;
     return new Promise<RpcMethodResult<M>>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`RPC call "${method}" timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      // timeoutMs <= 0 disables the client-side deadline (agent turns can run indefinitely).
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this.pending.delete(id);
+              reject(new Error(`RPC call "${method}" timed out after ${timeoutMs}ms`));
+            }, timeoutMs)
+          : undefined;
 
       this.pending.set(id, {
         resolve: resolve as (value: unknown) => void,
         reject,
-        timer,
+        ...(timer !== undefined ? { timer } : {}),
       });
 
       try {
@@ -888,7 +978,9 @@ export class MultiOpsRpcClient {
           }),
         );
       } catch (err) {
-        clearTimeout(timer);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
         this.pending.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
@@ -901,8 +993,9 @@ export class MultiOpsRpcClient {
     timeoutMs = this.requestTimeoutMs,
   ): Promise<RpcMethodResult<M>> {
     const id = this.nextId++;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timeoutEnabled = timeoutMs > 0;
+    const controller = timeoutEnabled ? new AbortController() : undefined;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
 
     try {
       const res = await this.fetchImpl(`${this.httpUrl}/rpc`, {
@@ -914,7 +1007,7 @@ export class MultiOpsRpcClient {
           method,
           ...(params !== undefined ? { params } : {}),
         }),
-        signal: controller.signal,
+        ...(controller ? { signal: controller.signal } : {}),
       });
 
       const body = (await res.json()) as {
@@ -934,7 +1027,9 @@ export class MultiOpsRpcClient {
       }
       return body.result as RpcMethodResult<M>;
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
     }
   }
 
@@ -1054,6 +1149,54 @@ export class MultiOpsRpcClient {
     return this.call(RPC_METHODS.TASK_COMMS_SEND, params);
   }
 
+  collaborationSnapshot(
+    params: TaskCollaborationSnapshotParams,
+  ): Promise<TaskCollaborationSnapshotResult> {
+    return this.call(RPC_METHODS.TASK_COLLABORATION_SNAPSHOT, params);
+  }
+
+  collaborationList(params: TaskCollaborationListParams): Promise<TaskCollaborationListResult> {
+    return this.call(RPC_METHODS.TASK_COLLABORATION_LIST, params);
+  }
+
+  collaborationSend(params: TaskCollaborationSendParams): Promise<TaskCollaborationSendResult> {
+    return this.call(RPC_METHODS.TASK_COLLABORATION_SEND, params);
+  }
+
+  collaborationArtifact(
+    params: TaskCollaborationArtifactParams,
+  ): Promise<TaskCollaborationArtifactResult> {
+    return this.call(
+      RPC_METHODS.TASK_COLLABORATION_ARTIFACT,
+      params,
+      Math.max(this.requestTimeoutMs, 60_000),
+    );
+  }
+
+  collaborationInteractions(
+    params: TaskCollaborationInteractionsParams,
+  ): Promise<TaskCollaborationInteractionsResult> {
+    return this.call(RPC_METHODS.TASK_COLLABORATION_INTERACTIONS, params);
+  }
+
+  collaborationAnswerQuestion(
+    params: TaskCollaborationAnswerQuestionParams,
+  ): Promise<TaskCollaborationAnswerQuestionResult> {
+    return this.call(RPC_METHODS.TASK_COLLABORATION_ANSWER_QUESTION, params);
+  }
+
+  collaborationResolveGate(
+    params: TaskCollaborationResolveGateParams,
+  ): Promise<TaskCollaborationResolveGateResult> {
+    return this.call(RPC_METHODS.TASK_COLLABORATION_RESOLVE_GATE, params);
+  }
+
+  collaborationPostSteering(
+    params: TaskCollaborationPostSteeringParams,
+  ): Promise<TaskCollaborationPostSteeringResult> {
+    return this.call(RPC_METHODS.TASK_COLLABORATION_POST_STEERING, params);
+  }
+
   getTaskEvents(taskId: string, afterSeq = 0, limit?: number): Promise<TaskEventsResult> {
     return this.call(RPC_METHODS.TASK_EVENTS, {
       taskId,
@@ -1063,19 +1206,19 @@ export class MultiOpsRpcClient {
   }
 
   runStage1(params: TaskStage1RunParams): Promise<TaskStage1RunResult> {
-    return this.call(RPC_METHODS.TASK_STAGE1_RUN, params, Math.max(this.requestTimeoutMs, 180_000));
+    return this.call(RPC_METHODS.TASK_STAGE1_RUN, params, 0);
   }
 
   reviseStage1(params: TaskStage1ReviseParams): Promise<TaskStage1ReviseResult> {
-    return this.call(
-      RPC_METHODS.TASK_STAGE1_REVISE,
-      params,
-      Math.max(this.requestTimeoutMs, 180_000),
-    );
+    return this.call(RPC_METHODS.TASK_STAGE1_REVISE, params, 0);
   }
 
   freezeStage1(params: TaskStage1FreezeParams): Promise<TaskStage1FreezeResult> {
-    return this.call(RPC_METHODS.TASK_STAGE1_FREEZE, params);
+    return this.call(RPC_METHODS.TASK_STAGE1_FREEZE, params, 0);
+  }
+
+  reopenStage1(params: TaskStage1ReopenParams): Promise<TaskStage1ReopenResult> {
+    return this.call(RPC_METHODS.TASK_STAGE1_REOPEN, params, 0);
   }
 
   runTask(params: TaskRunParams): Promise<TaskRunResult> {
@@ -1149,11 +1292,7 @@ export class MultiOpsRpcClient {
   }
 
   sendSessionMessage(params: SessionSendMessageParams): Promise<SessionSendMessageResult> {
-    return this.call(
-      RPC_METHODS.SESSION_SEND_MESSAGE,
-      params,
-      Math.max(this.requestTimeoutMs, 60_000),
-    );
+    return this.call(RPC_METHODS.SESSION_SEND_MESSAGE, params, 0);
   }
 
   steerSession(params: SessionSteerParams): Promise<SessionSteerResult> {
@@ -1206,7 +1345,7 @@ export class MultiOpsRpcClient {
           ? { question: question.trim() }
           : {}),
       },
-      Math.max(this.requestTimeoutMs, 60_000),
+      0,
     );
   }
 

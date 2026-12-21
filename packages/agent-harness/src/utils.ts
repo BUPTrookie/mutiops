@@ -88,7 +88,7 @@ export interface CombinedAbortController {
  */
 export function createCombinedAbort(
   parentSignal: AbortSignal | undefined,
-  timeoutMs: number,
+  timeoutMs?: number,
 ): CombinedAbortController {
   const controller = new AbortController();
   let timedOut = false;
@@ -122,7 +122,12 @@ export function createCombinedAbort(
     }
   }
 
-  if (Number.isFinite(timeoutMs) && timeoutMs > 0 && !controller.signal.aborted) {
+  if (
+    typeof timeoutMs === 'number' &&
+    Number.isFinite(timeoutMs) &&
+    timeoutMs > 0 &&
+    !controller.signal.aborted
+  ) {
     timer = setTimeout(() => {
       triggerAbort(`Execution timed out after ${timeoutMs}ms`, true);
     }, timeoutMs);

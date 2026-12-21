@@ -540,4 +540,61 @@ describe('discoverNativeTaskSessions & SessionStore reconciliation', () => {
     expect(entries[entries.length - 1]?.content).toBe('Follow-up from web UI');
     expect(entries.map((e) => e.index)).toEqual([1, 2, 3, 4, 5]);
   });
+
+  it('aggregates token usage across all task session transcripts', async () => {
+    const homeDir = await makeTempDir('token-usage-store-');
+    const store = new SessionStore(homeDir);
+    await store.appendTranscriptEntry({
+      dispatchId: 'disp-usage-1',
+      taskId: 'task-usage',
+      role: 'stage1_design',
+      kind: 'usage',
+      meta: { eventType: 'usage.updated', inputTokens: 100, outputTokens: 50, cachedTokens: 20 },
+    });
+    await store.appendTranscriptEntry({
+      dispatchId: 'disp-usage-1',
+      taskId: 'task-usage',
+      role: 'stage1_design',
+      kind: 'assistant_text',
+      content: 'working',
+    });
+    await store.appendTranscriptEntry({
+      dispatchId: 'disp-usage-2',
+      taskId: 'task-usage',
+      role: 'stage2_subagent',
+      kind: 'usage',
+      meta: { eventType: 'usage.updated', inputTokens: 200, outputTokens: 80 },
+    });
+    await store.appendTranscriptEntry({
+      dispatchId: 'disp-usage-2',
+      taskId: 'task-usage',
+      role: 'stage2_subagent',
+      kind: 'usage',
+      meta: { inputTokens: 'invalid', outputTokens: -5, cachedTokens: 2.9 },
+    });
+    await store.appendTranscriptEntry({
+      dispatchId: 'disp-usage-other',
+      taskId: 'task-other',
+      role: 'coordinator',
+      kind: 'usage',
+      meta: { inputTokens: 999, outputTokens: 999, cachedTokens: 999 },
+    });
+
+    const sessionsDir = path.join(homeDir, 'tasks', 'task-usage', 'sessions');
+    await fs.writeFile(path.join(sessionsDir, 'corrupt.jsonl'), '{not-json\n', 'utf8');
+    await fs.writeFile(path.join(sessionsDir, 'notes.txt'), 'ignored', 'utf8');
+
+    await expect(store.aggregateTaskTokenUsage('task-usage')).resolves.toEqual({
+      inputTokens: 300,
+      outputTokens: 130,
+      cachedTokens: 22,
+      totalTokens: 430,
+    });
+    await expect(store.aggregateTaskTokenUsage('task-missing')).resolves.toEqual({
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedTokens: 0,
+      totalTokens: 0,
+    });
+  });
 });

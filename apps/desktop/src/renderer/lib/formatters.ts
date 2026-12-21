@@ -23,6 +23,13 @@ export function formatLatencyUs(val?: number): string {
   return val >= 100 ? `${val.toFixed(1)} μs` : `${val.toFixed(2)} μs`;
 }
 
+export function formatTokenCount(val?: number): string {
+  if (val === undefined || !Number.isFinite(val)) return '—';
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
+  if (val >= 1000) return `${(val / 1000).toFixed(1)}k`;
+  return `${Math.round(val)}`;
+}
+
 export function formatPct(ratio?: number): string {
   if (ratio === undefined || !Number.isFinite(ratio)) return '—';
   return `${(ratio * 100).toFixed(1)}%`;

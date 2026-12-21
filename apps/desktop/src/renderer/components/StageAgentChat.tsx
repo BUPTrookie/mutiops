@@ -7,7 +7,6 @@ import {
   ChevronsUp,
   Copy,
   FolderOpen,
-  Square,
   Terminal,
   Undo2,
   UserCheck,
@@ -41,7 +40,7 @@ export const STAGE_AGENT_ROLES: Array<{ role: AgentRoleKey; label: string }> = [
 export interface StageAgentChatFallbackSubmit {
   placeholder: string;
   busy?: boolean;
-  onSubmit: (message: string) => Promise<void>;
+  onSubmit: (message: string) => Promise<string | void>;
 }
 
 export interface StageAgentChatProps {
@@ -121,15 +120,12 @@ function formatStatusDivider(entry: SessionTranscriptEntry): string {
   }
   if (eventType === 'turn.terminal') {
     const st = typeof entry.meta?.status === 'string' ? entry.meta.status : 'completed';
-    if (st === 'completed') return '本轮结束';
+    if (st === 'completed') return '';
+    if (st === 'failed') return '本轮失败';
     return `本轮结束 · ${st}`;
   }
   if (entry.kind === 'usage') {
-    const inp = entry.meta?.inputTokens;
-    const out = entry.meta?.outputTokens;
-    if (typeof inp === 'number' && typeof out === 'number') {
-      return `Tokens · in ${inp} / out ${out}`;
-    }
+    return '';
   }
   return entry.content ?? '状态更新';
 }
@@ -262,10 +258,14 @@ function groupTranscriptEntries(entries: readonly SessionTranscriptEntry[]): Gro
       continue;
     }
 
+    const dividerText = formatStatusDivider(entry);
+    if (!dividerText) {
+      continue;
+    }
     items.push({
       kind: 'divider',
       key: `div-${entry.index}`,
-      text: formatStatusDivider(entry),
+      text: dividerText,
     });
   }
 
@@ -302,6 +302,7 @@ export function StageAgentChat({
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+  const [expandedUserMsg, setExpandedUserMsg] = useState<Record<string, boolean>>({});
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [locallyResolvedReqIds, setLocallyResolvedReqIds] = useState<Record<string, boolean>>({});
   const [respondingReqId, setRespondingReqId] = useState<string | null>(null);
@@ -309,6 +310,9 @@ export function StageAgentChat({
   const [selectedModel, setSelectedModel] = useState('');
   const [selectedEffort, setSelectedEffort] = useState('');
   const [savingBinding, setSavingBinding] = useState(false);
+  const [fallbackLog, setFallbackLog] = useState<
+    Array<{ id: string; role: 'user' | 'assistant'; text: string }>
+  >([]);
 
   const feedRef = useRef<HTMLDivElement | null>(null);
 
@@ -391,12 +395,16 @@ export function StageAgentChat({
     const el = feedRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [activeSession?.dispatchId, rawEntries.length, lastContentTail]);
+  }, [activeSession?.dispatchId, rawEntries.length, lastContentTail, fallbackLog.length]);
 
   useEffect(() => {
     setCliOpen(false);
     setActionError(null);
   }, [activeSession?.dispatchId, taskId]);
+
+  useEffect(() => {
+    setFallbackLog([]);
+  }, [taskId, effectiveRole]);
 
   const isRunning = activeSession?.ownershipState === 'managed_running';
   const isClosed = activeSession?.ownershipState === 'closed';
@@ -426,7 +434,18 @@ export function StageAgentChat({
       if (canUseLiveSession && activeSession) {
         await onSendMessage(activeSession.dispatchId, msg);
       } else if (fallbackSubmit) {
-        await fallbackSubmit.onSubmit(msg);
+        const stamp = Date.now();
+        setFallbackLog((prev) => [
+          ...prev,
+          { id: `local-u-${stamp}`, role: 'user', text: msg },
+        ]);
+        const reply = await fallbackSubmit.onSubmit(msg);
+        if (typeof reply === 'string' && reply.trim()) {
+          setFallbackLog((prev) => [
+            ...prev,
+            { id: `local-a-${stamp}`, role: 'assistant', text: reply.trim() },
+          ]);
+        }
       }
       setComposerText('');
     } catch (err) {
@@ -437,18 +456,26 @@ export function StageAgentChat({
     }
   };
 
-  const handleAbort = async () => {
-    if (!activeSession || aborting) return;
-    setActionError(null);
-    setAborting(true);
-    try {
-      await onAbortSession(activeSession.dispatchId);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setAborting(false);
-    }
-  };
+  // Esc stops the running agent session (pause); handled by UI layers that consume Esc first.
+  useEffect(() => {
+    if (!isRunning || !activeSession) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      e.preventDefault();
+      if (aborting) return;
+      setActionError(null);
+      setAborting(true);
+      void onAbortSession(activeSession.dispatchId)
+        .catch((err) => {
+          setActionError(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          setAborting(false);
+        });
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isRunning, activeSession, aborting, onAbortSession]);
 
   const handleRespondReq = async (requestId: string, answer: unknown) => {
     if (!activeSession || respondingReqId) return;
@@ -523,7 +550,7 @@ export function StageAgentChat({
               >
                 {roleSessions.map((s, idx) => (
                   <option key={s.dispatchId} value={s.dispatchId}>
-                    R{idx + 1} · {s.presetId}
+                    第 {idx + 1} 次会话 · {s.presetId}
                     {s.ownershipState === 'managed_running' ? ' ●' : ''}
                   </option>
                 ))}
@@ -647,14 +674,30 @@ export function StageAgentChat({
         {!taskId ? (
           <div className="drawer-empty">选择左侧任务后，可实时查看当前阶段 Agent 活动并直接对话。</div>
         ) : !activeSession ? (
-          <div className="drawer-empty">
-            <div>当前角色尚未产生会话</div>
-            <div style={{ fontSize: 11.5, color: '#8e8ea0', marginTop: 4 }}>
-              {fallbackSubmit
-                ? '可直接在下方输入问题向总控发起问答汇报，或等待任务阶段启动实时会话。'
-                : '运行当前阶段后，思考、工具调用与输出将在此实时流动。'}
+          fallbackLog.length > 0 ? (
+            fallbackLog.map((item) =>
+              item.role === 'user' ? (
+                <div key={item.id} className="stream-user-row">
+                  <div className="stream-user-bubble">
+                    <span>{item.text}</span>
+                  </div>
+                </div>
+              ) : (
+                <div key={item.id} className="stream-assistant">
+                  {item.text}
+                </div>
+              ),
+            )
+          ) : (
+            <div className="drawer-empty">
+              <div>当前角色尚未产生会话</div>
+              <div style={{ fontSize: 11.5, color: '#8e8ea0', marginTop: 4 }}>
+                {fallbackSubmit
+                  ? '直接在下方输入消息即可开始对话，Agent 会在需要时启动对应阶段流程。'
+                  : '运行当前阶段后，思考、工具调用与输出将在此实时流动。'}
+              </div>
             </div>
-          </div>
+          )
         ) : loadingDispatchId === activeSession.dispatchId && groupedItems.length === 0 ? (
           <div className="drawer-empty">正在加载会话记录...</div>
         ) : groupedItems.length === 0 ? (
@@ -662,11 +705,31 @@ export function StageAgentChat({
         ) : (
           groupedItems.map((item) => {
             if (item.kind === 'user_message') {
+              const isLong = item.text.length > 200;
+              const open = Boolean(expandedUserMsg[item.key]);
               return (
                 <div key={item.key} className="stream-user-row">
                   <div className="stream-user-bubble">
                     {item.steered && <span className="stream-steer-tag">Steer</span>}
-                    <span>{item.text}</span>
+                    {isLong ? (
+                      <>
+                        <button
+                          type="button"
+                          className="stream-user-toggle"
+                          onClick={() =>
+                            setExpandedUserMsg((prev) => ({ ...prev, [item.key]: !open }))
+                          }
+                        >
+                          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          <span>
+                            用户输入（{item.text.length} 字，{open ? '收起' : '展开查看'}）
+                          </span>
+                        </button>
+                        {open && <div className="stream-user-body">{item.text}</div>}
+                      </>
+                    ) : (
+                      <span>{item.text}</span>
+                    )}
                   </div>
                 </div>
               );
@@ -831,7 +894,7 @@ export function StageAgentChat({
             placeholder={
               canUseLiveSession && activeSession
                 ? isRunning
-                  ? '输入指令即时纠偏 (Steer)...'
+                  ? '输入指令即时纠偏 (Steer)...（Esc 停止）'
                   : `向 ${activeSession.presetId} 发送消息继续对话...`
                 : fallbackSubmit
                   ? fallbackSubmit.placeholder
@@ -890,16 +953,13 @@ export function StageAgentChat({
             </div>
 
             {isRunning && activeSession && (
-              <button
-                type="button"
-                className="btn btn-danger btn-sm"
-                disabled={aborting}
-                onClick={() => void handleAbort()}
-                title="中止当前轮次 (session.abort)"
+              <span
+                className="text-muted mono"
+                style={{ fontSize: 10.5 }}
+                title="按 Esc 停止当前 Agent 运行"
               >
-                <Square size={10} fill="currentColor" />
-                {aborting ? '停止中' : '停止'}
-              </button>
+                {aborting ? '停止中…' : 'Esc 停止'}
+              </span>
             )}
 
             <button

@@ -22,7 +22,11 @@ import {
 import { Stage1SpecPanel } from './components/Stage1SpecPanel';
 import { Stage2WorkbenchPanel } from './components/Stage2WorkbenchPanel';
 import { Stage3DeliveryPanel } from './components/Stage3DeliveryPanel';
-import { StageAgentChat, type AgentRoleKey } from './components/StageAgentChat';
+import {
+  StageAgentChat,
+  type AgentRoleKey,
+  type StageAgentChatFallbackSubmit,
+} from './components/StageAgentChat';
 import { TaskSidebar } from './components/TaskSidebar';
 import { TopBar } from './components/TopBar';
 import { inferCodeLanguage } from './lib/code-engine';
@@ -34,18 +38,31 @@ import {
 import {
   MultiOpsRpcClient,
   NOTIFICATION_METHODS,
+  type AgentCommsKind,
+  type AgentCommsMessage,
   type ConnectionState,
   type CoordinatorBriefing,
   type DaemonNotification,
+  type EventCollaborationNotificationParams,
   type HumanRespondAssistanceParams,
   type ManagedSessionRecord,
   type PendingAssistanceRequest,
-  type RagStatsResult,
   type SessionTranscriptEntry,
-  type Stage1HumanFeedback,
   type Stage2BranchSummary,
   type SystemHealthResult,
   type SystemInfoResult,
+  type TaskCollaborationAnswerQuestionParams,
+  type TaskCollaborationAnswerQuestionResult,
+  type TaskCollaborationArtifactParams,
+  type TaskCollaborationArtifactResult,
+  type TaskCollaborationInteractionsParams,
+  type TaskCollaborationInteractionsResult,
+  type TaskCollaborationPostSteeringParams,
+  type TaskCollaborationPostSteeringResult,
+  type TaskCollaborationResolveGateParams,
+  type TaskCollaborationResolveGateResult,
+  type TaskCollaborationSnapshotParams,
+  type TaskCollaborationSnapshotResult,
   type TaskCreateParams,
   type TaskDeliveryInspectResult,
   type TaskGetResult,
@@ -85,13 +102,49 @@ function mergeTranscriptEntries(
   return Array.from(byIndex.values()).sort((a, b) => a.index - b.index);
 }
 
+const FREEZE_CHAT_RE =
+  /^(?:请|帮我)?\s*(?:确认[吧呀。!！\s]*$|冻结|确认冻结|确认规格|锁定规格|freeze|confirm)/i;
+const REGENERATE_CHAT_RE = /重新生成|重新设计|重跑|重做|再生成|regenerate/i;
+const START_CHAT_RE =
+  /^(?:请|帮我)?\s*(?:继续|恢复|续跑|断点恢复|开始|启动|运行|进入|resume|continue|start|run|go)/i;
+const PURE_START_CHAT_RE =
+  /^(?:请|帮我)?\s*(?:继续|恢复|续跑|断点恢复|开始|启动|运行)(?:吧|啊|呀|一下)?(?:演进|迭代|阶段\s*2|stage\s*2|任务|流程|执行|工作)?[。.!！\s]*$/i;
+const QUESTION_CHAT_RE =
+  /[?？]$|^(?:请问|为什么|为何|怎么|如何|解释|说明|能不能|是否|what\b|why\b|how\b|explain\b)/i;
+const STAGE1_EDIT_CHAT_RE =
+  /(?:重新打开|重开|回退到|回到|修订|修改|编辑|调整|更新|reopen|revise|edit|modify|update)\s*(?:stage\s*1|s1|阶段\s*[一1]|规格契约|规格|契约|spec)/i;
+
+function isFreezeChatMessage(text: string): boolean {
+  const trimmed = text.trim();
+  if (FREEZE_CHAT_RE.test(trimmed)) return true;
+  return trimmed.length <= 30 && /冻结规格|确认冻结|锁定规格/.test(trimmed);
+}
+
+function stripStartPrefix(text: string): string {
+  return text
+    .trim()
+    .replace(
+      /^(?:请|帮我)?\s*(?:继续|恢复|续跑|断点恢复|开始|启动|运行|resume|continue|start|run|go)[:：,，。!！\s]*/i,
+      '',
+    )
+    .trim();
+}
+
+function extractStage1RevisionFeedback(text: string): string {
+  return text
+    .trim()
+    .replace(
+      /^(?:请|帮我|麻烦)?\s*(?:先)?\s*(?:重新打开(?:一下)?|重开|回退到|回到|修订|修改|编辑|调整|更新|reopen|revise|edit|modify|update)\s*(?:stage\s*1|s1|阶段\s*[一1]|规格契约|规格|契约|spec)?(?:[:：,，。.!！\s]+|$)/i,
+      '',
+    )
+    .trim();
+}
+
 export function App() {
   const [daemonUrl, setDaemonUrl] = useState<string>(() => getInitialDaemonUrl());
   const [connectionState, setConnectionState] = useState<ConnectionState>('disconnected');
   const [systemHealth, setSystemHealth] = useState<SystemHealthResult | undefined>();
   const [systemInfo, setSystemInfo] = useState<SystemInfoResult | undefined>();
-  const [agentCommsRefresh, setAgentCommsRefresh] = useState(0);
-  const [ragStats, setRagStats] = useState<RagStatsResult | undefined>();
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | undefined>();
   const [activeTab, setActiveTab] = useState<WorkbenchTab>('coordinator');
@@ -157,6 +210,7 @@ export function App() {
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [commsRefreshToken, setCommsRefreshToken] = useState(0);
 
   const clientRef = useRef<MultiOpsRpcClient | null>(null);
   if (!clientRef.current) {
@@ -164,6 +218,8 @@ export function App() {
   }
   const selectedTaskIdRef = useRef<string | undefined>(selectedTaskId);
   selectedTaskIdRef.current = selectedTaskId;
+  const collaborationV2Ref = useRef(false);
+  collaborationV2Ref.current = systemInfo?.collaboration?.v2 === true;
   const loadedTranscriptsRef = useRef<Set<string>>(new Set());
   const stage2StateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stage2SnapshotSeqRef = useRef<number>(-1);
@@ -204,16 +260,14 @@ export function App() {
   const refreshGlobalState = useCallback(async () => {
     const client = clientRef.current;
     if (!client) return;
-    const [health, info, list, rag] = await Promise.all([
+    const [health, info, list] = await Promise.all([
       client.fetchHealth().catch(() => client.systemHealth()),
       client.systemInfo(),
       client.listTasks(),
-      client.ragStats().catch(() => undefined),
     ]);
     setSystemHealth(health);
     setSystemInfo(info);
     setTasks(list.tasks);
-    if (rag) setRagStats(rag);
     if (!selectedTaskIdRef.current && list.tasks.length > 0) {
       setSelectedTaskId(list.tasks[0]!.taskId);
     }
@@ -331,6 +385,9 @@ export function App() {
     const client = clientRef.current!;
     const unsubState = client.onConnectionStateChange((next) => {
       setConnectionState(next);
+      if (next === 'connected') {
+        setCommsRefreshToken((token) => token + 1);
+      }
     });
 
     const unsubNotif = client.onNotification((notif: DaemonNotification) => {
@@ -410,11 +467,6 @@ export function App() {
         if (envelope.type === 'state.transitioned' || envelope.type === 'budget.updated') {
           void refreshGlobalState().catch(() => undefined);
         }
-      } else if (notif.method === NOTIFICATION_METHODS.EVENT_AGENT_MESSAGE) {
-        const { taskId } = notif.params;
-        if (!taskId || taskId === selectedTaskIdRef.current) {
-          setAgentCommsRefresh((value) => value + 1);
-        }
       } else if (notif.method === NOTIFICATION_METHODS.EVENT_SESSION) {
         const { session } = notif.params;
         if (!session.taskId || session.taskId === selectedTaskIdRef.current) {
@@ -427,6 +479,16 @@ export function App() {
             }
             return [session, ...prev];
           });
+          if (session.taskId && session.ownershipState !== 'managed_running') {
+            void client
+              .getTask(session.taskId)
+              .then((detail) => {
+                if (selectedTaskIdRef.current === session.taskId) {
+                  setSelectedTask(detail);
+                }
+              })
+              .catch(() => undefined);
+          }
         }
       } else if (notif.method === NOTIFICATION_METHODS.SESSION_STREAM) {
         const { taskId, dispatchId, entry } = notif.params;
@@ -435,6 +497,43 @@ export function App() {
             ...prev,
             [dispatchId]: mergeTranscriptEntries(prev[dispatchId] ?? [], [entry]),
           }));
+        }
+        if (taskId && taskId === selectedTaskIdRef.current && entry.kind === 'usage') {
+          const meta = entry.meta;
+          const inputDelta =
+            typeof meta?.inputTokens === 'number' && meta.inputTokens > 0
+              ? Math.floor(meta.inputTokens)
+              : 0;
+          const outputDelta =
+            typeof meta?.outputTokens === 'number' && meta.outputTokens > 0
+              ? Math.floor(meta.outputTokens)
+              : 0;
+          const cachedDelta =
+            typeof meta?.cachedTokens === 'number' && meta.cachedTokens > 0
+              ? Math.floor(meta.cachedTokens)
+              : 0;
+          if (inputDelta > 0 || outputDelta > 0 || cachedDelta > 0) {
+            setSelectedTask((prev) => {
+              if (!prev || prev.taskId !== taskId) return prev;
+              const base = prev.tokenUsage ?? {
+                inputTokens: 0,
+                outputTokens: 0,
+                cachedTokens: 0,
+                totalTokens: 0,
+              };
+              const inputTokens = base.inputTokens + inputDelta;
+              const outputTokens = base.outputTokens + outputDelta;
+              return {
+                ...prev,
+                tokenUsage: {
+                  inputTokens,
+                  outputTokens,
+                  cachedTokens: base.cachedTokens + cachedDelta,
+                  totalTokens: inputTokens + outputTokens,
+                },
+              };
+            });
+          }
         }
       } else if (notif.method === NOTIFICATION_METHODS.EVENT_ASSISTANCE_REQUESTED) {
         const req = notif.params;
@@ -448,6 +547,14 @@ export function App() {
         const { taskId, briefing } = notif.params;
         if (taskId === selectedTaskIdRef.current) {
           setBriefings((prev) => mergeBriefings(prev, [briefing]));
+        }
+      } else if (notif.method === NOTIFICATION_METHODS.EVENT_AGENT_MESSAGE) {
+        // Legacy mailbox (v1 / old daemon) refresh; v2 consumers use event.collaboration.
+        if (
+          !collaborationV2Ref.current &&
+          notif.params.taskId === selectedTaskIdRef.current
+        ) {
+          setCommsRefreshToken((token) => token + 1);
         }
       }
     });
@@ -612,30 +719,48 @@ export function App() {
     setActiveTab('stage1');
   };
 
-  const handleRunStage1 = async (requirementPrompt?: string) => {
+  const startStage1RunInBackground = (requirementPrompt?: string) => {
     if (!selectedTaskId) return;
+    const taskId = selectedTaskId;
     const client = clientRef.current!;
     setSelectedDispatchByRole((prev) => ({ ...prev, stage1_design: undefined }));
-    await withBusy('stage1:run', () =>
-      client.runStage1({
-        taskId: selectedTaskId,
+    void client
+      .runStage1({
+        taskId,
         ...(requirementPrompt?.trim()
           ? { requirementPrompt: requirementPrompt.trim() }
           : {}),
-      }),
-    );
-    await loadTaskDetails(selectedTaskId, true);
-    await refreshGlobalState();
+      })
+      .then(async () => {
+        if (selectedTaskIdRef.current === taskId) {
+          await loadTaskDetails(taskId, true);
+        }
+        await refreshGlobalState();
+      })
+      .catch((err) => {
+        if (selectedTaskIdRef.current === taskId) {
+          setErrorBanner(err instanceof Error ? err.message : String(err));
+        }
+      });
   };
 
-  const handleReviseStage1 = async (feedback: Stage1HumanFeedback) => {
+  const startStage1ReviseInBackground = (feedback: string) => {
     if (!selectedTaskId) return;
+    const taskId = selectedTaskId;
     const client = clientRef.current!;
     setSelectedDispatchByRole((prev) => ({ ...prev, stage1_design: undefined }));
-    await withBusy('stage1:revise', () =>
-      client.reviseStage1({ taskId: selectedTaskId, feedback }),
-    );
-    await loadTaskDetails(selectedTaskId, true);
+    void client
+      .reviseStage1({ taskId, feedback })
+      .then(async () => {
+        if (selectedTaskIdRef.current === taskId) {
+          await loadTaskDetails(taskId, true);
+        }
+      })
+      .catch((err) => {
+        if (selectedTaskIdRef.current === taskId) {
+          setErrorBanner(err instanceof Error ? err.message : String(err));
+        }
+      });
   };
 
   const handleFreezeStage1 = async () => {
@@ -644,6 +769,20 @@ export function App() {
     await withBusy('stage1:freeze', () => client.freezeStage1({ taskId: selectedTaskId }));
     await loadTaskDetails(selectedTaskId, true);
     await refreshGlobalState();
+  };
+
+  const handleReopenStage1 = async (feedback?: string) => {
+    if (!selectedTaskId) return;
+    const taskId = selectedTaskId;
+    const client = clientRef.current!;
+    await withBusy('stage1:reopen', () => client.reopenStage1({ taskId }));
+    setActiveTab('stage1');
+    setSelectedDispatchByRole((prev) => ({ ...prev, stage1_design: undefined }));
+    await loadTaskDetails(taskId, true);
+    await refreshGlobalState();
+    if (feedback?.trim()) {
+      startStage1ReviseInBackground(feedback.trim());
+    }
   };
 
   const handleRunTask = async () => {
@@ -658,22 +797,15 @@ export function App() {
     await refreshGlobalState();
   };
 
-  const handleInterruptTask = async () => {
-    if (!selectedTaskId) return;
+  const handleRecoverTask = async (autoResume: boolean) => {
+    if (!selectedTaskId) return undefined;
     const client = clientRef.current!;
-    await withBusy('task:interrupt', () =>
-      client.interruptTask(selectedTaskId, 'Interrupted by user from desktop workbench'),
+    const res = await withBusy('task:recover', () =>
+      client.recoverTask(selectedTaskId, autoResume),
     );
     await loadTaskDetails(selectedTaskId, true);
     await refreshGlobalState();
-  };
-
-  const handleRecoverTask = async (autoResume: boolean) => {
-    if (!selectedTaskId) return;
-    const client = clientRef.current!;
-    await withBusy('task:recover', () => client.recoverTask(selectedTaskId, autoResume));
-    await loadTaskDetails(selectedTaskId, true);
-    await refreshGlobalState();
+    return res;
   };
 
   const handleSteerTask = async (instruction: string, branchId?: string) => {
@@ -694,13 +826,168 @@ export function App() {
     setAssistanceQueue((prev) => prev.filter((r) => r.requestId !== params.requestId));
   };
 
-  const handleRequestCoordinatorBriefing = async (question?: string) => {
-    if (!selectedTaskId) return;
+  const handleRequestCoordinatorBriefing = async (question?: string): Promise<string> => {
+    if (!selectedTaskId) return '请先选择任务。';
     const client = clientRef.current!;
     const res = await withBusy('coordinator:brief', () =>
       client.requestCoordinatorBriefing(selectedTaskId, question),
     );
     setBriefings((prev) => mergeBriefings(prev, [res.briefing]));
+    const reply = [res.briefing.headline, res.briefing.summaryMarkdown]
+      .map((part) => part?.trim())
+      .filter((part): part is string => Boolean(part))
+      .join('\n\n');
+    return reply || '已生成总控汇总简报。';
+  };
+
+  const reopenStage1FromStage1Chat = async (text: string): Promise<string> => {
+    const feedback = extractStage1RevisionFeedback(text);
+    const shouldRevise = !STAGE1_EDIT_CHAT_RE.test(text) || feedback.length > 0;
+    const reviseFeedback = shouldRevise ? feedback : '';
+    await handleReopenStage1(reviseFeedback || undefined);
+    return reviseFeedback
+      ? '已重新打开 Stage 1（旧 Stage 2/3 产物已归档），正在按你的意见修订规格草案。完成后请核对并重新冻结。'
+      : '已重新打开 Stage 1（旧 Stage 2/3 产物已归档）。请在下方输入具体修订意见，完成后重新冻结规格。';
+  };
+
+  const handleStage1ChatSubmit = async (message: string): Promise<string> => {
+    if (!selectedTask) return '请先选择任务。';
+    const state = selectedTask.checkpoint.state;
+    const text = message.trim();
+    const requirement = selectedTask.meta.requirementPrompt.trim();
+
+    if (state !== 'S1_SPEC_DESIGNING') {
+      if (state === 'S2_SPEC_FROZEN' && START_CHAT_RE.test(text)) {
+        await handleRunTask();
+        return '已启动演进流程，正在进入阶段 2。可在「演进对比」中继续与 Agent 对话。';
+      }
+      if (state === 'S4_INTERRUPTED') {
+        if (!QUESTION_CHAT_RE.test(text) && !START_CHAT_RE.test(text)) {
+          return reopenStage1FromStage1Chat(text);
+        }
+        if (QUESTION_CHAT_RE.test(text) && !START_CHAT_RE.test(text)) {
+          return '任务处于中断状态（S4_INTERRUPTED）。发送「继续」恢复演进；或说明规格修改点，我会重新打开 Stage 1 修订。';
+        }
+        const res = await handleRecoverTask(true);
+        if (!res) return '恢复失败：未选择任务。';
+        if (res.resumed) {
+          return `已从断点恢复到 ${res.recoveredToState} 并继续演进流程。`;
+        }
+        return res.recoveredToState === 'S1_SPEC_DESIGNING'
+          ? '已恢复到 S1_SPEC_DESIGNING，请到「规格契约」继续对话。'
+          : `已恢复到 ${res.recoveredToState}。`;
+      }
+      if (
+        state === 'S2_SPEC_FROZEN' ||
+        state === 'S3_SELF_ITERATING' ||
+        state === 'S5_REJECTED_REWORK' ||
+        state === 'S6_VERIFYING'
+      ) {
+        if (START_CHAT_RE.test(text)) {
+          if (state === 'S2_SPEC_FROZEN' || !selectedTask.isActive) {
+            await handleRunTask();
+            if (!PURE_START_CHAT_RE.test(text)) {
+              await handleSteerTask(text).catch(() => undefined);
+            }
+            return '已启动演进流程，可在下方对话中继续下发调整指令。';
+          }
+          return '演进流程正在运行中；如需修改规格，请直接说明规格修改点，我会重新打开 Stage 1。';
+        }
+        if (!QUESTION_CHAT_RE.test(text)) {
+          return reopenStage1FromStage1Chat(text);
+        }
+        return `当前任务处于 ${state}。发送「开始/继续」恢复演进；或说明规格修改点，我会重新打开 Stage 1 修订。`;
+      }
+      if (
+        state !== 'S7_DELIVERED' &&
+        state !== 'S8_BUDGET_STOP' &&
+        state !== 'S9_FAILED' &&
+        !QUESTION_CHAT_RE.test(text)
+      ) {
+        return reopenStage1FromStage1Chat(text);
+      }
+      return `当前任务处于 ${state}，Stage 1 规格设计阶段已结束。`;
+    }
+
+    if (isFreezeChatMessage(text)) {
+      if (!selectedTask.stage1Draft) {
+        return '当前尚未生成规格草案，无法冻结。请直接发送算子需求与数学规格描述，我会开始 Stage 1 设计。';
+      }
+      await handleFreezeStage1();
+      return '规格契约已冻结，任务进入 S2_SPEC_FROZEN。可在「演进对比」中继续对话启动演进。';
+    }
+
+    if (REGENERATE_CHAT_RE.test(text)) {
+      if (!requirement) {
+        return '还没有可用的算子需求描述，请直接发送需求，我会开始 Stage 1 设计。';
+      }
+      startStage1RunInBackground(requirement);
+      return '已开始重新生成规格草案。完成后可继续对话修订，或发送「冻结规格」。';
+    }
+
+    if (!selectedTask.stage1Draft) {
+      const prompt = PURE_START_CHAT_RE.test(text)
+        ? requirement
+        : stripStartPrefix(text) || requirement;
+      if (!prompt) {
+        return '请描述算子需求与数学规格（数学公式、精度、形状与边界约束），我会据此开始 Stage 1 设计。';
+      }
+      startStage1RunInBackground(prompt);
+      return '已收到需求，正在启动 Stage 1 设计并生成规格草案。生成后可继续对话修订，或发送「冻结规格」冻结契约。';
+    }
+
+    if (QUESTION_CHAT_RE.test(text)) {
+      return '可直接发送修改意见来修订规格草案；发送「冻结规格」即可冻结契约。';
+    }
+    startStage1ReviseInBackground(text);
+    return '已收到修订意见，正在更新规格草案。完成后可继续对话修订，或发送「冻结规格」。';
+  };
+
+  const handleStage2ChatSubmit = async (message: string): Promise<string> => {
+    if (!selectedTask) return '请先选择任务。';
+    const state = selectedTask.checkpoint.state;
+    const text = message.trim();
+
+    if (state === 'S4_INTERRUPTED') {
+      if (QUESTION_CHAT_RE.test(text) && !START_CHAT_RE.test(text)) {
+        return '任务处于中断状态（S4_INTERRUPTED），发送「继续」即可从断点恢复并继续演进。';
+      }
+      const res = await handleRecoverTask(true);
+      if (!res) return '恢复失败：未选择任务。';
+      if (res.resumed) {
+        return `已从断点恢复到 ${res.recoveredToState} 并继续演进流程。按 Esc 可停止当前 Agent。`;
+      }
+      return res.recoveredToState === 'S1_SPEC_DESIGNING'
+        ? '已恢复到 S1_SPEC_DESIGNING，请到「规格契约」继续对话。'
+        : `已恢复到 ${res.recoveredToState}。`;
+    }
+
+    if (
+      state === 'S2_SPEC_FROZEN' ||
+      state === 'S3_SELF_ITERATING' ||
+      state === 'S5_REJECTED_REWORK' ||
+      state === 'S6_VERIFYING'
+    ) {
+      if (!selectedTask.isActive) {
+        if (QUESTION_CHAT_RE.test(text) && !START_CHAT_RE.test(text)) {
+          return `任务当前处于 ${state}，发送「开始」或「继续」即可启动演进流程。`;
+        }
+        await handleRunTask();
+        if (!PURE_START_CHAT_RE.test(text)) {
+          await handleSteerTask(text).catch(() => undefined);
+        }
+        return '已启动演进流程。可在下方对话中继续下发调整指令，按 Esc 停止当前 Agent。';
+      }
+      await handleSteerTask(text);
+      return '已将调整指令下发给当前演进流程。';
+    }
+
+    if (selectedTask.isActive) {
+      await handleSteerTask(text);
+      return '已将调整指令下发给当前演进流程。';
+    }
+
+    return `任务已处于 ${state}，无法继续启动演进；可在「总控」中提问或查看交付结果。`;
   };
 
   const handleSendSessionMessage = async (dispatchId: string, message: string) => {
@@ -711,7 +998,81 @@ export function App() {
       message,
     });
     setSessions((prev) => prev.map((s) => (s.dispatchId === dispatchId ? res.session : s)));
+    if (res.mode === 'control_command' && selectedTaskId) {
+      void loadTaskDetails(selectedTaskId, true).catch(() => undefined);
+      void refreshGlobalState().catch(() => undefined);
+    }
   };
+
+  const handleCommsList = useCallback(
+    (taskId: string, afterSeq = 0): Promise<{ messages: AgentCommsMessage[] }> =>
+      clientRef.current!.listAgentComms(taskId, afterSeq),
+    [],
+  );
+
+  const handleCommsSend = useCallback(
+    (params: {
+      taskId: string;
+      toRole: string;
+      kind?: AgentCommsKind;
+      subject: string;
+      body: string;
+      branchId?: string;
+      replyToId?: string;
+    }): Promise<{ message: AgentCommsMessage }> => clientRef.current!.sendAgentComms(params),
+    [],
+  );
+
+  const handleCollaborationSnapshot = useCallback(
+    (params: TaskCollaborationSnapshotParams): Promise<TaskCollaborationSnapshotResult> =>
+      clientRef.current!.collaborationSnapshot(params),
+    [],
+  );
+
+  const handleCollaborationArtifact = useCallback(
+    (params: TaskCollaborationArtifactParams): Promise<TaskCollaborationArtifactResult> =>
+      clientRef.current!.collaborationArtifact(params),
+    [],
+  );
+
+  const handleCollaborationInteractions = useCallback(
+    (params: TaskCollaborationInteractionsParams): Promise<TaskCollaborationInteractionsResult> =>
+      clientRef.current!.collaborationInteractions(params),
+    [],
+  );
+
+  const handleCollaborationAnswerQuestion = useCallback(
+    (
+      params: TaskCollaborationAnswerQuestionParams,
+    ): Promise<TaskCollaborationAnswerQuestionResult> =>
+      clientRef.current!.collaborationAnswerQuestion(params),
+    [],
+  );
+
+  const handleCollaborationResolveGate = useCallback(
+    (params: TaskCollaborationResolveGateParams): Promise<TaskCollaborationResolveGateResult> =>
+      clientRef.current!.collaborationResolveGate(params),
+    [],
+  );
+
+  const handleCollaborationPostSteering = useCallback(
+    (params: TaskCollaborationPostSteeringParams): Promise<TaskCollaborationPostSteeringResult> =>
+      clientRef.current!.collaborationPostSteering(params),
+    [],
+  );
+
+  const subscribeCollaborationEvents = useCallback(
+    (listener: (params: EventCollaborationNotificationParams) => void): (() => void) => {
+      const client = clientRef.current;
+      if (!client) return () => undefined;
+      return client.onNotification((notif) => {
+        if (notif.method === NOTIFICATION_METHODS.EVENT_COLLABORATION) {
+          listener(notif.params);
+        }
+      });
+    },
+    [],
+  );
 
   const handleUpdateRoleBinding = async (params: {
     role: AgentRoleKey;
@@ -1018,37 +1379,6 @@ export function App() {
     [codeMaximized, selectedTaskId],
   );
 
-  const handleOpenStage2SplitDiff = useCallback(
-    async (opts: { baseRef: string; targetRef: string; filePath?: string }) => {
-      if (!selectedTaskId || !clientRef.current) return;
-      let targetFile = opts.filePath;
-      if (!targetFile) {
-        try {
-          const res = await clientRef.current.getStage2FileDiff({
-            taskId: selectedTaskId,
-            baseRef: opts.baseRef,
-            targetRef: opts.targetRef,
-          });
-          targetFile = res.files[0]?.path;
-        } catch (err) {
-          setErrorBanner(err instanceof Error ? err.message : String(err));
-          return;
-        }
-      }
-      if (!targetFile) {
-        setErrorBanner('所选两个候选之间没有文件变更');
-        return;
-      }
-      await handleOpenDiffFile({
-        mode: 'refs',
-        baseRef: opts.baseRef,
-        targetRef: opts.targetRef,
-        filePath: targetFile,
-      });
-    },
-    [handleOpenDiffFile, selectedTaskId],
-  );
-
   const handleCloseCodeTab = useCallback(
     (tabId: string) => {
       setCodeTabs((prev) => {
@@ -1216,6 +1546,53 @@ export function App() {
 
   const isCodePaneVisible = codeOverlayOpen && codeTabs.length > 0;
 
+  const stage1FallbackPlaceholder = !selectedTask
+    ? '选择任务后即可开始对话'
+    : selectedTask.checkpoint.state === 'S1_SPEC_DESIGNING'
+      ? selectedTask.stage1Draft
+        ? '输入修订意见，或发送「冻结规格」确认冻结...'
+        : '粘贴算子需求与数学规格，直接开始 Stage 1 设计...'
+      : selectedTask.checkpoint.state === 'S2_SPEC_FROZEN'
+        ? '发送「开始」启动演进；或说明规格修改点（自动回到 Stage 1 修订）...'
+        : selectedTask.checkpoint.state === 'S4_INTERRUPTED'
+          ? '发送「继续」恢复演进；或说明规格修改点重新打开 Stage 1...'
+          : '发送「开始/继续」恢复演进；或说明规格修改点重新打开 Stage 1...';
+
+  const stage2FallbackPlaceholder = !selectedTask
+    ? '选择任务后即可开始对话'
+    : selectedTask.checkpoint.state === 'S4_INTERRUPTED'
+      ? '发送「继续」从断点恢复并继续演进...'
+      : selectedTask.isActive
+        ? '向 Agent 发送实时调整指令...'
+        : selectedTask.checkpoint.state === 'S2_SPEC_FROZEN'
+          ? '发送「开始」或调整指令启动演进...'
+          : '发送「继续」或调整指令恢复演进...';
+
+  const chatFallbackSubmit: StageAgentChatFallbackSubmit | undefined =
+    activeTab === 'coordinator'
+      ? {
+          placeholder: '向总控提问或请求汇总当前算子状态...',
+          busy: busyAction === 'coordinator:brief',
+          onSubmit: (q) => handleRequestCoordinatorBriefing(q),
+        }
+      : activeTab === 'stage1'
+        ? {
+            placeholder: stage1FallbackPlaceholder,
+            onSubmit: (q) => handleStage1ChatSubmit(q),
+          }
+        : activeTab === 'stage2'
+          ? {
+              placeholder: stage2FallbackPlaceholder,
+              onSubmit: (q) => handleStage2ChatSubmit(q),
+            }
+          : activeTab === 'stage3'
+            ? {
+                placeholder: '向总控询问复验与交付状态...',
+                busy: busyAction === 'coordinator:brief',
+                onSubmit: (q) => handleRequestCoordinatorBriefing(q),
+              }
+            : undefined;
+
   return (
     <div className="app-shell">
       <TopBar
@@ -1238,6 +1615,7 @@ export function App() {
           void refreshGlobalState();
           if (selectedTaskId) void loadTaskDetails(selectedTaskId, true);
           setFsRefreshToken((t) => t + 1);
+          setCommsRefreshToken((t) => t + 1);
         }}
       />
 
@@ -1347,14 +1725,16 @@ export function App() {
                   {!stageOverviewCollapsed && (
                     <div
                       className="stage-overview-scroll"
-                      style={{ maxHeight: `${stageOverviewPct}%` }}
+                      style={
+                        activeTab === 'stage2' || activeTab === 'stage3'
+                          ? { maxHeight: '55%' }
+                          : { height: `${stageOverviewPct}%` }
+                      }
                     >
                       {activeTab === 'coordinator' && (
                         <CoordinatorPanel
                           task={selectedTask}
                           briefings={briefings}
-                          busyAction={busyAction}
-                          onRequestBriefing={handleRequestCoordinatorBriefing}
                           onNavigateTab={setActiveTab}
                         />
                       )}
@@ -1362,49 +1742,38 @@ export function App() {
                       {activeTab === 'stage1' && (
                         <Stage1SpecPanel
                           task={selectedTask}
-                          busyAction={busyAction}
-                          onRunStage1={handleRunStage1}
-                          onReviseStage1={handleReviseStage1}
-                          onFreezeStage1={handleFreezeStage1}
-                          onStartExecution={handleRunTask}
+                          onReopenStage1={() => {
+                            void handleReopenStage1();
+                          }}
+                          reopening={busyAction === 'stage1:reopen'}
                         />
                       )}
 
                       {activeTab === 'stage2' && (
                         <>
-                        <Stage2WorkbenchPanel
-                          task={selectedTask}
-                          branches={branches}
-                          events={taskEvents}
-                          stage2State={stage2State}
-                          ragStats={ragStats}
-                          busyAction={busyAction}
-                          onRunTask={handleRunTask}
-                          onInterruptTask={handleInterruptTask}
-                          onRecoverTask={handleRecoverTask}
-                          onSteerTask={handleSteerTask}
-                          onDiffCandidates={(baseRef, targetRef) =>
-                            withBusy('stage2:diff', () =>
-                              clientRef.current!.diffCandidates(
-                                selectedTask.taskId,
-                                baseRef,
-                                targetRef,
-                              ),
-                            )
-                          }
-                          onOpenSplitDiff={(opts) => void handleOpenStage2SplitDiff(opts)}
-                          onQueryRag={(params) =>
-                            withBusy('rag:query', () => clientRef.current!.queryRag(params))
-                          }
-                        />
-                        <AgentCommsPanel
-                          taskId={selectedTask.taskId}
-                          refreshToken={agentCommsRefresh}
-                          onList={(taskId, afterSeq) =>
-                            clientRef.current!.listAgentComms(taskId, afterSeq)
-                          }
-                          onSend={(params) => clientRef.current!.sendAgentComms(params)}
-                        />
+                          <Stage2WorkbenchPanel
+                            task={selectedTask}
+                            branches={branches}
+                            events={taskEvents}
+                            stage2State={stage2State}
+                          />
+                          <AgentCommsPanel
+                            taskId={selectedTask.taskId}
+                            stageRevision={selectedTask.checkpoint.stageRevision}
+                            refreshToken={commsRefreshToken}
+                            onList={handleCommsList}
+                            onSend={handleCommsSend}
+                            collaboration={{
+                              capability: systemInfo?.collaboration,
+                              loadSnapshot: handleCollaborationSnapshot,
+                              readArtifact: handleCollaborationArtifact,
+                              loadInteractions: handleCollaborationInteractions,
+                              answerQuestion: handleCollaborationAnswerQuestion,
+                              resolveGate: handleCollaborationResolveGate,
+                              postSteering: handleCollaborationPostSteering,
+                              subscribeNotifications: subscribeCollaborationEvents,
+                            }}
+                          />
                         </>
                       )}
 
@@ -1412,7 +1781,6 @@ export function App() {
                         <Stage3DeliveryPanel
                           task={selectedTask}
                           delivery={delivery}
-                          events={taskEvents}
                           busyAction={busyAction}
                           onExportDelivery={(targetDir, overwrite) =>
                             withBusy('delivery:export', () =>
@@ -1428,7 +1796,9 @@ export function App() {
                     </div>
                   )}
 
-                  {!stageOverviewCollapsed && (
+                  {!stageOverviewCollapsed &&
+                    activeTab !== 'stage2' &&
+                    activeTab !== 'stage3' && (
                     <div
                       className={`stage-vsplit-handle ${draggingStageSplit ? 'dragging' : ''}`}
                       role="separator"
@@ -1466,15 +1836,7 @@ export function App() {
                     onRespondRequest={handleRespondSessionRequest}
                     onHandoffToUser={handleHandoffToUser}
                     onReclaimFromUser={handleReclaimFromUser}
-                    fallbackSubmit={
-                      activeTab === 'coordinator'
-                        ? {
-                            placeholder: '向总控提问或请求汇总当前算子状态...',
-                            busy: busyAction !== null,
-                            onSubmit: (q) => handleRequestCoordinatorBriefing(q),
-                          }
-                        : undefined
-                    }
+                    fallbackSubmit={chatFallbackSubmit}
                     overviewCollapsed={stageOverviewCollapsed}
                     onToggleOverviewCollapsed={() => setStageOverviewCollapsed((v) => !v)}
                   />

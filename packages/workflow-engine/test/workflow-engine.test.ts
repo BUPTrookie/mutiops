@@ -2,7 +2,6 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  BudgetExhaustedError,
   MockAscendToolchainRunner,
   NpuDeviceLeaseManager,
 } from '@multiops/ascend-toolchain';
@@ -33,6 +32,8 @@ import {
 } from '@multiops/stage2-spi';
 import { LeaderSubagentDualLoopStrategy } from '@multiops/stage2-strategies';
 import {
+  CollaborationStore,
+  isCollaborationSqliteAvailable,
   makeWritableRecursive,
   readJsonFile,
   TaskWorkspaceManager,
@@ -45,7 +46,6 @@ import {
   StageSkillLoader,
   transitionState,
   WorkflowEventHub,
-  type BudgetStopSummary,
 } from '../src/index.js';
 import { SingleLoopTestStrategy } from './single-loop-test-strategy.js';
 
@@ -289,15 +289,28 @@ function buildTaskMeta(
 }
 
 describe('packages/workflow-engine', () => {
-  const cleanupDirs: Array<{ rootDir: string; frozenDirs: string[] }> = [];
+  const cleanupDirs: Array<{
+    rootDir: string;
+    frozenDirs: string[];
+    close?: () => Promise<void>;
+  }> = [];
 
   afterEach(async () => {
     for (const item of cleanupDirs.splice(0)) {
+      await item.close?.().catch(() => undefined);
       for (const frozenDir of item.frozenDirs) {
         await makeWritableRecursive(frozenDir).catch(() => undefined);
       }
-      await fs.rm(item.rootDir, { recursive: true, force: true });
-    }
+      // Windows can keep a freshly closed SQLite handle locked for a moment.
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await fs.rm(item.rootDir, { recursive: true, force: true });
+          break;
+        } catch (err) {
+          if (attempt >= 4 || !/EBUSY|EPERM/.test(String(err))) throw err;
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+      }    }
   });
 
   async function createHarnessEnv(
@@ -311,6 +324,8 @@ describe('packages/workflow-engine', () => {
       ) => AgentExecutionResult | Promise<AgentExecutionResult>;
       stageSkillLoader?: import('../src/index.js').StageSkillLoader;
       leaderProfile?: RuntimeProfile;
+      /** Wire a real per-task `CollaborationStore` so Stage 2 runs on the v2 mailbox. */
+      collaborationV2?: boolean;
     } = {},
   ) {
     const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-wf-'));
@@ -388,8 +403,44 @@ describe('packages/workflow-engine', () => {
       stage3_verify: stage3Harness,
     });
 
-    const tracker = { rootDir, frozenDirs: [] as string[] };
+    const tracker = {
+      rootDir,
+      frozenDirs: [] as string[],
+      close: async () => {
+        // `CollaborationStore.close()` is synchronous and must release the SQLite file
+        // handle before the temp directory is removed on Windows.
+        for (const store of collaborationStores.splice(0)) {
+          try {
+            store.close();
+          } catch {
+            // best effort
+          }
+        }
+      },
+    };
     cleanupDirs.push(tracker);
+
+    // Stage 2 v2 mailbox: one store handle per task, always closed before rm -rf
+    // (Windows keeps a SQLite file open otherwise).
+    const collaborationStores: CollaborationStore[] = [];
+    const openCollaborationStore = (id: string): CollaborationStore => {
+      const store = new CollaborationStore(workspaceManager.getLayout(id));
+      collaborationStores.push(store);
+      return store;
+    };
+    const sharedStores = new Map<string, CollaborationStore>();
+    const collaborationStoreProvider = (id: string): CollaborationStore | undefined => {
+      if (options.collaborationV2 !== true) {
+        return undefined;
+      }
+      const existing = sharedStores.get(id);
+      if (existing !== undefined) {
+        return existing;
+      }
+      const created = openCollaborationStore(id);
+      sharedStores.set(id, created);
+      return created;
+    };
 
     const buildEngine = () =>
       new DurableWorkflowEngine({
@@ -401,6 +452,12 @@ describe('packages/workflow-engine', () => {
         harnessRegistry,
         ...(options.stageSkillLoader !== undefined
           ? { stageSkillLoader: options.stageSkillLoader }
+          : {}),
+        ...(options.collaborationV2 === true
+          ? {
+              collaborationStoreProvider,
+              collaborationV2Enabled: true,
+            }
           : {}),
         armWallClockTimer: false,
       });
@@ -422,11 +479,14 @@ describe('packages/workflow-engine', () => {
       trackFrozenDir: (taskId: string) => {
         tracker.frozenDirs.push(workspaceManager.getLayout(taskId).frozenDir);
       },
+      collaborationStore: (taskId: string) => sharedStores.get(taskId),
+      /** Second connection onto the same persistent task database (restart/daemon share). */
+      openCollaborationStore,
       buildEngine,
     };
   }
 
-  it('hands a completed baseline candidate to the reserved Stage 3 eval at maxEvals=3', async () => {
+  it('hands a completed baseline candidate to Stage 3 and delivers even past advisory maxEvals=3', async () => {
     const taskId = 'task-baseline-stage3-001';
     const env = await createHarnessEnv([new SingleLoopTestStrategy()]);
     env.trackFrozenDir(taskId);
@@ -450,7 +510,7 @@ describe('packages/workflow-engine', () => {
           (event.payload as { passed?: boolean }).passed === true,
       ),
     ).toBe(true);
-    expect(finalSnap.checkpoint.budgetUsage.evalsUsed).toBeLessThanOrEqual(3);
+    expect(finalSnap.checkpoint.budgetUsage.evalsUsed).toBeGreaterThan(3);
   }, 60_000);
 
   it('turns an R1 SSH tool failure into one-eval tool_error and a resumable pause', async () => {
@@ -877,9 +937,13 @@ describe('packages/workflow-engine', () => {
     expect(antiPatternHits[0]!.cannVersion).toBe('8.5.0-mock');
   });
 
-  it('enforces cumulative budget B across rework without resetting and trips S8_BUDGET_STOP', async () => {
-    const taskId = 'task-budget-stop-001';
-    const observedRemainingEvals: number[] = [];
+  it('continues rework past advisory budget ceilings and delivers instead of S8_BUDGET_STOP', async () => {
+    const taskId = 'task-budget-advisory-001';
+    const observedSnapshots: Array<{
+      usedEvals: number;
+      remainingEvals: number;
+      exhausted: boolean;
+    }> = [];
 
     const budgetReworkPlugin: Stage2StrategyPlugin = {
       id: 'test-budget-strategy',
@@ -894,20 +958,25 @@ describe('packages/workflow-engine', () => {
         supportsOuterLoopToggle: false,
       },
       async execute(ctx) {
-        observedRemainingEvals.push(ctx.budget.getSnapshot().remainingEvals);
+        const snapBefore = ctx.budget.getSnapshot();
+        observedSnapshots.push({
+          usedEvals: snapBefore.usedEvals,
+          remainingEvals: snapBefore.remainingEvals,
+          exhausted: snapBefore.exhausted,
+        });
 
         const branches = await ctx.workspace.listBranches();
         const branch =
           branches.find((b) => b.branchId === 'arch-0') ??
           (await ctx.workspace.createBranch('arch-0'));
+        const kernelPath = path.join(branch.worktreePath, 'op_kernel', 'rms_norm.cpp');
 
         if (!ctx.reworkDiagnostic) {
           await ctx.toolchain.initOperatorProject('arch-0');
-          const kernelPath = path.join(branch.worktreePath, 'op_kernel', 'rms_norm.cpp');
           const orig = await fs.readFile(kernelPath, 'utf8');
           await fs.writeFile(kernelPath, `// MOCK_ACCURACY_FAIL\n${orig}`, 'utf8');
 
-          // Consume 2 evals in Stage 2 (total maxEvals = 4)
+          // Consume 2 evals in Stage 2 (advisory maxEvals = 4, Stage 3 then consumes 1)
           await ctx.toolchain.verifyAccuracyAndMemory('arch-0');
           await ctx.toolchain.benchmarkAndProfile('arch-0');
 
@@ -924,14 +993,30 @@ describe('packages/workflow-engine', () => {
           };
         }
 
-        // Rework round starts with 1 remaining eval (4 - 2 - 1 from Stage 3 = 1).
-        // Calling verify + profile consumes the remaining eval and trips BudgetExhaustedError.
-        await ctx.toolchain.verifyAccuracyAndMemory('arch-0');
-        await ctx.toolchain.benchmarkAndProfile('arch-0');
-
+        // Rework re-dispatch starts with usedEvals=3 and still runs verify + profile
+        // past the advisory ceiling before submitting a fixed candidate.
+        const broken = await fs.readFile(kernelPath, 'utf8');
+        await fs.writeFile(
+          kernelPath,
+          broken.replace('// MOCK_ACCURACY_FAIL\n', '// OPT: DOUBLE_BUFFER\n'),
+          'utf8',
+        );
+        const verifyRes = await ctx.toolchain.verifyAccuracyAndMemory('arch-0');
+        const profileRes = await ctx.toolchain.benchmarkAndProfile('arch-0');
+        const snap = await ctx.workspace.commitCandidate('arch-0', {
+          candidateId: 'cand-budget-2',
+          summary: 'Rework candidate',
+        });
         return {
-          kind: 'budget_exhausted',
-          summary: 'Unreachable after BudgetExhaustedError',
+          kind: 'candidate_ready',
+          candidateId: snap.candidateId,
+          branchId: 'arch-0',
+          candidateRef: snap.candidateRef,
+          metricsSummary: {
+            accuracyPassed: verifyRes.accuracy.passed,
+            sanitizerZeroError: verifyRes.sanitizer.zeroError,
+            ...(profileRes.ok ? { medianLatencyUs: profileRes.medianLatencyUs } : {}),
+          },
         };
       },
     };
@@ -946,19 +1031,24 @@ describe('packages/workflow-engine', () => {
     await engine.confirmAndFreezeSpec(taskId);
 
     const finalSnap = await engine.runFromCurrentState(taskId);
-    expect(finalSnap.state).toBe('S8_BUDGET_STOP');
-    // Only one eval remains after the rejection; re-dispatching Stage 2 would repeat the
-    // same candidate. The workflow stops instead of consuming the Stage 3 reservation.
-    expect(observedRemainingEvals).toEqual([4]);
-    expect(finalSnap.checkpoint.budgetUsage.evalsUsed).toBe(3);
+    expect(finalSnap.state).toBe('S7_DELIVERED');
+    expect(observedSnapshots).toHaveLength(2);
+    expect(observedSnapshots[0]?.usedEvals).toBe(0);
+    expect(observedSnapshots[1]?.usedEvals).toBe(3);
+    expect(observedSnapshots.every((snapshot) => snapshot.exhausted === false)).toBe(true);
+    expect(finalSnap.checkpoint.budgetUsage.evalsUsed).toBeGreaterThan(4);
     expect(finalSnap.checkpoint.budgetUsage.branchesCreated).toBe(1);
 
     const layout = env.workspaceManager.getLayout(taskId);
-    const summary = await readJsonFile<BudgetStopSummary>(
-      path.join(layout.deliveryDir, 'budget_stop_summary.json'),
-    );
-    expect(summary.state).toBe('S8_BUDGET_STOP');
-    expect(summary.budgetUsage.evalsUsed).toBe(3);
+    await expect(
+      fs.access(path.join(layout.deliveryDir, 'budget_stop_summary.json')),
+    ).rejects.toThrow();
+    const transitions = finalSnap.events
+      .filter((event) => event.type === 'state.transitioned')
+      .map((event) => (event.payload as { to?: string }).to);
+    expect(transitions).toContain('S5_REJECTED_REWORK');
+    expect(transitions).toContain('S7_DELIVERED');
+    expect(transitions).not.toContain('S8_BUDGET_STOP');
   });
 
   it('isolates task-level enableRag=false ablation without mutating global LocalHybridRagEngine', async () => {
@@ -1585,6 +1675,289 @@ describe('packages/workflow-engine', () => {
     expect(strategyState.publicSnapshot?.rungStats).toBeDefined();
     expect(strategyState.publicSnapshot?.rungStats?.rung3Passed ?? 0).toBeGreaterThan(0);
   });
+
+  it('persists Stage 2 Leader dispatch and Student structured report through real collaboration artifacts and mailbox', async () => {
+    const taskId = 'task-direct-collab-001';
+
+    const stage2LeaderResponder = (env: AgentTaskEnvelope): AgentExecutionResult => {
+      const hasGlobalBest = env.perTurnPrompt.includes('## Global Best Candidate');
+      const decision = hasGlobalBest
+        ? { action: 'converge', reason: 'Converged after direct Student report.' }
+        : {
+            action: 'dispatch_inner',
+            reason: 'Initial design requires double-buffered UB pipeline.',
+            messageToSubagent: 'REAL-MAILBOX-DIRECT-MSG: implement double-buffered UB tiling.',
+            designDocument: '# REAL-DESIGN-DOC\nUse TQue<2> double buffering.',
+            taskBrief: {
+              loopKind: 'initial_impl',
+              objective: 'Implement FP16 RmsNorm with UB tiling.',
+              ragSnippets: [],
+              constraints: ['Pass double-golden accuracy and msSanitizer'],
+            },
+          };
+      return {
+        status: 'completed',
+        outputText: JSON.stringify(decision),
+        structuredOutput: decision,
+      };
+    };
+
+    const stage2SubagentResponder = async (
+      env: AgentTaskEnvelope,
+    ): Promise<AgentExecutionResult> => {
+      const kernelDir = path.join(env.workingDirectory, 'op_kernel');
+      const entries = await fs.readdir(kernelDir).catch(() => [] as string[]);
+      const kernelFile = entries.find((entry) => /\.(cpp|cc|c)$/i.test(entry));
+      if (kernelFile) {
+        const absPath = path.join(kernelDir, kernelFile);
+        const source = await fs.readFile(absPath, 'utf8');
+        if (!source.includes('// OPT: DOUBLE_BUFFER')) {
+          await fs.writeFile(absPath, `// OPT: DOUBLE_BUFFER\n${source}`, 'utf8');
+        }
+      }
+      return {
+        status: 'completed',
+        outputText: JSON.stringify({
+          status: 'completed',
+          changeSummary: 'Applied double-buffered UB tiling',
+          leaderReport:
+            'STUDENT-DIRECT-REPORT: implemented double-buffered UB tiling; ready for profiling.',
+          filesChanged: ['op_kernel/rms_norm_kernel.cpp'],
+          designDecisions: ['Double-buffered TQue<2>'],
+          verificationNotes: 'Edited branch worktree; host verification follows.',
+          openIssues: ['Scalar overhead remains'],
+          nextStep: 'Profile host latency and tune vector unroll',
+        }),
+      };
+    };
+
+    const env = await createHarnessEnv([new LeaderSubagentDualLoopStrategy()], {
+      stage2LeaderResponder,
+      stage2SubagentResponder,
+    });
+    env.trackFrozenDir(taskId);
+    const engine = env.buildEngine();
+    await engine.createTask(buildTaskMeta(taskId, 'leader-subagent-dual-loop'));
+    await engine.runStage1(taskId);
+    await engine.confirmAndFreezeSpec(taskId);
+
+    const finalSnap = await engine.runFromCurrentState(taskId);
+    expect(finalSnap.state).toBe('S7_DELIVERED');
+
+    const firstSubagentPrompt = env.stage2SubagentHarness.envelopes[0]?.perTurnPrompt ?? '';
+    expect(firstSubagentPrompt).toContain('REAL-MAILBOX-DIRECT-MSG');
+    expect(firstSubagentPrompt).toContain('# REAL-DESIGN-DOC');
+    const followUpLeaderPrompt =
+      env.stage2LeaderHarness.envelopes[env.stage2LeaderHarness.envelopes.length - 1]
+        ?.perTurnPrompt ?? '';
+    expect(followUpLeaderPrompt).toContain('## Direct Reports from Student');
+    expect(followUpLeaderPrompt).toContain('STUDENT-DIRECT-REPORT');
+
+    const messages = await env.workspaceManager.readAgentCommsMessages(taskId);
+    const brief = messages.find(
+      (m) => m.kind === 'brief' && m.fromRole === 'stage2_leader' && m.toRole === 'stage2_subagent',
+    );
+    expect(brief).toBeDefined();
+    expect(brief!.body).toContain('REAL-MAILBOX-DIRECT-MSG');
+    const report = messages.find(
+      (m) =>
+        m.kind === 'report' && m.fromRole === 'stage2_subagent' && m.toRole === 'stage2_leader',
+    );
+    expect(report).toBeDefined();
+    expect(report!.body).toContain('STUDENT-DIRECT-REPORT');
+
+    const layout = env.workspaceManager.getLayout(taskId);
+    const briefPath = String(brief!.metadata?.artifactPath ?? '');
+    expect(briefPath).toContain(
+      path.join(layout.stage2Dir, 'collaboration', 'artifacts', 'leader_dispatch'),
+    );
+    const briefContent = await fs.readFile(briefPath, 'utf8');
+    expect(briefContent).toContain('REAL-MAILBOX-DIRECT-MSG');
+    expect(briefContent).toContain('# REAL-DESIGN-DOC');
+
+    const reportPath = String(report!.metadata?.artifactPath ?? '');
+    expect(reportPath).toContain(
+      path.join(layout.stage2Dir, 'collaboration', 'artifacts', 'student_report'),
+    );
+    const reportPayload = JSON.parse(await fs.readFile(reportPath, 'utf8')) as {
+      parseStatus: string;
+      report: { filesChanged: string[]; designDecisions: string[]; openIssues: string[] };
+      rawOutput: string;
+    };
+    expect(reportPayload.parseStatus).toBe('structured');
+    expect(reportPayload.report.filesChanged).toContain('op_kernel/rms_norm_kernel.cpp');
+    expect(reportPayload.report.designDecisions).toContain('Double-buffered TQue<2>');
+    expect(reportPayload.report.openIssues).toContain('Scalar overhead remains');
+    expect(reportPayload.rawOutput).toContain('STUDENT-DIRECT-REPORT');
+  });
+
+  it.skipIf(!isCollaborationSqliteAvailable())(
+    'runs the Stage 2 Leader/Student loop on the durable collaboration v2 mailbox',
+    async () => {
+      const taskId = 'task-collab-v2-loop-001';
+
+      const stage2LeaderResponder = (env: AgentTaskEnvelope): AgentExecutionResult => {
+        const hasGlobalBest = env.perTurnPrompt.includes('## Global Best Candidate');
+        const decision = hasGlobalBest
+          ? { action: 'converge', reason: 'V2 mailbox report reviewed; candidate is good.' }
+          : {
+              action: 'dispatch_inner',
+              reason: 'Round 1 needs the double-buffered UB pipeline.',
+              messageToSubagent: 'V2-MAILBOX-DISPATCH: implement double-buffered UB tiling.',
+              designDocument: '# V2-DESIGN-DOC\nUse TQue<2> double buffering.',
+              taskBrief: {
+                loopKind: 'initial_impl',
+                objective: 'Implement FP16 RmsNorm with UB tiling.',
+                ragSnippets: [],
+                constraints: ['Pass double-golden accuracy and msSanitizer'],
+              },
+            };
+        return {
+          status: 'completed',
+          outputText: JSON.stringify(decision),
+          structuredOutput: decision,
+        };
+      };
+
+      const stage2SubagentResponder = async (
+        env: AgentTaskEnvelope,
+      ): Promise<AgentExecutionResult> => {
+        const kernelDir = path.join(env.workingDirectory, 'op_kernel');
+        const entries = await fs.readdir(kernelDir).catch(() => [] as string[]);
+        const kernelFile = entries.find((entry) => /\.(cpp|cc|c)$/i.test(entry));
+        if (kernelFile) {
+          const absPath = path.join(kernelDir, kernelFile);
+          const source = await fs.readFile(absPath, 'utf8');
+          if (!source.includes('// OPT: DOUBLE_BUFFER')) {
+            await fs.writeFile(absPath, `// OPT: DOUBLE_BUFFER\n${source}`, 'utf8');
+          }
+        }
+        return {
+          status: 'completed',
+          outputText: JSON.stringify({
+            status: 'completed',
+            changeSummary: 'Applied double-buffered UB tiling through the v2 mailbox',
+            leaderReport: 'V2-STUDENT-REPORT: dispatch consumed, kernel updated.',
+            filesChanged: ['op_kernel/rms_norm_kernel.cpp'],
+            openIssues: [],
+            nextStep: 'Profile host latency',
+          }),
+        };
+      };
+
+      const env = await createHarnessEnv([new LeaderSubagentDualLoopStrategy()], {
+        stage2LeaderResponder,
+        stage2SubagentResponder,
+        collaborationV2: true,
+      });
+      env.trackFrozenDir(taskId);
+      const engine = env.buildEngine();
+      const meta = buildTaskMeta(taskId, 'leader-subagent-dual-loop');
+      meta.config = { ...meta.config, parallelBranches: 2 };
+      await engine.createTask(meta);
+      await engine.runStage1(taskId);
+      await engine.confirmAndFreezeSpec(taskId);
+
+      const finalSnap = await engine.runFromCurrentState(taskId);
+      expect(finalSnap.state).toBe('S7_DELIVERED');
+
+      const store = env.collaborationStore(taskId);
+      expect(store).toBeDefined();
+      const run = await store!.getRunByStageRevision(1);
+      expect(run).toBeDefined();
+      const runId = run!.runId;
+      const messages = (await store!.listMessages(runId, { limit: 500 })).messages;
+      const dispatches = messages.filter((message) => message.kind === 'dispatch');
+      const reports = messages.filter((message) => message.kind === 'report');
+      const workerDone = messages.filter((message) => message.kind === 'worker_done');
+
+      // Every real dispatch is a durable assignment + attempt + task_brief message,
+      // and a wave keeps one slot per branch under the same policy step.
+      expect(dispatches.length).toBeGreaterThan(1);
+      expect(new Set(dispatches.map((message) => message.messageId)).size).toBe(
+        dispatches.length,
+      );
+      expect(dispatches.every((message) => message.typedPayload?.schemaId === 'task_brief')).toBe(
+        true,
+      );
+      const assignments = await store!.listAssignments(runId);
+      const firstStep = assignments[0]!.strategyStepId;
+      const firstWave = assignments.filter((item) => item.strategyStepId === firstStep);
+      expect(new Set(firstWave.map((item) => item.slot)).size).toBe(firstWave.length);
+      expect(firstWave.length).toBe(2);
+
+      // The Student actually ran: attempts are settled under the live fencing epoch.
+      const attempts = await store!.listDispatchAttempts(runId, {});
+      expect(attempts).toHaveLength(dispatches.length);
+      expect(attempts.every((attempt) => attempt.executionState === 'completed')).toBe(true);
+      expect(attempts.every((attempt) => attempt.ownerEpoch === run!.epoch)).toBe(true);
+      const turns = await store!.listTurns(runId);
+      expect(turns).toHaveLength(dispatches.length);
+      expect(turns.every((turn) => turn.status !== 'open' && turn.status !== 'unknown')).toBe(
+        true,
+      );
+
+      // Report + worker_done are durable one-per-dispatch, and the dispatch delivery is
+      // only acked after the report commit; leader-side reads never ack implicitly.
+      expect(reports).toHaveLength(dispatches.length);
+      expect(workerDone).toHaveLength(dispatches.length);
+      for (const dispatch of dispatches) {
+        const deliveries = (await store!.listDeliveries(runId, { messageId: dispatch.messageId }))
+          .deliveries;
+        expect(deliveries[0]?.status).toBe('acked');
+      }
+      for (const inbound of [...reports, ...workerDone]) {
+        const deliveries = (await store!.listDeliveries(runId, { messageId: inbound.messageId }))
+          .deliveries;
+        expect(deliveries.every((delivery) => delivery.status !== 'acked')).toBe(true);
+      }
+
+      // Reports are content-addressed artifacts readable through the store.
+      const reportMessage = reports[0]!;
+      expect(reportMessage.artifactRefs.length).toBeGreaterThan(0);
+      const reportTexts = await Promise.all(
+        reportMessage.artifactRefs.map((ref) =>
+          store!
+            .readArtifactText(runId, ref.artifactId, { dispatchId: reportMessage.dispatchId })
+            .then((artifact) => artifact.text),
+        ),
+      );
+      expect(reportTexts.join('\n')).toContain('V2-STUDENT-REPORT');
+
+      // Harness prompts come from the mailbox, and the next Leader turn reads the
+      // persisted Student report.
+      const studentEnvelopes = env.stage2SubagentHarness.envelopes;
+      const studentPrompt = studentEnvelopes[0]?.perTurnPrompt ?? '';
+      expect(studentPrompt).toContain('## Mailbox Identity (durable dispatch)');
+      // With `parallelBranches: 2` the wave starts two Students and only the branch the Leader
+      // addressed gets the verbatim `messageToSubagent` (siblings get the synthesized brief), and
+      // which one is dispatched first is scheduling-dependent. Assert the mailbox text reached a
+      // Student instead of pinning `envelopes[0]` to a specific branch.
+      expect(
+        studentEnvelopes.some((envelope) => envelope.perTurnPrompt.includes('V2-MAILBOX-DISPATCH')),
+      ).toBe(true);
+      const followUpLeaderPrompt =
+        env.stage2LeaderHarness.envelopes[env.stage2LeaderHarness.envelopes.length - 1]
+          ?.perTurnPrompt ?? '';
+      expect(followUpLeaderPrompt).toContain('## Direct Reports from Student');
+      expect(followUpLeaderPrompt).toContain('V2-STUDENT-REPORT');
+      expect(followUpLeaderPrompt).toContain('Mailbox: dispatch');
+
+      // v2 owns the dispatch: the legacy JSONL mailbox is not written for v2 rounds.
+      const legacyMessages = await env.workspaceManager.readAgentCommsMessages(taskId);
+      expect(
+        legacyMessages.some((message) => String(message.body ?? '').includes('V2-MAILBOX-DISPATCH')),
+      ).toBe(false);
+
+      // A second connection onto the same persistent DB sees the identical settled state.
+      const reopened = env.openCollaborationStore(taskId);
+      expect((await reopened.listDispatchAttempts(runId, {})).length).toBe(dispatches.length);
+      expect((await reopened.listMessages(runId, { limit: 500 })).messages).toHaveLength(
+        messages.length,
+      );
+    },
+    120_000,
+  );
   it('recovers only full candidate results and ignores metric-less Git snapshots', async () => {
     const env = await createHarnessEnv([new SingleLoopTestStrategy()]);
     const engine = env.buildEngine();
@@ -1677,34 +2050,35 @@ describe('packages/workflow-engine', () => {
     });
   }, 30_000);
 
-  it('does not re-dispatch Stage 2 when only the Stage 3 reservation remains after rejection', async () => {
-    const taskId = 'task-s5-budget-no-redispatch';
-    const env = await createHarnessEnv([new SingleLoopTestStrategy()], {
-      stage3Responder: () => ({
-        status: 'completed',
-        outputText: JSON.stringify({
-          verdict: 'reject',
-          summary: 'Semantic rejection for budget probe.',
-          violations: [
-            {
-              rule: 'other',
-              file: 'op_kernel/vector_add.cpp',
-              explanation: 'Reject during budget probe.',
-            },
-          ],
-        }),
-        structuredOutput: {
-          verdict: 'reject',
-          summary: 'Semantic rejection for budget probe.',
-          violations: [
-            {
-              rule: 'other',
-              file: 'op_kernel/vector_add.cpp',
-              explanation: 'Reject during budget probe.',
-            },
-          ],
+  it('re-dispatches Stage 2 for rework past advisory maxEvals instead of stopping on budget', async () => {
+    const taskId = 'task-s5-budget-redispatch';
+    let stage3Calls = 0;
+    const rejectPayload = {
+      verdict: 'reject',
+      summary: 'Semantic rejection for advisory budget probe.',
+      violations: [
+        {
+          rule: 'other',
+          file: 'op_kernel/vector_add.cpp',
+          explanation: 'Reject during advisory budget probe.',
         },
-      }),
+      ],
+    };
+    const passPayload = {
+      verdict: 'pass',
+      summary: 'Clean candidate after rework.',
+      violations: [],
+    };
+    const env = await createHarnessEnv([new SingleLoopTestStrategy()], {
+      stage3Responder: () => {
+        stage3Calls += 1;
+        const payload = stage3Calls === 1 ? rejectPayload : passPayload;
+        return {
+          status: 'completed',
+          outputText: JSON.stringify(payload),
+          structuredOutput: payload,
+        };
+      },
     });
     env.trackFrozenDir(taskId);
     const engine = env.buildEngine();
@@ -1714,12 +2088,14 @@ describe('packages/workflow-engine', () => {
     await engine.runStage1(taskId);
     await engine.confirmAndFreezeSpec(taskId);
     const finalSnap = await engine.runFromCurrentState(taskId);
-    expect(finalSnap.state).toBe('S8_BUDGET_STOP');
+    expect(finalSnap.state).toBe('S7_DELIVERED');
+    expect(stage3Calls).toBe(2);
+    expect(finalSnap.checkpoint.budgetUsage.evalsUsed).toBeGreaterThan(4);
     const events = await env.workspaceManager.readEvents(taskId);
     const gateAttempts = events
       .filter((event) => event.type === 'stage3.gate_result')
       .map((event) => (event.payload as { attempt?: number }).attempt);
-    expect(gateAttempts).toEqual([1]);
+    expect(gateAttempts).toEqual([1, 2]);
   }, 60_000);
 
   it('replays RAG writebacks only for committed verdicts and respects the task toggle', async () => {

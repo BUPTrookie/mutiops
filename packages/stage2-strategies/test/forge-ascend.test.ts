@@ -1370,6 +1370,66 @@ describe('ForgeAscendLoopStrategy E2E Lifecycle', () => {
       expect(outcome.reason).toContain('INFEASIBLE_STOP');
     }
   });
+
+  it('escalates to coordinator with REPORT_COORDINATOR diagnosis and emits coordinator.feedback', async () => {
+    const strategy = new ForgeAscendLoopStrategy();
+    const host = createForgeScriptedHost({
+      totalEvals: 30,
+      contractOverrides: {
+        theoreticalCost: { ops: 8e10, minBytes: 3.2e7, dominantUnit: 'cube' },
+        deliveryMode: { kind: 'explicit_target', targetLatencyUs: 50 },
+      },
+      leaderHandler: async (envelope) => {
+        if (envelope.dispatchId.includes('forge-distill')) {
+          return {
+            structuredOutput: {
+              decisions: [makeNode({ id: 'D0.1', phase: 'M0', verifyTag: 'accuracy' })],
+            },
+          };
+        }
+        return {
+          structuredOutput: {
+            diagnosisClass: 'REPORT_COORDINATOR',
+            reason: 'Spec contract misses explicit outputShapes for tail T cases',
+            feedbackCategory: 'spec_contract',
+            feedbackDetails: 'Add qr/swa/q outputShapes per test case before reevaluation.',
+            suggestedActions: ['Reopen Stage 1 to add outputShapes'],
+          },
+        };
+      },
+      subagentHandler: async () => ({
+        outputText: 'Attempted kernel fix',
+        structuredOutput: { changeSummary: 'Attempted kernel fix' },
+      }),
+      verifyHandler: async () => makeVerifyResult(false, true),
+    });
+
+    const outcome = await strategy.execute(
+      host.ctx,
+      ForgeAscendConfigSchema.parse({
+        plateauWindowW: 5,
+        maxTotalRounds: 4,
+        enableMultiFidelity: false,
+        enableFailureTriage: false,
+      }),
+    );
+
+    expect(outcome).toMatchObject({
+      kind: 'escalated_to_coordinator',
+      fromRole: 'stage2_leader',
+      category: 'spec_contract',
+    });
+    const feedback = host.emittedEvents.find((e) => e.kind === 'coordinator.feedback');
+    expect(feedback).toMatchObject({
+      kind: 'coordinator.feedback',
+      fromRole: 'stage2_leader',
+      category: 'spec_contract',
+      blocking: true,
+    });
+    expect(feedback && feedback.kind === 'coordinator.feedback' ? feedback.summary : '').toContain(
+      'outputShapes',
+    );
+  });
 });
 
 describe('Wave 2 Forge-Ascend Audit Fixes, DRDebug & Multi-Fidelity', () => {
@@ -1641,7 +1701,10 @@ describe('Wave 2 Forge-Ascend Audit Fixes, DRDebug & Multi-Fidelity', () => {
       smokeOnly: false,
       maxRung: 'rung2_full_verify',
     });
-    expect(host.profileCallsWithOpts[0]?.opts).toEqual({ maxRung: 'rung3_profile' });
+    expect(host.profileCallsWithOpts[0]?.opts).toEqual({
+      maxRung: 'rung3_profile',
+      timeoutMs: 600_000,
+    });
 
     // Audit Gap 5: publicSnapshot conforms to Stage2PublicSnapshotSchema with dagNodes, deadEnds, rungStats, branches, triageHistory
     const cp = host.getCheckpoint()!;

@@ -142,6 +142,61 @@ async function connectWsRpcClient(wsUrl: string): Promise<WsRpcClient> {
   };
 }
 
+async function waitForBriefings(
+  client: WsRpcClient,
+  taskId: string,
+  predicate: (briefings: CoordinatorBriefing[]) => boolean,
+  timeoutMs = 5_000,
+): Promise<CoordinatorBriefing[]> {
+  const deadline = Date.now() + timeoutMs;
+  let latest: CoordinatorBriefing[] = [];
+  while (Date.now() < deadline) {
+    const res = await client.call<{ briefings: CoordinatorBriefing[] }>(
+      RPC_METHODS.COORDINATOR_LIST_BRIEFINGS,
+      { taskId },
+    );
+    latest = res.briefings;
+    if (predicate(latest)) {
+      return latest;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return latest;
+}
+
+interface TaskListEntry {
+  taskId: string;
+  state: string;
+  isActive: boolean;
+}
+
+/**
+ * `state.transitioned` is appended to `events.jsonl` and published on the WS before
+ * `checkpoint.json` (the materialized projection `task.list` reads) is flushed, so a single
+ * read right after the notification can legitimately still show the previous state under
+ * parallel test load. Poll the list with a bound instead of asserting one snapshot.
+ */
+async function waitForTaskState(
+  client: WsRpcClient,
+  taskId: string,
+  expectedState: string,
+  timeoutMs = 5_000,
+): Promise<TaskListEntry[]> {
+  const deadline = Date.now() + timeoutMs;
+  let latest: TaskListEntry[] = [];
+  for (;;) {
+    const res = await client.call<{ tasks: TaskListEntry[] }>(RPC_METHODS.TASK_LIST);
+    latest = res.tasks;
+    if (latest.some((task) => task.taskId === taskId && task.state === expectedState)) {
+      return latest;
+    }
+    if (Date.now() >= deadline) {
+      return latest;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
 async function unlockFrozenDirsUnder(homeDir: string): Promise<void> {
   const tasksDir = path.join(homeDir, 'tasks');
   try {
@@ -203,6 +258,53 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
     expect(loaded.demoMode).toBe(true);
     expect(loaded.customProfiles).toHaveLength(1);
     expect(loaded.customProfiles[0]!.profileId).toBe('my-custom-acp');
+  });
+
+  it('keeps a task in task.list when a checkpoint read fails transiently', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-daemon-list-'));
+    cleanupDirs.push(tmpRoot);
+
+    const { server } = await startDaemonServer({
+      config: {
+        homeDir: path.join(tmpRoot, '.multiops'),
+        host: '127.0.0.1',
+        port: 0,
+        toolchainMode: 'mock',
+        npuDeviceIds: [0],
+        demoMode: true,
+        demoStepDelayMs: 0,
+      },
+    });
+    serversToClose.push(server);
+
+    await server.invokeMethod(RPC_METHODS.TASK_CREATE, {
+      taskId: 'task-list-transient',
+      operatorName: 'RmsNorm',
+      requirementPrompt: 'Checkpoint read collides once with an atomic rewrite.',
+    });
+
+    // Simulate the Windows atomic-rename/read collision (`EBUSY`) on the first projection read.
+    const store = server.workspaceManager;
+    const originalLoadCheckpoint = store.loadCheckpoint.bind(store);
+    let injected = 0;
+    store.loadCheckpoint = async (taskId: string) => {
+      if (taskId === 'task-list-transient' && injected === 0) {
+        injected += 1;
+        throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+      }
+      return originalLoadCheckpoint(taskId);
+    };
+
+    try {
+      const listed = await server.invokeMethod<{ tasks: TaskListEntry[] }>(RPC_METHODS.TASK_LIST);
+      // Without the bounded read retry the row would silently disappear from `task.list`.
+      expect(injected).toBe(1);
+      expect(listed.tasks.find((task) => task.taskId === 'task-list-transient')?.state).toBe(
+        'S1_SPEC_DESIGNING',
+      );
+    } finally {
+      store.loadCheckpoint = originalLoadCheckpoint;
+    }
   });
 
   it('serves HTTP /health & /rpc and drives full Stage 1 -> 2 -> 3 lifecycle over real WS with branches, diff, delivery export, RAG writeback, and session handoff', async () => {
@@ -458,13 +560,11 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       });
       expect(polledEvents.events.length).toBe(wsEvents.length);
 
-      // Verify task.list and task.get
-      const taskList = await client.call<{
-        tasks: Array<{ taskId: string; state: string; isActive: boolean }>;
-      }>(RPC_METHODS.TASK_LIST);
-      expect(taskList.tasks.some((t) => t.taskId === 'task-ws-rmsnorm' && t.state === 'S7_DELIVERED')).toBe(
-        true,
-      );
+      // Verify task.list reaches the notified state (the checkpoint projection lags the event
+      // by one atomic write, so poll instead of asserting the first snapshot).
+      const taskList = await waitForTaskState(client, 'task-ws-rmsnorm', 'S7_DELIVERED');
+      const listed = taskList.find((task) => task.taskId === 'task-ws-rmsnorm');
+      expect(listed?.state).toBe('S7_DELIVERED');
 
       const taskGet = await client.call<{
         checkpoint: { state: string; bestCandidate?: { branchId: string } };
@@ -562,26 +662,33 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       expect(ragAntiRes.snippets.length).toBeGreaterThan(0);
 
       // 7. Verify Coordinator Agent milestone briefings, on-demand Q&A, and coordinator session tracking
-      const briefingsRes = await client.call<{
-        briefings: CoordinatorBriefing[];
-      }>(RPC_METHODS.COORDINATOR_LIST_BRIEFINGS, { taskId: 'task-ws-rmsnorm' });
-      expect(briefingsRes.briefings.length).toBeGreaterThanOrEqual(4);
-      expect(briefingsRes.briefings.some((b) => b.triggerState === 'S1_SPEC_DESIGNING')).toBe(true);
-      expect(briefingsRes.briefings.some((b) => b.triggerState === 'S2_SPEC_FROZEN')).toBe(true);
+      const briefings = await waitForBriefings(
+        client,
+        'task-ws-rmsnorm',
+        (list) =>
+          list.length >= 4 &&
+          list.some((b) => b.triggerState === 'S1_SPEC_DESIGNING') &&
+          list.some((b) => b.triggerState === 'S2_SPEC_FROZEN') &&
+          list.some(
+            (b) => b.triggerState === 'S3_SELF_ITERATING' && b.kind === 'milestone_report',
+          ) &&
+          list.some((b) => b.triggerState === 'S7_DELIVERED'),
+      );
+      expect(briefings.length).toBeGreaterThanOrEqual(4);
+      expect(briefings.some((b) => b.triggerState === 'S1_SPEC_DESIGNING')).toBe(true);
+      expect(briefings.some((b) => b.triggerState === 'S2_SPEC_FROZEN')).toBe(true);
       expect(
-        briefingsRes.briefings.some(
+        briefings.some(
           (b) => b.triggerState === 'S3_SELF_ITERATING' && b.kind === 'milestone_report',
         ),
       ).toBe(true);
-      expect(briefingsRes.briefings.some((b) => b.triggerState === 'S7_DELIVERED')).toBe(true);
-      expect(
-        briefingsRes.briefings.every((b) => b.generatedBy === 'coordinator_harness'),
-      ).toBe(true);
+      expect(briefings.some((b) => b.triggerState === 'S7_DELIVERED')).toBe(true);
+      expect(briefings.every((b) => b.generatedBy === 'coordinator_harness')).toBe(true);
 
       const coordNotifs = client.notifications.filter(
         (n) => n.method === NOTIFICATION_METHODS.COORDINATOR_BRIEFING,
       );
-      expect(coordNotifs.length).toBeGreaterThanOrEqual(briefingsRes.briefings.length);
+      expect(coordNotifs.length).toBeGreaterThanOrEqual(briefings.length);
 
       const qaRes = await client.call<{
         briefing: CoordinatorBriefing;
@@ -597,7 +704,7 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       const afterQaBriefings = await client.call<{
         briefings: CoordinatorBriefing[];
       }>(RPC_METHODS.COORDINATOR_LIST_BRIEFINGS, { taskId: 'task-ws-rmsnorm' });
-      expect(afterQaBriefings.briefings.length).toBe(briefingsRes.briefings.length + 1);
+      expect(afterQaBriefings.briefings.length).toBe(briefings.length + 1);
       expect(
         afterQaBriefings.briefings.some((b) => b.briefingId === qaRes.briefing.briefingId),
       ).toBe(true);
@@ -945,16 +1052,16 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         20_000,
       );
 
-      const briefingsRes = await client.call<{
-        briefings: CoordinatorBriefing[];
-      }>(RPC_METHODS.COORDINATOR_LIST_BRIEFINGS, { taskId: 'task-coord-fallback' });
+      const fallbackBriefings = await waitForBriefings(
+        client,
+        'task-coord-fallback',
+        (list) => list.length >= 4 && list.some((b) => b.triggerState === 'S7_DELIVERED'),
+      );
 
-      expect(briefingsRes.briefings.length).toBeGreaterThanOrEqual(4);
-      expect(
-        briefingsRes.briefings.every((b) => b.generatedBy === 'deterministic_fallback'),
-      ).toBe(true);
+      expect(fallbackBriefings.length).toBeGreaterThanOrEqual(4);
+      expect(fallbackBriefings.every((b) => b.generatedBy === 'deterministic_fallback')).toBe(true);
 
-      const reworkAlert = briefingsRes.briefings.find(
+      const reworkAlert = fallbackBriefings.find(
         (b) => b.kind === 'anomaly_alert' && b.triggerState === 'S5_REJECTED_REWORK',
       );
       expect(reworkAlert).toBeDefined();
@@ -980,10 +1087,13 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         taskId: 'task-coord-interrupt',
         reason: 'Manual verification pause',
       });
-      const intBriefings = await client.call<{
-        briefings: CoordinatorBriefing[];
-      }>(RPC_METHODS.COORDINATOR_LIST_BRIEFINGS, { taskId: 'task-coord-interrupt' });
-      const intAlert = intBriefings.briefings.find(
+      const interruptBriefings = await waitForBriefings(
+        client,
+        'task-coord-interrupt',
+        (list) =>
+          list.some((b) => b.kind === 'anomaly_alert' && b.triggerState === 'S4_INTERRUPTED'),
+      );
+      const intAlert = interruptBriefings.find(
         (b) => b.kind === 'anomaly_alert' && b.triggerState === 'S4_INTERRUPTED',
       );
       expect(intAlert).toBeDefined();

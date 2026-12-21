@@ -8,6 +8,7 @@ export {
   computeBranchPriority,
   guardLeaderDecision,
   LeaderDecisionSchema,
+  LeaderQuestionAnswerTurnSchema,
   LeaderTaskBriefProposalSchema,
   RoundHistoryEntrySchema,
   synthesizeExperienceDraft,
@@ -16,15 +17,19 @@ export {
   type GuardedLeaderDecision,
   type LeaderDecision,
   type LeaderPolicyState,
+  type LeaderQuestionAnswerTurn,
   type LeaderTaskBriefProposal,
   type RoundHistoryEntry,
   type StagnationAnalysis,
 } from './leader-subagent/leader-policy.js';
 export {
+  buildLeaderAnswerPrompt,
   buildLeaderDecisionPrompt,
   buildLeaderStaticBrief,
   buildSubagentStaticBrief,
   buildSubagentTurnPrompt,
+  type LeaderGateContextLine,
+  type LeaderQuestionContextLine,
   type LeaderDecisionPromptInput,
 } from './leader-subagent/prompts.js';
 export {
@@ -36,11 +41,13 @@ export {
 export {
   LeaderSubagentDualLoopStrategy,
   type LeaderStrategyCheckpoint,
+  type ParkedInteractionRecord,
 } from './leader-subagent/strategy.js';
 export {
   runSubagentBrief,
   type RunSubagentBriefOptions,
   type RunSubagentBriefResult,
+  type SubagentQuestionPark,
 } from './leader-subagent/subagent-runner.js';
 export {
   DEFAULT_ASCEND_950DT_B_PEAK_BYTES_PER_SEC,

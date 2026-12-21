@@ -619,31 +619,47 @@ function buildDemoFollowupTurn(
   stepDelayMs: number,
 ): ScriptedTurn {
   const taskId = inferTaskIdFromEnvelope(envelope);
-  const modelName =
-    envelope.modelOverride ??
-    (typeof profile.protocolOptions?.['model'] === 'string'
-      ? profile.protocolOptions['model']
-      : undefined);
   const providerSessionId =
     envelope.resumeSessionId ?? `sess_${profile.profileId}_${taskId}_${role}_followup`;
   const callId = `call-followup-${crypto.randomUUID().slice(0, 6)}`;
   const userMsg = envelope.perTurnPrompt.trim();
-  const replyText = [
-    `[${profile.profileId}${modelName ? ` / ${modelName}` : ''}] 已接收您在 \`${role}\` 会话中的追问：「${userMsg}」。`,
-    envelope.resumeSessionId
-      ? `当前已基于上游会话 \`${envelope.resumeSessionId}\`（工作目录 \`${envelope.workingDirectory}\`）继续上下文分析：`
-      : `当前已在工作目录 \`${envelope.workingDirectory}\` 重建会话上下文：`,
-    `针对任务 \`${taskId}\` 的当前状态，我已完成工作区上下文检视，并可根据您的指令继续调整实现或给出详细解释。`,
-  ].join('\n\n');
+  const isGreeting =
+    /^(hi|hello|hey|yo|你好|您好|嗨|哈喽|在吗|在么)/i.test(userMsg) && userMsg.length <= 16;
+  const isThanks =
+    /^(thanks|thank you|thx|谢谢|多谢|辛苦了|好的|ok|okay|收到)/i.test(userMsg) && userMsg.length <= 16;
+  const excerpt = userMsg.length > 80 ? `${userMsg.slice(0, 80)}…` : userMsg;
+  const contextLine = taskId
+    ? `当前任务：\`${taskId}\`（工作目录 \`${envelope.workingDirectory}\`）。`
+    : `当前工作目录：\`${envelope.workingDirectory}\`。`;
 
-  return {
-    delayMs: stepDelayMs,
-    events: [
-      { type: 'session.started', providerSessionId },
-      {
-        type: 'thinking.delta',
-        text: `[${profile.profileId}] Processing follow-up for ${role} (${envelope.resumeSessionId ? `resumed ${envelope.resumeSessionId}` : 'fresh session'}): ${userMsg.slice(0, 100)}`,
-      },
+  let replyText: string;
+  if (isGreeting) {
+    replyText = [
+      '你好！我是总控协调器。',
+      contextLine,
+      '可以让我汇总任务进展、分析性能瓶颈，或就某个阶段的产出继续追问。',
+    ].join('\n\n');
+  } else if (isThanks) {
+    replyText = taskId
+      ? `不客气！任务 \`${taskId}\` 有任何新进展，我会及时在这里汇报。`
+      : '不客气！有其他问题随时问我。';
+  } else {
+    replyText = [
+      `收到，你的问题是：「${excerpt}」。`,
+      contextLine,
+      '当前为演示模式：回复由内置模拟 Harness 生成，不会调用真实模型。接入真实 Agent Harness 后，我可以结合任务上下文给出具体分析与调整建议。',
+    ].join('\n\n');
+  }
+
+  const events: NonNullable<ScriptedTurn['events']> = [
+    { type: 'session.started', providerSessionId },
+    {
+      type: 'thinking.delta',
+      text: `[${profile.profileId}] Processing follow-up for ${role} (${envelope.resumeSessionId ? `resumed ${envelope.resumeSessionId}` : 'fresh session'}): ${userMsg.slice(0, 100)}`,
+    },
+  ];
+  if (!isGreeting && !isThanks) {
+    events.push(
       {
         type: 'tool.started',
         callId,
@@ -657,16 +673,16 @@ function buildDemoFollowupTurn(
         resultSummary: `Workspace inspection ok (${role}, ${profile.profileId})`,
         durationMs: 4,
       },
-      {
-        type: 'text.delta',
-        text: replyText,
-      },
-      {
-        type: 'usage.updated',
-        inputTokens: 320,
-        outputTokens: 180,
-      },
-    ],
+    );
+  }
+  events.push(
+    { type: 'text.delta', text: replyText },
+    { type: 'usage.updated', inputTokens: 320, outputTokens: 180 },
+  );
+
+  return {
+    delayMs: stepDelayMs,
+    events,
     result: {
       providerSessionId,
       outputText: replyText,

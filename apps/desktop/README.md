@@ -55,7 +55,7 @@ npm -w @multiops/desktop run start
 
 ### 环境变量
 
-- `MULTIOPS_DAEMON_URL`：指定默认 Daemon HTTP 地址（如 `http://10.0.1.25:4210`）。未指定时，桌面端默认尝试连接 `http://127.0.0.1:4210`；若本机端口未启动且未显式禁用自动拉起，主进程会自动拉起 `multiopsd serve` 并在窗口退出时清理子进程。
+- `MULTIOPS_DAEMON_URL`：指定默认 Daemon HTTP 地址（如 `http://daemon-host:4210`）。未指定时，桌面端默认尝试连接 `http://127.0.0.1:4210`；若本机端口未启动且未显式禁用自动拉起，主进程会自动拉起 `multiopsd serve` 并在窗口退出时清理子进程。
 - `MULTIOPS_AUTO_SPAWN_DAEMON=0`：禁止主进程自动拉起本机 `multiopsd`（适用于仅连接远端 Daemon 的场景）。
 - `MULTIOPS_DEMO=1`：自动拉起 `multiopsd` 时附带 `--demo`。
 - `MULTIOPS_DEV=1`：Electron 开发态直接加载 Vite Dev Server（`http://127.0.0.1:5173`）。

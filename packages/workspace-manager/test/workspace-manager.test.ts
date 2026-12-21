@@ -141,6 +141,7 @@ function createSampleTaskMeta(taskId = 'task-rmsnorm-001'): TaskMeta {
     requirementPrompt: 'Implement FP16 RmsNorm operator on Ascend 910B.',
     config: {
       stage2StrategyId: 'leader-subagent-dual-loop',
+      kernelLanguage: 'ascendc',
       roleBindings: [
         {
           role: 'stage1_design',

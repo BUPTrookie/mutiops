@@ -47,7 +47,8 @@ export function runnerDriverLayout(workDir: string): RunnerDriverLayout {
   };
 }
 
-export function buildRunnerDriverCMakeLists(npuArch: string): string {
+export function buildRunnerDriverCMakeLists(npuArch: string, npuSoc?: string): string {
+  const targetFlag = npuSoc ? `--npu-soc=${npuSoc}` : `--npu-arch=${npuArch}`;
   return `cmake_minimum_required(VERSION 3.16)
 find_package(ASC REQUIRED)
 project(multiops_runner_driver LANGUAGES ASC CXX)
@@ -62,7 +63,7 @@ if(NOT ASCEND_HOME_PATH)
   message(FATAL_ERROR "ASCEND_HOME_PATH is not set. Source CANN set_env.sh first.")
 endif()
 
-add_compile_options($<$<COMPILE_LANGUAGE:ASC>:--npu-arch=${npuArch}>)
+add_compile_options($<$<COMPILE_LANGUAGE:ASC>:${targetFlag}>)
 add_compile_options(
   $<$<COMPILE_LANGUAGE:ASC>:-Wno-macro-redefined>
   $<$<COMPILE_LANGUAGE:ASC>:-Wno-ignored-attributes>
@@ -70,7 +71,7 @@ add_compile_options(
 )
 if(ENABLE_SANITIZER)
   add_compile_options("SHELL:$<$<COMPILE_LANGUAGE:ASC>:-g --cce-enable-sanitizer>")
-  add_link_options("SHELL:$<$<COMPILE_LANGUAGE:ASC>:--cce-enable-sanitizer --npu-arch=${npuArch}>")
+  add_link_options("SHELL:$<$<COMPILE_LANGUAGE:ASC>:--cce-enable-sanitizer ${targetFlag}>")
 endif()
 
 link_directories(\${ASCEND_HOME_PATH}/lib64)
@@ -137,6 +138,7 @@ export async function assembleRunnerDriver(params: {
   manifest: CaseManifest;
   abiVersion?: 1 | 2;
   npuArch?: string;
+  npuSoc?: string;
 }): Promise<RunnerDriverLayout> {
   const { workDir, sourceDir, contract, manifest } = params;
   const layout = runnerDriverLayout(workDir);
@@ -160,7 +162,7 @@ export async function assembleRunnerDriver(params: {
   );
   await fs.writeFile(
     path.join(layout.absRoot, 'CMakeLists.txt'),
-    buildRunnerDriverCMakeLists(params.npuArch ?? 'dav-3510'),
+    buildRunnerDriverCMakeLists(params.npuArch ?? 'dav-3510', params.npuSoc),
     'utf8',
   );
   // Phase 1 only needs the shared library target; the ABI-specific bench_main is written

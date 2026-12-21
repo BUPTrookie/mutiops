@@ -106,14 +106,14 @@ export class CrossHarnessDelegationTool {
   private readonly harnessRegistry: AgentHarnessRegistry;
   private readonly sessionRegistry: HarnessSessionRegistry;
   private readonly maxDepth: number;
-  private readonly defaultTimeoutMs: number;
+  private readonly defaultTimeoutMs?: number;
   private readonly idGenerator: () => string;
 
   constructor(options: CrossHarnessDelegationToolOptions) {
     this.harnessRegistry = options.harnessRegistry;
     this.sessionRegistry = options.sessionRegistry;
     this.maxDepth = options.maxDepth ?? 3;
-    this.defaultTimeoutMs = options.defaultTimeoutMs ?? 120_000;
+    this.defaultTimeoutMs = options.defaultTimeoutMs;
     this.idGenerator = options.idGenerator ?? (() => `disp-${randomUUID()}`);
   }
 
@@ -244,7 +244,9 @@ export class CrossHarnessDelegationTool {
       perTurnPrompt: args.prompt,
       mcpEndpoints: caller.mcpEndpoints,
       outputSchema,
-      timeoutMs: args.timeoutMs ?? this.defaultTimeoutMs,
+      ...(args.timeoutMs ?? this.defaultTimeoutMs) !== undefined
+        ? { timeoutMs: args.timeoutMs ?? this.defaultTimeoutMs }
+        : {},
       abortSignal: childAbortController.signal,
     };
 

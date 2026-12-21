@@ -4,7 +4,9 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "include": ["src/**/*.ts"],
+  "include": [
+    "src/**/*.ts"
+  ],
   "references": [
     {
       "path": "../contracts"
@@ -17,6 +19,9 @@
     },
     {
       "path": "../ascend-toolchain"
+    },
+    {
+      "path": "../kernel-language"
     }
   ]
 }

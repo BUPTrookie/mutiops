@@ -186,7 +186,7 @@ describe('Stage2StrategyRegistry', () => {
 });
 
 describe('Stage2 schemas', () => {
-  it('validates all five Stage2Outcome discriminated union variants and capabilities', () => {
+  it('validates all six Stage2Outcome discriminated union variants and capabilities', () => {
     expect(Stage2StrategyCapabilitiesSchema.safeParse(BASE_CAPABILITIES).success).toBe(true);
 
     const outcomes: Stage2Outcome[] = [
@@ -238,11 +238,32 @@ describe('Stage2 schemas', () => {
         retryable: true,
         message: 'bisheng failed unexpectedly',
       },
+      {
+        kind: 'escalated_to_coordinator',
+        feedbackId: 'fb-test-1',
+        fromRole: 'stage2_leader',
+        category: 'spec_contract',
+        reason: 'Spec contract missing explicit outputShapes for non-default T',
+        details: 'Case manifest derives qr as input x shape and swa/q from targetShapes[0].',
+        suggestedActions: ['Reopen Stage 1 and declare outputShapes per test case'],
+      },
     ];
 
     for (const outcome of outcomes) {
       expect(Stage2OutcomeSchema.parse(outcome).kind).toBe(outcome.kind);
     }
+
+    const escalatedDefaults = Stage2OutcomeSchema.parse({
+      kind: 'escalated_to_coordinator',
+      feedbackId: 'fb-test-defaults',
+      fromRole: 'stage2_runtime',
+      category: 'other',
+      reason: 'Runtime stopped without candidate',
+    });
+    expect(escalatedDefaults).toMatchObject({
+      kind: 'escalated_to_coordinator',
+      suggestedActions: [],
+    });
 
     expect(
       Stage2OutcomeSchema.safeParse({

@@ -59,6 +59,19 @@ export const SessionTranscriptEntrySchema = z.object({
 
 export type SessionTranscriptEntry = z.infer<typeof SessionTranscriptEntrySchema>;
 
+export interface TaskTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+}
+
+function nonNegativeInt(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : 0;
+}
+
 const PersistedSessionRecordSchema = z.object({
   dispatchId: z.string().min(1),
   parentDispatchId: z.string().min(1).optional(),
@@ -314,6 +327,50 @@ export class SessionStore {
       this.nextIndexByDispatch.set(input.dispatchId, nextIndex + 1);
       return entry;
     });
+  }
+
+  async aggregateTaskTokenUsage(taskId: string): Promise<TaskTokenUsage> {
+    const sessionsDir = path.join(
+      this.homeDir,
+      'tasks',
+      sanitizeFilenameToken(taskId),
+      'sessions',
+    );
+    let entries: Array<{ isFile(): boolean; name: string }>;
+    try {
+      entries = await fs.readdir(sessionsDir, { withFileTypes: true });
+    } catch {
+      return { inputTokens: 0, outputTokens: 0, cachedTokens: 0, totalTokens: 0 };
+    }
+
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cachedTokens = 0;
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+      let transcriptEntries: SessionTranscriptEntry[];
+      try {
+        transcriptEntries = await readJsonlFile(
+          path.join(sessionsDir, entry.name),
+          SessionTranscriptEntrySchema,
+          { allowMissing: true },
+        );
+      } catch {
+        continue;
+      }
+      for (const item of transcriptEntries) {
+        if (item.kind !== 'usage') continue;
+        inputTokens += nonNegativeInt(item.meta?.inputTokens);
+        outputTokens += nonNegativeInt(item.meta?.outputTokens);
+        cachedTokens += nonNegativeInt(item.meta?.cachedTokens);
+      }
+    }
+    return {
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      totalTokens: inputTokens + outputTokens,
+    };
   }
 
   async readTranscript(

@@ -40,7 +40,9 @@ export interface CheckpointTransitionPatch {
   interruptedFromState?: TaskLifecycleState;
   clearInterruptedFromState?: boolean;
   frozenManifestSha256?: string;
+  clearFrozenManifestSha256?: boolean;
   bestCandidate?: BestCandidatePointer;
+  clearBestCandidate?: boolean;
   budgetUsage?: BudgetUsage;
   evalLedgerBaseUsed?: number;
   committedRagVerdicts?: TaskCheckpoint['committedRagVerdicts'];
@@ -49,6 +51,7 @@ export interface CheckpointTransitionPatch {
   clearLatestRejection?: boolean;
   stage2OpaqueState?: unknown;
   clearStage2OpaqueState?: boolean;
+  incrementStageRevision?: boolean;
   updatedAt?: string;
 }
 
@@ -72,9 +75,10 @@ export function transitionState(
     throw new InvalidStateTransitionError(checkpoint.state, nextState, checkpoint.taskId);
   }
 
-  const nextStageRevision = REVISION_INCREMENT_STATES.has(nextState)
-    ? checkpoint.stageRevision + 1
-    : checkpoint.stageRevision;
+  const nextStageRevision =
+    patch.incrementStageRevision || REVISION_INCREMENT_STATES.has(nextState)
+      ? checkpoint.stageRevision + 1
+      : checkpoint.stageRevision;
 
   let nextInterruptedFrom: TaskLifecycleState | undefined;
   if (nextState === 'S4_INTERRUPTED') {
@@ -95,6 +99,13 @@ export function transitionState(
       ? patch.stage2OpaqueState
       : checkpoint.stage2OpaqueState;
 
+  const nextFrozenManifestSha256 = patch.clearFrozenManifestSha256
+    ? undefined
+    : patch.frozenManifestSha256 ?? checkpoint.frozenManifestSha256;
+  const nextBestCandidate = patch.clearBestCandidate
+    ? undefined
+    : patch.bestCandidate ?? checkpoint.bestCandidate;
+
   const candidate: TaskCheckpoint = {
     schemaVersion: '1.0',
     taskId: checkpoint.taskId,
@@ -102,12 +113,10 @@ export function transitionState(
     stageRevision: nextStageRevision,
     state: nextState,
     ...(nextInterruptedFrom !== undefined ? { interruptedFromState: nextInterruptedFrom } : {}),
-    ...(patch.frozenManifestSha256 !== undefined || checkpoint.frozenManifestSha256 !== undefined
-      ? { frozenManifestSha256: patch.frozenManifestSha256 ?? checkpoint.frozenManifestSha256 }
+    ...(nextFrozenManifestSha256 !== undefined
+      ? { frozenManifestSha256: nextFrozenManifestSha256 }
       : {}),
-    ...(patch.bestCandidate !== undefined || checkpoint.bestCandidate !== undefined
-      ? { bestCandidate: patch.bestCandidate ?? checkpoint.bestCandidate }
-      : {}),
+    ...(nextBestCandidate !== undefined ? { bestCandidate: nextBestCandidate } : {}),
     budgetUsage: patch.budgetUsage ?? checkpoint.budgetUsage,
     ...(patch.evalLedgerBaseUsed !== undefined || checkpoint.evalLedgerBaseUsed !== undefined
       ? { evalLedgerBaseUsed: patch.evalLedgerBaseUsed ?? checkpoint.evalLedgerBaseUsed }

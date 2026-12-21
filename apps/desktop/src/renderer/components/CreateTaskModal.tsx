@@ -12,7 +12,7 @@ import type {
 } from '../lib/rpc-client';
 import { isElectronEnv } from '../lib/desktop-bridge';
 import { buildTaskCreateParams } from '../lib/task-create-payload';
-import { budgetFromDefaults, mergeRoleDefaults, type RoleFormValue } from '../lib/task-form-defaults';
+import { mergeRoleDefaults, type RoleFormValue } from '../lib/task-form-defaults';
 import { parseInitialInputsText } from '../lib/task-inputs';
 
 export { parseInitialInputsText };
@@ -102,9 +102,7 @@ export function CreateTaskModal({
   const [maxGenerations, setMaxGenerations] = useState(3);
   const [enableM0HardFreeze, setEnableM0HardFreeze] = useState(true);
   const [enableCompanionPackageExemption, setEnableCompanionPackageExemption] = useState(true);
-  const [maxEvals, setMaxEvals] = useState(24);
   const [maxBranchesK, setMaxBranchesK] = useState(4);
-  const [maxWallClockSec, setMaxWallClockSec] = useState(300);
   const [deliveryKind, setDeliveryKind] = useState<'budget_optimal' | 'explicit_target'>(
     'budget_optimal',
   );
@@ -116,7 +114,6 @@ export function CreateTaskModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const editedRolesRef = useRef(false);
-  const editedBudgetRef = useRef(false);
   const wasOpenRef = useRef(false);
   const systemInfoRef = useRef(systemInfo);
   systemInfoRef.current = systemInfo;
@@ -132,13 +129,6 @@ export function CreateTaskModal({
     );
   };
 
-  const applyBudgetDefaults = (info: SystemInfoResult) => {
-    const next = budgetFromDefaults(info.defaultBudgetLimit);
-    setMaxEvals(next.maxEvals);
-    setMaxBranchesK(next.maxBranchesK);
-    setMaxWallClockSec(next.maxWallClockSec);
-  };
-
   // A new open session starts from daemon defaults, then tracks user edits.
   useEffect(() => {
     if (!open) {
@@ -148,11 +138,9 @@ export function CreateTaskModal({
     if (!wasOpenRef.current) {
       wasOpenRef.current = true;
       editedRolesRef.current = false;
-      editedBudgetRef.current = false;
       const info = systemInfoRef.current;
       if (info) {
         applyRoleDefaults(info);
-        applyBudgetDefaults(info);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -163,9 +151,6 @@ export function CreateTaskModal({
     if (!open || !systemInfo) return;
     if (!editedRolesRef.current) {
       applyRoleDefaults(systemInfo);
-    }
-    if (!editedBudgetRef.current) {
-      applyBudgetDefaults(systemInfo);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [systemInfo, open]);
@@ -308,9 +293,7 @@ export function CreateTaskModal({
       enableM0HardFreeze,
       enableM0AuditOnGreen,
       enableCompanionPackageExemption,
-      maxEvals,
       maxBranchesK,
-      maxWallClockSec,
       deliveryKind,
       targetSpeedup,
       targetLatencyUs,
@@ -583,9 +566,9 @@ export function CreateTaskModal({
 
             <details className="clean-details">
               <summary>
-                <span>策略与预算</span>
+                <span>策略配置</span>
                 <span className="mono text-muted" style={{ fontSize: 11 }}>
-                  {(STRATEGY_OPTION_LABELS[stage2StrategyId] ?? formatStrategyShort(stage2StrategyId)).split('（')[0]} · {maxEvals} 次评测 · {maxWallClockSec}s
+                  {(STRATEGY_OPTION_LABELS[stage2StrategyId] ?? formatStrategyShort(stage2StrategyId)).split('（')[0]} · {isForgeAscend ? `${maxGenerations} 代` : `${clampedParallelBranches} 并行分支`}
                 </span>
               </summary>
               <div className="clean-details-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -617,7 +600,7 @@ export function CreateTaskModal({
                         setDeliveryKind(e.target.value as 'budget_optimal' | 'explicit_target')
                       }
                     >
-                      <option value="budget_optimal">预算内求最优（默认）</option>
+                      <option value="budget_optimal">自动优化（默认）</option>
                       <option value="explicit_target">达标即交付（指定目标加速比/耗时）</option>
                     </select>
                     {deliveryKind === 'explicit_target' && (
@@ -644,27 +627,7 @@ export function CreateTaskModal({
                   </div>
                 </div>
 
-                <div className="grid-3">
-                  <div>
-                    <label className="form-label">评测次数上限</label>
-                    <input
-                      className="input mono"
-                      type="number"
-                      min={1}
-                      value={maxEvals}
-                      onChange={(e) => setMaxEvals(Number(e.target.value) || 1)}
-                    />
-                  </div>
-                  <div>
-                    <label className="form-label">超时 (s)</label>
-                    <input
-                      className="input mono"
-                      type="number"
-                      min={10}
-                      value={maxWallClockSec}
-                      onChange={(e) => setMaxWallClockSec(Number(e.target.value) || 10)}
-                    />
-                  </div>
+                <div className="grid-2">
                   <div>
                     <label className="form-label">并行分支数 (1–6)</label>
                     <input

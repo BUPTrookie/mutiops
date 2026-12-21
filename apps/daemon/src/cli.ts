@@ -8,6 +8,7 @@ import {
   expandHomePath,
   loadDaemonConfig,
   type DaemonConfigInput,
+  type LanguageRuntimeConfig,
   type SshCannOptions,
   type ToolchainMode,
 } from './config.js';
@@ -31,6 +32,9 @@ Serve Options:
   --npu-arch <arch>                       Remote NPU architecture (default: dav-3510)
   --soc-version <soc>                     Target SoC version (default: Ascend950DT_9582)
   --python-bin <path>                     Remote Python binary for ssh-cann
+  --language-runtime <id>=<pythonBin>     Per-kernel-language python runtime (repeatable)
+  --language-runtime-env <id>=<script>    Source-this script before that runtime's workers
+  --language-runtime-path <id>=<dir>      Append to sys.path for that runtime (repeatable)
   --npu-devices <ids>                     Comma-separated NPU device IDs (default: 0)
   --demo                                  Enable scripted demo harnesses
   --demo-delay <ms>                       Per-step delay in demo mode (default: 0)
@@ -51,6 +55,9 @@ Benchmark Options:
   --npu-arch <arch>                       Remote NPU architecture (default: dav-3510)
   --soc-version <soc>                     Target SoC version (default: Ascend950DT_9582)
   --python-bin <path>                     Remote Python binary for ssh-cann
+  --language-runtime <id>=<pythonBin>     Per-kernel-language python runtime (repeatable)
+  --language-runtime-env <id>=<script>    Source-this script before that runtime's workers
+  --language-runtime-path <id>=<dir>      Append to sys.path for that runtime (repeatable)
   --npu-devices <ids>                     Comma-separated NPU device IDs (default: 0)
   --concurrency <n>                       Max concurrent benchmark tasks (default: 1)
   --max-evals <n>                         Override budget maxEvals
@@ -91,6 +98,44 @@ function parseToolchainMode(raw: string | undefined): ToolchainMode | undefined 
   return raw;
 }
 
+function parseRuntimeFlagEntries(entries: readonly string[]): Array<[string, string]> {
+  return entries.map((entry) => {
+    const sep = entry.indexOf('=');
+    const runtimeId = entry.slice(0, sep).trim();
+    const value = entry.slice(sep + 1).trim();
+    if (sep <= 0 || runtimeId.length === 0 || value.length === 0) {
+      throw new Error(`Invalid "${entry}" (expected <runtimeId>=<value>, e.g. tilelang=/usr/bin/python3)`);
+    }
+    return [runtimeId, value] as [string, string];
+  });
+}
+
+/**
+ * Repeatable runtime flags keyed by kernel-language runtime profile id:
+ *   --language-runtime tilelang=/home/u/tilelang-venv/bin/python
+ *   --language-runtime-env tilelang=/home/u/tilelang-venv/env.sh
+ *   --language-runtime-path tilelang=/home/u/tilelang-kernels
+ */
+export function collectLanguageRuntimes(values: {
+  'language-runtime'?: readonly string[];
+  'language-runtime-env'?: readonly string[];
+  'language-runtime-path'?: readonly string[];
+}): Record<string, LanguageRuntimeConfig> | undefined {
+  const runtimes: Record<string, LanguageRuntimeConfig> = {};
+  const bucket = (id: string): LanguageRuntimeConfig => (runtimes[id] ??= {});
+  for (const [id, pythonBin] of parseRuntimeFlagEntries(values['language-runtime'] ?? [])) {
+    bucket(id).pythonBin = pythonBin;
+  }
+  for (const [id, envScript] of parseRuntimeFlagEntries(values['language-runtime-env'] ?? [])) {
+    bucket(id).envScript = envScript;
+  }
+  for (const [id, extraPath] of parseRuntimeFlagEntries(values['language-runtime-path'] ?? [])) {
+    const current = bucket(id).extraPythonPath ?? [];
+    bucket(id).extraPythonPath = [...current, extraPath];
+  }
+  return Object.keys(runtimes).length > 0 ? runtimes : undefined;
+}
+
 function buildSshCannOptionsFromFlags(values: {
   'ssh-target'?: string;
   'ssh-remote-root'?: string;
@@ -98,11 +143,15 @@ function buildSshCannOptionsFromFlags(values: {
   'npu-arch'?: string;
   'soc-version'?: string;
   'python-bin'?: string;
+  'language-runtime'?: readonly string[];
+  'language-runtime-env'?: readonly string[];
+  'language-runtime-path'?: readonly string[];
 }): SshCannOptions | undefined {
   const sshTarget = values['ssh-target'] ?? process.env.MULTIOPS_SSH_TARGET;
   if (!sshTarget) {
     return undefined;
   }
+  const languageRuntimes = collectLanguageRuntimes(values);
   return {
     sshTarget,
     ...(values['ssh-remote-root'] ? { remoteWorkRoot: values['ssh-remote-root'] } : {}),
@@ -110,6 +159,7 @@ function buildSshCannOptionsFromFlags(values: {
     ...(values['npu-arch'] ? { npuArch: values['npu-arch'] } : {}),
     ...(values['soc-version'] ? { socVersion: values['soc-version'] } : {}),
     ...(values['python-bin'] ? { pythonBin: values['python-bin'] } : {}),
+    ...(languageRuntimes ? { languageRuntimes } : {}),
   };
 }
 
@@ -127,6 +177,9 @@ async function runServeCommand(args: string[]): Promise<void> {
       'npu-arch': { type: 'string' },
       'soc-version': { type: 'string' },
       'python-bin': { type: 'string' },
+      'language-runtime': { type: 'string', multiple: true },
+      'language-runtime-env': { type: 'string', multiple: true },
+      'language-runtime-path': { type: 'string', multiple: true },
       'npu-devices': { type: 'string' },
       demo: { type: 'boolean', default: false },
       'demo-delay': { type: 'string' },
@@ -158,6 +211,18 @@ async function runServeCommand(args: string[]): Promise<void> {
   const sshCannOptions = buildSshCannOptionsFromFlags(parsed.values);
   if (sshCannOptions !== undefined) {
     overrides.sshCannOptions = sshCannOptions;
+  }
+  if (toolchainMode === 'real-cann') {
+    const cannOverrides: NonNullable<DaemonConfigInput['cannOptions']> = {};
+    if (parsed.values['soc-version']) {
+      cannOverrides.socVersion = parsed.values['soc-version'];
+    }
+    if (parsed.values['python-bin']) {
+      cannOverrides.pythonBin = parsed.values['python-bin'];
+    }
+    if (Object.keys(cannOverrides).length > 0) {
+      overrides.cannOptions = cannOverrides;
+    }
   }
   const npuDeviceIds = parseNpuDevices(parsed.values['npu-devices']);
   if (npuDeviceIds !== undefined) {
@@ -237,6 +302,9 @@ async function runBenchmarkCommand(args: string[]): Promise<void> {
       'npu-arch': { type: 'string' },
       'soc-version': { type: 'string' },
       'python-bin': { type: 'string' },
+      'language-runtime': { type: 'string', multiple: true },
+      'language-runtime-env': { type: 'string', multiple: true },
+      'language-runtime-path': { type: 'string', multiple: true },
       'npu-devices': { type: 'string' },
       concurrency: { type: 'string' },
       'max-evals': { type: 'string' },

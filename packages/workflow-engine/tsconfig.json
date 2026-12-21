@@ -4,7 +4,9 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "include": ["src/**/*.ts"],
+  "include": [
+    "src/**/*.ts"
+  ],
   "references": [
     {
       "path": "../contracts"
@@ -26,6 +28,9 @@
     },
     {
       "path": "../stage3-verify"
+    },
+    {
+      "path": "../kernel-language"
     }
   ]
 }

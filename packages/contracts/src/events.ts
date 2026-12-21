@@ -97,6 +97,52 @@ export const StandardAgentEventSchema = z.discriminatedUnion('type', [
 
 export type StandardAgentEvent = z.infer<typeof StandardAgentEventSchema>;
 
+export const Stage2CoordinatorFeedbackCategorySchema = z.enum([
+  'spec_contract',
+  'test_manifest',
+  'toolchain',
+  'environment',
+  'harness',
+  'verification',
+  'strategy_blocked',
+  'other',
+]);
+
+export type Stage2CoordinatorFeedbackCategory = z.infer<
+  typeof Stage2CoordinatorFeedbackCategorySchema
+>;
+
+export const Stage2CoordinatorFeedbackFromRoleSchema = z.enum([
+  'stage2_leader',
+  'stage2_subagent',
+  'stage2_runtime',
+]);
+
+export type Stage2CoordinatorFeedbackFromRole = z.infer<
+  typeof Stage2CoordinatorFeedbackFromRoleSchema
+>;
+
+/**
+ * Direct escalation channel from any Stage 2 actor to the Coordinator/operator.
+ * Emitted both explicitly (strategy actions) and automatically for terminal outcomes.
+ */
+export const Stage2CoordinatorFeedbackEventSchema = z.object({
+  kind: z.literal('coordinator.feedback'),
+  feedbackId: z.string().min(1),
+  fromRole: Stage2CoordinatorFeedbackFromRoleSchema,
+  category: Stage2CoordinatorFeedbackCategorySchema,
+  summary: z.string().min(1),
+  details: z.string().optional(),
+  branchId: z.string().min(1).optional(),
+  blocking: z.boolean().default(true),
+  suggestedActions: z.array(z.string()).default([]),
+  createdAt: z.string().datetime().optional(),
+});
+
+export type Stage2CoordinatorFeedbackEvent = z.infer<
+  typeof Stage2CoordinatorFeedbackEventSchema
+>;
+
 /**
  * Domain observability events emitted by Stage 2 plugins to drive UI evolution trees and logs.
  */
@@ -204,6 +250,7 @@ export const Stage2DomainEventSchema = z.discriminatedUnion('kind', [
     priceKind: z.string().min(1),
     priceSource: z.string().min(1),
   }),
+  Stage2CoordinatorFeedbackEventSchema,
 ]);
 
 export type Stage2DomainEvent = z.infer<typeof Stage2DomainEventSchema>;

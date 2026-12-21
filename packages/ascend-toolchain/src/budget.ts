@@ -7,7 +7,8 @@ import {
 export type BudgetExhaustedReason = 'evals' | 'wall_clock' | 'branches';
 
 /**
- * Error thrown whenever a task exceeds its hard evaluation, wall-clock, or branch budget ceiling B.
+ * Legacy error type retained for wire/enum compatibility with frozen 1.0 contracts.
+ * The host no longer raises budget-ceiling errors; ceilings are advisory telemetry only.
  */
 export class BudgetExhaustedError extends Error {
   readonly reason: BudgetExhaustedReason;
@@ -49,8 +50,9 @@ interface HoldEntry {
 }
 
 /**
- * Deterministic host-enforced budget controller for evaluation counts, wall-clock time,
- * and architecture branches (B = {maxEvals, maxWallClockMs, maxBranchesK}).
+ * Passive usage tracker for evaluations, wall-clock time, and branches.
+ * Limits from `budgetLimit` are reported in snapshots for telemetry/display only and
+ * never stop work: no timers are armed, no signals abort, and no ceiling throws.
  */
 export class BudgetTracker {
   private readonly limit: BudgetLimit;
@@ -63,117 +65,55 @@ export class BudgetTracker {
   private usedEvals = 0;
   private reservedEvals = 0;
   private readonly holds = new Map<string, HoldEntry>();
-  private exhaustedReason?: 'evals' | 'wall_clock';
-  private wallClockTimer?: ReturnType<typeof setTimeout>;
-  private disposed = false;
 
   constructor(limit: BudgetLimit, options: BudgetTrackerOptions = {}) {
     this.limit = BudgetLimitSchema.parse(limit);
     this.now = options.now ?? Date.now;
     this.startedAtMs = this.now();
-
-    if (options.armWallClockTimer !== false) {
-      this.wallClockTimer = setTimeout(() => {
-        this.checkWallClock();
-      }, this.limit.maxWallClockMs);
-      if (typeof this.wallClockTimer === 'object' && 'unref' in this.wallClockTimer) {
-        this.wallClockTimer.unref();
-      }
-    }
   }
 
-  /**
-   * Aborts immediately once `usedEvals >= maxEvals` or wall-clock budget expires.
-   */
+  /** Legacy signal accessor; never aborts because budgets are advisory. */
   get signal(): AbortSignal {
     return this.abortController.signal;
   }
 
-  /**
-   * Aborts only when wall-clock budget expires or `dispose()` is called, allowing an
-   * already-authorized final evaluation to complete without cancelling itself mid-flight.
-   */
+  /** Legacy wall-clock signal accessor; never aborts because budgets are advisory. */
   get wallClockSignal(): AbortSignal {
     return this.wallClockAbortController.signal;
   }
 
-  /**
-   * Consume `count` evaluations from budget B.
-   * Triggers abort and throws `BudgetExhaustedError` if already exhausted or if `count` exceeds remaining budget.
-   * Also triggers `signal` abort immediately once `usedEvals >= maxEvals`.
-   */
-  consumeEval(count = 1, reason?: string): BudgetSnapshot {
+  /** Record `count` consumed evaluations. */
+  consumeEval(count = 1, _reason?: string): BudgetSnapshot {
     if (!Number.isInteger(count) || count <= 0) {
       throw new RangeError(`consumeEval requires a positive integer count, got ${count}`);
     }
-
-    this.checkWallClock();
-    if (this.exhaustedReason === 'wall_clock') {
-      const snapshot = this.buildSnapshot();
-      throw new BudgetExhaustedError('wall_clock', snapshot);
-    }
-
-    if (this.usedEvals + count > this.limit.maxEvals) {
-      this.markExhausted('evals', reason ?? 'Evaluation budget exceeded');
-      const snapshot = this.buildSnapshot();
-      throw new BudgetExhaustedError('evals', snapshot);
-    }
-
     this.usedEvals += count;
-    if (this.usedEvals >= this.limit.maxEvals) {
-      this.markExhausted('evals', reason ?? 'Evaluation budget reached');
-    }
-
     return this.buildSnapshot();
   }
 
   /**
-   * Register an architecture branch ID, enforcing `maxBranchesK` for distinct branches.
+   * Register an architecture branch ID for usage accounting.
    * Re-registering an already known `branchId` is idempotent.
    */
   registerBranch(branchId: string): BudgetSnapshot {
     if (!branchId || branchId.trim().length === 0) {
       throw new Error('registerBranch requires a non-empty branchId');
     }
-
-    this.checkWallClock();
-    if (!this.branches.has(branchId)) {
-      if (this.branches.size >= this.limit.maxBranchesK) {
-        const snapshot = this.buildSnapshot();
-        throw new BudgetExhaustedError(
-          'branches',
-          snapshot,
-          `Branch budget exceeded: cannot create '${branchId}' (${this.branches.size}/${this.limit.maxBranchesK})`,
-        );
-      }
-      this.branches.add(branchId);
-    }
-
+    this.branches.add(branchId);
     return this.buildSnapshot();
   }
 
-  /**
-   * Check whether a branch can be created (or is already registered) without exceeding `maxBranchesK`.
-   */
-  hasBranchBudget(branchId?: string): boolean {
-    if (branchId !== undefined && this.branches.has(branchId)) {
-      return true;
-    }
-    return this.branches.size < this.limit.maxBranchesK;
+  /** Advisory compatibility: branch creation is never blocked by host budget. */
+  hasBranchBudget(_branchId?: string): boolean {
+    return true;
   }
 
-  /**
-   * Return true if wall-clock budget remains and at least `needed` evaluation units remain.
-   */
+  /** Advisory compatibility: evaluation admission is never blocked by host budget. */
   hasEvalBudget(needed = 1): boolean {
     if (!Number.isInteger(needed) || needed < 0) {
       throw new RangeError(`hasEvalBudget requires non-negative integer needed, got ${needed}`);
     }
-    this.checkWallClock();
-    if (this.exhaustedReason !== undefined) {
-      return false;
-    }
-    return this.getAvailableEvals() >= needed;
+    return true;
   }
 
   /** Billable capacity remaining after started work, in-memory reservations and holds. */
@@ -184,21 +124,13 @@ export class BudgetTracker {
     );
   }
 
-  /** Reserve quota so concurrent admissions cannot overcommit the hard ledger. */
+  /** Track an evaluation admission for usage accounting without enforcing ceilings. */
   reserve(operationId: string, count = 1): BudgetReservation {
     if (operationId.trim().length === 0) {
       throw new Error('reserve requires a non-empty operationId');
     }
     if (!Number.isInteger(count) || count <= 0) {
       throw new RangeError(`reserve requires a positive integer count, got ${count}`);
-    }
-    this.checkWallClock();
-    if (this.exhaustedReason === 'wall_clock') {
-      throw new BudgetExhaustedError('wall_clock', this.buildSnapshot());
-    }
-    if (this.getAvailableEvals() < count) {
-      const snapshot = this.buildSnapshot();
-      throw new BudgetExhaustedError('evals', snapshot, `Cannot admit ${operationId}: insufficient evals`);
     }
     this.reservedEvals += count;
     let started = false;
@@ -216,10 +148,6 @@ export class BudgetTracker {
         started = true;
         this.reservedEvals = Math.max(0, this.reservedEvals - count);
         this.usedEvals += count;
-        if (this.usedEvals >= this.limit.maxEvals) {
-          // Exhaustion blocks new admissions only; the started operation must finish.
-          this.exhaustedReason = 'evals';
-        }
       },
       cancel: () => {
         if (started || settled) {
@@ -266,59 +194,15 @@ export class BudgetTracker {
   }
 
   /**
-   * Return an immutable snapshot of current budget usage and remaining ceilings.
+   * Return an immutable snapshot of current budget usage and advisory limits.
    */
   getSnapshot(): BudgetSnapshot {
-    this.checkWallClock();
     return this.buildSnapshot();
   }
 
-  /**
-   * Release internal wall-clock timer resources.
-   */
+  /** Compatibility no-op; passive tracker owns no timer resources. */
   dispose(): void {
-    if (this.disposed) {
-      return;
-    }
-    this.disposed = true;
-    if (this.wallClockTimer !== undefined) {
-      clearTimeout(this.wallClockTimer);
-      this.wallClockTimer = undefined;
-    }
-  }
-
-  private checkWallClock(): void {
-    if (this.exhaustedReason === 'wall_clock') {
-      return;
-    }
-    const elapsed = Math.max(0, this.now() - this.startedAtMs);
-    if (elapsed >= this.limit.maxWallClockMs) {
-      this.markExhausted('wall_clock', 'Wall-clock budget expired');
-    }
-  }
-
-  private markExhausted(reason: 'evals' | 'wall_clock', detail: string): void {
-    if (this.exhaustedReason === undefined) {
-      this.exhaustedReason = reason;
-    } else if (reason === 'wall_clock' && this.exhaustedReason !== 'wall_clock') {
-      this.exhaustedReason = 'wall_clock';
-    }
-
-    const snapshot = this.buildSnapshot();
-    const abortErr = new BudgetExhaustedError(reason, snapshot, detail);
-
-    if (reason === 'wall_clock' && !this.wallClockAbortController.signal.aborted) {
-      this.wallClockAbortController.abort(abortErr);
-    }
-    // Evaluation exhaustion only blocks new admissions; it must never cancel an
-    // already-admitted in-flight operation (for example the final R2/profile step).
-    if (reason === 'wall_clock' && !this.abortController.signal.aborted) {
-      this.abortController.abort(abortErr);
-    }
-    if (this.wallClockTimer !== undefined) {
-      clearTimeout(this.wallClockTimer);
-      this.wallClockTimer = undefined;
-    }
+    // intentionally empty
   }
 
   private buildSnapshot(): BudgetSnapshot {
@@ -327,7 +211,6 @@ export class BudgetTracker {
     const remainingEvals = Math.max(0, this.limit.maxEvals - this.usedEvals);
     const branchesCreated = this.branches.size;
     const remainingBranchesK = Math.max(0, this.limit.maxBranchesK - branchesCreated);
-    const exhausted = this.exhaustedReason !== undefined;
 
     return {
       totalEvals: this.limit.maxEvals,
@@ -339,8 +222,7 @@ export class BudgetTracker {
       maxBranchesK: this.limit.maxBranchesK,
       branchesCreated,
       remainingBranchesK,
-      exhausted,
-      ...(this.exhaustedReason !== undefined ? { exhaustedReason: this.exhaustedReason } : {}),
+      exhausted: false,
     };
   }
 }

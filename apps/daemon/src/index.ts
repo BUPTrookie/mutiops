@@ -1,5 +1,6 @@
 export * from './config.js';
 export * from './coordinator-reporter.js';
+export * from './collaboration-service.js';
 export * from './session-store.js';
 export * from './rpc-protocol.js';
 export * from './task-fs.js';

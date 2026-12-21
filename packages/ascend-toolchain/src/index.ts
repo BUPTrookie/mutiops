@@ -11,6 +11,8 @@ export * from './mock-runner.js';
 export * from './cann-parsers.js';
 export * from './artifact-inspector.js';
 export * from './python-scripts.js';
+export * from './python-invocation.js';
+export * from './python-baseline-harness.js';
 export * from './real-cann-runner.js';
 export * from './generic-a5-harness.js';
 export * from './ssh-cann-runner.js';

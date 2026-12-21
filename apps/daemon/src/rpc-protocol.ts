@@ -2,6 +2,28 @@ import {
   AgentCommsKindSchema,
   AgentCommsMessageSchema,
   AgentRoleSchema,
+  BaselineDeclarationSchema,
+  CollaborationArtifactRefSchema,
+  CollaborationArtifactSchema,
+  CollaborationCommandReceiptSchema,
+  CollaborationDeliverySchema,
+  CollaborationDeliveryStatusSchema,
+  CollaborationDispatchAttemptSchema,
+  CollaborationEventSchema,
+  CollaborationGateSchema,
+  CollaborationLegacyImportResponseSchema,
+  CollaborationMessageKindSchema,
+  CollaborationMessageOriginSchema,
+  CollaborationMessageSchema,
+  CollaborationRunSchema,
+  CollaborationSenderSchema,
+  CollaborationTargetSchema,
+  CollaborationTypedPayloadSchema,
+  HumanGateDecisionSchema,
+  HumanGateResolutionPayloadSchema,
+  HumanSteeringPayloadSchema,
+  QuestionAnswerPayloadSchema,
+  StudentQuestionPayloadSchema,
   HardwareMechanismEntrySchema,
   BudgetLimitSchema,
   BudgetUsageSchema,
@@ -75,10 +97,22 @@ export const RPC_METHODS = {
   TASK_COMMS_SEND: 'task.comms.send',
   TASK_EVENTS: 'task.events',
 
+  // Collaboration v2 projection & append (Stage 1: read/append only; execution stays v1)
+  TASK_COLLABORATION_SNAPSHOT: 'task.collaboration.snapshot',
+  TASK_COLLABORATION_LIST: 'task.collaboration.list',
+  TASK_COLLABORATION_SEND: 'task.collaboration.send',
+  TASK_COLLABORATION_ARTIFACT: 'task.collaboration.artifact',
+  // Collaboration v2 control plane (Stage 3: interactions read + human answer/gate/steering)
+  TASK_COLLABORATION_INTERACTIONS: 'task.collaboration.interactions',
+  TASK_COLLABORATION_ANSWER_QUESTION: 'task.collaboration.answerQuestion',
+  TASK_COLLABORATION_RESOLVE_GATE: 'task.collaboration.resolveGate',
+  TASK_COLLABORATION_POST_STEERING: 'task.collaboration.postSteering',
+
   // Stage 1
   TASK_STAGE1_RUN: 'task.stage1.run',
   TASK_STAGE1_REVISE: 'task.stage1.revise',
   TASK_STAGE1_FREEZE: 'task.stage1.freeze',
+  TASK_STAGE1_REOPEN: 'task.stage1.reopen',
 
   // Execution control & HITL
   TASK_RUN: 'task.run',
@@ -136,6 +170,7 @@ export const NOTIFICATION_METHODS = {
   EVENT_ASSISTANCE_RESOLVED: 'event.assistance_resolved',
   COORDINATOR_BRIEFING: 'event.coordinator_briefing',
   EVENT_AGENT_MESSAGE: 'event.agent_message',
+  EVENT_COLLABORATION: 'event.collaboration',
 } as const;
 
 export type NotificationMethod =
@@ -312,6 +347,36 @@ export const SystemRefreshHarnessesResultSchema = z.object({
   detectedHarnesses: z.array(DetectedHarnessInfoSchema),
 });
 
+export const KernelLanguageInfoSchema = z.object({
+  id: z.string().min(1),
+  displayName: z.string().min(1),
+  revision: z.string().min(1),
+  description: z.string(),
+  invocationAdapter: z.enum(['abi-so', 'python-callable']),
+  sanitizerMode: z.enum(['required', 'unavailable']),
+  sealingMode: z.enum(['abi-so', 'source-bundle', 'unavailable']),
+  runtimeProfileId: z.string().min(1),
+  isDefault: z.boolean(),
+});
+export type KernelLanguageInfo = z.infer<typeof KernelLanguageInfoSchema>;
+
+export const CollaborationCapabilitySchema = z.object({
+  /** True when the daemon can persist/read the collaboration v2 store (node:sqlite available). */
+  v2: z.boolean(),
+  mode: z.enum(['v2', 'legacy']),
+  sqlite: z.boolean(),
+  legacyImport: z.boolean(),
+  artifacts: z.boolean(),
+  /**
+   * Execution chain the Stage 2 Leader/Student dispatch + report flow uses.
+   * `'v2'` means the durable CollaborationStore owns dispatches and reports;
+   * `'v1'` means the legacy JSONL mailbox (sqlite unavailable or operator opt-out).
+   */
+  execution: z.enum(['v1', 'v2']),
+  reason: z.string().optional(),
+});
+export type CollaborationCapability = z.infer<typeof CollaborationCapabilitySchema>;
+
 export const SystemInfoResultSchema = z.object({
   homeDir: z.string().min(1),
   toolchainMode: ToolchainModeSchema,
@@ -324,6 +389,9 @@ export const SystemInfoResultSchema = z.object({
   defaultBudgetLimit: BudgetLimitSchema,
   stageSkills: z.array(StageSkillSummarySchema).default([]),
   detectedHarnesses: z.array(DetectedHarnessInfoSchema).optional(),
+  kernelLanguages: z.array(KernelLanguageInfoSchema).default([]),
+  /** Optional so Desktop can gracefully fall back to legacy against older daemons. */
+  collaboration: CollaborationCapabilitySchema.optional(),
 });
 
 export const SystemListDirectoriesParamsSchema = z.object({
@@ -357,6 +425,14 @@ export const TaskListResultSchema = z.object({
 });
 
 // 4. task.get
+export const TokenUsageSchema = z.object({
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  cachedTokens: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+});
+export type TokenUsage = z.infer<typeof TokenUsageSchema>;
+
 export const TaskGetParamsSchema = z.object({
   taskId: z.string().min(1),
 });
@@ -369,6 +445,7 @@ export const TaskGetResultSchema = z.object({
   frozenSpec: FrozenSpecContractSchema.optional(),
   deliveryReport: VerificationReportSchema.optional(),
   pendingAssistance: z.array(PendingAssistanceRequestSchema).optional(),
+  tokenUsage: TokenUsageSchema.optional(),
 });
 
 // 5. task.create
@@ -396,6 +473,10 @@ export const TaskCreateParamsSchema = z.object({
   stageSkills: StageSkillSelectionSchema.optional(),
   skillLibraryDir: z.string().min(1).optional(),
   workspaceDir: z.string().min(1).optional(),
+  /** Kernel authoring backend; omitted keeps the legacy Ascend C pipeline. */
+  kernelLanguage: z.string().min(1).optional(),
+  kernelLanguageOptions: z.record(z.unknown()).optional(),
+  competitorBaselines: z.array(BaselineDeclarationSchema).optional(),
 });
 export const TaskCreateResultSchema = z.object({
   taskId: z.string().min(1),
@@ -436,6 +517,416 @@ export const TaskCommsSendParamsSchema = z.object({
 export const TaskCommsSendResultSchema = z.object({
   message: AgentCommsMessageSchema,
 });
+
+// 5b-2. task.collaboration (v2 store projection; Stage 1 read + append only)
+export const TaskCollaborationSnapshotParamsSchema = z.object({
+  taskId: z.string().min(1),
+  runId: z.string().min(1).optional(),
+  stageRevision: z.number().int().nonnegative().optional(),
+  afterSeq: z.number().int().nonnegative().optional(),
+  deliveriesAfterSeq: z.number().int().nonnegative().optional(),
+  eventsAfterSeq: z.number().int().nonnegative().optional(),
+  limit: z.number().int().positive().max(500).optional(),
+  kind: CollaborationMessageKindSchema.optional(),
+  threadId: z.string().min(1).optional(),
+  branchId: z.string().min(1).optional(),
+  dispatchId: z.string().min(1).optional(),
+  assignmentId: z.string().min(1).optional(),
+  origin: CollaborationMessageOriginSchema.optional(),
+  includeLegacy: z.boolean().optional(),
+  recipientKey: z.string().min(1).optional(),
+  status: CollaborationDeliveryStatusSchema.optional(),
+  messageId: z.string().min(1).optional(),
+  autoImportLegacy: z.boolean().optional(),
+});
+export type TaskCollaborationSnapshotParams = z.infer<
+  typeof TaskCollaborationSnapshotParamsSchema
+>;
+export const TaskCollaborationSnapshotResultSchema = z.object({
+  taskId: z.string().min(1),
+  capability: CollaborationCapabilitySchema,
+  run: CollaborationRunSchema,
+  messages: z.array(CollaborationMessageSchema),
+  deliveries: z.array(CollaborationDeliverySchema),
+  events: z.array(CollaborationEventSchema),
+  nextSeq: z.number().int().nonnegative(),
+  deliveryNextSeq: z.number().int().nonnegative(),
+  eventNextSeq: z.number().int().nonnegative(),
+  hasMore: z.boolean(),
+  deliveriesHasMore: z.boolean(),
+  eventsHasMore: z.boolean(),
+  legacyImport: CollaborationLegacyImportResponseSchema.optional(),
+  legacyImportError: z.string().optional(),
+});
+export type TaskCollaborationSnapshotResult = z.infer<
+  typeof TaskCollaborationSnapshotResultSchema
+>;
+
+export const TaskCollaborationListParamsSchema = z.object({
+  taskId: z.string().min(1),
+  runId: z.string().min(1).optional(),
+  stageRevision: z.number().int().nonnegative().optional(),
+  view: z.enum(['messages', 'deliveries', 'inbox', 'events']).default('messages'),
+  afterSeq: z.number().int().nonnegative().optional(),
+  limit: z.number().int().positive().max(500).optional(),
+  kind: CollaborationMessageKindSchema.optional(),
+  threadId: z.string().min(1).optional(),
+  branchId: z.string().min(1).optional(),
+  dispatchId: z.string().min(1).optional(),
+  assignmentId: z.string().min(1).optional(),
+  origin: CollaborationMessageOriginSchema.optional(),
+  includeLegacy: z.boolean().optional(),
+  recipientKey: z.string().min(1).optional(),
+  status: CollaborationDeliveryStatusSchema.optional(),
+  messageId: z.string().min(1).optional(),
+  autoImportLegacy: z.boolean().optional(),
+});
+export type TaskCollaborationListParams = z.infer<typeof TaskCollaborationListParamsSchema>;
+export const TaskCollaborationListResultSchema = z.object({
+  taskId: z.string().min(1),
+  capability: CollaborationCapabilitySchema,
+  run: CollaborationRunSchema,
+  runId: z.string().min(1),
+  view: z.enum(['messages', 'deliveries', 'inbox', 'events']),
+  messages: z.array(CollaborationMessageSchema),
+  deliveries: z.array(CollaborationDeliverySchema),
+  events: z.array(CollaborationEventSchema),
+  nextSeq: z.number().int().nonnegative(),
+  hasMore: z.boolean(),
+  legacyImport: CollaborationLegacyImportResponseSchema.optional(),
+  legacyImportError: z.string().optional(),
+});
+export type TaskCollaborationListResult = z.infer<typeof TaskCollaborationListResultSchema>;
+
+export const TaskCollaborationSendParamsSchema = z.object({
+  taskId: z.string().min(1),
+  runId: z.string().min(1).optional(),
+  stageRevision: z.number().int().nonnegative().optional(),
+  actor: z.string().min(1).optional(),
+  requestId: z.string().min(1),
+  operation: z.string().min(1).optional(),
+  expectedStageRevision: z.number().int().nonnegative().optional(),
+  from: CollaborationSenderSchema.optional(),
+  to: CollaborationTargetSchema,
+  kind: CollaborationMessageKindSchema,
+  messageId: z.string().min(1).optional(),
+  threadId: z.string().min(1).optional(),
+  replyToId: z.string().min(1).optional(),
+  assignmentId: z.string().min(1).optional(),
+  dispatchId: z.string().min(1).optional(),
+  branchId: z.string().min(1).optional(),
+  subject: z.string().min(1),
+  body: z.string(),
+  typedPayload: CollaborationTypedPayloadSchema.optional(),
+  artifactRefs: z.array(CollaborationArtifactRefSchema).optional(),
+  metadata: z.record(z.unknown()).optional(),
+  createdAt: z.string().datetime().optional(),
+  autoImportLegacy: z.boolean().optional(),
+});
+export type TaskCollaborationSendParams = z.infer<typeof TaskCollaborationSendParamsSchema>;
+export const TaskCollaborationSendResultSchema = z.object({
+  taskId: z.string().min(1),
+  capability: CollaborationCapabilitySchema,
+  run: CollaborationRunSchema,
+  message: CollaborationMessageSchema,
+  deliveries: z.array(CollaborationDeliverySchema),
+  receipt: CollaborationCommandReceiptSchema,
+  replayed: z.boolean(),
+  legacyImport: CollaborationLegacyImportResponseSchema.optional(),
+  legacyImportError: z.string().optional(),
+});
+export type TaskCollaborationSendResult = z.infer<typeof TaskCollaborationSendResultSchema>;
+
+export const TaskCollaborationArtifactParamsSchema = z.object({
+  taskId: z.string().min(1),
+  runId: z.string().min(1).optional(),
+  stageRevision: z.number().int().nonnegative().optional(),
+  artifactId: z.string().min(1),
+  assignmentId: z.string().min(1).optional(),
+  dispatchId: z.string().min(1).optional(),
+  encoding: z.enum(['auto', 'utf8', 'base64']).optional(),
+});
+export type TaskCollaborationArtifactParams = z.infer<
+  typeof TaskCollaborationArtifactParamsSchema
+>;
+export const TaskCollaborationArtifactResultSchema = z.object({
+  taskId: z.string().min(1),
+  runId: z.string().min(1),
+  artifact: CollaborationArtifactSchema,
+  encoding: z.enum(['utf8', 'base64']),
+  content: z.string(),
+  byteLength: z.number().int().nonnegative(),
+});
+export type TaskCollaborationArtifactResult = z.infer<
+  typeof TaskCollaborationArtifactResultSchema
+>;
+
+// 5b-3. task.collaboration control plane (Stage 3: interactions / answers / gates / steering)
+export const Stage2CollabInteractionKindSchema = z.enum(['question', 'reply', 'steering', 'gate']);
+export type Stage2CollabInteractionKind = z.infer<typeof Stage2CollabInteractionKindSchema>;
+
+export const Stage2CollabInteractionStateSchema = z.enum([
+  'pending',
+  'claimed',
+  'acked',
+  'resolved',
+  'cancelled',
+  'expired',
+  'failed',
+  'unknown',
+]);
+export type Stage2CollabInteractionState = z.infer<typeof Stage2CollabInteractionStateSchema>;
+
+export const Stage2CollabDispatchStateSchema = z.enum([
+  'planned',
+  'dispatched',
+  'running',
+  'waiting_reply',
+  'waiting_gate',
+  'completed',
+  'failed',
+  'cancelled',
+  'unknown',
+]);
+export type Stage2CollabDispatchState = z.infer<typeof Stage2CollabDispatchStateSchema>;
+
+export const Stage2CollabArtifactRefSchema = z.object({
+  artifactId: z.string().min(1),
+  kind: z.string().min(1),
+  name: z.string().min(1),
+  path: z.string().min(1),
+  sha256: z.string().min(1),
+  bytes: z.number().int().nonnegative(),
+  mimeType: z.string().min(1),
+  createdAt: z.string().min(1),
+  messageId: z.string().min(1).optional(),
+});
+export type Stage2CollabArtifactRef = z.infer<typeof Stage2CollabArtifactRefSchema>;
+
+export const Stage2CollabHumanGateEntrySchema = z.object({
+  gateId: z.string().min(1),
+  kind: z.string().min(1),
+  status: z.enum(['pending', 'resolved', 'cancelled', 'expired']),
+  version: z.number().int().positive(),
+  createdAt: z.string().min(1),
+  resolvedAt: z.string().min(1).optional(),
+  decision: z.string().min(1).optional(),
+  responder: z.string().min(1).optional(),
+  instruction: z.string().optional(),
+  message: z.string().optional(),
+  options: z.array(z.string()),
+  branchId: z.string().min(1).optional(),
+  dispatchId: z.string().min(1).optional(),
+  assignmentId: z.string().min(1).optional(),
+  sourceMessageId: z.string().min(1).optional(),
+  assistanceRequestId: z.string().min(1),
+  replyMessageId: z.string().min(1).optional(),
+});
+export type Stage2CollabHumanGateEntry = z.infer<typeof Stage2CollabHumanGateEntrySchema>;
+
+export const Stage2CollabInteractionEntrySchema = z.object({
+  kind: Stage2CollabInteractionKindSchema,
+  state: Stage2CollabInteractionStateSchema,
+  seq: z.number().int().nonnegative(),
+  createdAt: z.string().min(1),
+  fromRole: z.string().min(1),
+  recipientKey: z.string().min(1).optional(),
+  messageId: z.string().min(1).optional(),
+  deliveryId: z.string().min(1).optional(),
+  turnId: z.string().min(1).optional(),
+  gateId: z.string().min(1).optional(),
+  threadId: z.string().min(1).optional(),
+  replyToMessageId: z.string().min(1).optional(),
+  branchId: z.string().min(1).optional(),
+  dispatchId: z.string().min(1).optional(),
+  assignmentId: z.string().min(1).optional(),
+  subject: z.string().optional(),
+  body: z.string(),
+  question: StudentQuestionPayloadSchema.optional(),
+  answer: QuestionAnswerPayloadSchema.optional(),
+  steering: HumanSteeringPayloadSchema.optional(),
+  resolution: HumanGateResolutionPayloadSchema.optional(),
+  gate: Stage2CollabHumanGateEntrySchema.optional(),
+  artifacts: z.array(Stage2CollabArtifactRefSchema),
+  metadata: z.record(z.unknown()),
+});
+export type Stage2CollabInteractionEntry = z.infer<typeof Stage2CollabInteractionEntrySchema>;
+
+export const TaskCollaborationInteractionsParamsSchema = z.object({
+  taskId: z.string().min(1),
+  runId: z.string().min(1).optional(),
+  stageRevision: z.number().int().nonnegative().optional(),
+  kinds: z.array(Stage2CollabInteractionKindSchema).min(1).optional(),
+  role: z.enum(['leader', 'student', 'human']).optional(),
+  branchId: z.string().min(1).optional(),
+  dispatchId: z.string().min(1).optional(),
+  afterSeq: z.number().int().nonnegative().optional(),
+  includeClosed: z.boolean().optional(),
+  limit: z.number().int().positive().max(500).optional(),
+  autoImportLegacy: z.boolean().optional(),
+});
+export type TaskCollaborationInteractionsParams = z.infer<
+  typeof TaskCollaborationInteractionsParamsSchema
+>;
+export const TaskCollaborationInteractionsResultSchema = z.object({
+  taskId: z.string().min(1),
+  capability: CollaborationCapabilitySchema,
+  run: CollaborationRunSchema,
+  interactions: z.array(Stage2CollabInteractionEntrySchema),
+  legacyImport: CollaborationLegacyImportResponseSchema.optional(),
+  legacyImportError: z.string().optional(),
+});
+export type TaskCollaborationInteractionsResult = z.infer<
+  typeof TaskCollaborationInteractionsResultSchema
+>;
+
+export const Stage2CollabAnswerReceiptSchema = z.object({
+  dispatchId: z.string().min(1),
+  branchId: z.string().min(1),
+  questionMessageId: z.string().min(1),
+  replyMessageId: z.string().min(1),
+  deliveryId: z.string().min(1).optional(),
+  questionDeliveryId: z.string().min(1).optional(),
+  questionAcked: z.boolean(),
+  resumed: z.boolean(),
+  state: Stage2CollabDispatchStateSchema,
+  replayed: z.boolean(),
+});
+export type Stage2CollabAnswerReceipt = z.infer<typeof Stage2CollabAnswerReceiptSchema>;
+
+export const TaskCollaborationAnswerQuestionParamsSchema = z.object({
+  taskId: z.string().min(1),
+  runId: z.string().min(1).optional(),
+  stageRevision: z.number().int().nonnegative().optional(),
+  questionMessageId: z.string().min(1),
+  dispatchId: z.string().min(1).optional(),
+  answer: z.string().min(1).max(16000),
+  requestId: z.string().min(1).optional(),
+});
+export type TaskCollaborationAnswerQuestionParams = z.infer<
+  typeof TaskCollaborationAnswerQuestionParamsSchema
+>;
+export const TaskCollaborationAnswerQuestionResultSchema = z.object({
+  taskId: z.string().min(1),
+  capability: CollaborationCapabilitySchema,
+  run: CollaborationRunSchema,
+  receipt: Stage2CollabAnswerReceiptSchema,
+});
+export type TaskCollaborationAnswerQuestionResult = z.infer<
+  typeof TaskCollaborationAnswerQuestionResultSchema
+>;
+
+export const Stage2CollabResolveGateReceiptSchema = z.object({
+  gateId: z.string().min(1),
+  decision: z.string().min(1),
+  responder: z.string().min(1),
+  version: z.number().int().nonnegative(),
+  status: z.enum(['resolved', 'already_resolved']),
+  won: z.boolean(),
+  replyMessageId: z.string().min(1).optional(),
+  dispatchId: z.string().min(1).optional(),
+  resumed: z.boolean(),
+  replayed: z.boolean(),
+});
+export type Stage2CollabResolveGateReceipt = z.infer<typeof Stage2CollabResolveGateReceiptSchema>;
+
+export const TaskCollaborationResolveGateParamsSchema = z
+  .object({
+    taskId: z.string().min(1),
+    runId: z.string().min(1).optional(),
+    stageRevision: z.number().int().nonnegative().optional(),
+    gateId: z.string().min(1),
+    decision: HumanGateDecisionSchema,
+    instruction: z.string().min(1).max(16000).optional(),
+    selectedAction: z.string().min(1).max(600).optional(),
+    message: z.string().min(1).max(4000).optional(),
+    expectedVersion: z.number().int().positive().optional(),
+    requestId: z.string().min(1).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (
+      value.decision === 'override_instruction' &&
+      (value.instruction === undefined || value.instruction.trim().length === 0)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['instruction'],
+        message: 'override_instruction requires a non-empty instruction',
+      });
+    }
+  });
+export type TaskCollaborationResolveGateParams = z.infer<
+  typeof TaskCollaborationResolveGateParamsSchema
+>;
+export const TaskCollaborationResolveGateResultSchema = z.object({
+  taskId: z.string().min(1),
+  capability: CollaborationCapabilitySchema,
+  run: CollaborationRunSchema,
+  receipt: Stage2CollabResolveGateReceiptSchema,
+  /** Authoritative gate record after the call (winning resolution included). */
+  gate: CollaborationGateSchema.optional(),
+  /**
+   * True when the durable resolution was also handed to a live in-memory human
+   * assistance wait (the running strategy woke up because of this call).
+   */
+  assistanceResolved: z.boolean(),
+});
+export type TaskCollaborationResolveGateResult = z.infer<
+  typeof TaskCollaborationResolveGateResultSchema
+>;
+
+export const Stage2CollabSteeringReceiptSchema = z.object({
+  messageId: z.string().min(1),
+  deliveryId: z.string().min(1).optional(),
+  recipientKey: z.string().min(1),
+  targetRole: z.enum(['leader', 'student']),
+  branchId: z.string().min(1).optional(),
+  dispatchId: z.string().min(1).optional(),
+  state: Stage2CollabInteractionStateSchema,
+  replayed: z.boolean(),
+});
+export type Stage2CollabSteeringReceipt = z.infer<typeof Stage2CollabSteeringReceiptSchema>;
+
+export const TaskCollaborationPostSteeringParamsSchema = z
+  .object({
+    taskId: z.string().min(1),
+    runId: z.string().min(1).optional(),
+    stageRevision: z.number().int().nonnegative().optional(),
+    instruction: z.string().min(1).max(16000),
+    targetRole: z.enum(['leader', 'student']).default('leader'),
+    branchId: z.string().min(1).optional(),
+    dispatchId: z.string().min(1).optional(),
+    gateId: z.string().min(1).optional(),
+    requestId: z.string().min(1).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.instruction.trim().length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['instruction'],
+        message: 'steering requires a non-empty instruction',
+      });
+    }
+    if (value.targetRole === 'student' && value.branchId === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['branchId'],
+        message: 'Steering a Student requires an explicit branchId (never broadcast)',
+      });
+    }
+  });
+export type TaskCollaborationPostSteeringParams = z.infer<
+  typeof TaskCollaborationPostSteeringParamsSchema
+>;
+export const TaskCollaborationPostSteeringResultSchema = z.object({
+  taskId: z.string().min(1),
+  capability: CollaborationCapabilitySchema,
+  run: CollaborationRunSchema,
+  receipt: Stage2CollabSteeringReceiptSchema,
+});
+export type TaskCollaborationPostSteeringResult = z.infer<
+  typeof TaskCollaborationPostSteeringResultSchema
+>;
 
 // 5c. hardware mechanisms KB
 export const RagMechanismsListParamsSchema = z.object({
@@ -502,6 +993,18 @@ export const TaskStage1FreezeResultSchema = z.object({
   frozenDir: z.string().min(1),
   manifestSha256: z.string().min(1),
   checkpoint: TaskCheckpointSchema,
+});
+
+// 9b. task.stage1.reopen
+export const TaskStage1ReopenParamsSchema = z.object({
+  taskId: z.string().min(1),
+  reason: z.string().min(1).optional(),
+});
+export const TaskStage1ReopenResultSchema = z.object({
+  taskId: z.string().min(1),
+  checkpoint: TaskCheckpointSchema,
+  reopenedFromState: TaskLifecycleStateSchema,
+  archivedDirs: z.array(z.string()),
 });
 
 // 10. task.run
@@ -836,7 +1339,7 @@ export const SessionSendMessageParamsSchema = z.object({
 });
 export const SessionSendMessageResultSchema = z.object({
   accepted: z.literal(true),
-  mode: z.enum(['steered', 'resumed_turn', 'restarted_with_message']),
+  mode: z.enum(['steered', 'resumed_turn', 'restarted_with_message', 'control_command']),
   session: ManagedSessionRecordSchema,
 });
 
@@ -1002,6 +1505,26 @@ export const EventAgentMessageNotificationSchema = z.object({
   }),
 });
 
+export const EventCollaborationNotificationSchema = z.object({
+  jsonrpc: z.literal('2.0'),
+  method: z.literal(NOTIFICATION_METHODS.EVENT_COLLABORATION),
+  params: z.object({
+    taskId: z.string().min(1),
+    runId: z.string().min(1),
+    stageRevision: z.number().int().nonnegative(),
+    event: CollaborationEventSchema,
+    message: CollaborationMessageSchema.optional(),
+    deliveries: z.array(CollaborationDeliverySchema).optional(),
+    delivery: CollaborationDeliverySchema.optional(),
+    artifact: CollaborationArtifactSchema.optional(),
+    gate: CollaborationGateSchema.optional(),
+    dispatch: CollaborationDispatchAttemptSchema.optional(),
+  }),
+});
+export type EventCollaborationNotificationParams = z.infer<
+  typeof EventCollaborationNotificationSchema
+>['params'];
+
 export const DaemonNotificationSchema = z.discriminatedUnion('method', [
   EventWorkflowNotificationSchema,
   EventSessionNotificationSchema,
@@ -1010,6 +1533,7 @@ export const DaemonNotificationSchema = z.discriminatedUnion('method', [
   EventAssistanceResolvedNotificationSchema,
   EventCoordinatorBriefingNotificationSchema,
   EventAgentMessageNotificationSchema,
+  EventCollaborationNotificationSchema,
 ]);
 
 export type DaemonNotification = z.infer<typeof DaemonNotificationSchema>;
@@ -1018,7 +1542,230 @@ export type DaemonNotification = z.infer<typeof DaemonNotificationSchema>;
 // Method Contract Registry Map (for validation and desktop RPC client typing)
 // ---------------------------------------------------------------------------
 
-export const RPC_METHOD_SCHEMAS = {
+export interface RpcMethodSchemaMap {
+  'system.health': {
+    params: typeof SystemHealthParamsSchema;
+    result: typeof SystemHealthResultSchema;
+  };
+  'system.info': {
+    params: typeof SystemInfoParamsSchema;
+    result: typeof SystemInfoResultSchema;
+  };
+  'system.refreshHarnesses': {
+    params: typeof SystemRefreshHarnessesParamsSchema;
+    result: typeof SystemRefreshHarnessesResultSchema;
+  };
+  'system.listDirectories': {
+    params: typeof SystemListDirectoriesParamsSchema;
+    result: typeof SystemListDirectoriesResultSchema;
+  };
+  'system.pickDirectory': {
+    params: typeof SystemPickDirectoryParamsSchema;
+    result: typeof SystemPickDirectoryResultSchema;
+  };
+  'task.list': {
+    params: typeof TaskListParamsSchema;
+    result: typeof TaskListResultSchema;
+  };
+  'task.get': {
+    params: typeof TaskGetParamsSchema;
+    result: typeof TaskGetResultSchema;
+  };
+  'task.create': {
+    params: typeof TaskCreateParamsSchema;
+    result: typeof TaskCreateResultSchema;
+  };
+  'task.updateRoleBinding': {
+    params: typeof TaskUpdateRoleBindingParamsSchema;
+    result: typeof TaskUpdateRoleBindingResultSchema;
+  };
+  'task.comms.list': {
+    params: typeof TaskCommsListParamsSchema;
+    result: typeof TaskCommsListResultSchema;
+  };
+  'task.comms.send': {
+    params: typeof TaskCommsSendParamsSchema;
+    result: typeof TaskCommsSendResultSchema;
+  };
+  'task.collaboration.snapshot': {
+    params: typeof TaskCollaborationSnapshotParamsSchema;
+    result: typeof TaskCollaborationSnapshotResultSchema;
+  };
+  'task.collaboration.list': {
+    params: typeof TaskCollaborationListParamsSchema;
+    result: typeof TaskCollaborationListResultSchema;
+  };
+  'task.collaboration.send': {
+    params: typeof TaskCollaborationSendParamsSchema;
+    result: typeof TaskCollaborationSendResultSchema;
+  };
+  'task.collaboration.artifact': {
+    params: typeof TaskCollaborationArtifactParamsSchema;
+    result: typeof TaskCollaborationArtifactResultSchema;
+  };
+  'task.collaboration.interactions': {
+    params: typeof TaskCollaborationInteractionsParamsSchema;
+    result: typeof TaskCollaborationInteractionsResultSchema;
+  };
+  'task.collaboration.answerQuestion': {
+    params: typeof TaskCollaborationAnswerQuestionParamsSchema;
+    result: typeof TaskCollaborationAnswerQuestionResultSchema;
+  };
+  'task.collaboration.resolveGate': {
+    params: typeof TaskCollaborationResolveGateParamsSchema;
+    result: typeof TaskCollaborationResolveGateResultSchema;
+  };
+  'task.collaboration.postSteering': {
+    params: typeof TaskCollaborationPostSteeringParamsSchema;
+    result: typeof TaskCollaborationPostSteeringResultSchema;
+  };
+  'rag.mechanisms.list': {
+    params: typeof RagMechanismsListParamsSchema;
+    result: typeof RagMechanismsListResultSchema;
+  };
+  'rag.mechanisms.override': {
+    params: typeof RagMechanismsOverrideParamsSchema;
+    result: typeof RagMechanismsOverrideResultSchema;
+  };
+  'task.events': {
+    params: typeof TaskEventsParamsSchema;
+    result: typeof TaskEventsResultSchema;
+  };
+  'task.stage1.run': {
+    params: typeof TaskStage1RunParamsSchema;
+    result: typeof TaskStage1RunResultSchema;
+  };
+  'task.stage1.revise': {
+    params: typeof TaskStage1ReviseParamsSchema;
+    result: typeof TaskStage1ReviseResultSchema;
+  };
+  'task.stage1.freeze': {
+    params: typeof TaskStage1FreezeParamsSchema;
+    result: typeof TaskStage1FreezeResultSchema;
+  };
+  'task.stage1.reopen': {
+    params: typeof TaskStage1ReopenParamsSchema;
+    result: typeof TaskStage1ReopenResultSchema;
+  };
+  'task.run': {
+    params: typeof TaskRunParamsSchema;
+    result: typeof TaskRunResultSchema;
+  };
+  'task.interrupt': {
+    params: typeof TaskInterruptParamsSchema;
+    result: typeof TaskInterruptResultSchema;
+  };
+  'task.recover': {
+    params: typeof TaskRecoverParamsSchema;
+    result: typeof TaskRecoverResultSchema;
+  };
+  'task.steer': {
+    params: typeof TaskSteerParamsSchema;
+    result: typeof TaskSteerResultSchema;
+  };
+  'human.respondAssistance': {
+    params: typeof HumanRespondAssistanceParamsSchema;
+    result: typeof HumanRespondAssistanceResultSchema;
+  };
+  'task.stage2.branches': {
+    params: typeof TaskStage2BranchesParamsSchema;
+    result: typeof TaskStage2BranchesResultSchema;
+  };
+  'task.stage2.diff': {
+    params: typeof TaskStage2DiffParamsSchema;
+    result: typeof TaskStage2DiffResultSchema;
+  };
+  'task.stage2.fileDiff': {
+    params: typeof TaskStage2FileDiffParamsSchema;
+    result: typeof TaskStage2FileDiffResultSchema;
+  };
+  'task.stage2.state': {
+    params: typeof TaskStage2StateParamsSchema;
+    result: typeof TaskStage2StateResultSchema;
+  };
+  'task.fs.listDir': {
+    params: typeof TaskFsListDirParamsSchema;
+    result: typeof TaskFsListDirResultSchema;
+  };
+  'task.fs.searchFiles': {
+    params: typeof TaskFsSearchFilesParamsSchema;
+    result: typeof TaskFsSearchFilesResultSchema;
+  };
+  'task.fs.readFile': {
+    params: typeof TaskFsReadFileParamsSchema;
+    result: typeof TaskFsReadFileResultSchema;
+  };
+  'task.fs.writeFile': {
+    params: typeof TaskFsWriteFileParamsSchema;
+    result: typeof TaskFsWriteFileResultSchema;
+  };
+  'task.delivery.inspect': {
+    params: typeof TaskDeliveryInspectParamsSchema;
+    result: typeof TaskDeliveryInspectResultSchema;
+  };
+  'task.delivery.export': {
+    params: typeof TaskDeliveryExportParamsSchema;
+    result: typeof TaskDeliveryExportResultSchema;
+  };
+  'session.list': {
+    params: typeof SessionListParamsSchema;
+    result: typeof SessionListResultSchema;
+  };
+  'session.getTranscript': {
+    params: typeof SessionGetTranscriptParamsSchema;
+    result: typeof SessionGetTranscriptResultSchema;
+  };
+  'session.sendMessage': {
+    params: typeof SessionSendMessageParamsSchema;
+    result: typeof SessionSendMessageResultSchema;
+  };
+  'session.steer': {
+    params: typeof SessionSteerParamsSchema;
+    result: typeof SessionSteerResultSchema;
+  };
+  'session.abort': {
+    params: typeof SessionAbortParamsSchema;
+    result: typeof SessionAbortResultSchema;
+  };
+  'session.respondRequest': {
+    params: typeof SessionRespondRequestParamsSchema;
+    result: typeof SessionRespondRequestResultSchema;
+  };
+  'session.handoffToUser': {
+    params: typeof SessionHandoffToUserParamsSchema;
+    result: typeof SessionHandoffToUserResultSchema;
+  };
+  'session.reclaimFromUser': {
+    params: typeof SessionReclaimFromUserParamsSchema;
+    result: typeof SessionReclaimFromUserResultSchema;
+  };
+  'rag.query': {
+    params: typeof RagQueryParamsSchema;
+    result: typeof RagQueryResultSchema;
+  };
+  'rag.stats': {
+    params: typeof RagStatsParamsSchema;
+    result: typeof RagStatsResultSchema;
+  };
+  'coordinator.listBriefings': {
+    params: typeof CoordinatorListBriefingsParamsSchema;
+    result: typeof CoordinatorListBriefingsResultSchema;
+  };
+  'coordinator.requestBriefing': {
+    params: typeof CoordinatorRequestBriefingParamsSchema;
+    result: typeof CoordinatorRequestBriefingResultSchema;
+  };
+  'subscribe.task': {
+    params: typeof SubscribeTaskParamsSchema;
+    result: typeof SubscribeTaskResultSchema;
+  };
+  'unsubscribe.task': {
+    params: typeof UnsubscribeTaskParamsSchema;
+    result: typeof UnsubscribeTaskResultSchema;
+  };
+}
+
+export const RPC_METHOD_SCHEMAS: RpcMethodSchemaMap = {
   [RPC_METHODS.SYSTEM_HEALTH]: {
     params: SystemHealthParamsSchema,
     result: SystemHealthResultSchema,
@@ -1063,6 +1810,38 @@ export const RPC_METHOD_SCHEMAS = {
     params: TaskCommsSendParamsSchema,
     result: TaskCommsSendResultSchema,
   },
+  [RPC_METHODS.TASK_COLLABORATION_SNAPSHOT]: {
+    params: TaskCollaborationSnapshotParamsSchema,
+    result: TaskCollaborationSnapshotResultSchema,
+  },
+  [RPC_METHODS.TASK_COLLABORATION_LIST]: {
+    params: TaskCollaborationListParamsSchema,
+    result: TaskCollaborationListResultSchema,
+  },
+  [RPC_METHODS.TASK_COLLABORATION_SEND]: {
+    params: TaskCollaborationSendParamsSchema,
+    result: TaskCollaborationSendResultSchema,
+  },
+  [RPC_METHODS.TASK_COLLABORATION_ARTIFACT]: {
+    params: TaskCollaborationArtifactParamsSchema,
+    result: TaskCollaborationArtifactResultSchema,
+  },
+  [RPC_METHODS.TASK_COLLABORATION_INTERACTIONS]: {
+    params: TaskCollaborationInteractionsParamsSchema,
+    result: TaskCollaborationInteractionsResultSchema,
+  },
+  [RPC_METHODS.TASK_COLLABORATION_ANSWER_QUESTION]: {
+    params: TaskCollaborationAnswerQuestionParamsSchema,
+    result: TaskCollaborationAnswerQuestionResultSchema,
+  },
+  [RPC_METHODS.TASK_COLLABORATION_RESOLVE_GATE]: {
+    params: TaskCollaborationResolveGateParamsSchema,
+    result: TaskCollaborationResolveGateResultSchema,
+  },
+  [RPC_METHODS.TASK_COLLABORATION_POST_STEERING]: {
+    params: TaskCollaborationPostSteeringParamsSchema,
+    result: TaskCollaborationPostSteeringResultSchema,
+  },
   [RPC_METHODS.RAG_MECHANISMS_LIST]: {
     params: RagMechanismsListParamsSchema,
     result: RagMechanismsListResultSchema,
@@ -1086,6 +1865,10 @@ export const RPC_METHOD_SCHEMAS = {
   [RPC_METHODS.TASK_STAGE1_FREEZE]: {
     params: TaskStage1FreezeParamsSchema,
     result: TaskStage1FreezeResultSchema,
+  },
+  [RPC_METHODS.TASK_STAGE1_REOPEN]: {
+    params: TaskStage1ReopenParamsSchema,
+    result: TaskStage1ReopenResultSchema,
   },
   [RPC_METHODS.TASK_RUN]: {
     params: TaskRunParamsSchema,
@@ -1205,7 +1988,6 @@ export const RPC_METHOD_SCHEMAS = {
   },
 } as const;
 
-export type RpcMethodSchemaMap = typeof RPC_METHOD_SCHEMAS;
 
 export type RpcMethodParams<M extends RpcMethod> = z.input<RpcMethodSchemaMap[M]['params']>;
 export type RpcMethodResult<M extends RpcMethod> = z.infer<RpcMethodSchemaMap[M]['result']>;

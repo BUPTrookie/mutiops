@@ -880,6 +880,9 @@ export class RealCANNToolchainRunner implements AscendToolchainPort {
       contract: params.contract,
       manifest: params.manifest,
       npuArch: this.npuArch,
+      // Mirror the ssh-cann runner: prefer --npu-soc=<soc> over --npu-arch so the
+      // kernel ISA matches the actual chip (e.g. Ascend910B3), not a guessed arch.
+      npuSoc: this.socVersion,
     });
 
     const env = this.buildBaseEnv();

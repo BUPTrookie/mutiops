@@ -2620,7 +2620,7 @@ int main(int argc, char** argv) {
 `;
 }
 
-function buildPythonDtypeAndTensorHelpers(): string {
+export function buildPythonDtypeAndTensorHelpers(): string {
   return `def _dtype_from_name(name: str) -> torch.dtype:
     mapping = {
         "FP16": torch.float16,
@@ -3646,6 +3646,7 @@ export function buildA5StreamSyncBenchScript(
 
 import argparse
 import ctypes
+import hashlib
 import json
 import math
 import statistics

@@ -2,7 +2,6 @@ import { CheckCircle2, Download, FolderOpen, ShieldAlert } from 'lucide-react';
 import { useState } from 'react';
 import { isElectronEnv, openLocalPath } from '../lib/desktop-bridge';
 import {
-  formatDurationMs,
   formatLatencyUs,
   formatPct,
   formatSci,
@@ -12,13 +11,11 @@ import type {
   TaskDeliveryExportResult,
   TaskDeliveryInspectResult,
   TaskGetResult,
-  WorkflowEventEnvelope,
 } from '../lib/rpc-client';
 
 export interface Stage3DeliveryPanelProps {
   task: TaskGetResult;
   delivery?: TaskDeliveryInspectResult;
-  events: WorkflowEventEnvelope[];
   busyAction: string | null;
   onExportDelivery: (targetDir: string, overwrite: boolean) => Promise<TaskDeliveryExportResult>;
 }
@@ -26,7 +23,6 @@ export interface Stage3DeliveryPanelProps {
 export function Stage3DeliveryPanel({
   task,
   delivery,
-  events,
   busyAction,
   onExportDelivery,
 }: Stage3DeliveryPanelProps) {
@@ -36,16 +32,6 @@ export function Stage3DeliveryPanel({
   const [exportError, setExportError] = useState<string | null>(null);
 
   const report = delivery?.report ?? task.deliveryReport;
-
-  const rejectionEvents = events
-    .filter(
-      (ev) =>
-        ev.type === 'stage3.gate_result' &&
-        ev.payload &&
-        typeof ev.payload === 'object' &&
-        (ev.payload as { passed?: boolean }).passed === false,
-    )
-    .reverse();
 
   const handleExport = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,6 +45,56 @@ export function Stage3DeliveryPanel({
     }
   };
 
+  const checks = report
+    ? [
+        {
+          id: 'accuracy',
+          label: '精度',
+          passed: report.accuracy.passed,
+          detail: `${report.accuracy.cases.length} 个用例 · maxRel ${formatSci(
+            report.accuracy.worstMaxRelError,
+          )} · RMSE ${formatSci(report.accuracy.worstRmse)}`,
+        },
+        {
+          id: 'performance',
+          label: '性能',
+          passed: report.perfTargetMet,
+          detail: `${formatLatencyUs(report.streamTiming.medianLatencyUs)} · ${formatSpeedup(
+            report.roofline.speedup,
+          )} · η ${formatPct(report.roofline.etaHw)}`,
+        },
+        {
+          id: 'memory',
+          label: '内存',
+          passed: report.sanitizer.zeroError,
+          detail:
+            report.sanitizer.issueCount === 0
+              ? 'msSanitizer 0 异常'
+              : `msSanitizer ${report.sanitizer.issueCount} 处异常`,
+        },
+        {
+          id: 'semantic',
+          label: '语义',
+          passed: report.semanticAudit.verdict === 'pass',
+          detail:
+            report.semanticAudit.verdict === 'pass'
+              ? '独立语义审计无违规'
+              : `发现 ${report.semanticAudit.violations.length} 处违规`,
+        },
+      ]
+    : [];
+  const allPassed = checks.length > 0 && checks.every((c) => c.passed);
+  const failures = report
+    ? [
+        ...report.sanitizer.issues.map(
+          (issue) => `[内存/${issue.kind}] ${issue.message}`,
+        ),
+        ...report.semanticAudit.violations.map(
+          (v) => `[语义/${v.rule}] ${v.file}: ${v.explanation}`,
+        ),
+      ]
+    : [];
+
   return (
     <div className="stage-stack">
       {!report ? (
@@ -69,26 +105,16 @@ export function Stage3DeliveryPanel({
         </div>
       ) : (
         <>
-          {/* Gate Summary Strip */}
           <div className="status-strip">
             <div className="status-strip-info">
-              <span
-                className={`badge ${
-                  report.cleanBuild.passed && report.accuracy.passed && report.sanitizer.zeroError
-                    ? 'tone-emerald'
-                    : 'tone-rose'
-                }`}
-              >
-                Clean Build {report.cleanBuild.passed ? 'PASS' : 'FAIL'}
-              </span>
-              <span className={`badge ${report.sanitizer.zeroError ? 'tone-emerald' : 'tone-rose'}`}>
-                msSanitizer {report.sanitizer.issueCount} 异常
-              </span>
-              <span className="mono" style={{ fontWeight: 600 }}>
-                {formatLatencyUs(report.streamTiming.medianLatencyUs)}
-              </span>
-              <span className="mono text-secondary">
-                {formatSpeedup(report.roofline.speedup)} · η {formatPct(report.roofline.etaHw)}
+              <span style={{ fontWeight: 600, color: '#0d0d0d' }}>复验结论</span>
+              <span className={`badge ${allPassed ? 'tone-emerald' : 'tone-rose'}`}>
+                {allPassed ? (
+                  <CheckCircle2 size={12} />
+                ) : (
+                  <ShieldAlert size={12} />
+                )}
+                {allPassed ? '四项检查全部通过' : '存在未达标项'}
               </span>
             </div>
 
@@ -97,122 +123,45 @@ export function Stage3DeliveryPanel({
             </span>
           </div>
 
-          {/* Accuracy Cases Table */}
-          <section className="section-block">
-            <div className="section-head">
-              <h3>精度门禁用例 ({report.accuracy.cases.length})</h3>
-              <span className="mono text-muted" style={{ fontSize: 11.5 }}>
-                maxRel {formatSci(report.accuracy.worstMaxRelError)} · RMSE{' '}
-                {formatSci(report.accuracy.worstRmse)} · |EB| {formatSci(report.accuracy.worstAbsErrorBalance)}
-              </span>
-            </div>
-
-            <div className="table-scroll-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>用例</th>
-                    <th>结果</th>
-                    <th>MaxRelErr</th>
-                    <th>RMSE</th>
-                    <th>EB</th>
+          <div className="table-scroll-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>检查项</th>
+                  <th>结论</th>
+                  <th>关键指标</th>
+                </tr>
+              </thead>
+              <tbody>
+                {checks.map((check) => (
+                  <tr key={check.id}>
+                    <td style={{ fontWeight: 600 }}>{check.label}</td>
+                    <td>
+                      <span
+                        className={`badge ${check.passed ? 'tone-emerald' : 'tone-rose'}`}
+                      >
+                        {check.passed ? '达标' : '未达标'}
+                      </span>
+                    </td>
+                    <td className="mono" style={{ fontSize: 11.5 }}>
+                      {check.detail}
+                    </td>
                   </tr>
-                </thead>
-                <tbody>
-                  {report.accuracy.cases.map((c) => (
-                    <tr key={c.caseId}>
-                      <td className="mono">{c.caseId}</td>
-                      <td>
-                        <span className={`badge ${c.passed ? 'tone-emerald' : 'tone-rose'}`}>
-                          {c.passed ? 'PASS' : 'FAIL'}
-                        </span>
-                      </td>
-                      <td className="mono">{formatSci(c.maxRelError)}</td>
-                      <td className="mono">{formatSci(c.rmse)}</td>
-                      <td className="mono">{formatSci(c.errorBalance)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
-
-          {/* Semantic Audit Conclusion */}
-          <section className="section-block">
-            <div className="section-head">
-              <h3>
-                {report.semanticAudit.verdict === 'pass' ? (
-                  <CheckCircle2 size={14} color="#047857" />
-                ) : (
-                  <ShieldAlert size={14} color="#b91c1c" />
-                )}
-                独立语义审计结论
-              </h3>
-              <span
-                className={`badge ${
-                  report.semanticAudit.verdict === 'pass' ? 'tone-emerald' : 'tone-rose'
-                }`}
-              >
-                {report.semanticAudit.verdict.toUpperCase()}
-              </span>
-            </div>
-
-            <p style={{ margin: '0 0 8px', fontSize: 13, color: '#0d0d0d', lineHeight: 1.6 }}>
-              {report.semanticAudit.summary}
-            </p>
-
-            <div className="inline-metrics mono" style={{ marginBottom: 8 }}>
-              <span>
-                Roofline: {report.roofline.regime} (AI={report.roofline.operationalIntensity.toFixed(2)})
-              </span>
-              <span>
-                Build: {formatDurationMs(report.cleanBuild.durationMs)} · {report.environment.npuDeviceName}
-              </span>
-              {report.semanticAudit.checkedFiles && (
-                <span>审计文件 {report.semanticAudit.checkedFiles.length} 个</span>
-              )}
-            </div>
-
-            {report.semanticAudit.violations.length > 0 && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {report.semanticAudit.violations.map((v, i) => (
-                  <div key={i} className="banner-error mono">
-                    [{v.rule}] {v.file}: {v.explanation}
-                  </div>
                 ))}
-              </div>
-            )}
-          </section>
-        </>
-      )}
-
-      {/* Collapsible Rejection Diagnostic History */}
-      {(task.checkpoint.latestRejection || rejectionEvents.length > 0) && (
-        <details className="clean-details">
-          <summary>
-            <span>退回诊断记录 ({rejectionEvents.length || 1})</span>
-            {task.checkpoint.latestRejection && (
-              <span className="mono" style={{ color: '#b91c1c' }}>
-                {task.checkpoint.latestRejection.failedGates.join(', ')}
-              </span>
-            )}
-          </summary>
-          <div className="clean-details-body">
-            {task.checkpoint.latestRejection && (
-              <div style={{ marginBottom: 8 }}>
-                <div className="mono" style={{ fontSize: 12, fontWeight: 600, color: '#b91c1c', marginBottom: 4 }}>
-                  Attempt #{task.checkpoint.latestRejection.attempt} ·{' '}
-                  {task.checkpoint.latestRejection.candidateRef}
-                </div>
-                {task.checkpoint.latestRejection.deterministicFindings.buildErrorSummary && (
-                  <pre className="code-block" style={{ maxHeight: 140 }}>
-                    {task.checkpoint.latestRejection.deterministicFindings.buildErrorSummary}
-                  </pre>
-                )}
-              </div>
-            )}
+              </tbody>
+            </table>
           </div>
-        </details>
+
+          {failures.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {failures.map((line, idx) => (
+                <div key={idx} className="banner-error mono">
+                  {line}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
       )}
 
       {/* Export Delivery */}

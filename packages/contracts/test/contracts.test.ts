@@ -77,6 +77,13 @@ describe('states & workflow FSM', () => {
     expect(canTransition('S4_INTERRUPTED', 'S6_VERIFYING')).toBe(true);
     expect(canTransition('S3_SELF_ITERATING', 'S8_BUDGET_STOP')).toBe(true);
     expect(canTransition('S6_VERIFYING', 'S8_BUDGET_STOP')).toBe(true);
+    // Stage 1 can be reopened for spec revision from every non-terminal active state
+    expect(canTransition('S2_SPEC_FROZEN', 'S1_SPEC_DESIGNING')).toBe(true);
+    expect(canTransition('S3_SELF_ITERATING', 'S1_SPEC_DESIGNING')).toBe(true);
+    expect(canTransition('S5_REJECTED_REWORK', 'S1_SPEC_DESIGNING')).toBe(true);
+    expect(canTransition('S6_VERIFYING', 'S1_SPEC_DESIGNING')).toBe(true);
+    expect(canTransition('S7_DELIVERED', 'S1_SPEC_DESIGNING')).toBe(false);
+    expect(canTransition('S8_BUDGET_STOP', 'S1_SPEC_DESIGNING')).toBe(false);
 
     // Illegal transitions: bypassing freeze, jumping from S4 to S2/S7, leaving terminal states
     expect(canTransition('S1_SPEC_DESIGNING', 'S3_SELF_ITERATING')).toBe(false);
@@ -1096,7 +1103,13 @@ describe('verification evidence contract (G1)', () => {
       },
     });
     expect(evidence.accuracy?.executedCaseIds).toEqual(['c0', 'c1']);
-    expect(VerificationStatusSchema.options).toEqual(['passed', 'failed', 'skipped', 'unavailable']);
+    expect(VerificationStatusSchema.options).toEqual([
+      'passed',
+      'failed',
+      'skipped',
+      'unavailable',
+      'not_applicable',
+    ]);
     expect(RejectionGateSchema.options).toContain('profiling');
     expect(RejectionGateSchema.options).toContain('verification_evidence');
 
@@ -1131,6 +1144,33 @@ describe('RAG lineage and effect labels (G4)', () => {
       confidence: EFFECT_CONFIDENCE.conflicting,
     });
     expect(deriveEffectLabel({})).toEqual({});
+  });
+
+  it('parses coordinator.feedback Stage 2 domain events with defaults', () => {
+    const parsed = Stage2DomainEventSchema.parse({
+      kind: 'coordinator.feedback',
+      feedbackId: 'fb-test-1',
+      fromRole: 'stage2_subagent',
+      category: 'test_manifest',
+      summary: 'Test manifest output shapes are misaligned with T',
+      details: 'qr must be [T, 1280], swa [T, 512], q [T, 64, 512]',
+      suggestedActions: ['Reopen Stage 1 and add explicit outputShapes'],
+    });
+    expect(parsed.kind).toBe('coordinator.feedback');
+    if (parsed.kind === 'coordinator.feedback') {
+      expect(parsed.blocking).toBe(true);
+      expect(parsed.fromRole).toBe('stage2_subagent');
+      expect(parsed.suggestedActions).toEqual(['Reopen Stage 1 and add explicit outputShapes']);
+    }
+    expect(
+      Stage2DomainEventSchema.safeParse({
+        kind: 'coordinator.feedback',
+        feedbackId: 'fb-bad',
+        fromRole: 'stage2_leader',
+        category: 'test_manifest',
+        summary: '',
+      }).success,
+    ).toBe(false);
   });
 
   it('accepts legacy documents without lineage and parses optional matchState', async () => {

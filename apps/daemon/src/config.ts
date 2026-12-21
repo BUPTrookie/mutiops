@@ -49,6 +49,16 @@ export const CannOptionsSchema = z.object({
 
 export type CannOptions = z.infer<typeof CannOptionsSchema>;
 
+export const LanguageRuntimeConfigSchema = z.object({
+  envScript: z.string().min(1).optional(),
+  pythonBin: z.string().min(1).optional(),
+  env: z.record(z.string()).optional(),
+  extraPythonPath: z.array(z.string().min(1)).optional(),
+  workerIsolationCommand: z.array(z.string().min(1)).optional(),
+});
+
+export type LanguageRuntimeConfig = z.infer<typeof LanguageRuntimeConfigSchema>;
+
 export const SshCannOptionsSchema = z.object({
   sshTarget: z.string().min(1),
   remoteWorkRoot: z.string().min(1).optional(),
@@ -64,6 +74,8 @@ export const SshCannOptionsSchema = z.object({
   sshOptions: z.array(z.string()).optional(),
   workerIsolationCommand: z.array(z.string().min(1)).optional(),
   legacyAbiV1: z.boolean().optional(),
+  /** Per-runtime overrides keyed by `runtimeProfileId` (or kernel language id). */
+  languageRuntimes: z.record(LanguageRuntimeConfigSchema).optional(),
 });
 
 export type SshCannOptions = z.infer<typeof SshCannOptionsSchema>;

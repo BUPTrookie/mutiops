@@ -5,7 +5,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   computeRooflineMetrics,
+  BaselineBenchmarkResultSchema,
   type AccuracyResult,
+  type BaselineBenchmarkResult,
+  type BaselineRevision,
   type BinaryInspectionResult,
   type FidelityRung,
   type FrozenSpecContract,
@@ -15,6 +18,24 @@ import {
   type SealedRef,
   type VerificationEvidence,
 } from '@multiops/contracts';
+import {
+  getKernelLanguage,
+  resolveKernelEntryPoint,
+} from '@multiops/kernel-language';
+import {
+  buildPythonCallableVerifyScript,
+  buildPythonCallableWorkerScript,
+  computePythonSourceSha256,
+  isPythonCallableContract,
+  resolvePythonEntryPoint,
+} from './python-invocation.js';
+import {
+  buildPythonBaselineBenchScript,
+  buildPythonPairedBenchScript,
+  buildPythonSealedBundleFromDir,
+  extractPythonSealedBundleToDir,
+  readPythonSealedBundle,
+} from './python-baseline-harness.js';
 import { z } from 'zod';
 import {
   extractExecutedCaseIds,
@@ -61,6 +82,7 @@ import type {
   InitProjectResult,
   ProfileRequest,
   ProfileResult,
+  RuntimeBaselineSpec,
   VerifyRequest,
   VerifyResult,
 } from './ports.js';
@@ -86,6 +108,35 @@ extern "C" __global__ __aicore__ void ${snakeName}_kernel(
     GM_ADDR x, GM_ADDR y, GM_ADDR z, GM_ADDR workspace, GM_ADDR tiling) {
   (void)x; (void)y; (void)z; (void)workspace; (void)tiling;
 }
+`;
+}
+
+function buildPythonKernelSkeleton(params: {
+  languageId: string;
+  operatorName: string;
+  snakeName: string;
+  entrySymbol: string;
+}): string {
+  const tilelangImports =
+    params.languageId === 'tilelang'
+      ? `import tilelang\nimport tilelang.language as T\n`
+      : '';
+  return `"""MultiOps ${params.languageId} kernel entry point for ${params.operatorName}.
+
+Contract: ${params.entrySymbol}(inputs, outputs, attrs, *, stream=None) -> None
+- inputs/outputs are pre-allocated torch NPU tensors on the current device
+- stream is the integer handle from torch.npu.current_stream().npu_stream (or None)
+"""
+
+import torch
+
+${tilelangImports}
+# [PLACEHOLDER: m0_kernel_architecture]
+def ${params.entrySymbol}(inputs, outputs, attrs, *, stream=None):
+    """Write the operator results in-place into outputs."""
+    raise NotImplementedError(
+        "Implement the ${params.languageId} kernel entry point in op_kernel/${params.snakeName}_kernel.py"
+    )
 `;
 }
 
@@ -135,8 +186,24 @@ export interface SshRemoteCannRunnerOptions {
   legacyAbiV1?: boolean;
   /** Optional sandbox/restricted-user prefix for candidate-native execution. */
   workerIsolationCommand?: readonly string[];
+  /**
+   * Per-kernel-language Python execution environments keyed by runtime profile id
+   * (e.g. `{ tilelang: { envScript: '/path/env.sh', pythonBin: '/path/venv/bin/python' } }`).
+   */
+  languageRuntimes?: Readonly<Record<string, LanguageRuntimeConfig>>;
   now?: () => number;
 }
+
+export interface LanguageRuntimeConfig {
+  envScript?: string;
+  pythonBin?: string;
+  env?: Readonly<Record<string, string>>;
+  extraPythonPath?: readonly string[];
+  /** Optional isolation command overriding the runner-level one for this runtime. */
+  workerIsolationCommand?: readonly string[];
+}
+
+const PYTHON_RUNNER_VERSION = '1';
 
 const BenchmarkOutputSchema = z.object({
   warmupRuns: z.number().int().nonnegative(),
@@ -161,6 +228,11 @@ const BenchmarkOutputSchema = z.object({
   device: z.string().optional(),
   soSha256: z.string().optional(),
   manifestSha256: z.string().optional(),
+  sourceSha256: z.string().optional(),
+  invocationAdapter: z.string().optional(),
+  backendId: z.string().optional(),
+  runtimeFingerprint: z.string().optional(),
+  runtimeFingerprintValue: z.string().optional(),
 });
 
 function createAbortError(reason?: unknown): Error {
@@ -442,7 +514,7 @@ function extractMarkedBlock(stdout: string, beginMarker: string, endMarker: stri
   return stdout.slice(afterBegin, endIdx).trim();
 }
 
-function buildA5CMakeLists(snakeName: string, npuArch: string): string {
+function buildA5CMakeLists(snakeName: string, socVersion: string): string {
   return `cmake_minimum_required(VERSION 3.16)
 find_package(ASC REQUIRED)
 project(${snakeName}_ascendc LANGUAGES ASC CXX)
@@ -458,7 +530,7 @@ if(NOT ASCEND_HOME_PATH)
   message(FATAL_ERROR "ASCEND_HOME_PATH is not set. Source CANN set_env.sh first.")
 endif()
 
-add_compile_options($<$<COMPILE_LANGUAGE:ASC>:--npu-arch=${npuArch}>)
+add_compile_options($<$<COMPILE_LANGUAGE:ASC>:--npu-soc=${socVersion}>)
 add_compile_options(
   $<$<COMPILE_LANGUAGE:ASC>:-Wno-macro-redefined>
   $<$<COMPILE_LANGUAGE:ASC>:-Wno-ignored-attributes>
@@ -468,7 +540,7 @@ add_link_options($<$<COMPILE_LANGUAGE:ASC>:-Wno-unused-command-line-argument>)
 
 if(ENABLE_SANITIZER)
   add_compile_options("SHELL:$<$<COMPILE_LANGUAGE:ASC>:-g --cce-enable-sanitizer>")
-  add_link_options("SHELL:$<$<COMPILE_LANGUAGE:ASC>:--cce-enable-sanitizer --npu-arch=${npuArch}>")
+  add_link_options("SHELL:$<$<COMPILE_LANGUAGE:ASC>:--cce-enable-sanitizer --npu-soc=${socVersion}>")
 endif()
 
 link_directories(\${ASCEND_HOME_PATH}/lib64)
@@ -638,6 +710,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
   private readonly commandExecutor: SshCommandExecutor;
   private readonly legacyAbiV1: boolean;
   private readonly workerIsolationCommand: readonly string[];
+  private readonly languageRuntimes: Readonly<Record<string, LanguageRuntimeConfig>>;
   private readonly now: () => number;
   /** Devices whose previous remote job has not yet been confirmed terminated. */
   private readonly quarantinedDevices = new Map<string, string>();
@@ -671,6 +744,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     this.commandExecutor = options.commandExecutor ?? defaultSshCommandExecutor;
     this.legacyAbiV1 = options.legacyAbiV1 === true;
     this.workerIsolationCommand = options.workerIsolationCommand ?? [];
+    this.languageRuntimes = options.languageRuntimes ?? {};
     this.now = options.now ?? Date.now;
   }
 
@@ -1115,11 +1189,256 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     return `${this.buildCannEnvPrefix(deviceId)} && cd ${shellQuote(remoteDir)} || exit $?`;
   }
 
+  private resolveLanguageRuntime(
+    contract: FrozenSpecContract,
+    runtimeProfileId?: string,
+    languageOptions?: Readonly<Record<string, unknown>>,
+  ): {
+    languageId: string;
+    key: string;
+    pythonBin: string;
+    envScript?: string;
+    env: Readonly<Record<string, string>>;
+    extraPythonPath: readonly string[];
+    workerIsolationCommand: readonly string[];
+    runtimeFingerprint: string;
+  } {
+    const languageId = contract.executionPlan?.language.id ?? 'ascendc';
+    let descriptorProfile = languageId;
+    try {
+      descriptorProfile = getKernelLanguage(languageId).runtimeProfileId;
+    } catch {
+      descriptorProfile = languageId;
+    }
+    const key = runtimeProfileId ?? descriptorProfile;
+    const cfg = this.languageRuntimes[key] ?? this.languageRuntimes[languageId] ?? {};
+    const pythonBin = cfg.pythonBin ?? this.pythonBin;
+    const env = cfg.env ?? {};
+    const extraPythonPath = cfg.extraPythonPath ?? [];
+    const fingerprintSource = JSON.stringify({
+      v: PYTHON_RUNNER_VERSION,
+      languageId,
+      key,
+      pythonBin,
+      envScript: cfg.envScript ?? null,
+      env: Object.fromEntries(Object.entries(env).sort(([a], [b]) => a.localeCompare(b))),
+      extraPythonPath: [...extraPythonPath],
+      languageOptions: languageOptions ?? {},
+    });
+    const runtimeFingerprint = `${key}:${createHash('sha256').update(fingerprintSource).digest('hex').slice(0, 16)}`;
+    return {
+      languageId,
+      key,
+      pythonBin,
+      ...(cfg.envScript ? { envScript: cfg.envScript } : {}),
+      env,
+      extraPythonPath,
+      workerIsolationCommand: cfg.workerIsolationCommand ?? this.workerIsolationCommand,
+      runtimeFingerprint,
+    };
+  }
+
+  private buildPythonRuntimePrelude(params: {
+    runtime: ReturnType<SshRemoteCannToolchainRunner['resolveLanguageRuntime']>;
+    contract: FrozenSpecContract;
+    languageOptions?: Readonly<Record<string, unknown>>;
+    remoteDir: string;
+    deviceId?: string;
+  }): string {
+    const dev = params.deviceId ?? this.defaultDeviceId;
+    const parts = [
+      `source ${shellQuote(this.cannEnvScript)}`,
+      `export ASCEND_RT_VISIBLE_DEVICES=${shellQuote(dev)}`,
+    ];
+    if (params.runtime.envScript) {
+      parts.push(`source ${shellQuote(params.runtime.envScript)}`);
+    }
+    for (const [key, value] of Object.entries(params.runtime.env)) {
+      parts.push(`export ${key}=${shellQuote(value)}`);
+    }
+    if (params.runtime.extraPythonPath.length > 0) {
+      const prefix = params.runtime.extraPythonPath.join(':');
+      parts.push(
+        `export PYTHONPATH=${shellQuote(prefix)}"${'${PYTHONPATH:+:$PYTHONPATH}'}"`,
+      );
+    }
+    if (params.languageOptions !== undefined) {
+      parts.push(
+        `export MULTIOPS_KERNEL_LANGUAGE_OPTIONS=${shellQuote(JSON.stringify(params.languageOptions))}`,
+      );
+    }
+    parts.push(`cd ${shellQuote(params.remoteDir)}`);
+    return parts.join(' && ');
+  }
+
+  private async stagePythonInvocation(params: {
+    workDir: string;
+    sourceDir?: string;
+    contract: FrozenSpecContract;
+    manifest: CaseManifest;
+    localFrozen: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    runtimeProfileId?: string;
+  }): Promise<
+    | {
+        ok: true;
+        remoteRoot: string;
+        sourceRoot: string;
+        workerPath: string;
+        verifierPath: string;
+        cacheDir: string;
+        sourceSha256: string;
+        manifestSha256: string;
+      }
+    | { ok: false; reason: string; candidate: boolean }
+  > {
+    const sourceDir = params.sourceDir ?? params.workDir;
+    const sourceSha256 = await computePythonSourceSha256(sourceDir);
+    if (sourceSha256 === undefined) {
+      return {
+        ok: false,
+        candidate: true,
+        reason: 'No Python kernel sources found under op_kernel/',
+      };
+    }
+    const manifestSha256 =
+      (await sha256OfFile(path.join(params.localFrozen, 'manifest.sha256'))) ??
+      params.contract.frozenFiles.manifestSha256;
+    const entry = resolvePythonEntryPoint(params.contract);
+    const worktreeKey = createHash('sha256')
+      .update(path.resolve(params.workDir))
+      .digest('hex')
+      .slice(0, 12);
+    const remoteRoot = `${this.remoteWorkRoot}/.python-runners/${worktreeKey}/${sourceSha256.slice(0, 16)}-${manifestSha256.slice(0, 12)}-${PYTHON_RUNNER_VERSION}`;
+    const stageDir = path.join(params.workDir, '.multiops-runner', 'python-driver');
+    const snapshotDir = path.join(stageDir, 'snapshot');
+    await fs.rm(stageDir, { recursive: true, force: true });
+    await fs.mkdir(path.join(snapshotDir, 'op_kernel'), { recursive: true });
+
+    const copyPythonTree = async (dir: string, relPrefix: string): Promise<void> => {
+      let entries: Array<import('node:fs').Dirent>;
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) {
+        if (entry.name === '__pycache__' || entry.isSymbolicLink()) {
+          continue;
+        }
+        const src = path.join(dir, entry.name);
+        const rel = `${relPrefix}${entry.name}`;
+        if (entry.isDirectory()) {
+          await fs.mkdir(path.join(snapshotDir, rel), { recursive: true });
+          await copyPythonTree(src, `${rel}/`);
+        } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.py')) {
+          await fs.mkdir(path.dirname(path.join(snapshotDir, rel)), { recursive: true });
+          await fs.copyFile(src, path.join(snapshotDir, rel));
+        }
+      }
+    };
+    await copyPythonTree(path.join(sourceDir, 'op_kernel'), 'op_kernel/');
+    const snapshotSha = await computePythonSourceSha256(snapshotDir);
+    if (snapshotSha !== sourceSha256) {
+      return {
+        ok: false,
+        candidate: true,
+        reason: 'Python kernel source changed while staging the runner snapshot',
+      };
+    }
+    await fs.writeFile(
+      path.join(stageDir, 'worker.py'),
+      buildPythonCallableWorkerScript(params.contract, params.manifest, {
+        ...(params.runtimeProfileId ? { runtimeProfileId: params.runtimeProfileId } : {}),
+      }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(stageDir, 'verify_double_golden.py'),
+      buildPythonCallableVerifyScript(params.contract, params.manifest),
+      'utf8',
+    );
+    try {
+      await this.syncDirectoryToRemote(stageDir, remoteRoot, {
+        cleanRemote: true,
+        timeoutMs: params.timeoutMs,
+        signal: params.signal,
+      });
+      if (await fileExists(params.localFrozen)) {
+        await this.syncDirectoryToRemote(params.localFrozen, `${remoteRoot}/frozen`, {
+          cleanRemote: true,
+          timeoutMs: params.timeoutMs,
+          signal: params.signal,
+        });
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+      return {
+        ok: false,
+        candidate: false,
+        reason: `python runner snapshot upload failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    return {
+      ok: true,
+      remoteRoot,
+      sourceRoot: `${remoteRoot}/snapshot`,
+      workerPath: `${remoteRoot}/worker.py`,
+      verifierPath: `${remoteRoot}/verify_double_golden.py`,
+      cacheDir: `${remoteRoot}/jit_cache`,
+      sourceSha256,
+      manifestSha256,
+    };
+  }
+
   async initOperatorProject(req: InitProjectRequest): Promise<InitProjectResult> {
     throwIfAborted(req.signal);
     const startedMs = this.now();
 
     const snakeName = toSnakeCase(req.contract.operatorName);
+    if (isPythonCallableContract(req.contract)) {
+      const languageId = req.contract.executionPlan?.language.id ?? 'python';
+      const entry = resolvePythonEntryPoint(req.contract);
+      const kernelRelPath = entry.sourceRelPath;
+      const filesToWrite: Array<{ relPath: string; content: string }> = [
+        {
+          relPath: kernelRelPath,
+          content: buildPythonKernelSkeleton({
+            languageId,
+            operatorName: req.contract.operatorName,
+            snakeName,
+            entrySymbol: entry.symbol,
+          }),
+        },
+      ];
+      await fs.mkdir(path.join(req.workDir, 'op_kernel'), { recursive: true });
+      const overwrite = req.overwrite ?? true;
+      const generatedFiles: string[] = [];
+      for (const file of filesToWrite) {
+        throwIfAborted(req.signal);
+        const absPath = path.join(req.workDir, file.relPath);
+        if (overwrite || !(await fileExists(absPath))) {
+          await fs.mkdir(path.dirname(absPath), { recursive: true });
+          await fs.writeFile(absPath, file.content, 'utf8');
+        }
+        generatedFiles.push(file.relPath);
+      }
+      return {
+        ok: true,
+        projectDir: req.workDir,
+        operatorName: req.contract.operatorName,
+        generatedFiles,
+        kernelSourceRelPath: kernelRelPath,
+        tilingHeaderRelPath: '',
+        cmakeRelPath: '',
+        invocationAdapter: 'python-callable',
+        entryPoint: `${kernelRelPath}::${entry.symbol}`,
+        durationMs: Math.max(1, this.now() - startedMs),
+        message: `Initialized ${languageId} (python-callable) project for ${req.contract.operatorName}`,
+      };
+    }
+
     const kernelRelPath = `op_kernel/${snakeName}_kernel.cpp`;
     const tilingRelPath = `op_host/${snakeName}_tiling.h`;
     const abiHeaderRelPath = 'op_host/multiops_abi.h';
@@ -1128,7 +1447,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     const verifyScriptRelPath = 'python/verify_double_golden.py';
 
     const filesToWrite: Array<{ relPath: string; content: string }> = [
-      { relPath: cmakeRelPath, content: buildA5CMakeLists(snakeName, this.npuArch) },
+      { relPath: cmakeRelPath, content: buildA5CMakeLists(snakeName, this.socVersion) },
       { relPath: abiHeaderRelPath, content: buildA5MultiOpsAbiHeader() },
       { relPath: tilingRelPath, content: buildA5TilingHeader(req.contract.operatorName, snakeName) },
       {
@@ -1178,6 +1497,9 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
 
   private async buildUnlocked(req: BuildRequest): Promise<BuildResult> {
     const startedMs = this.now();
+    if (req.contract && isPythonCallableContract(req.contract)) {
+      return this.buildPythonUnlocked(req, req.contract, startedMs);
+    }
     const remoteDir = this.getRemoteWorkDir(req.workDir);
     const dirGuard = await this.ensureRemoteDirectoryUsable(remoteDir);
     if (!dirGuard.ok) {
@@ -1343,6 +1665,167 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
                     reason: pullLog || diagnostics[0]?.message || 'build tool failure',
                   },
                 }
+              : {}),
+          }
+        : {}),
+    };
+  }
+
+  private async buildPythonUnlocked(
+    req: BuildRequest,
+    contract: FrozenSpecContract,
+    startedMs: number,
+  ): Promise<BuildResult> {
+    const entry = resolvePythonEntryPoint(contract);
+    const sourceSha256 = await computePythonSourceSha256(req.workDir);
+    if (sourceSha256 === undefined) {
+      const message = `No Python kernel sources found under op_kernel/ (expected ${entry.sourceRelPath})`;
+      return {
+        ok: false,
+        exitCode: 1,
+        durationMs: Math.max(1, this.now() - startedMs),
+        artifactKind: 'python-source',
+        diagnostics: [{ severity: 'error', file: entry.sourceRelPath, code: 'SOURCE_NOT_FOUND', message }],
+        rawLog: message,
+        failureSource: 'candidate',
+      };
+    }
+    const remoteDir = this.getRemoteWorkDir(req.workDir);
+    const dirGuard = await this.ensureRemoteDirectoryUsable(remoteDir);
+    if (!dirGuard.ok) {
+      return {
+        ok: false,
+        exitCode: 125,
+        durationMs: Math.max(1, this.now() - startedMs),
+        artifactKind: 'python-source',
+        diagnostics: [
+          { severity: 'error', file: 'remote-workdir', code: 'REMOTE_JOB_QUARANTINED', message: dirGuard.reason },
+        ],
+        rawLog: `[remote-quarantine] ${dirGuard.reason}`,
+        failureSource: 'tool',
+        toolFailure: { phase: 'build', reason: dirGuard.reason },
+      };
+    }
+    try {
+      await this.syncDirectoryToRemote(req.workDir, remoteDir, {
+        cleanRemote: true,
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        exitCode: 1,
+        durationMs: Math.max(1, this.now() - startedMs),
+        artifactKind: 'python-source',
+        diagnostics: [
+          { severity: 'error', file: 'remote-workdir', code: 'SOURCE_UPLOAD_FAILED', message },
+        ],
+        rawLog: `[ssh-upload error] ${message}`,
+        failureSource: 'tool',
+        toolFailure: { phase: 'build', reason: `Failed to upload candidate source snapshot: ${message}` },
+      };
+    }
+    const runtime = this.resolveLanguageRuntime(contract, req.runtimeProfileId, req.languageOptions);
+    const checkScript = [
+      'import importlib.util, os, sys',
+      'root = os.getcwd()',
+      'for p in (os.path.join(root, "op_kernel"), root):',
+      '    if p not in sys.path:',
+      '        sys.path.insert(0, p)',
+      `path = os.path.join(root, ${JSON.stringify(entry.sourceRelPath)})`,
+      'if not os.path.isfile(path):',
+      `    raise SystemExit("SOURCE_NOT_FOUND: ${entry.sourceRelPath.replace(/"/g, '\\"')}")`,
+      'spec = importlib.util.spec_from_file_location("_multiops_build_check", path)',
+      'if spec is None or spec.loader is None:',
+      '    raise SystemExit("SOURCE_IMPORT_FAILED: cannot create import spec")',
+      'mod = importlib.util.module_from_spec(spec)',
+      'sys.modules[spec.name] = mod',
+      'spec.loader.exec_module(mod)',
+      `fn = getattr(mod, ${JSON.stringify(entry.symbol)}, None)`,
+      'if not callable(fn):',
+      `    raise SystemExit("ENTRY_POINT_MISSING: ${entry.symbol} is not defined as a callable")`,
+      'print("__MULTIOPS_BUILD_OK__")',
+    ].join('\n');
+    const cmd = [
+      this.buildPythonRuntimePrelude({
+        runtime,
+        contract,
+        ...(req.languageOptions ? { languageOptions: req.languageOptions } : {}),
+        remoteDir,
+        deviceId: this.defaultDeviceId,
+      }),
+      `${shellQuote(runtime.pythonBin)} -m py_compile ${shellQuote(entry.sourceRelPath)}`,
+      `${shellQuote(runtime.pythonBin)} -c ${shellQuote(checkScript)}`,
+    ].join(' && ');
+    let res: SshExecResult;
+    try {
+      res = await this.runRemoteBash(cmd, {
+        cwd: req.workDir,
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+        isolate: true,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        exitCode: 127,
+        durationMs: Math.max(1, this.now() - startedMs),
+        artifactKind: 'python-source',
+        diagnostics: [{ severity: 'error', file: 'remote-build', code: 'SSH_EXEC_FAILED', message }],
+        rawLog: `[ssh-executor error] ${message}`,
+        failureSource: 'tool',
+        toolFailure: { phase: 'build', reason: `Python build check SSH execution failed: ${message}` },
+      };
+    }
+    const combined = `${res.stdout}\n${res.stderr}`;
+    const ok = res.exitCode === 0 && res.stdout.includes('__MULTIOPS_BUILD_OK__');
+    const dependencyMissing =
+      /ModuleNotFoundError: No module named ['"](tilelang|torch_npu|torch|torch_npu\.npu|tilelang\.language)/.test(combined) ||
+      /No such file or directory: ['"]?.*(env\.sh|python)/.test(combined) ||
+      res.exitCode === 127;
+    const transportFailure = res.timedOut === true || [124, 255].includes(res.exitCode);
+    const failureSource = dependencyMissing || transportFailure ? ('tool' as const) : ('candidate' as const);
+    const diagnostics: BuildDiagnostic[] = [];
+    if (!ok) {
+      const summary =
+        combined
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0)
+          .slice(-6)
+          .join('\n') || `python build check exited with code ${res.exitCode}`;
+      diagnostics.push({
+        severity: 'error',
+        file: entry.sourceRelPath,
+        code: dependencyMissing ? 'PYTHON_DEPENDENCY_MISSING' : 'PYTHON_SOURCE_INVALID',
+        message: summary,
+      });
+    }
+    return {
+      ok,
+      exitCode: ok ? res.exitCode : res.exitCode !== 0 ? res.exitCode : 1,
+      durationMs: Math.max(1, this.now() - startedMs),
+      artifactKind: 'python-source',
+      sourceSha256,
+      artifactPath: path.join(req.workDir, entry.sourceRelPath),
+      diagnostics,
+      rawLog: [
+        `[ssh-python-build target=${this.sshTarget} remoteDir=${remoteDir} runtime=${runtime.runtimeFingerprint} exit=${res.exitCode}]`,
+        res.stdout,
+        res.stderr,
+      ]
+        .filter((s) => s.length > 0)
+        .join('\n'),
+      ...(!ok
+        ? {
+            failureSource,
+            ...(failureSource === 'tool'
+              ? { toolFailure: { phase: 'build' as const, reason: diagnostics[0]?.message ?? 'python build tool failure' } }
               : {}),
           }
         : {}),
@@ -1638,6 +2121,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       contract: params.contract,
       manifest: params.manifest,
       npuArch: this.npuArch,
+      npuSoc: this.socVersion,
     });
     const remoteDriver = `${remoteRoot}/${layout.relRoot}`;
     const sync = async (): Promise<void> => {
@@ -1904,6 +2388,55 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     req: BuildRequest,
     opts?: { stripDebug?: boolean },
   ): Promise<SealedBuildResult> {
+    if (req.contract && isPythonCallableContract(req.contract)) {
+      const entry = resolvePythonEntryPoint(req.contract);
+      const build = await this.build({
+        ...req,
+        clean: true,
+        useCcache: false,
+      });
+      if (!build.ok) {
+        return {
+          ok: false,
+          sealKind: 'source-bundle',
+          backendId: req.contract.executionPlan?.language.id ?? 'python',
+          buildLog: build.rawLog,
+          reason: build.toolFailure?.reason ?? 'Python source-bundle sealed build failed',
+        };
+      }
+      const manifestSha256 =
+        (await sha256OfFile(path.join(req.workDir, 'frozen', 'manifest.sha256'))) ??
+        req.contract.frozenFiles.manifestSha256;
+      const bundleResult = await buildPythonSealedBundleFromDir({
+        sourceDir: req.workDir,
+        contract: req.contract,
+        manifestSha256,
+      });
+      if (!bundleResult.ok) {
+        return {
+          ok: false,
+          sealKind: 'source-bundle',
+          backendId: req.contract.executionPlan?.language.id ?? 'python',
+          buildLog: build.rawLog,
+          reason: bundleResult.reason,
+        };
+      }
+      const bundlePath = path.join(req.workDir, 'build', 'multiops_sealed_source_bundle.json');
+      await fs.mkdir(path.dirname(bundlePath), { recursive: true });
+      await fs.writeFile(bundlePath, bundleResult.bytes);
+      return {
+        ok: true,
+        sealKind: 'source-bundle',
+        backendId: req.contract.executionPlan?.language.id ?? 'python',
+        sourceManifestSha256: bundleResult.bundle.frozenManifestSha256,
+        soPath: bundlePath,
+        soSha256: bundleResult.sha256,
+        soBytes: bundleResult.bytes.byteLength,
+        abiVersion: 'python-callable-1',
+        entryPoint: `${entry.sourceRelPath}::${entry.symbol}`,
+        buildLog: `${build.rawLog}\n[sealed-build] kind=source-bundle sourceSha256=${bundleResult.bundle.sourceSha256}`,
+      };
+    }
     const build = await this.build({
       ...req,
       clean: req.clean ?? true,
@@ -2048,11 +2581,195 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     return parsed;
   }
 
+  private async benchmarkPythonAgainstSealed(
+    req: ProfileRequest,
+    sealed: SealedRef,
+    opts?: { refInJob?: boolean; order?: Array<'ref' | 'candidate'> },
+  ): Promise<ProfileResult & { paired: PairedBenchmarkResult }> {
+    const deviceId = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? this.defaultDeviceId;
+    const profile = await this.benchmarkAndProfile(req);
+    const fallback = (refLatencyUs?: number): ProfileResult & { paired: PairedBenchmarkResult } => {
+      const sorted = [...profile.samplesUs].sort((a, b) => a - b);
+      const candidateLatencyUs =
+        profile.primaryShapeLatencyUs ?? sorted[Math.floor(sorted.length / 2)] ?? 1;
+      const refLatency = refLatencyUs ?? sealed.referenceLatencyUs ?? candidateLatencyUs * 1.05;
+      const order = opts?.order ?? ['ref', 'candidate', 'candidate', 'ref'];
+      return {
+        ...profile,
+        paired: {
+          refLatencyUs: refLatency,
+          candidateLatencyUs,
+          ratio: refLatency / candidateLatencyUs,
+          spreadPct: 0,
+          order,
+          refSamplesUs: order.filter((entry) => entry === 'ref').map(() => refLatency),
+          candidateSamplesUs: order
+            .filter((entry) => entry === 'candidate')
+            .map(() => candidateLatencyUs),
+          confirmed: false,
+        },
+      };
+    };
+    if (opts?.refInJob === false) {
+      return fallback();
+    }
+    const localFrozen = req.frozenDirPath ?? path.join(req.workDir, 'frozen');
+    const loaded = await this.loadFrozenManifest(
+      localFrozen,
+      req.workDir,
+      req.contract,
+      req.frozenDirPath !== undefined,
+    );
+    if (!loaded.ok) {
+      return fallback();
+    }
+    if (sealed.sealKind !== 'source-bundle') {
+      return fallback();
+    }
+    let sealedBytes: Buffer;
+    try {
+      sealedBytes = await fs.readFile(sealed.soPath);
+    } catch {
+      return fallback();
+    }
+    const bundleRead = readPythonSealedBundle(sealedBytes, sealed.soSha256);
+    if (!bundleRead.ok) {
+      return fallback();
+    }
+    const bundle = bundleRead.bundle;
+    const currentManifestSha =
+      (await sha256OfFile(path.join(localFrozen, 'manifest.sha256'))) ??
+      req.contract.frozenFiles.manifestSha256;
+    if (bundle.frozenManifestSha256 !== currentManifestSha) {
+      return fallback();
+    }
+    const entry = resolvePythonEntryPoint(req.contract);
+    const candidateSnapshot = path.join(
+      req.workDir,
+      '.multiops-runner',
+      'python-driver',
+      'snapshot',
+    );
+    const candidateSha = await computePythonSourceSha256(candidateSnapshot);
+    const refDir = path.join(req.workDir, '.multiops-runner', 'sealed-ref-bundle');
+    const extracted = await extractPythonSealedBundleToDir(bundle, refDir);
+    if (candidateSha === undefined || !extracted.ok) {
+      return fallback();
+    }
+    const refSha = await computePythonSourceSha256(extracted.sourceRoot);
+    if (refSha !== bundle.sourceSha256) {
+      return fallback();
+    }
+    const runtime = this.resolveLanguageRuntime(req.contract, req.runtimeProfileId, req.languageOptions);
+    const key = createHash('sha256')
+      .update(`${candidateSha}:${refSha}:${currentManifestSha}:${PYTHON_RUNNER_VERSION}`)
+      .digest('hex')
+      .slice(0, 16);
+    const remoteRoot = `${this.getRemoteWorkDir(req.workDir)}/.python-paired/${key}`;
+    const stageDir = path.join(req.workDir, '.multiops-runner', 'python-paired');
+    const order = opts?.order ?? ['ref', 'candidate', 'candidate', 'ref'];
+    const harnessOrder = order.map((entryName) => (entryName === 'ref' ? 'baseline' : 'candidate'));
+    try {
+      await fs.rm(stageDir, { recursive: true, force: true });
+      await fs.mkdir(stageDir, { recursive: true });
+      await fs.writeFile(
+        path.join(stageDir, 'paired_bench.py'),
+        buildPythonPairedBenchScript(req.contract, loaded.manifest, {
+          order: harnessOrder as Array<'candidate' | 'baseline'>,
+        }),
+        'utf8',
+      );
+      await this.syncDirectoryToRemote(candidateSnapshot, `${remoteRoot}/candidate`, {
+        cleanRemote: true,
+        ...(req.timeoutMs ? { timeoutMs: req.timeoutMs } : {}),
+        ...(req.signal ? { signal: req.signal } : {}),
+      });
+      await this.syncDirectoryToRemote(extracted.sourceRoot, `${remoteRoot}/ref`, {
+        cleanRemote: true,
+        ...(req.timeoutMs ? { timeoutMs: req.timeoutMs } : {}),
+        ...(req.signal ? { signal: req.signal } : {}),
+      });
+      const upload = await this.runRemoteBashSafe(
+        `mkdir -p ${shellQuote(remoteRoot)} && cat > ${shellQuote(`${remoteRoot}/paired_bench.py`)}`,
+        {
+          cwd: req.workDir,
+          stdin: await fs.readFile(path.join(stageDir, 'paired_bench.py')),
+          ...(req.timeoutMs ? { timeoutMs: req.timeoutMs } : {}),
+          ...(req.signal ? { signal: req.signal } : {}),
+        },
+      );
+      if (upload.exitCode !== 0) {
+        return fallback();
+      }
+      const command = [
+        this.buildPythonRuntimePrelude({
+          runtime,
+          contract: req.contract,
+          ...(req.languageOptions ? { languageOptions: req.languageOptions } : {}),
+          remoteDir: remoteRoot,
+          deviceId,
+        }),
+        `${shellQuote(runtime.pythonBin)} ${shellQuote(`${remoteRoot}/paired_bench.py`)} --candidate-root candidate --candidate-entry ${shellQuote(entry.entryPoint)} --candidate-sha ${shellQuote(candidateSha)} --ref-root ref --ref-entry ${shellQuote(bundle.entryPoint)} --ref-sha ${shellQuote(refSha)} --cache-dir ${shellQuote(`${remoteRoot}/jit_cache`)} --warmup 2 --repeat 5 --require-npu`,
+      ].join(' && ');
+      const res = await this.runDeviceJob(
+        deviceId,
+        command,
+        {
+          cwd: req.workDir,
+          remoteDir: this.getRemoteWorkDir(req.workDir),
+          timeoutMs: req.timeoutMs,
+          signal: req.signal,
+          isolate: true,
+        },
+      );
+      throwIfAborted(req.signal);
+      const paired = (() => {
+        try {
+          const payload = extractMarkedJsonPayload(res.stdout) as {
+            paired?: PairedBenchmarkResult;
+            sourceSha256?: string;
+            refSourceSha256?: string;
+            device?: string;
+          };
+          if (
+            payload.sourceSha256 !== candidateSha ||
+            payload.refSourceSha256 !== refSha ||
+            payload.device === 'cpu' ||
+            !payload.paired ||
+            payload.paired.refLatencyUs <= 0 ||
+            payload.paired.candidateLatencyUs <= 0 ||
+            payload.paired.refSamplesUs.length === 0 ||
+            payload.paired.candidateSamplesUs.length === 0
+          ) {
+            return undefined;
+          }
+          return payload.paired;
+        } catch {
+          return undefined;
+        }
+      })();
+      await this.runRemoteBashSafe(`rm -rf ${shellQuote(remoteRoot)}`, {
+        cwd: req.workDir,
+        timeoutMs: 30_000,
+      }).catch(() => undefined);
+      if (paired !== undefined) {
+        return { ...profile, paired };
+      }
+      return fallback();
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+      return fallback();
+    }
+  }
+
   async benchmarkAgainstSealed(
     req: ProfileRequest,
     sealed: SealedRef,
     opts?: { refInJob?: boolean; order?: Array<'ref' | 'candidate'> },
   ): Promise<ProfileResult & { paired: PairedBenchmarkResult }> {
+    if (isPythonCallableContract(req.contract)) {
+      return this.benchmarkPythonAgainstSealed(req, sealed, opts);
+    }
     const sealedBytes = await fs.readFile(sealed.soPath);
     const actualSha = createHash('sha256').update(sealedBytes).digest('hex');
     if (actualSha !== sealed.soSha256) {
@@ -2149,6 +2866,9 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
 
   private async verifyAccuracyAndMemoryUnlocked(req: VerifyRequest): Promise<VerifyResult> {
     const startedMs = this.now();
+    if (isPythonCallableContract(req.contract)) {
+      return this.verifyPythonUnlocked(req, startedMs);
+    }
     const guardRemoteDir = this.getRemoteWorkDir(req.workDir);
     const dirGuard = await this.ensureRemoteDirectoryUsable(guardRemoteDir);
     if (!dirGuard.ok) {
@@ -2601,7 +3321,7 @@ ${sanCombined}`;
         ...(artifactSha256 !== undefined ? { artifactSha256 } : {}),
 
         ...(sourceSha256 !== undefined ? { sourceSha256 } : {}),
-        manifestSha256: req.contract.frozenFiles.manifestSha256,
+        manifestSha256: expectedManifestSha256 ?? req.contract.frozenFiles.manifestSha256,
         toolFailure: accuracyToolFailure,
         ...(accuracyFailureReason !== undefined ? { failureReason: accuracyFailureReason } : {}),
       },
@@ -2619,7 +3339,7 @@ ${sanCombined}`;
         device: deviceId,
         abiVersion,
         ...(sanArtifactSha256 !== undefined ? { artifactSha256: sanArtifactSha256 } : {}),
-        manifestSha256: req.contract.frozenFiles.manifestSha256,
+        manifestSha256: expectedManifestSha256 ?? req.contract.frozenFiles.manifestSha256,
         toolFailure: sanitizerToolFailure,
         ...(sanitizerFailureReason !== undefined ? { failureReason: sanitizerFailureReason } : {}),
         ...(sanitizer.completedSummary !== undefined
@@ -2661,6 +3381,9 @@ ${sanCombined}`;
 
   private async benchmarkAndProfileUnlocked(req: ProfileRequest): Promise<ProfileResult> {
     const startedMs = this.now();
+    if (isPythonCallableContract(req.contract)) {
+      return this.benchmarkPythonUnlocked(req, startedMs);
+    }
     const deviceId = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? this.defaultDeviceId;
     const warmupRuns = req.warmupRuns ?? 2;
     const repeatRuns = req.repeatRuns ?? 5;
@@ -2995,6 +3718,23 @@ ${sanCombined}`;
       msprofFailureReason === undefined &&
       benchParsed !== undefined;
     const failureReason = benchFailureReason ?? msprofFailureReason;
+    let baselineBenchmarks: BaselineBenchmarkResult[] | undefined;
+    if ((req.competitorBaselines?.length ?? 0) > 0) {
+      baselineBenchmarks = await this.measureCompetitorBaselines({
+        req,
+        manifest,
+        localFrozen,
+        deviceId,
+        manifestSha256: expectedManifestSha256 ?? req.contract.frozenFiles.manifestSha256,
+        candidateLatencyUs: tBestUs,
+        candidate: {
+          kind: 'abi-so',
+          remoteArtifactPath: remoteSo,
+          sha256: artifactSha256 ?? '',
+        },
+        runtime: this.resolveLanguageRuntime(req.contract, req.runtimeProfileId, req.languageOptions),
+      });
+    }
 
     const rawLog = [
       `[ssh-stream-sync-bench NPU=${deviceId} abi=${abiVersion} exit=${benchRes.exitCode}]`,
@@ -3035,6 +3775,7 @@ ${sanCombined}`;
       repeatRuns: benchParsed?.repeatRuns ?? repeatRuns,
       durationMs: Math.max(1, this.now() - startedMs),
       rawLog,
+      ...(baselineBenchmarks !== undefined ? { baselineBenchmarks } : {}),
       failureSource: ok ? undefined : 'tool',
       verificationEvidence: {
         schemaVersion: '1.0',
@@ -3048,7 +3789,7 @@ ${sanCombined}`;
           ...(artifactSha256 !== undefined ? { artifactSha256 } : {}),
 
           ...(sourceSha256 !== undefined ? { sourceSha256 } : {}),
-          manifestSha256: req.contract.frozenFiles.manifestSha256,
+          manifestSha256: expectedManifestSha256 ?? req.contract.frozenFiles.manifestSha256,
           toolFailure: !ok,
           ...(failureReason !== undefined ? { failureReason } : {}),
           validMeasurements: ok,
@@ -3057,6 +3798,901 @@ ${sanCombined}`;
       },
       ...(!ok ? { toolFailure: { reason: failureReason ?? 'profiling unavailable' } } : {}),
     };
+  }
+
+  private async verifyPythonUnlocked(req: VerifyRequest, startedMs: number): Promise<VerifyResult> {
+    const deviceId = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? this.defaultDeviceId;
+    const isSmoke = req.smokeOnly === true || req.maxRung === 'rung1_smoke';
+    const achievedRung: FidelityRung = isSmoke ? 'rung1_smoke' : 'rung2_full_verify';
+    const localFrozen = req.frozenDirPath ?? path.join(req.workDir, 'frozen');
+    const plan = req.contract.executionPlan;
+    const backendId = plan?.language.id ?? 'python';
+    const runtime = this.resolveLanguageRuntime(req.contract, req.runtimeProfileId, req.languageOptions);
+    const sanitizerRequired = plan?.sanitizer.mode === 'required';
+    const sanitizerUnavailable = plan?.sanitizer.mode === 'unavailable';
+    const skipSanitizer =
+      isSmoke ||
+      req.skipSanitizer === true ||
+      req.runSanitizer === false ||
+      sanitizerUnavailable;
+    const emptySanitizer = (reason: string): SanitizerResult => ({
+      passed: false,
+      zeroError: false,
+      issueCount: 1,
+      issues: [{ kind: 'other', message: reason }],
+      rawSummary: reason,
+      completed: false,
+      executedCaseIds: [],
+    });
+    const failResult = (
+      reason: string,
+      source: 'candidate' | 'tool',
+      exitCode: number,
+    ): VerifyResult => ({
+      ok: false,
+      accuracy: emptyAccuracyResult(reason),
+      sanitizer: emptySanitizer(reason),
+      achievedRung,
+      durationMs: Math.max(1, this.now() - startedMs),
+      rawLog: `[python-verify] ${reason}`,
+      failureSource: source,
+      failurePhase: 'verify',
+      failureExitCode: exitCode,
+      ...(source === 'tool' ? { toolFailure: { reason } } : {}),
+    });
+
+    const loaded = await this.loadFrozenManifest(
+      localFrozen,
+      req.workDir,
+      req.contract,
+      req.frozenDirPath !== undefined,
+    );
+    if (!loaded.ok) {
+      return failResult(loaded.reason, 'tool', 1);
+    }
+    const manifest = loaded.manifest;
+    const expectedCaseIds = manifest.cases.map((c) => c.caseId);
+    const entry = resolvePythonEntryPoint(req.contract);
+    const staged = await this.stagePythonInvocation({
+      workDir: req.workDir,
+      contract: req.contract,
+      manifest,
+      localFrozen,
+      ...(req.timeoutMs ? { timeoutMs: req.timeoutMs } : {}),
+      ...(req.signal ? { signal: req.signal } : {}),
+      ...(req.runtimeProfileId ? { runtimeProfileId: req.runtimeProfileId } : {}),
+    });
+    if (!staged.ok) {
+      return failResult(staged.reason, staged.candidate ? 'candidate' : 'tool', 1);
+    }
+    const expectedManifestSha256 =
+      (await sha256OfFile(path.join(localFrozen, 'manifest.sha256'))) ??
+      req.contract.frozenFiles.manifestSha256;
+    const requiredIdentity = req.expectedArtifactIdentity;
+    if (requiredIdentity !== undefined) {
+      const identityMismatch =
+        (requiredIdentity.artifactSha256 !== undefined &&
+          requiredIdentity.artifactSha256 !== staged.sourceSha256) ||
+        (requiredIdentity.sourceSha256 !== undefined &&
+          requiredIdentity.sourceSha256 !== staged.sourceSha256) ||
+        (requiredIdentity.manifestSha256 !== undefined &&
+          requiredIdentity.manifestSha256 !== expectedManifestSha256) ||
+        (requiredIdentity.abiVersion !== undefined && requiredIdentity.abiVersion !== 1) ||
+        requiredIdentity.sanitizerArtifactSha256 !== undefined;
+      if (identityMismatch) {
+        return failResult('R2 artifact identity does not match the registered R1 candidate', 'tool', 1);
+      }
+    }
+    const verifyFlags = isSmoke ? ' --smoke-only --max-cases 2' : '';
+    const verifyScript = [
+      this.buildPythonRuntimePrelude({
+        runtime,
+        contract: req.contract,
+        ...(req.languageOptions ? { languageOptions: req.languageOptions } : {}),
+        remoteDir: staged.remoteRoot,
+        deviceId,
+      }),
+      `${shellQuote(runtime.pythonBin)} ${shellQuote(staged.verifierPath)} --work-dir ${shellQuote(staged.remoteRoot)} --frozen-dir ${shellQuote(`${staged.remoteRoot}/frozen`)} --worker-script ${shellQuote(staged.workerPath)} --source-root ${shellQuote(staged.sourceRoot)} --entry-point ${shellQuote(entry.entryPoint)} --expect-source-sha256 ${shellQuote(staged.sourceSha256)} --expect-frozen-sha256 ${shellQuote(expectedManifestSha256)} --runtime-fingerprint ${shellQuote(runtime.runtimeFingerprint)} --cache-dir ${shellQuote(staged.cacheDir)} --isolation-command ${shellQuote(JSON.stringify(runtime.workerIsolationCommand))} --require-npu${verifyFlags}`,
+    ].join(' && ');
+    let pyRes: SshExecResult;
+    try {
+      pyRes = await this.runDeviceJob(deviceId, verifyScript, {
+        cwd: req.workDir,
+        remoteDir: this.getRemoteWorkDir(req.workDir),
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+      return failResult(err instanceof Error ? err.message : String(err), 'tool', 127);
+    }
+    throwIfAborted(req.signal);
+
+    let accuracy: AccuracyResult;
+    let accuracyToolFailure = false;
+    let accuracyFailureReason: string | undefined;
+    let executedCaseIds = extractExecutedCaseIds(pyRes.stdout);
+    let parsedAny = false;
+    try {
+      accuracy = parseDoubleGoldenJsonOutput(pyRes.stdout);
+      parsedAny = true;
+    } catch (err) {
+      accuracyFailureReason = `python-callable verifier emitted no valid JSON: ${
+        err instanceof Error ? err.message : String(err)
+      }`;
+      accuracy = { ...emptyAccuracyResult(accuracyFailureReason), executedCaseIds };
+    }
+    if (executedCaseIds.length === 0) {
+      executedCaseIds = accuracy.executedCaseIds ?? accuracy.cases.map((c) => c.caseId);
+    }
+    if (pyRes.exitCode !== 0 && !parsedAny) {
+      accuracyToolFailure = true;
+      accuracyFailureReason =
+        pyRes.stderr.trim() || `python-callable verifier exited with code ${pyRes.exitCode}`;
+    } else if (accuracy.toolFailure === true) {
+      accuracyToolFailure = true;
+      accuracyFailureReason = accuracy.error ?? `python-callable verifier failed (exit ${pyRes.exitCode})`;
+    }
+    const identityMissing =
+      accuracy.sourceSha256 === undefined ||
+      accuracy.manifestSha256 === undefined ||
+      accuracy.device === undefined;
+    const identityMismatch =
+      (accuracy.sourceSha256 !== undefined && accuracy.sourceSha256 !== staged.sourceSha256) ||
+      (accuracy.manifestSha256 !== undefined &&
+        accuracy.manifestSha256 !== expectedManifestSha256) ||
+      accuracy.device === 'cpu' ||
+      (accuracy.invocationAdapter !== undefined && accuracy.invocationAdapter !== 'python-callable') ||
+      (accuracy.backendId !== undefined && accuracy.backendId !== backendId) ||
+      (accuracy.runtimeFingerprint !== undefined &&
+        accuracy.runtimeFingerprint !== runtime.runtimeFingerprint);
+    const rowIds = accuracy.cases.map((c) => c.caseId);
+    const rowDiff = diffExecutedCaseIds(executedCaseIds, rowIds);
+    const caseDiff =
+      !isSmoke && expectedCaseIds.length > 0
+        ? diffExecutedCaseIds(expectedCaseIds, executedCaseIds)
+        : { ok: true, missing: [], unexpected: [], duplicates: [] };
+    let evidenceReason = accuracyFailureReason;
+    if (!accuracyToolFailure && identityMissing) {
+      accuracyToolFailure = true;
+      evidenceReason = 'verifier did not report its source snapshot SHA-256, manifest SHA-256 and device';
+    } else if (!accuracyToolFailure && identityMismatch) {
+      accuracyToolFailure = true;
+      evidenceReason = 'verifier reported a different source snapshot/manifest/device identity than the runner bound';
+    } else if (!accuracyToolFailure && (!rowDiff.ok || rowIds.length === 0)) {
+      accuracyToolFailure = true;
+      evidenceReason = `accuracy result rows do not match executed case IDs (rows=${rowIds.length}, executed=${executedCaseIds.length})`;
+    } else if (!accuracyToolFailure && !caseDiff.ok) {
+      accuracyToolFailure = true;
+      evidenceReason = [
+        caseDiff.missing.length > 0 ? `missing cases [${caseDiff.missing.join(',')}]` : '',
+        caseDiff.unexpected.length > 0 ? `unexpected cases [${caseDiff.unexpected.join(',')}]` : '',
+        caseDiff.duplicates.length > 0 ? `duplicate cases [${caseDiff.duplicates.join(',')}]` : '',
+        executedCaseIds.length === 0 ? 'no cases executed' : '',
+      ]
+        .filter((part) => part.length > 0)
+        .join('; ');
+    }
+    if (accuracyToolFailure) {
+      accuracy = {
+        ...accuracy,
+        passed: false,
+        toolFailure: true,
+        error: evidenceReason ?? accuracy.error,
+        executedCaseIds,
+      };
+      accuracyFailureReason = evidenceReason;
+    }
+
+    let sanitizer: SanitizerResult;
+    let sanitizerToolFailure = false;
+    let sanitizerFailureReason: string | undefined;
+    let sanExitCode = 0;
+    if (sanitizerUnavailable) {
+      sanitizer = {
+        passed: true,
+        zeroError: true,
+        issueCount: 0,
+        issues: [],
+        rawSummary: `msSanitizer not applicable: ${plan?.sanitizer.reason ?? 'backend declares sanitizer unavailable'}`,
+        completed: false,
+        executedCaseIds: [],
+        applicable: false,
+      };
+    } else if (skipSanitizer) {
+      sanitizer = {
+        passed: true,
+        zeroError: true,
+        issueCount: 0,
+        issues: [],
+        rawSummary: 'msSanitizer skipped by request',
+        completed: false,
+        executedCaseIds: [],
+      };
+    } else if (sanitizerRequired) {
+      sanitizerToolFailure = true;
+      sanitizerFailureReason =
+        'python-callable execution has no msSanitizer adapter; the frozen plan requires a sanitizer run';
+      sanitizer = emptySanitizer(sanitizerFailureReason);
+    } else {
+      sanitizerToolFailure = true;
+      sanitizerFailureReason = 'execution plan did not declare a supported sanitizer mode';
+      sanitizer = emptySanitizer(sanitizerFailureReason);
+    }
+
+    const sanitizerOk = req.contract.accuracyPolicy.requireSanitizerZeroError
+      ? sanitizer.zeroError && sanitizer.passed
+      : sanitizer.passed;
+    const ok = accuracy.passed && sanitizerOk && !accuracyToolFailure && !sanitizerToolFailure;
+    const anyToolFailure = accuracyToolFailure || sanitizerToolFailure;
+    const verificationEvidence: VerificationEvidence = {
+      schemaVersion: '1.0',
+      accuracy: {
+        status: accuracyToolFailure ? 'unavailable' : accuracy.passed ? 'passed' : 'failed',
+        expectedCaseIds,
+        executedCaseIds,
+        passed: accuracy.passed,
+        failedCaseIds: accuracy.failedCaseIds,
+        exitCode: pyRes.exitCode,
+        device: deviceId,
+        sourceSha256: staged.sourceSha256,
+        manifestSha256: expectedManifestSha256,
+        artifactKind: 'python-source',
+        backendId,
+        invocationAdapter: 'python-callable',
+        runtimeFingerprint: runtime.runtimeFingerprint,
+        measurementMethod: 'isolated_python_worker',
+        toolFailure: accuracyToolFailure,
+        ...(accuracyFailureReason !== undefined ? { failureReason: accuracyFailureReason } : {}),
+      },
+      sanitizer: {
+        status: sanitizerUnavailable
+          ? 'not_applicable'
+          : skipSanitizer
+            ? 'skipped'
+            : sanitizerToolFailure
+              ? 'unavailable'
+              : sanitizer.zeroError
+                ? 'passed'
+                : 'failed',
+        expectedCaseIds,
+        executedCaseIds: sanitizer.executedCaseIds ?? [],
+        exitCode: sanExitCode,
+        device: deviceId,
+        sourceSha256: staged.sourceSha256,
+        manifestSha256: expectedManifestSha256,
+        artifactKind: 'python-source',
+        backendId,
+        invocationAdapter: 'python-callable',
+        runtimeFingerprint: runtime.runtimeFingerprint,
+        applicability: sanitizerUnavailable ? 'unavailable' : 'required',
+        toolFailure: sanitizerToolFailure,
+        ...(sanitizerUnavailable
+          ? {
+              completedSummary: `not applicable: ${plan?.sanitizer.reason ?? 'backend declares sanitizer unavailable'}`,
+            }
+          : {}),
+        ...(sanitizerFailureReason !== undefined ? { failureReason: sanitizerFailureReason } : {}),
+      },
+    };
+    return {
+      ok,
+      accuracy,
+      sanitizer,
+      achievedRung,
+      durationMs: Math.max(1, this.now() - startedMs),
+      rawLog: [
+        `[ssh-python-verify NPU=${deviceId} rung=${achievedRung} runtime=${runtime.runtimeFingerprint} exit=${pyRes.exitCode}]`,
+        pyRes.stdout,
+        pyRes.stderr,
+      ]
+        .filter((s) => s.length > 0)
+        .join('\n'),
+      verificationEvidence,
+      failureSource: anyToolFailure ? 'tool' : ok ? undefined : 'candidate',
+      ...(anyToolFailure
+        ? { toolFailure: { reason: accuracyFailureReason ?? sanitizerFailureReason ?? 'verification tool failure' } }
+        : {}),
+    };
+  }
+
+  private async benchmarkPythonUnlocked(
+    req: ProfileRequest,
+    startedMs: number,
+  ): Promise<ProfileResult> {
+    const deviceId = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? this.defaultDeviceId;
+    const warmupRuns = req.warmupRuns ?? 2;
+    const repeatRuns = req.repeatRuns ?? 5;
+    const localFrozen = req.frozenDirPath ?? path.join(req.workDir, 'frozen');
+    const plan = req.contract.executionPlan;
+    const backendId = plan?.language.id ?? 'python';
+    const runtime = this.resolveLanguageRuntime(req.contract, req.runtimeProfileId, req.languageOptions);
+    const fallbackProfile = (
+      reason: string,
+      exitCode: number,
+      failureSource: 'candidate' | 'tool' = 'tool',
+      failurePhase?: 'compile' | 'build' | 'verify' | 'profile',
+      compileDiagnostics?: BuildDiagnostic[],
+      failureExitCode?: number,
+    ): ProfileResult => ({
+      ok: false,
+      profiling: parseMsprofSummary('', 1),
+      roofline: computeRooflineMetrics({
+        ops: req.contract.theoreticalCost.ops,
+        minBytes: req.contract.theoreticalCost.minBytes,
+        tBaseUs: 1,
+        tFirstUs: 1,
+        tBestUs: 1,
+        pPeakOpsPerSec: req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec,
+        bPeakBytesPerSec: req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec,
+      }),
+      samplesUs: [1],
+      achievedRung: 'rung3_profile',
+      warmupRuns,
+      repeatRuns,
+      durationMs: Math.max(1, this.now() - startedMs),
+      rawLog: `[python-profile] ${reason}`,
+      failureSource,
+      ...(failurePhase !== undefined ? { failurePhase } : {}),
+      ...(compileDiagnostics !== undefined ? { compileDiagnostics } : {}),
+      ...(failureExitCode !== undefined ? { failureExitCode } : {}),
+      verificationEvidence: {
+        schemaVersion: '1.0',
+        profiling: {
+          status: 'unavailable',
+          expectedCaseIds: [],
+          executedCaseIds: [],
+          exitCode,
+          device: deviceId,
+          toolFailure: failureSource === 'tool',
+          failureReason: reason,
+          validMeasurements: false,
+          measuredCaseIds: [],
+        },
+      },
+      ...(failureSource === 'tool' ? { toolFailure: { reason } } : {}),
+    });
+    const loaded = await this.loadFrozenManifest(
+      localFrozen,
+      req.workDir,
+      req.contract,
+      req.frozenDirPath !== undefined,
+    );
+    if (!loaded.ok) {
+      return fallbackProfile(loaded.reason, 1);
+    }
+    const manifest = loaded.manifest;
+    const expectedCaseIds = manifest.cases.map((c) => c.caseId);
+    const entry = resolvePythonEntryPoint(req.contract);
+    const staged = await this.stagePythonInvocation({
+      workDir: req.workDir,
+      contract: req.contract,
+      manifest,
+      localFrozen,
+      ...(req.timeoutMs ? { timeoutMs: req.timeoutMs } : {}),
+      ...(req.signal ? { signal: req.signal } : {}),
+      ...(req.runtimeProfileId ? { runtimeProfileId: req.runtimeProfileId } : {}),
+    });
+    if (!staged.ok) {
+      return fallbackProfile(staged.reason, 1, staged.candidate ? 'candidate' : 'tool', 'build');
+    }
+    const expectedManifestSha256 =
+      (await sha256OfFile(path.join(localFrozen, 'manifest.sha256'))) ??
+      req.contract.frozenFiles.manifestSha256;
+    const benchScript = [
+      this.buildPythonRuntimePrelude({
+        runtime,
+        contract: req.contract,
+        ...(req.languageOptions ? { languageOptions: req.languageOptions } : {}),
+        remoteDir: staged.remoteRoot,
+        deviceId,
+      }),
+      `${shellQuote(runtime.pythonBin)} ${shellQuote(staged.workerPath)} --mode bench --source-root ${shellQuote(staged.sourceRoot)} --entry-point ${shellQuote(entry.entryPoint)} --expect-source-sha256 ${shellQuote(staged.sourceSha256)} --cache-dir ${shellQuote(staged.cacheDir)} --require-npu --warmup ${warmupRuns} --repeat ${repeatRuns} --backend-id ${shellQuote(backendId)} --runtime-fingerprint ${shellQuote(runtime.runtimeFingerprint)} --manifest-sha256 ${shellQuote(expectedManifestSha256)}`,
+    ].join(' && ');
+    let benchRes: SshExecResult;
+    try {
+      benchRes = await this.runDeviceJob(deviceId, benchScript, {
+        cwd: req.workDir,
+        remoteDir: this.getRemoteWorkDir(req.workDir),
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+        isolate: true,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+      return fallbackProfile(err instanceof Error ? err.message : String(err), 127);
+    }
+    throwIfAborted(req.signal);
+
+    let benchParsed: z.infer<typeof BenchmarkOutputSchema> | undefined;
+    let benchFailureReason: string | undefined;
+    let executedCaseIds = extractExecutedCaseIds(benchRes.stdout);
+    if (benchRes.exitCode !== 0) {
+      benchFailureReason = benchRes.stderr.includes('quarantined')
+        ? benchRes.stderr.trim()
+        : `python-callable benchmark exited with code ${benchRes.exitCode}`;
+    } else {
+      try {
+        benchParsed = BenchmarkOutputSchema.parse(extractMarkedJsonPayload(benchRes.stdout));
+        executedCaseIds =
+          benchParsed.executedCaseIds ?? Object.keys(benchParsed.perCaseLatenciesUs ?? {});
+        const missingIdentity =
+          benchParsed.sourceSha256 === undefined ||
+          benchParsed.manifestSha256 === undefined ||
+          benchParsed.device === undefined ||
+          benchParsed.invocationAdapter === undefined ||
+          benchParsed.backendId === undefined ||
+          benchParsed.runtimeFingerprint === undefined;
+        const mismatchIdentity =
+          (benchParsed.sourceSha256 !== undefined &&
+            benchParsed.sourceSha256 !== staged.sourceSha256) ||
+          (benchParsed.manifestSha256 !== undefined &&
+            benchParsed.manifestSha256 !== expectedManifestSha256) ||
+          (benchParsed.backendId !== undefined && benchParsed.backendId !== backendId) ||
+          (benchParsed.runtimeFingerprint !== undefined &&
+            benchParsed.runtimeFingerprint !== runtime.runtimeFingerprint) ||
+          (benchParsed.invocationAdapter !== undefined &&
+            benchParsed.invocationAdapter !== 'python-callable');
+        const caseCoverage = diffExecutedCaseIds(expectedCaseIds, executedCaseIds);
+        if (missingIdentity) {
+          benchFailureReason =
+            'benchmark did not report its source snapshot SHA-256, manifest, device, backend and runtime fingerprint';
+        } else if (mismatchIdentity) {
+          benchFailureReason =
+            'benchmark reported a different source/manifest/backend/runtime identity than the runner bound';
+        } else if (benchParsed.device === 'cpu') {
+          benchFailureReason = 'benchmark fell back to CPU; real-device profiling requires NPU';
+        } else if (benchParsed.timing?.protocolVersion !== 'python-callable-1') {
+          benchFailureReason = 'benchmark timing protocol is not python-callable-1';
+        } else if (benchParsed.timing?.method !== 'npu_event') {
+          benchFailureReason = 'benchmark timing method is not an NPU device event';
+        } else if (benchParsed.timing?.primaryCaseId !== manifest.primaryCaseId) {
+          benchFailureReason = `benchmark primary case ${benchParsed.timing?.primaryCaseId ?? 'missing'} does not match manifest primary ${manifest.primaryCaseId}`;
+        } else if (
+          !Array.isArray(benchParsed.timing?.samplesUs) ||
+          benchParsed.timing.samplesUs.length === 0 ||
+          benchParsed.timing.samplesUs.some((sample) => !Number.isFinite(sample) || sample <= 0)
+        ) {
+          benchFailureReason = 'benchmark has no valid device-event samples for the manifest primary case';
+        } else if (!caseCoverage.ok) {
+          benchFailureReason = `benchmark did not measure every frozen case (measured=${executedCaseIds.join(',') || 'none'})`;
+        }
+      } catch (err) {
+        benchFailureReason = `python-callable benchmark emitted no valid JSON: ${
+          err instanceof Error ? err.message : String(err)
+        }`;
+      }
+    }
+    const ok = benchFailureReason === undefined && benchParsed !== undefined;
+    const parsed = benchParsed;
+    if (
+      !ok ||
+      parsed === undefined ||
+      parsed.medianLatencyUs === undefined ||
+      !Number.isFinite(parsed.medianLatencyUs) ||
+      parsed.medianLatencyUs <= 0
+    ) {
+      return fallbackProfile(benchFailureReason ?? 'no valid device-event primary measurement', 1, 'candidate', 'profile');
+    }
+    const devicePrimaryUs = parsed.medianLatencyUs;
+    let profiling = parseMsprofSummary('', devicePrimaryUs);
+    profiling = { ...profiling, medianLatencyUs: devicePrimaryUs };
+    const tBestUs = devicePrimaryUs;
+    const tBaseUs = req.baselineLatencyUs ?? tBestUs;
+    const tFirstUs = req.firstCandidateLatencyUs ?? tBestUs;
+    const roofline = computeRooflineMetrics({
+      ops: req.contract.theoreticalCost.ops,
+      minBytes: req.contract.theoreticalCost.minBytes,
+      tBaseUs,
+      tFirstUs,
+      tBestUs,
+      pPeakOpsPerSec: req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec,
+      bPeakBytesPerSec: req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec,
+    });
+    let baselineBenchmarks: BaselineBenchmarkResult[] | undefined;
+    if ((req.competitorBaselines?.length ?? 0) > 0) {
+      baselineBenchmarks = await this.measureCompetitorBaselines({
+        req,
+        manifest,
+        localFrozen,
+        deviceId,
+        manifestSha256: expectedManifestSha256,
+        candidateLatencyUs: devicePrimaryUs,
+        candidate: {
+          kind: 'python',
+          sourceRootLocal: path.join(req.workDir, '.multiops-runner', 'python-driver', 'snapshot'),
+          entryPoint: entry.entryPoint,
+          sha256: staged.sourceSha256,
+        },
+        runtime,
+      });
+    }
+    return {
+      ok: true,
+      profiling,
+      roofline,
+      samplesUs: parsed.samplesUs,
+      ...(parsed.perCaseLatenciesUs !== undefined
+        ? { perCaseLatenciesUs: parsed.perCaseLatenciesUs }
+        : {}),
+      ...(parsed.timing !== undefined ? { timing: parsed.timing } : {}),
+      primaryShapeLatencyUs: parsed.primaryShapeLatencyUs ?? devicePrimaryUs,
+      ...(parsed.geoMeanLatencyUs !== undefined
+        ? { geoMeanLatencyUs: parsed.geoMeanLatencyUs }
+        : {}),
+      achievedRung: 'rung3_profile',
+      warmupRuns: parsed.warmupRuns ?? warmupRuns,
+      repeatRuns: parsed.repeatRuns ?? repeatRuns,
+      durationMs: Math.max(1, this.now() - startedMs),
+      rawLog: [
+        `[ssh-python-bench NPU=${deviceId} runtime=${runtime.runtimeFingerprint} exit=${benchRes.exitCode}]`,
+        benchRes.stdout,
+        benchRes.stderr,
+      ]
+        .filter((s) => s.length > 0)
+        .join('\n'),
+      ...(baselineBenchmarks !== undefined ? { baselineBenchmarks } : {}),
+      verificationEvidence: {
+        schemaVersion: '1.0',
+        profiling: {
+          status: 'passed',
+          expectedCaseIds,
+          executedCaseIds,
+          exitCode: benchRes.exitCode,
+          device: deviceId,
+          sourceSha256: staged.sourceSha256,
+          manifestSha256: expectedManifestSha256,
+          artifactKind: 'python-source',
+          backendId,
+          invocationAdapter: 'python-callable',
+          runtimeFingerprint: runtime.runtimeFingerprint,
+          measurementMethod: 'npu_event',
+          toolFailure: false,
+          validMeasurements: true,
+          measuredCaseIds: executedCaseIds,
+        },
+      },
+    };
+  }
+
+  private async measureCompetitorBaselines(params: {
+    req: ProfileRequest;
+    manifest: CaseManifest;
+    localFrozen: string;
+    deviceId: string;
+    manifestSha256: string;
+    candidateLatencyUs: number;
+    candidate:
+      | { kind: 'python'; sourceRootLocal: string; entryPoint: string; sha256: string }
+      | { kind: 'abi-so'; remoteArtifactPath: string; sha256: string };
+    runtime: ReturnType<SshRemoteCannToolchainRunner['resolveLanguageRuntime']>;
+  }): Promise<BaselineBenchmarkResult[] | undefined> {
+    const specs = params.req.competitorBaselines ?? [];
+    if (specs.length === 0) {
+      return undefined;
+    }
+    const cache = params.req.baselineAccuracyCache ?? {};
+    const resultsById = new Map<string, BaselineBenchmarkResult>();
+    const runnable: Array<{
+      spec: RuntimeBaselineSpec;
+      kind: 'python-callable' | 'abi-so';
+      localRoot?: string;
+      localArtifact?: string;
+      remoteBase: string;
+      entryPoint?: string;
+      metadata: Record<string, unknown>;
+    }> = [];
+    const recordedFallback = (
+      spec: RuntimeBaselineSpec,
+      status: 'recorded' | 'error',
+      extra: Partial<BaselineBenchmarkResult>,
+    ): BaselineBenchmarkResult => {
+      const revision = spec.revision;
+      return {
+        baselineId: revision.baselineId,
+        revisionId: revision.revisionId,
+        label: revision.label,
+        kind: revision.kind,
+        status,
+        samplesUs: [],
+        confirmed: false,
+        evidenceKind: status === 'recorded' ? 'recorded' : 'paired',
+        accuracyStatus: cache[revision.revisionId]?.status ?? 'unverified',
+        ...(cache[revision.revisionId]?.note !== undefined
+          ? { accuracyNote: cache[revision.revisionId]!.note }
+          : {}),
+        ...extra,
+      };
+    };
+    for (const spec of specs) {
+      const revision = spec.revision;
+      if (revision.kind === 'recorded') {
+        const recordedLatency = revision.recordedLatencyUs;
+        if (recordedLatency === undefined || !(recordedLatency > 0)) {
+          resultsById.set(
+            revision.revisionId,
+            recordedFallback(spec, 'error', { error: 'recorded baseline has no positive latencyUs' }),
+          );
+          continue;
+        }
+        resultsById.set(
+          revision.revisionId,
+          recordedFallback(spec, 'recorded', {
+            latencyUs: recordedLatency,
+            candidateLatencyUs: params.candidateLatencyUs,
+            speedupVsBaseline: recordedLatency / params.candidateLatencyUs,
+            measurementMethod: 'recorded',
+          }),
+        );
+        continue;
+      }
+      const safeId = `${revision.baselineId.replace(/[^a-zA-Z0-9_.-]+/g, '_')}-${revision.revisionId.replace(/[^a-zA-Z0-9_.-]+/g, '_')}`;
+      if (revision.kind === 'abi-so') {
+        const artifactRel =
+          revision.artifactRelPath ?? 'artifact/libmultiops_op.so';
+        const localArtifact = path.resolve(spec.revisionDir, artifactRel);
+        if (!localArtifact.startsWith(`${path.resolve(spec.revisionDir)}${path.sep}`)) {
+          resultsById.set(
+            revision.revisionId,
+            recordedFallback(spec, 'error', { error: 'baseline artifact path escapes its revision directory' }),
+          );
+          continue;
+        }
+        const actualSha = await sha256OfFile(localArtifact);
+        if (actualSha === undefined) {
+          resultsById.set(
+            revision.revisionId,
+            recordedFallback(spec, 'error', { error: `baseline artifact not found: ${artifactRel}` }),
+          );
+          continue;
+        }
+        if (revision.artifactSha256 !== undefined && actualSha !== revision.artifactSha256) {
+          resultsById.set(
+            revision.revisionId,
+            recordedFallback(spec, 'error', {
+              error: `baseline artifact SHA-256 mismatch: expected ${revision.artifactSha256}, got ${actualSha}`,
+            }),
+          );
+          continue;
+        }
+        runnable.push({
+          spec,
+          kind: 'abi-so',
+          localArtifact,
+          remoteBase: `.competitors/${safeId}`,
+          metadata: {},
+        });
+        continue;
+      }
+      if (revision.kind === 'python-callable') {
+        const sourceRel = revision.artifactRelPath ?? 'source';
+        const localRoot = path.resolve(spec.revisionDir, sourceRel);
+        if (!localRoot.startsWith(`${path.resolve(spec.revisionDir)}${path.sep}`)) {
+          resultsById.set(
+            revision.revisionId,
+            recordedFallback(spec, 'error', { error: 'baseline source path escapes its revision directory' }),
+          );
+          continue;
+        }
+        const sourceSha = await computePythonSourceSha256(localRoot);
+        if (sourceSha === undefined) {
+          resultsById.set(
+            revision.revisionId,
+            recordedFallback(spec, 'error', { error: `baseline source not found under ${sourceRel}` }),
+          );
+          continue;
+        }
+        if (revision.artifactSha256 !== undefined && sourceSha !== revision.artifactSha256) {
+          resultsById.set(
+            revision.revisionId,
+            recordedFallback(spec, 'error', {
+              error: `baseline source SHA-256 mismatch: expected ${revision.artifactSha256}, got ${sourceSha}`,
+            }),
+          );
+          continue;
+        }
+        runnable.push({
+          spec,
+          kind: 'python-callable',
+          localRoot,
+          remoteBase: `.competitors/${safeId}/source`,
+          ...(revision.entryPoint !== undefined ? { entryPoint: revision.entryPoint } : {}),
+          metadata: {},
+        });
+      }
+    }
+    if (runnable.length === 0) {
+      return specs.map(
+        (spec) =>
+          resultsById.get(spec.revision.revisionId) ??
+          recordedFallback(spec, 'error', { error: 'baseline was not staged' }),
+      );
+    }
+    try {
+      const key = createHash('sha256')
+        .update(
+          JSON.stringify({
+            candidateSha: params.candidate.sha256,
+            manifestSha: params.manifestSha256,
+            baselines: runnable.map((entry) => entry.spec.revision.revisionId).sort(),
+            v: PYTHON_RUNNER_VERSION,
+          }),
+        )
+        .digest('hex')
+        .slice(0, 16);
+      const remoteRoot = `${this.remoteWorkRoot}/.competitors/${key}`;
+      const stageDir = path.join(params.req.workDir, '.multiops-runner', 'competitor-driver');
+      await fs.rm(stageDir, { recursive: true, force: true });
+      await fs.mkdir(stageDir, { recursive: true });
+      await fs.writeFile(
+        path.join(stageDir, 'baseline_bench.py'),
+        buildPythonBaselineBenchScript(params.req.contract, params.manifest),
+        'utf8',
+      );
+      if (params.candidate.kind === 'python') {
+        await this.syncDirectoryToRemote(params.candidate.sourceRootLocal, `${remoteRoot}/candidate`, {
+          cleanRemote: true,
+          ...(params.req.timeoutMs ? { timeoutMs: params.req.timeoutMs } : {}),
+          ...(params.req.signal ? { signal: params.req.signal } : {}),
+        });
+      } else {
+        await this.runRemoteBashSafe(`mkdir -p ${shellQuote(remoteRoot)}`, {
+          cwd: params.req.workDir,
+          timeoutMs: 30_000,
+        });
+      }
+      const uploadText = async (rel: string, content: string): Promise<void> => {
+        const res = await this.runRemoteBashSafe(
+          `mkdir -p ${shellQuote(path.posix.dirname(`${remoteRoot}/${rel}`))} && cat > ${shellQuote(`${remoteRoot}/${rel}`)}`,
+          { cwd: params.req.workDir, stdin: content, timeoutMs: 120_000 },
+        );
+        if (res.exitCode !== 0) {
+          throw new Error(`failed to upload ${rel}: ${res.stderr.slice(0, 400)}`);
+        }
+      };
+      await uploadText('baseline_bench.py', buildPythonBaselineBenchScript(params.req.contract, params.manifest));
+      const baselineMetadata: Array<Record<string, unknown>> = [];
+      for (const entry of runnable) {
+        const revision = entry.spec.revision;
+        const remoteBaseAbs = `${remoteRoot}/${entry.remoteBase}`;
+        if (entry.kind === 'python-callable') {
+          await this.syncDirectoryToRemote(entry.localRoot!, remoteBaseAbs, {
+            cleanRemote: true,
+            ...(params.req.timeoutMs ? { timeoutMs: params.req.timeoutMs } : {}),
+            ...(params.req.signal ? { signal: params.req.signal } : {}),
+          });
+          baselineMetadata.push({
+            baselineId: revision.baselineId,
+            revisionId: revision.revisionId,
+            label: revision.label,
+            kind: 'python-callable',
+            runtimeRoot: remoteBaseAbs,
+            entryPoint:
+              entry.entryPoint ??
+              (revision.module !== undefined
+                ? undefined
+                : `op_kernel/${revision.baselineId.replace(/[^a-zA-Z0-9_]+/g, '_').toLowerCase()}_kernel.py::run`),
+            ...(revision.module !== undefined ? { module: revision.module } : {}),
+            ...(revision.callable !== undefined ? { callable: revision.callable } : {}),
+          });
+        } else {
+          const bytes = await fs.readFile(entry.localArtifact!);
+          await this.runRemoteBashSafe(
+            `mkdir -p ${shellQuote(remoteBaseAbs)} && cat > ${shellQuote(`${remoteBaseAbs}/libmultiops_op.so`)} && chmod 444 ${shellQuote(`${remoteBaseAbs}/libmultiops_op.so`)}`,
+            { cwd: params.req.workDir, stdin: bytes, timeoutMs: 180_000 },
+          );
+          baselineMetadata.push({
+            baselineId: revision.baselineId,
+            revisionId: revision.revisionId,
+            label: revision.label,
+            kind: 'abi-so',
+            runtimeRoot: remoteBaseAbs,
+            artifactRelPath: 'libmultiops_op.so',
+          });
+        }
+      }
+      const validationIds: string[] = [];
+      if (params.req.validateBaselineAccuracy === true) {
+        for (const entry of runnable) {
+          const revisionId = entry.spec.revision.revisionId;
+          if (cache[revisionId] === undefined) {
+            validationIds.push(revisionId);
+          }
+        }
+      }
+      let goldenRel = '';
+      if (validationIds.length > 0) {
+        await this.syncDirectoryToRemote(params.localFrozen, `${remoteRoot}/frozen`, {
+          cleanRemote: true,
+          ...(params.req.timeoutMs ? { timeoutMs: params.req.timeoutMs } : {}),
+          ...(params.req.signal ? { signal: params.req.signal } : {}),
+        });
+        goldenRel = `frozen/${params.req.contract.frozenFiles.goldenScriptRelPath}`;
+      }
+      await uploadText('baselines.json', JSON.stringify(baselineMetadata));
+      const candidateArgs =
+        params.candidate.kind === 'python'
+          ? `--candidate-root candidate --candidate-kind python --candidate-sha ${shellQuote(params.candidate.sha256)} --entry-point ${shellQuote(params.candidate.entryPoint)}`
+          : `--candidate-root ${shellQuote(path.posix.dirname(params.candidate.remoteArtifactPath))} --candidate-kind abi-so --candidate-sha ${shellQuote(params.candidate.sha256)} --entry-point ${shellQuote(path.posix.basename(params.candidate.remoteArtifactPath))}`;
+      const command = [
+        this.buildPythonRuntimePrelude({
+          runtime: params.runtime,
+          contract: params.req.contract,
+          ...(params.req.languageOptions
+            ? { languageOptions: params.req.languageOptions }
+            : {}),
+          remoteDir: remoteRoot,
+          deviceId: params.deviceId,
+        }),
+        `${shellQuote(params.runtime.pythonBin)} ${shellQuote(`${remoteRoot}/baseline_bench.py`)} ${candidateArgs} --baselines-json ${shellQuote(`${remoteRoot}/baselines.json`)} --frozen-manifest-sha256 ${shellQuote(params.manifestSha256)} --candidate-latency-us ${params.candidateLatencyUs} --cache-dir ${shellQuote(`${remoteRoot}/jit_cache`)} --backend-id ${shellQuote(params.runtime.languageId)} --runtime-fingerprint ${shellQuote(params.runtime.runtimeFingerprint)} --warmup 2 --repeat 5 --require-npu${validationIds.length > 0 ? ` --golden-path ${shellQuote(goldenRel)} --validate-revision-ids ${shellQuote(validationIds.join(','))}` : ''}`,
+      ].join(' && ');
+      const res = await this.runDeviceJob(params.deviceId, command, {
+        cwd: params.req.workDir,
+        remoteDir: this.getRemoteWorkDir(params.req.workDir),
+        timeoutMs: params.req.timeoutMs,
+        signal: params.req.signal,
+        isolate: true,
+      });
+      throwIfAborted(params.req.signal);
+      let payload:
+        | { results?: unknown[]; error?: string; frozenManifestSha256?: string; candidateSha256?: string }
+        | undefined;
+      try {
+        payload = extractMarkedJsonPayload(res.stdout) as typeof payload;
+      } catch {
+        payload = undefined;
+      }
+      const rawResults = Array.isArray(payload?.results) ? payload.results : [];
+      const resultById = new Map<string, BaselineBenchmarkResult>();
+      for (const raw of rawResults) {
+        const parsed = BaselineBenchmarkResultSchema.safeParse(raw);
+        if (!parsed.success) {
+          continue;
+        }
+        resultById.set(parsed.data.revisionId, parsed.data);
+      }
+      for (const entry of runnable) {
+        const revision = entry.spec.revision;
+        let result = resultById.get(revision.revisionId);
+        if (result === undefined) {
+          result = recordedFallback(entry.spec, 'error', {
+            error:
+              payload?.error ??
+              `baseline benchmark produced no result (exit ${res.exitCode}): ${res.stderr.slice(0, 400)}`,
+          });
+        }
+        const cached = cache[revision.revisionId];
+        if (cached !== undefined) {
+          result = {
+            ...result,
+            accuracyStatus: cached.status,
+            ...(cached.note !== undefined ? { accuracyNote: cached.note } : {}),
+          };
+        }
+        if (
+          result.speedupVsBaseline === undefined &&
+          result.latencyUs !== undefined &&
+          result.candidateLatencyUs !== undefined &&
+          result.candidateLatencyUs > 0
+        ) {
+          result = { ...result, speedupVsBaseline: result.latencyUs / result.candidateLatencyUs };
+        }
+        resultsById.set(revision.revisionId, result);
+      }
+      return specs.map(
+        (spec) =>
+          resultsById.get(spec.revision.revisionId) ??
+          recordedFallback(spec, 'error', { error: 'baseline was not measured' }),
+      );
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      return specs.map(
+        (spec) =>
+          resultsById.get(spec.revision.revisionId) ??
+          recordedFallback(spec, 'error', { error: `baseline benchmark failed: ${reason}` }),
+      );
+    }
   }
 
   async runCleanBuildVerification(req: CleanBuildVerifyRequest): Promise<CleanBuildVerifyResult> {
@@ -3104,48 +4740,77 @@ ${sanCombined}`;
       };
     }
     const manifest = loaded.manifest;
+    const isPython = isPythonCallableContract(req.contract);
 
     // Runner-owned build: candidate CMakeLists.txt and multiops_bench are never executed.
-    const built = await this.buildRunnerDriver({
-      workDir: req.cleanDir,
-      sourceDir: req.cleanDir,
-      contract: req.contract,
-      manifest,
-      manifestSha256: await sha256OfFile(path.join(req.frozenDirPath ?? path.join(req.cleanDir, 'frozen'), 'manifest.sha256')),
-      timeoutMs: req.timeoutMs,
-      signal: req.signal,
-      warmupRuns: req.warmupRuns ?? 2,
-      repeatRuns: req.repeatRuns ?? 5,
-    });
-    if (!built.ok) {
-      failedGates.push('clean_build');
-      const build: BuildResult = {
-        ok: false,
-        exitCode: 1,
+    let build: BuildResult;
+    if (isPython) {
+      build = await this.build({
+        workDir: req.cleanDir,
+        contract: req.contract,
+        clean: true,
+        useCcache: false,
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+        ...(req.languageOptions !== undefined ? { languageOptions: req.languageOptions } : {}),
+        ...(req.runtimeProfileId !== undefined ? { runtimeProfileId: req.runtimeProfileId } : {}),
+        ...(req.signal ? { signal: req.signal } : {}),
+      });
+      if (!build.ok) {
+        failedGates.push('clean_build');
+        return {
+          passed: false,
+          failedGates,
+          cleanDir: req.cleanDir,
+          manifestVerified,
+          build,
+          durationMs: Math.max(1, this.now() - startedMs),
+          rawReport: `CleanBuildVerification failed at clean_build:\n${build.rawLog}`,
+          ...(build.toolFailure !== undefined ? { toolFailure: { reason: build.toolFailure.reason } } : {}),
+          failureSource: build.failureSource ?? 'candidate',
+        };
+      }
+    } else {
+      const built = await this.buildRunnerDriver({
+        workDir: req.cleanDir,
+        sourceDir: req.cleanDir,
+        contract: req.contract,
+        manifest,
+        manifestSha256: await sha256OfFile(path.join(req.frozenDirPath ?? path.join(req.cleanDir, 'frozen'), 'manifest.sha256')),
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+        warmupRuns: req.warmupRuns ?? 2,
+        repeatRuns: req.repeatRuns ?? 5,
+      });
+      if (!built.ok) {
+        failedGates.push('clean_build');
+        const failedBuild: BuildResult = {
+          ok: false,
+          exitCode: 1,
+          durationMs: 0,
+          diagnostics: [],
+          rawLog: built.reason,
+        };
+        return {
+          passed: false,
+          failedGates,
+          cleanDir: req.cleanDir,
+          manifestVerified,
+          build: failedBuild,
+          durationMs: Math.max(1, this.now() - startedMs),
+          rawReport: `CleanBuildVerification failed at clean_build:\n${built.reason}`,
+          failureSource: built.source,
+        };
+      }
+      build = {
+        ok: true,
+        exitCode: 0,
         durationMs: 0,
+        artifactPath: path.join(req.cleanDir, built.layout.soRel),
+        ccacheHitRate: 0,
         diagnostics: [],
-        rawLog: built.reason,
-      };
-      return {
-        passed: false,
-        failedGates,
-        cleanDir: req.cleanDir,
-        manifestVerified,
-        build,
-        durationMs: Math.max(1, this.now() - startedMs),
-        rawReport: `CleanBuildVerification failed at clean_build:\n${built.reason}`,
-        failureSource: built.source,
+        rawLog: `[runner-owned-build] abi=${built.abiVersion} so=${built.layout.soRel}`,
       };
     }
-    const build: BuildResult = {
-      ok: true,
-      exitCode: 0,
-      durationMs: 0,
-      artifactPath: path.join(req.cleanDir, built.layout.soRel),
-      ccacheHitRate: 0,
-      diagnostics: [],
-      rawLog: `[runner-owned-build] abi=${built.abiVersion} so=${built.layout.soRel}`,
-    };
 
     const verify = await this.verifyAccuracyAndMemory({
       workDir: req.cleanDir,
@@ -3153,6 +4818,8 @@ ${sanCombined}`;
       frozenDirPath: path.join(req.cleanDir, 'frozen'),
       timeoutMs: req.timeoutMs,
       deviceEnv: req.deviceEnv,
+      ...(req.languageOptions !== undefined ? { languageOptions: req.languageOptions } : {}),
+      ...(req.runtimeProfileId !== undefined ? { runtimeProfileId: req.runtimeProfileId } : {}),
       signal: req.signal,
     });
 
@@ -3195,6 +4862,17 @@ ${sanCombined}`;
       repeatRuns: req.repeatRuns,
       timeoutMs: req.timeoutMs,
       deviceEnv: req.deviceEnv,
+      ...(req.languageOptions !== undefined ? { languageOptions: req.languageOptions } : {}),
+      ...(req.runtimeProfileId !== undefined ? { runtimeProfileId: req.runtimeProfileId } : {}),
+      ...(req.competitorBaselines !== undefined
+        ? { competitorBaselines: req.competitorBaselines }
+        : {}),
+      ...(req.validateBaselineAccuracy !== undefined
+        ? { validateBaselineAccuracy: req.validateBaselineAccuracy }
+        : {}),
+      ...(req.baselineAccuracyCache !== undefined
+        ? { baselineAccuracyCache: req.baselineAccuracyCache }
+        : {}),
       signal: req.signal,
     });
 

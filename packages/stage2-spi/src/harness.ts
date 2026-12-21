@@ -100,7 +100,8 @@ export interface AgentTaskEnvelope {
   perTurnPrompt: string;
   mcpEndpoints?: ScopedMcpEndpoint[];
   outputSchema?: ZodTypeAny;
-  timeoutMs: number;
+  /** Optional execution deadline; omit to run without a timeout. */
+  timeoutMs?: number;
   abortSignal: AbortSignal;
 }
 

@@ -122,15 +122,6 @@ export async function runMultiFidelityEvaluation<TStop = never>(
 
   if (enableMultiFidelity) {
     // One admission and one lease cover R1 + R2 when the host supports the chain.
-    if (!ctx.budget.hasEvalBudget(1)) {
-      return {
-        stage: 'budget_before_verify',
-        buildRes,
-        achievedRung: 'rung0_compile',
-        evalsConsumed,
-      };
-    }
-
     if (ctx.toolchain.verifyWithFidelity) {
       const chain = await ctx.toolchain.verifyWithFidelity(branchId, {
         enableMultiFidelity: true,
@@ -199,16 +190,9 @@ export async function runMultiFidelityEvaluation<TStop = never>(
     }
   } else {
     // Single-fidelity ablation mode: direct full verification
-    if (!ctx.budget.hasEvalBudget(1)) {
-      return {
-        stage: 'budget_before_verify',
-        buildRes,
-        achievedRung: 'rung0_compile',
-        evalsConsumed,
-      };
-    }
-
-    verifyRes = await ctx.toolchain.verifyAccuracyAndMemory(branchId);
+    // Double-golden + sanitizer on a shared remote device can legitimately exceed the
+    // default 300s operation budget under multi-tenant contention; give it headroom.
+    verifyRes = await ctx.toolchain.verifyAccuracyAndMemory(branchId, { timeoutMs: 600_000 });
     evalsConsumed += verifyRes.evalConsumed;
 
     if (!verifyRes.ok || !verifyRes.accuracy.passed || !verifyRes.sanitizer.zeroError) {
@@ -225,19 +209,9 @@ export async function runMultiFidelityEvaluation<TStop = never>(
   }
 
   // Rung 3: Stream-synchronized benchmark & msprof bottleneck profiling
-  if (!ctx.budget.hasEvalBudget(1)) {
-    return {
-      stage: 'budget_before_profile',
-      buildRes,
-      verifyRes,
-      achievedRung: 'rung2_full_verify',
-      evalsConsumed,
-    };
-  }
-
   const profileRes = enableMultiFidelity
-    ? await ctx.toolchain.benchmarkAndProfile(branchId, { maxRung: 'rung3_profile' })
-    : await ctx.toolchain.benchmarkAndProfile(branchId);
+    ? await ctx.toolchain.benchmarkAndProfile(branchId, { maxRung: 'rung3_profile', timeoutMs: 600_000 })
+    : await ctx.toolchain.benchmarkAndProfile(branchId, { timeoutMs: 600_000 });
   evalsConsumed += profileRes.evalConsumed;
 
   if (profileRes.ok) {

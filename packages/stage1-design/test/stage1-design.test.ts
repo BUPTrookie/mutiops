@@ -380,6 +380,62 @@ describe('stage1-design', () => {
       expect(manifestStat.isFile()).toBe(true);
     });
 
+    it('freezes the task kernel language into a 1.1 execution plan the draft cannot override', async () => {
+      const { frozenDir } = await makeTempDirs('multiops-s1-tilelang-');
+      const taskMeta = createSampleTaskMeta();
+      const runner = new DesignStageRunner();
+
+      const freezeResult = await runner.confirmAndFreeze({
+        frozenDir,
+        draft: createValidDraft(taskMeta.taskId),
+        taskId: taskMeta.taskId,
+        kernelLanguage: 'tilelang',
+      });
+
+      const loaded = await loadFrozenSpec(frozenDir, {
+        expectedManifestSha256: freezeResult.manifestSha256,
+      });
+      expect(loaded.schemaVersion).toBe('1.1');
+      expect(loaded.executionPlan).toMatchObject({
+        planVersion: 1,
+        language: { id: 'tilelang' },
+        invocation: { adapter: 'python-callable', entryPoint: expect.stringContaining('::run') },
+        sanitizer: { mode: 'unavailable' },
+        sealing: { mode: 'source-bundle' },
+      });
+    }, 30_000);
+
+    it('defaults a freeze without a task language to the legacy Ascend C plan', async () => {
+      const { frozenDir } = await makeTempDirs('multiops-s1-legacy-');
+      const taskMeta = createSampleTaskMeta();
+      const runner = new DesignStageRunner();
+
+      const freezeResult = await runner.confirmAndFreeze({
+        frozenDir,
+        draft: createValidDraft(taskMeta.taskId),
+        taskId: taskMeta.taskId,
+      });
+
+      const loaded = await loadFrozenSpec(frozenDir, {
+        expectedManifestSha256: freezeResult.manifestSha256,
+      });
+      expect(loaded.executionPlan?.language.id).toBe('ascendc');
+      expect(loaded.executionPlan?.invocation.adapter).toBe('abi-so');
+    }, 30_000);
+
+    it('rejects an unknown kernel language before writing the frozen directory', async () => {
+      const { frozenDir } = await makeTempDirs('multiops-s1-unknown-lang-');
+      const runner = new DesignStageRunner();
+
+      await expect(
+        runner.confirmAndFreeze({
+          frozenDir,
+          draft: createValidDraft(),
+          kernelLanguage: 'triton-x',
+        }),
+      ).rejects.toThrow(/triton-x/);
+    }, 30_000);
+
     it('intercepts draft missing non-divisible tail/boundary case via validateDesignDraft and auto-repairs in next round', async () => {
       const { stage1Dir } = await makeTempDirs('multiops-s1-repair-');
       const taskMeta = createSampleTaskMeta();

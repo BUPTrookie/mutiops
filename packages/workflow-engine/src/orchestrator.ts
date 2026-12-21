@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
-  BudgetExhaustedError,
   BudgetTracker,
   MeteredToolchainService,
   type AscendToolchainPort,
@@ -13,6 +12,7 @@ import {
   isTerminalState,
   RefactorExperienceDraftSchema,
   AgentCommsMessageSchema,
+  Stage2CoordinatorFeedbackEventSchema,
   TaskCheckpointSchema,
   TaskMetaSchema,
   type AgentCommsMessage,
@@ -25,6 +25,8 @@ import {
   type AntiPatternDraft,
   type RejectionDiagnostic,
   type StandardAgentEvent,
+  type Stage2CoordinatorFeedbackCategory,
+  type Stage2CoordinatorFeedbackEvent,
   type TaskCheckpoint,
   type TaskLifecycleState,
   type TaskMeta,
@@ -67,6 +69,7 @@ import {
   readJsonFile,
   Stage2GitWorkspace,
   writeJsonAtomic,
+  type CollaborationStore,
   type FreezeSpecResult,
   type TaskWorkspaceManager,
 } from '@multiops/workspace-manager';
@@ -91,7 +94,6 @@ import {
 } from './state-machine.js';
 
 const HOST_LATENCY_FILENAME = 'host_latency.json';
-const BUDGET_STOP_SUMMARY_FILENAME = 'budget_stop_summary.json';
 
 export interface HostLatencyState {
   baselineLatencyUs?: number;
@@ -153,7 +155,21 @@ export interface DurableWorkflowEngineDeps {
   designRunnerOptions?: DesignStageRunnerOptions;
   /** Optional shared loader so daemon `system.info` and workflow dispatch see the same discovery. */
   stageSkillLoader?: StageSkillLoader;
+  /**
+   * Stage 2 v2 durable mailbox. When a store is provided for a task, the Stage 2
+   * Leader/Student dispatch + report flow runs through `CollaborationStore`;
+   * without it (or with `collaborationV2Enabled: false`) the strategy keeps the
+   * legacy v1 JSONL mailbox.
+   */
+  collaborationStoreProvider?: (taskId: string) => CollaborationStore | undefined;
+  collaborationV2Enabled?: boolean;
+  /** Called after the engine writes to the shared store (daemon WS event pump hook). */
+  onCollaborationActivity?: (
+    taskId: string,
+    info: { runId: string; operation: string },
+  ) => void | Promise<void>;
   auditOnDeterministicFailure?: boolean;
+  /** Legacy compatibility option; budgets are advisory and never arm wall-clock timers. */
   armWallClockTimer?: boolean;
   now?: () => number;
 }
@@ -197,6 +213,14 @@ export interface RecoverTaskResult {
   abortedOutboxEntries: OutboxEntry[];
 }
 
+export interface ReopenStage1Result {
+  taskId: string;
+  checkpoint: TaskCheckpoint;
+  reopenedFromState: TaskLifecycleState;
+  archivedDirs: string[];
+  abortedOutboxEntryIds: string[];
+}
+
 export interface TaskSnapshot {
   taskId: string;
   state: TaskLifecycleState;
@@ -229,6 +253,46 @@ export interface BudgetStopSummary {
 
 function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
   return typeof err === 'object' && err !== null && 'code' in err;
+}
+
+async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await fs.stat(targetPath);
+    return true;
+  } catch (err) {
+    if (isErrnoException(err) && err.code === 'ENOENT') {
+      return false;
+    }
+    throw err;
+  }
+}
+
+async function movePathWithRetry(sourcePath: string, destinationPath: string): Promise<void> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      await fs.rename(sourcePath, destinationPath);
+      return;
+    } catch (err) {
+      lastError = err;
+      if (isErrnoException(err) && err.code === 'EXDEV') {
+        await fs.cp(sourcePath, destinationPath, { recursive: true, force: true });
+        await fs.rm(sourcePath, { recursive: true, force: true });
+        return;
+      }
+      const retryable =
+        isErrnoException(err) &&
+        (err.code === 'EBUSY' ||
+          err.code === 'EPERM' ||
+          err.code === 'EACCES' ||
+          err.code === 'ENOTEMPTY');
+      if (!retryable || attempt === 7) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+  }
+  throw lastError;
 }
 
 export interface TaskAwareHarnessRegistry extends AgentHarnessRegistry {
@@ -302,6 +366,117 @@ function parsePendingStage2Payload(raw: unknown): PendingStage2CheckpointPayload
   };
 }
 
+function inferStage2FeedbackCategory(
+  text: string,
+  fallback: Stage2CoordinatorFeedbackCategory = 'other',
+): Stage2CoordinatorFeedbackCategory {
+  const lower = text.toLowerCase();
+  if (
+    /(outputshapes|output_shapes|test[_\s-]?manifest|case[_\s-]?manifest|manifest|test[_\s-]?case|测试用例|输出形状)/.test(
+      lower,
+    )
+  ) {
+    return 'test_manifest';
+  }
+  if (
+    /(spec|contract|frozen|shape mismatch|规格|契约|冻结)/.test(lower)
+  ) {
+    return 'spec_contract';
+  }
+  if (
+    /(toolchain|bisheng|cann|compiler|compil|msopgen|ascendc|build error|链接|编译器|工具链)/.test(
+      lower,
+    )
+  ) {
+    return 'toolchain';
+  }
+  if (
+    /(harness|session|agent.*(crash|fail|timeout)|provider|mcp|子代理|会话)/.test(lower)
+  ) {
+    return 'harness';
+  }
+  if (
+    /(npu|device|lease|environment|enospc|disk|permission|环境|设备)/.test(lower)
+  ) {
+    return 'environment';
+  }
+  if (
+    /(verif|sanitiz|accuracy|benchmark|correctness|eval|msprof|profil|golden|验证|精度|基准)/.test(
+      lower,
+    )
+  ) {
+    return 'verification';
+  }
+  if (/(blocked|block|strategy|stagnat|plateau|budget|卡死|阻塞)/.test(lower)) {
+    return 'strategy_blocked';
+  }
+  return fallback;
+}
+
+function defaultFeedbackSuggestedActions(
+  category: Stage2CoordinatorFeedbackCategory,
+): string[] {
+  if (category === 'spec_contract' || category === 'test_manifest') {
+    return [
+      '重新打开 Stage 1，按反馈修订规格契约/测试用例（例如显式补全 outputShapes）后重新冻结',
+      '核对冻结规格与平台 case-manifest 生成规则后恢复 Stage 2',
+    ];
+  }
+  if (
+    category === 'toolchain' ||
+    category === 'environment' ||
+    category === 'harness'
+  ) {
+    return [
+      '修复工具链/环境/Harness 问题后执行 task.recover 恢复 Stage 2',
+      '若问题源于规格契约，重新打开 Stage 1 修订并重新冻结',
+    ];
+  }
+  if (category === 'verification') {
+    return [
+      '检查验证器/基准测试与输出形状声明，必要时重新打开 Stage 1 修订规格并重新冻结',
+      '若为平台缺陷，记录证据并在契约中规避后恢复 Stage 2',
+    ];
+  }
+  return [
+    '查看反馈详情并决定：修复环境后执行 task.recover，或重新打开 Stage 1 修订规格后重新冻结',
+  ];
+}
+
+function createRuntimeCoordinatorFeedback(input: {
+  taskId: string;
+  stageRevision: number;
+  summary: string;
+  category?: Stage2CoordinatorFeedbackCategory;
+  details?: string;
+  branchId?: string;
+  suggestedActions?: string[];
+  fallbackCategory?: Stage2CoordinatorFeedbackCategory;
+}): Stage2CoordinatorFeedbackEvent {
+  const category =
+    input.category ??
+    inferStage2FeedbackCategory(
+      `${input.summary}\n${input.details ?? ''}`,
+      input.fallbackCategory ?? 'other',
+    );
+  const suggestedActions =
+    input.suggestedActions && input.suggestedActions.length > 0
+      ? input.suggestedActions
+      : defaultFeedbackSuggestedActions(category);
+  return Stage2CoordinatorFeedbackEventSchema.parse({
+    kind: 'coordinator.feedback',
+    feedbackId: `fb-rt-${input.taskId}-r${input.stageRevision}-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 6)}`,
+    fromRole: 'stage2_runtime',
+    category,
+    summary: input.summary,
+    ...(input.details !== undefined ? { details: input.details } : {}),
+    ...(input.branchId !== undefined ? { branchId: input.branchId } : {}),
+    blocking: true,
+    suggestedActions,
+    createdAt: new Date().toISOString(),
+  });
+}
+
 /**
  * Durable L2 workflow orchestrator managing the S1-S8 lifecycle, transactional Outbox,
  * atomic checkpoints, cumulative budget B enforcement, incremental event streaming,
@@ -325,9 +500,14 @@ export class DurableWorkflowEngine {
   private readonly designRunner: DesignStageRunner;
   private readonly stage1RagBase?: Stage1RagPort;
   private readonly auditOnDeterministicFailure: boolean;
-  private readonly armWallClockTimer: boolean;
   private readonly now: () => number;
   private readonly onAgentMessage?: (taskId: string, message: AgentCommsMessage) => void;
+  private readonly collaborationStoreProvider?: (taskId: string) => CollaborationStore | undefined;
+  private readonly collaborationV2Enabled?: boolean;
+  private readonly onCollaborationActivity?: (
+    taskId: string,
+    info: { runId: string; operation: string },
+  ) => void | Promise<void>;
 
   private readonly activeTasks = new Map<string, ActiveTaskExecution>();
 
@@ -341,6 +521,9 @@ export class DurableWorkflowEngine {
     this.mcpRelayServer = deps.mcpRelayServer;
     this.onHumanAssistanceRequest = deps.onHumanAssistanceRequest;
     this.onAgentMessage = deps.onAgentMessage;
+    this.collaborationStoreProvider = deps.collaborationStoreProvider;
+    this.collaborationV2Enabled = deps.collaborationV2Enabled;
+    this.onCollaborationActivity = deps.onCollaborationActivity;
     this.environmentDefaults = deps.environmentDefaults;
     this.eventHub = deps.eventHub ?? new WorkflowEventHub(deps.workspaceManager);
     this.stageSkillLoader =
@@ -354,7 +537,6 @@ export class DurableWorkflowEngine {
       ragEngine: this.stage1RagBase,
     });
     this.auditOnDeterministicFailure = deps.auditOnDeterministicFailure ?? false;
-    this.armWallClockTimer = deps.armWallClockTimer ?? false;
     this.now = deps.now ?? Date.now;
   }
 
@@ -619,11 +801,14 @@ export class DurableWorkflowEngine {
       Stage1DesignDraftSchema,
     );
 
+    const taskMeta = await this.workspaceManager.loadTaskMeta(taskId);
     const freezeResult = await this.designRunner.confirmAndFreeze({
       frozenDir: layout.frozenDir,
       draft,
       taskId,
-      overrides,
+      ...(overrides !== undefined ? { overrides } : {}),
+      kernelLanguage: taskMeta.config.kernelLanguage,
+      kernelLanguageOptions: taskMeta.config.kernelLanguageOptions,
     });
 
     const freezeOutbox = buildOutboxEntry({
@@ -727,6 +912,10 @@ export class DurableWorkflowEngine {
     });
 
     return this.getTaskSnapshot(taskId);
+  }
+
+  isTaskActive(taskId: string): boolean {
+    return this.activeTasks.has(taskId);
   }
 
   /**
@@ -971,6 +1160,133 @@ export class DurableWorkflowEngine {
   }
 
   /**
+   * Reopen a non-terminal task from any frozen/iterating/verification/interrupted state
+   * back to `S1_SPEC_DESIGNING` so the Stage 1 specification can be revised and re-frozen.
+   * Active executions are interrupted first; old Stage 2/3 artifacts and worktrees are
+   * archived under `<taskDir>/archive/` and the next Stage 2 run starts in a new revision
+   * with isolated candidates. Cumulative budget counters remain monotonic.
+   */
+  async reopenStage1ForRevision(
+    taskId: string,
+    opts: { reason?: string } = {},
+  ): Promise<ReopenStage1Result> {
+    let checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+    if (isTerminalState(checkpoint.state)) {
+      throw new InvalidStateTransitionError(
+        checkpoint.state,
+        'S1_SPEC_DESIGNING',
+        taskId,
+      );
+    }
+    if (checkpoint.state === 'S1_SPEC_DESIGNING') {
+      return {
+        taskId,
+        checkpoint,
+        reopenedFromState: 'S1_SPEC_DESIGNING',
+        archivedDirs: [],
+        abortedOutboxEntryIds: [],
+      };
+    }
+
+    const reopenedFromState = checkpoint.state;
+    if (this.activeTasks.has(taskId)) {
+      await this.interruptTask(
+        taskId,
+        opts.reason ?? 'Reopening Stage 1 specification for revision',
+      );
+      checkpoint = await this.workspaceManager.loadCheckpoint(taskId);
+      if (isTerminalState(checkpoint.state)) {
+        throw new InvalidStateTransitionError(
+          checkpoint.state,
+          'S1_SPEC_DESIGNING',
+          taskId,
+        );
+      }
+    }
+
+    checkpoint = await this.reconcileEvalCheckpoint(taskId, checkpoint);
+    const layout = this.workspaceManager.getLayout(taskId);
+
+    const nowIso = new Date().toISOString();
+    const abortedOutboxEntryIds: string[] = [];
+    for (const entry of findUnsettledProcessBoundEntries(
+      await this.workspaceManager.readOutbox(taskId),
+    )) {
+      const settled = settleOutboxEntry(
+        entry,
+        'failed',
+        `aborted_on_reopen: ${entry.actionType} superseded by Stage 1 revision`,
+        nowIso,
+      );
+      await this.workspaceManager.appendOutbox(taskId, settled);
+      abortedOutboxEntryIds.push(settled.entryId);
+    }
+
+    const archivedDirs: string[] = [];
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const archiveRoot = path.join(
+      layout.taskDir,
+      'archive',
+      `reopen-${stamp}-rev${checkpoint.stageRevision}-${reopenedFromState}`,
+    );
+    const movablePaths: Array<{ source: string; name: string }> = [
+      { source: layout.stage2Dir, name: 'stage2' },
+      { source: layout.stage3Dir, name: 'stage3' },
+      { source: layout.deliveryDir, name: 'delivery' },
+      { source: layout.agentMessagesFile, name: 'agent_messages.jsonl' },
+    ];
+    for (const item of movablePaths) {
+      if (!(await pathExists(item.source))) {
+        continue;
+      }
+      await fs.mkdir(archiveRoot, { recursive: true });
+      const destination = path.join(archiveRoot, item.name);
+      await movePathWithRetry(item.source, destination);
+      archivedDirs.push(destination);
+    }
+    await Promise.all([
+      fs.mkdir(layout.stage2Dir, { recursive: true }),
+      fs.mkdir(layout.stage3Dir, { recursive: true }),
+      fs.mkdir(layout.deliveryDir, { recursive: true }),
+    ]);
+
+    const previousFrozenManifestSha256 = checkpoint.frozenManifestSha256;
+    const reason = opts.reason ?? 'Stage 1 reopened for specification revision';
+    const updated = await this.commitStateTransition(
+      checkpoint,
+      'S1_SPEC_DESIGNING',
+      {
+        clearFrozenManifestSha256: true,
+        clearBestCandidate: true,
+        clearStage2OpaqueState: true,
+        clearLatestRejection: true,
+        clearInterruptedFromState: true,
+        reworkAttempt: 0,
+        incrementStageRevision: true,
+      },
+      {
+        reason,
+        reopenedFromState,
+        revisionRequested: true,
+        stage2Reset: true,
+        archivedDirs,
+        abortedOutboxEntryIds,
+        ...(previousFrozenManifestSha256 !== undefined
+          ? { previousFrozenManifestSha256 }
+          : {}),
+      },
+    );
+
+    return {
+      taskId,
+      checkpoint: updated,
+      reopenedFromState,
+      archivedDirs,
+      abortedOutboxEntryIds,
+    };
+  }
+
+  /**
    * Return the materialized task snapshot including metadata, checkpoint, projected outbox, and events.
    */
   async getTaskSnapshot(taskId: string): Promise<TaskSnapshot> {
@@ -1147,20 +1463,6 @@ export class DurableWorkflowEngine {
     // Reserve one hard-ledger eval for the Stage 3 clean-build/verify/profile entry.
     budgetTracker.holdEval('stage3-clean-build', 1);
 
-    // Check if budget was already exhausted before launching a new Stage 2 execution.
-    const initialBudget = budgetTracker.getSnapshot();
-    if (initialBudget.exhausted) {
-      cleanupTimer();
-      budgetTracker.dispose();
-      active.budgetTracker = undefined;
-      return this.transitionToBudgetStop(
-        taskMeta,
-        checkpoint,
-        initialBudget,
-        'Budget exhausted prior to Stage 2 execution',
-      );
-    }
-
     const dispatchId = `s2-${taskId}-rev${checkpoint.stageRevision}-${crypto.randomUUID().slice(0, 8)}`;
     const outboxEntry = buildOutboxEntry({
       taskId,
@@ -1178,7 +1480,6 @@ export class DurableWorkflowEngine {
 
     const strategy = this.strategyRegistry.createForExecution(taskMeta.config.stage2StrategyId);
     const config = taskMeta.config;
-    const maxBranchesK = config.budgetLimit.maxBranchesK;
     const resolvedStage2 = resolveStage2Config(this.strategyRegistry, taskMeta.config.stage2StrategyId, {
       strategyOptions: {
         hardwarePeakOps: taskMeta.environment.pPeakOpsPerSec,
@@ -1195,7 +1496,6 @@ export class DurableWorkflowEngine {
       maxDebugRetries: config.maxDebugRetries,
       enableM0AuditOnGreen: config.enableM0AuditOnGreen,
       enableCompanionPackageExemption: config.enableCompanionPackageExemption,
-      maxBranchesK,
     }, 'compat');
     const validatedConfig = resolvedStage2.effective;
     const frozenContract = await loadFrozenSpec(
@@ -1273,6 +1573,7 @@ export class DurableWorkflowEngine {
       },
     );
 
+    const feedbackState: { current?: Stage2CoordinatorFeedbackEvent } = {};
     const hostContext = createStage2HostContext({
       taskMeta,
       stageRevision: checkpoint.stageRevision,
@@ -1289,6 +1590,20 @@ export class DurableWorkflowEngine {
       reworkDiagnostic: checkpoint.latestRejection,
       abortSignal: active.abortController.signal,
       dispatchId,
+      ...(this.collaborationStoreProvider !== undefined
+        ? {
+            collaborationStore: this.collaborationStoreProvider(taskId),
+            ...(this.collaborationV2Enabled !== undefined
+              ? { collaborationV2Enabled: this.collaborationV2Enabled }
+              : {}),
+            ...(this.onCollaborationActivity !== undefined
+              ? {
+                  onCollaborationActivity: (info: { runId: string; operation: string }) =>
+                    this.onCollaborationActivity?.(taskId, info),
+                }
+              : {}),
+          }
+        : {}),
       baselineLatencyUs: compatibleLatency.baselineLatencyUs,
       firstCandidateLatencyUs: compatibleLatency.firstCandidateLatencyUs,
       onSnapshotSaved: async (info) => {
@@ -1314,7 +1629,13 @@ export class DurableWorkflowEngine {
         }).catch(() => undefined);
       },
       onHumanAssistanceRequest: this.onHumanAssistanceRequest,
+      onAgentMessage: (message) => {
+        this.onAgentMessage?.(taskId, message);
+      },
       emitDomainEvent: async (domainEvent) => {
+        if (domainEvent.kind === 'coordinator.feedback') {
+          feedbackState.current = domainEvent;
+        }
         const env = await this.emitEvent(
           taskId,
           checkpoint.stageRevision,
@@ -1327,33 +1648,12 @@ export class DurableWorkflowEngine {
 
     active.activeStrategy = strategy as Stage2StrategyPlugin<unknown>;
 
-    const onBudgetAbort = () => {
-      if (strategy.onAbort) {
-        void strategy
-          .onAbort({
-            code: 'budget_exhausted',
-            message: 'Hard budget ceiling B reached',
-            budgetSnapshot: budgetTracker.getSnapshot(),
-          })
-          .catch(() => undefined);
-      }
-    };
-    budgetTracker.signal.addEventListener('abort', onBudgetAbort, { once: true });
-
     await this.emitAutoAgentComms(taskId, checkpoint.stageRevision, {
       fromRole: 'coordinator',
       toRole: 'stage2_leader',
       kind: 'brief',
       subject: `Stage 2 round ${checkpoint.stageRevision}`,
       body: `Execute strategy ${taskMeta.config.stage2StrategyId} for ${taskMeta.operatorName}.`,
-      metadata: { strategyId: taskMeta.config.stage2StrategyId },
-    });
-    await this.emitAutoAgentComms(taskId, checkpoint.stageRevision, {
-      fromRole: 'stage2_leader',
-      toRole: 'stage2_subagent',
-      kind: 'brief',
-      subject: `Stage 2 branch work · revision ${checkpoint.stageRevision}`,
-      body: `Implement/tune ${taskMeta.operatorName} and return a structured report.`,
       metadata: { strategyId: taskMeta.config.stage2StrategyId },
     });
 
@@ -1490,14 +1790,16 @@ export class DurableWorkflowEngine {
           });
         }
         if (!campaign.bestOutcome) {
-          outcome = {
-            kind: 'failed',
-            errorCode: 'CAMPAIGN_NO_CANDIDATE',
-            retryable: false,
-            message:
-              campaign.state.stopReason ??
-              'Cross-generation campaign produced no deliverable candidate',
-          };
+          outcome = campaign.stopOutcome
+            ? Stage2OutcomeSchema.parse(campaign.stopOutcome)
+            : {
+                kind: 'failed',
+                errorCode: 'CAMPAIGN_NO_CANDIDATE',
+                retryable: false,
+                message:
+                  campaign.state.stopReason ??
+                  'Cross-generation campaign produced no deliverable candidate',
+              };
         } else {
           outcome = Stage2OutcomeSchema.parse(campaign.bestOutcome);
         }
@@ -1519,38 +1821,6 @@ export class DurableWorkflowEngine {
         );
       }
 
-      if (err instanceof BudgetExhaustedError || budgetSnapshot.exhausted) {
-        await this.workspaceManager.appendOutbox(
-          taskId,
-          settleOutboxEntry(outboxEntry, 'completed'),
-        );
-        const rejectedRefs = await this.rejectedCandidateRefs(taskId);
-        const handoff =
-          checkpoint.bestCandidate !== undefined &&
-          !rejectedRefs.has(checkpoint.bestCandidate.candidateRef)
-            ? checkpoint.bestCandidate
-            : undefined;
-        if (handoff !== undefined) {
-          const pendingPayload: PendingStage2CheckpointPayload = {
-            pendingCandidateId: handoff.candidateId,
-            pendingBranchId: handoff.branchId,
-            pendingCandidateRef: handoff.candidateRef,
-          };
-          return this.commitStateTransition(
-            { ...checkpoint, budgetUsage: updatedBudget },
-            'S6_VERIFYING',
-            { stage2OpaqueState: pendingPayload },
-            { reason: 'Stage 2 stopped with a handoff candidate for Stage 3' },
-          );
-        }
-        return this.transitionToBudgetStop(
-          taskMeta,
-          { ...checkpoint, budgetUsage: updatedBudget },
-          budgetSnapshot,
-          err instanceof Error ? err.message : 'Budget exhausted during Stage 2',
-        );
-      }
-
       const errorMessage = err instanceof Error ? err.message : String(err);
       await this.workspaceManager.appendOutbox(
         taskId,
@@ -1561,14 +1831,24 @@ export class DurableWorkflowEngine {
         errorCode: 'STAGE2_EXCEPTION',
         message: errorMessage,
       });
+      const runtimeFeedback = createRuntimeCoordinatorFeedback({
+        taskId,
+        stageRevision: checkpoint.stageRevision,
+        summary: `Stage 2 runtime exception: ${errorMessage}`,
+        details: errorMessage,
+        fallbackCategory: 'strategy_blocked',
+      });
+      await hostContext.state.emitEvent(runtimeFeedback);
       return this.commitStateTransition(
         checkpoint,
         'S4_INTERRUPTED',
         { budgetUsage: updatedBudget },
-        { reason: errorMessage },
+        {
+          reason: errorMessage,
+          coordinatorFeedbackId: runtimeFeedback.feedbackId,
+        },
       );
     } finally {
-      budgetTracker.signal.removeEventListener('abort', onBudgetAbort);
       active.activeStrategy = undefined;
       active.budgetTracker = undefined;
       meteredToolchain.revokeAllRelays('Stage 2 iteration ended');
@@ -1578,6 +1858,49 @@ export class DurableWorkflowEngine {
 
     const finalBudget = budgetTracker.getSnapshot();
     const budgetUsage = toBudgetUsage(finalBudget);
+
+    if (
+      !feedbackState.current &&
+      (outcome.kind === 'blocked_needs_human' ||
+        outcome.kind === 'failed' ||
+        outcome.kind === 'escalated_to_coordinator')
+    ) {
+      const autoFeedback =
+        outcome.kind === 'escalated_to_coordinator'
+          ? createRuntimeCoordinatorFeedback({
+              taskId,
+              stageRevision: checkpoint.stageRevision,
+              summary: outcome.reason,
+              category: outcome.category,
+              ...(outcome.details !== undefined ? { details: outcome.details } : {}),
+              ...(outcome.branchId !== undefined ? { branchId: outcome.branchId } : {}),
+              suggestedActions: outcome.suggestedActions,
+              fallbackCategory: 'strategy_blocked',
+            })
+          : outcome.kind === 'blocked_needs_human'
+            ? createRuntimeCoordinatorFeedback({
+                taskId,
+                stageRevision: checkpoint.stageRevision,
+                summary: outcome.reason,
+                details: `Blocked Stage 2 strategy needs operator intervention. Suggested actions: ${outcome.suggestedActions.join('; ') || '(none)'}`,
+                suggestedActions: outcome.suggestedActions,
+                fallbackCategory: 'strategy_blocked',
+              })
+            : createRuntimeCoordinatorFeedback({
+                taskId,
+                stageRevision: checkpoint.stageRevision,
+                summary: `${outcome.errorCode}: ${outcome.message}`,
+                details: `Stage 2 failed (retryable=${String(outcome.retryable)}). ${outcome.message}`,
+                fallbackCategory: 'strategy_blocked',
+              });
+      await hostContext.state.emitEvent(autoFeedback);
+      feedbackState.current = autoFeedback;
+    }
+
+    const feedbackMeta = feedbackState.current
+      ? { coordinatorFeedbackId: feedbackState.current.feedbackId }
+      : {};
+
     const outcomeEvent = await this.emitEvent(
       taskId,
       checkpoint.stageRevision,
@@ -1596,20 +1919,6 @@ export class DurableWorkflowEngine {
       lastSeq: budgetEvent.seq ?? outcomeEvent.seq,
       budgetUsage,
     };
-
-    await this.emitAutoAgentComms(taskId, checkpoint.stageRevision, {
-      fromRole: 'stage2_subagent',
-      toRole: 'stage2_leader',
-      kind: 'report',
-      subject: `Stage 2 outcome: ${outcome.kind}`,
-      body: `Strategy finished revision ${checkpoint.stageRevision} with outcome ${outcome.kind}.`,
-      metadata: {
-        outcome: outcome.kind,
-        ...('candidateRef' in outcome && outcome.candidateRef !== undefined
-          ? { candidateRef: outcome.candidateRef }
-          : {}),
-      },
-    });
 
     switch (outcome.kind) {
       case 'candidate_ready': {
@@ -1718,7 +2027,7 @@ export class DurableWorkflowEngine {
                 !rejectedRefs.has(checkpoint.bestCandidate.candidateRef)
               ? checkpoint.bestCandidate
               : undefined;
-        if (handoff !== undefined && finalBudget.exhaustedReason !== 'wall_clock') {
+        if (handoff !== undefined) {
           const pendingPayload: PendingStage2CheckpointPayload = {
             pendingCandidateId: handoff.candidateId,
             pendingBranchId: handoff.branchId,
@@ -1734,12 +2043,34 @@ export class DurableWorkflowEngine {
             { reason: outcome.summary },
           );
         }
-        return this.transitionToBudgetStop(
-          taskMeta,
+        if (!feedbackState.current) {
+          const feedback = createRuntimeCoordinatorFeedback({
+            taskId,
+            stageRevision: checkpoint.stageRevision,
+            summary: outcome.summary,
+            details: `Stage 2 exhausted its budget without a deliverable candidate handoff. ${outcome.summary}`,
+            suggestedActions: [
+              '查看 Stage 2 详情并决定是否重新打开 Stage 1 调整规格/预算策略',
+              '修复阻塞后执行 task.recover 或重新运行 Stage 2',
+            ],
+            fallbackCategory: 'strategy_blocked',
+          });
+          await hostContext.state.emitEvent(feedback);
+          feedbackState.current = feedback;
+        }
+        return this.commitStateTransition(
           checkpointWithBudget,
-          finalBudget,
-          outcome.summary,
-          outcome.bestCandidateRef,
+          'S4_INTERRUPTED',
+          undefined,
+          {
+            reason: outcome.summary,
+            ...(outcome.bestCandidateRef !== undefined
+              ? { bestCandidateRef: outcome.bestCandidateRef }
+              : {}),
+            ...(feedbackState.current
+              ? { coordinatorFeedbackId: feedbackState.current.feedbackId }
+              : {}),
+          },
         );
       }
 
@@ -1752,6 +2083,7 @@ export class DurableWorkflowEngine {
           {
             reason: outcome.reason,
             suggestedActions: outcome.suggestedActions,
+            ...feedbackMeta,
           },
         );
       }
@@ -1765,6 +2097,32 @@ export class DurableWorkflowEngine {
           {
             reason: active.interruptReason ?? 'Stage 2 interrupted',
             checkpointSaved: outcome.checkpointSaved,
+          },
+        );
+      }
+
+      case 'escalated_to_coordinator': {
+        await this.workspaceManager.appendOutbox(
+          taskId,
+          settleOutboxEntry(
+            outboxEntry,
+            'failed',
+            `escalated_to_coordinator: ${outcome.category}: ${outcome.reason}`,
+          ),
+        );
+        return this.commitStateTransition(
+          checkpointWithBudget,
+          'S4_INTERRUPTED',
+          undefined,
+          {
+            reason: outcome.reason,
+            category: outcome.category,
+            fromRole: outcome.fromRole,
+            feedbackId: outcome.feedbackId,
+            coordinatorFeedbackId: feedbackState.current?.feedbackId ?? outcome.feedbackId,
+            suggestedActions: outcome.suggestedActions,
+            ...(outcome.details !== undefined ? { details: outcome.details } : {}),
+            ...(outcome.branchId !== undefined ? { branchId: outcome.branchId } : {}),
           },
         );
       }
@@ -1787,6 +2145,7 @@ export class DurableWorkflowEngine {
           {
             errorCode: outcome.errorCode,
             message: outcome.message,
+            ...feedbackMeta,
           },
         );
       }
@@ -1912,10 +2271,7 @@ export class DurableWorkflowEngine {
         ragPort: stage3RagPort,
         enableRag: stage3RagEnabled,
         prepareAuditEnvelope: stage3Skills.prepareAuditEnvelope,
-        signal: AbortSignal.any([
-          active.abortController.signal,
-          budgetTracker.wallClockSignal,
-        ]),
+        signal: active.abortController.signal,
       });
     } catch (err) {
       const budgetSnapshot = budgetTracker.getSnapshot();
@@ -1927,20 +2283,6 @@ export class DurableWorkflowEngine {
           'S4_INTERRUPTED',
           { budgetUsage: updatedBudget },
           { reason: active.interruptReason ?? 'Stage 3 verification interrupted' },
-        );
-      }
-
-      if (err instanceof BudgetExhaustedError || budgetSnapshot.exhausted) {
-        await this.workspaceManager.appendOutbox(
-          taskId,
-          settleOutboxEntry(outboxEntry, 'completed'),
-        );
-        return this.transitionToBudgetStop(
-          taskMeta,
-          { ...checkpoint, budgetUsage: updatedBudget },
-          budgetSnapshot,
-          err instanceof Error ? err.message : 'Budget exhausted during Stage 3 verification',
-          candidateRef,
         );
       }
 
@@ -1987,20 +2329,6 @@ export class DurableWorkflowEngine {
         { reason: active.interruptReason ?? 'Stage 3 interrupted after audit' },
       );
     }
-    if (budgetTracker.getSnapshot().exhaustedReason === 'wall_clock') {
-      const stagingDir = path.join(layout.stage3Dir, `delivery-staging-${attempt}`);
-      await fs.rm(stagingDir, { recursive: true, force: true });
-      // S8 delivery must contain only budget-stop artifacts, never a leaked success bundle.
-      await fs.rm(layout.deliveryDir, { recursive: true, force: true });
-      return this.transitionToBudgetStop(
-        taskMeta,
-        { ...checkpoint, budgetUsage },
-        budgetTracker.getSnapshot(),
-        'Wall-clock deadline expired during Stage 3 audit/packaging',
-        candidateRef,
-      );
-    }
-
     if (verifyResult.passed) {
       // Publish the staged bundle only after the final deadline/interrupt checks.
       await fs.rm(layout.deliveryDir, { recursive: true, force: true });
@@ -2158,39 +2486,12 @@ export class DurableWorkflowEngine {
   }
 
   private async handleRejectedRework(
-    taskMeta: TaskMeta,
+    _taskMeta: TaskMeta,
     checkpoint: TaskCheckpoint,
   ): Promise<TaskCheckpoint> {
-    const layout = this.workspaceManager.getLayout(taskMeta.taskId);
-    const gitWorkspace = new Stage2GitWorkspace(layout.stage2RepoDir, layout.stage2BranchesDir);
-    const existingBranches = await gitWorkspace.listBranches().catch(() => []);
-    const { tracker: budgetTracker, cleanupTimer } = this.createRestoredBudgetTracker(
-      taskMeta.config.budgetLimit,
-      checkpoint.budgetUsage,
-      existingBranches.map((b) => b.branchId),
-      false,
-    );
-
-    try {
-      const budgetSnapshot = budgetTracker.getSnapshot();
-      // A new Stage 2 round needs one eval plus the reserved Stage 3 clean-build.
-      if (budgetTracker.hasEvalBudget(2)) {
-        return await this.commitStateTransition(checkpoint, 'S3_SELF_ITERATING', undefined, {
-          reason: `Rework attempt ${checkpoint.reworkAttempt} scheduled with remaining budget`,
-          remainingEvals: budgetSnapshot.remainingEvals,
-        });
-      }
-
-      return await this.transitionToBudgetStop(
-        taskMeta,
-        checkpoint,
-        budgetSnapshot,
-        `Budget B exhausted after Stage 3 rejection (attempt ${checkpoint.reworkAttempt})`,
-      );
-    } finally {
-      cleanupTimer();
-      budgetTracker.dispose();
-    }
+    return this.commitStateTransition(checkpoint, 'S3_SELF_ITERATING', undefined, {
+      reason: `Rework attempt ${checkpoint.reworkAttempt} scheduled`,
+    });
   }
 
   private withCommittedRagVerdict(
@@ -2373,7 +2674,10 @@ export class DurableWorkflowEngine {
     const entries = projectLatestOutboxEntries(
       await this.workspaceManager.readOutbox(taskId),
     ).filter(
-      (entry) => entry.actionType === 'candidate.commit' && entry.status === 'completed',
+      (entry) =>
+        entry.actionType === 'candidate.commit' &&
+        entry.status === 'completed' &&
+        entry.stageRevision === checkpoint.stageRevision,
     );
     const byRef = new Map<string, NonNullable<TaskCheckpoint['bestCandidate']>>();
     const consider = (candidate: NonNullable<TaskCheckpoint['bestCandidate']>): void => {
@@ -2480,61 +2784,6 @@ export class DurableWorkflowEngine {
     return updated;
   }
 
-  private async transitionToBudgetStop(
-    taskMeta: TaskMeta,
-    checkpoint: TaskCheckpoint,
-    budgetSnapshot: BudgetSnapshot,
-    summaryText: string,
-    bestCandidateRefOverride?: string,
-  ): Promise<TaskCheckpoint> {
-    const layout = this.workspaceManager.getLayout(taskMeta.taskId);
-    const resolvedBestRef = bestCandidateRefOverride ?? checkpoint.bestCandidate?.candidateRef;
-
-    const summaryDoc: BudgetStopSummary = {
-      schemaVersion: '1.0',
-      taskId: taskMeta.taskId,
-      operatorName: taskMeta.operatorName,
-      state: 'S8_BUDGET_STOP',
-      deliveryMode: taskMeta.config.deliveryMode,
-      budgetLimit: taskMeta.config.budgetLimit,
-      budgetUsage: toBudgetUsage(budgetSnapshot),
-      ...(resolvedBestRef !== undefined ? { bestCandidateRef: resolvedBestRef } : {}),
-      ...(checkpoint.bestCandidate !== undefined ? { bestCandidate: checkpoint.bestCandidate } : {}),
-      ...(checkpoint.latestRejection !== undefined
-        ? { latestRejection: checkpoint.latestRejection }
-        : {}),
-      summary: summaryText,
-      archivedAt: new Date().toISOString(),
-    };
-
-    await fs.mkdir(layout.deliveryDir, { recursive: true });
-    await writeJsonAtomic(path.join(layout.deliveryDir, BUDGET_STOP_SUMMARY_FILENAME), summaryDoc);
-
-    // For budget_optimal mode, export best-known candidate source snapshot for post-mortem / fallback delivery.
-    if (taskMeta.config.deliveryMode.kind === 'budget_optimal' && resolvedBestRef) {
-      const bestEffortDir = path.join(layout.deliveryDir, 'best_effort_source');
-      await fs.rm(bestEffortDir, { recursive: true, force: true });
-      const gitWorkspace = new Stage2GitWorkspace(layout.stage2RepoDir, layout.stage2BranchesDir);
-      await gitWorkspace
-        .checkoutCandidateToCleanDir(resolvedBestRef, bestEffortDir)
-        .catch(() => undefined);
-    }
-
-    return this.commitStateTransition(
-      {
-        ...checkpoint,
-        budgetUsage: toBudgetUsage(budgetSnapshot),
-      },
-      'S8_BUDGET_STOP',
-      undefined,
-      {
-        reason: summaryText,
-        deliveryMode: taskMeta.config.deliveryMode,
-        bestCandidateRef: resolvedBestRef,
-      },
-    );
-  }
-
   private async commitStateTransition(
     checkpoint: TaskCheckpoint,
     nextState: TaskLifecycleState,
@@ -2627,7 +2876,6 @@ export class DurableWorkflowEngine {
     limit: BudgetLimit,
     usage: BudgetUsage,
     existingBranchIds: readonly string[],
-    armTimer = this.armWallClockTimer,
   ): { tracker: BudgetTracker; cleanupTimer: () => void } {
     const baseNow = this.now;
     let firstNowCall = true;
@@ -2644,51 +2892,20 @@ export class DurableWorkflowEngine {
       armWallClockTimer: false,
     });
 
-    for (let i = 0; i < existingBranchIds.length && i < limit.maxBranchesK; i += 1) {
-      try {
-        tracker.registerBranch(existingBranchIds[i]!);
-      } catch {
-        break;
-      }
+    for (const branchId of existingBranchIds) {
+      tracker.registerBranch(branchId);
     }
-    for (let i = existingBranchIds.length; i < usage.branchesCreated && i < limit.maxBranchesK; i += 1) {
-      try {
-        tracker.registerBranch(`__restored_branch_${i}`);
-      } catch {
-        break;
-      }
+    for (let i = existingBranchIds.length; i < usage.branchesCreated; i += 1) {
+      tracker.registerBranch(`__restored_branch_${i}`);
     }
 
     if (usage.evalsUsed > 0) {
-      const restoreCount = Math.min(usage.evalsUsed, limit.maxEvals);
-      try {
-        tracker.consumeEval(restoreCount, 'restore-from-checkpoint');
-      } catch (err) {
-        if (!(err instanceof BudgetExhaustedError)) {
-          throw err;
-        }
-      }
-    }
-
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (armTimer) {
-      const remainingMs = Math.max(0, limit.maxWallClockMs - usage.wallClockElapsedMs);
-      timer = setTimeout(() => {
-        tracker.getSnapshot();
-      }, remainingMs);
-      if (typeof timer === 'object' && 'unref' in timer) {
-        timer.unref();
-      }
+      tracker.consumeEval(usage.evalsUsed, 'restore-from-checkpoint');
     }
 
     return {
       tracker,
-      cleanupTimer: () => {
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
-      },
+      cleanupTimer: () => undefined,
     };
   }
 

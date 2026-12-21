@@ -666,12 +666,14 @@ describe('HttpMcpRelayServer', () => {
     expect(profileRpc.json.result.structuredContent.ok).toBe(true);
     expect(dispatcher.getQuotaStatus().localEvalsUsed).toBe(2);
 
-    // 5. 3rd eval exceeds local maxEvalQuota -> isError: true with LOCAL_QUOTA_EXCEEDED
-    const quotaRpc = await callRpc(6, 'tools/call', { name: 'ascend_verify', arguments: {} });
-    expect(quotaRpc.status).toBe(200);
-    expect(quotaRpc.json.result.isError).toBe(true);
-    expect(quotaRpc.json.result.content[0].text).toContain('LOCAL_QUOTA_EXCEEDED');
-    expect(budget.getSnapshot().usedEvals).toBe(2);
+    // 5. 3rd eval is recorded past the advisory local maxEvalQuota without rejecting the call
+    const overQuotaRpc = await callRpc(6, 'tools/call', { name: 'ascend_verify', arguments: {} });
+    expect(overQuotaRpc.status).toBe(200);
+    expect(overQuotaRpc.json.result.isError).toBe(false);
+    expect(overQuotaRpc.json.result.structuredContent.ok).toBe(true);
+    expect(dispatcher.getQuotaStatus().localEvalsUsed).toBe(3);
+    expect(dispatcher.getQuotaStatus().remainingLocalQuota).toBe(0);
+    expect(budget.getSnapshot().usedEvals).toBe(3);
 
     // 6. revoke() unmounts route and subsequent requests fail immediately (404)
     await endpoint.revoke('branch finished');
@@ -912,7 +914,7 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     expect(initRes.generatedFiles).toContain('python/verify_double_golden.py');
     const cmakeText = await fs.readFile(path.join(workDir, 'CMakeLists.txt'), 'utf8');
     expect(cmakeText).toContain('find_package(ASC REQUIRED)');
-    expect(cmakeText).toContain('--npu-arch=dav-3510');
+    expect(cmakeText).toContain('--npu-soc=Ascend950DT_9582');
     expect(cmakeText).toContain('ENABLE_SANITIZER');
 
     const cleanRes = await runner.runCleanBuildVerification({

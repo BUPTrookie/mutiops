@@ -93,6 +93,7 @@ export function buildStage1StaticBrief(taskMeta: TaskMeta): string {
 - Your output will be deterministically validated and, upon human confirmation, frozen read-only with SHA-256 integrity sealing (\`frozen/\`).
 
 ## 2. Ascend Operator Specification Rules (\`specContract\`)
+- **Language**: Write all human-readable prose in \`mathSpec\` and \`rationale\` in **Simplified Chinese** (keep mathematical formulas, symbols, dtypes, and code identifiers unchanged, e.g. \`z[i] = x[i] + y[i]\`). \`caseId\` / \`distribution\` remain English identifiers.
 - \`mathSpec\`: Specify exact mathematical formulas, reduction axes, scalar attributes, numerical precision casting rules (e.g., FP32 accumulation for FP16/BF16 reductions), and **non-divisible tail-block / boundary semantics**.
 - \`inputs\` & \`outputs\`: Define every tensor with \`name\`, \`dtype\`, \`format\` (default \`ND\`), and concrete \`targetShapes\` (plus optional \`shapeRange\`).
 - \`attributes\`: Explicit map of operator hyperparameters (e.g. \`{"eps": 1e-6}\`).

@@ -182,23 +182,10 @@ export interface ScopedMcpQuotaStatus {
   revoked: boolean;
 }
 
-function combineSignals(
-  ...signals: Array<AbortSignal | undefined>
-): AbortSignal | undefined {
-  const present = signals.filter((s): s is AbortSignal => s !== undefined);
-  if (present.length === 0) {
-    return undefined;
-  }
-  if (present.length === 1) {
-    return present[0];
-  }
-  return AbortSignal.any(present);
-}
-
 /**
  * In-process scoped MCP tool gateway bound to a single (taskId, branchId, worktreePath)
- * dispatch. Enforces dispatch revocation, per-dispatch eval quota, global budget B,
- * exclusive NPU device leases, and records a complete audit trail.
+ * dispatch. Enforces dispatch revocation and exclusive NPU device leases, records eval
+ * usage telemetry against advisory quotas, and keeps a complete audit trail.
  */
 export class ScopedMcpToolDispatcher {
   readonly endpointId: string;
@@ -353,22 +340,7 @@ export class ScopedMcpToolDispatcher {
       throw err;
     }
 
-    if (this.budget.wallClockSignal.aborted) {
-      const snapshot = this.budget.getSnapshot();
-      const err = new BudgetExhaustedError('wall_clock', snapshot);
-      this.recordAudit(
-        'ascend_build',
-        false,
-        startedMs,
-        0,
-        undefined,
-        'GLOBAL_BUDGET_EXHAUSTED',
-        err.message,
-      );
-      throw err;
-    }
-
-    const signal = combineSignals(this.revokeController.signal, this.budget.wallClockSignal);
+    const signal = this.revokeController.signal;
     const result = await this.port.build({
       workDir: this.worktreePath,
       operatorName: this.contract.operatorName,
@@ -394,14 +366,6 @@ export class ScopedMcpToolDispatcher {
       signal: AbortSignal | undefined,
     ) => Promise<T>,
   ): Promise<T> {
-    if (this.localEvalsUsed + this.localReserved + 1 > this.maxEvalQuota) {
-      const err = new McpRelayError(
-        'LOCAL_QUOTA_EXCEEDED',
-        `Local dispatch eval quota exceeded for branch '${this.branchId}': ${this.localEvalsUsed}/${this.maxEvalQuota}`,
-      );
-      this.recordAudit(toolName, false, startedMs, 0, undefined, err.code, err.message);
-      throw err;
-    }
     this.localReserved += 1;
     let started = false;
     let localReleased = false;
@@ -411,7 +375,7 @@ export class ScopedMcpToolDispatcher {
         this.localReserved = Math.max(0, this.localReserved - 1);
       }
     };
-    const signal = combineSignals(this.revokeController.signal, this.budget.wallClockSignal);
+    const signal = this.revokeController.signal;
     let deviceId: number | undefined;
     try {
       return await runChargedOperation({

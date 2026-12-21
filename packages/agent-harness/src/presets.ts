@@ -46,6 +46,8 @@ const RAW_BUILTIN_PRESETS: readonly RuntimeProfile[] = [
         'No conversation found',
         'session.*not found',
         'resume.*failed',
+        'requires a valid session ID',
+        'is not a UUID',
       ],
     },
     dialectId: 'default',

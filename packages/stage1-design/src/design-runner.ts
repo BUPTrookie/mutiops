@@ -18,6 +18,11 @@ import type {
 } from '@multiops/stage2-spi';
 import { buildCaseManifest } from '@multiops/ascend-toolchain';
 import {
+  buildExecutionPlanFromDescriptor,
+  resolveKernelLanguage,
+  validateKernelLanguageOptions,
+} from '@multiops/kernel-language';
+import {
   freezeSpecDirectory,
   writeJsonAtomic,
   type FreezeSpecResult,
@@ -46,8 +51,9 @@ import {
 export const DRAFT_FILENAME = 'draft.json';
 export const DEFAULT_GOLDEN_SCRIPT_REL_PATH = 'golden_reference.py';
 export const DEFAULT_TEST_CASES_REL_PATH = 'test_cases.json';
+/** Legacy pipeline language used when a task does not select one explicitly. */
+export const DEFAULT_KERNEL_LANGUAGE = 'ascendc';
 
-const DEFAULT_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_AUTO_REPAIR_ROUNDS = 2;
 
 /**
@@ -125,6 +131,9 @@ export interface ConfirmAndFreezeInput {
   draft: Stage1DesignDraft;
   taskId?: string;
   overrides?: Stage1ConfirmOverrides;
+  /** Task-level kernel language selection; resolved into the frozen execution plan. */
+  kernelLanguage?: string;
+  kernelLanguageOptions?: Record<string, unknown>;
 }
 
 /**
@@ -276,12 +285,12 @@ async function consumeEventsBestEffort(
  * human Batch-annotation revision, and read-only freezing of Payload 1 (`frozen/`).
  */
 export class DesignStageRunner {
-  private readonly defaultTimeoutMs: number;
+  private readonly defaultTimeoutMs?: number;
   private readonly defaultMaxAutoRepairRounds: number;
   private readonly ragEngine?: Stage1RagPort;
 
   constructor(options: DesignStageRunnerOptions = {}) {
-    this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.defaultTimeoutMs = options.defaultTimeoutMs;
     this.defaultMaxAutoRepairRounds =
       options.defaultMaxAutoRepairRounds ?? DEFAULT_MAX_AUTO_REPAIR_ROUNDS;
     this.ragEngine = options.ragEngine;
@@ -456,8 +465,16 @@ export class DesignStageRunner {
       overrides?.goldenScriptRelPath ?? DEFAULT_GOLDEN_SCRIPT_REL_PATH;
     const testCasesRelPath = overrides?.testCasesRelPath ?? DEFAULT_TEST_CASES_REL_PATH;
 
+    const languageId = input.kernelLanguage ?? DEFAULT_KERNEL_LANGUAGE;
+    const descriptor = resolveKernelLanguage(languageId);
+    validateKernelLanguageOptions(languageId, input.kernelLanguageOptions);
+    const executionPlan = buildExecutionPlanFromDescriptor(
+      descriptor,
+      validation.draft.specContract.operatorName,
+    );
+
     const frozenContract: FrozenSpecContract = FrozenSpecContractSchema.parse({
-      schemaVersion: '1.0',
+      schemaVersion: '1.1',
       taskId: resolvedTaskId,
       operatorName: validation.draft.specContract.operatorName,
       ...(validation.draft.specContract.operatorCategory !== undefined
@@ -475,6 +492,7 @@ export class DesignStageRunner {
         testCasesRelPath,
         manifestSha256: '0'.repeat(64),
       },
+      executionPlan,
     });
 
     // Freeze only after the exact manifest normalizer/admission entry used by the runners
@@ -607,7 +625,7 @@ export class DesignStageRunner {
     staticBriefMarkdown: string;
     perTurnPrompt: string;
     stageSkillPrompt?: string;
-    timeoutMs: number;
+    timeoutMs?: number;
     abortSignal: AbortSignal;
     readOnlyPaths: string[];
     modelOverride?: string;
@@ -639,7 +657,7 @@ export class DesignStageRunner {
             ? `${params.perTurnPrompt}\n\n${params.stageSkillPrompt}`.trim()
             : params.perTurnPrompt,
         outputSchema: Stage1DesignDraftSchema,
-        timeoutMs: params.timeoutMs,
+        ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
         abortSignal: params.abortSignal,
       };
 

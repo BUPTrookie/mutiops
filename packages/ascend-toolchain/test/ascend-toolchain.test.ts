@@ -7,7 +7,6 @@ import {
 } from '@multiops/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  BudgetExhaustedError,
   BudgetTracker,
   McpRelayError,
   MeteredToolchainService,
@@ -141,7 +140,7 @@ describe('NpuDeviceLeaseManager', () => {
 });
 
 describe('BudgetTracker', () => {
-  it('blocks new admissions without aborting the final admitted operation', () => {
+  it('records eval usage past maxEvals as advisory telemetry without throwing or aborting', () => {
     const tracker = new BudgetTracker({
       maxEvals: 3,
       maxWallClockMs: 60_000,
@@ -160,17 +159,20 @@ describe('BudgetTracker', () => {
     const s2 = tracker.consumeEval(2);
     expect(s2.usedEvals).toBe(3);
     expect(s2.remainingEvals).toBe(0);
-    expect(s2.exhausted).toBe(true);
-    expect(s2.exhaustedReason).toBe('evals');
-    // Exhaustion only stops new admissions; an already-started final operation is not cancelled.
+    expect(s2.exhausted).toBe(false);
+    expect(s2.exhaustedReason).toBeUndefined();
     expect(tracker.signal.aborted).toBe(false);
-    expect(tracker.hasEvalBudget(1)).toBe(false);
+    expect(tracker.hasEvalBudget(1)).toBe(true);
 
-    expect(() => tracker.consumeEval(1)).toThrow(BudgetExhaustedError);
+    const s3 = tracker.consumeEval(1);
+    expect(s3.usedEvals).toBe(4);
+    expect(s3.remainingEvals).toBe(0);
+    expect(s3.exhausted).toBe(false);
+    expect(tracker.signal.aborted).toBe(false);
     tracker.dispose();
   });
 
-  it('enforces maxBranchesK ceiling while keeping same branchId idempotent', () => {
+  it('records branches past maxBranchesK while keeping same branchId idempotent', () => {
     const tracker = new BudgetTracker({
       maxEvals: 10,
       maxWallClockMs: 60_000,
@@ -186,13 +188,15 @@ describe('BudgetTracker', () => {
     expect(tracker.getSnapshot().branchesCreated).toBe(2);
     expect(tracker.getSnapshot().remainingBranchesK).toBe(0);
     expect(tracker.hasBranchBudget('arch-0')).toBe(true);
-    expect(tracker.hasBranchBudget('arch-2')).toBe(false);
+    expect(tracker.hasBranchBudget('arch-2')).toBe(true);
 
-    expect(() => tracker.registerBranch('arch-2')).toThrow(BudgetExhaustedError);
+    const over = tracker.registerBranch('arch-2');
+    expect(over.branchesCreated).toBe(3);
+    expect(over.remainingBranchesK).toBe(0);
     tracker.dispose();
   });
 
-  it('aborts on wall-clock timeout using fake timers and custom clock', () => {
+  it('tracks wall-clock usage with a custom clock without arming abort timers', () => {
     vi.useFakeTimers();
     let nowMs = 1_000;
     const tracker = new BudgetTracker(
@@ -207,17 +211,21 @@ describe('BudgetTracker', () => {
     nowMs = 1_500;
     vi.advanceTimersByTime(500);
 
-    expect(tracker.signal.aborted).toBe(true);
-    expect(tracker.wallClockSignal.aborted).toBe(true);
-    expect(onAbort).toHaveBeenCalledTimes(1);
-    expect(tracker.getSnapshot().exhaustedReason).toBe('wall_clock');
-    expect(() => tracker.consumeEval(1)).toThrow(BudgetExhaustedError);
+    expect(tracker.signal.aborted).toBe(false);
+    expect(tracker.wallClockSignal.aborted).toBe(false);
+    expect(onAbort).not.toHaveBeenCalled();
+    const snapshot = tracker.getSnapshot();
+    expect(snapshot.elapsedWallClockMs).toBe(500);
+    expect(snapshot.remainingWallClockMs).toBe(0);
+    expect(snapshot.exhausted).toBe(false);
+    expect(snapshot.exhaustedReason).toBeUndefined();
+    expect(tracker.consumeEval(1).usedEvals).toBe(1);
     tracker.dispose();
   });
 });
 
 describe('ScopedMcpToolDispatcher', () => {
-  it('enforces local maxEvalQuota, revoke(), RAG permissions, and records auditLog', async () => {
+  it('records local eval usage as advisory, supports revoke(), RAG permissions, and records auditLog', async () => {
     const workDir = await createTempDir('multiops-mcp-');
     const contract = makeSampleContract();
     const port = new MockAscendToolchainRunner();
@@ -265,12 +273,12 @@ describe('ScopedMcpToolDispatcher', () => {
     expect(dispatcher.getQuotaStatus().remainingLocalQuota).toBe(0);
     expect(budget.getSnapshot().usedEvals).toBe(2);
 
-    // 3rd eval blocked by local maxEvalQuota WITHOUT consuming global budget
-    await expect(dispatcher.invoke('ascend_verify', {})).rejects.toMatchObject({
-      name: 'McpRelayError',
-      code: 'LOCAL_QUOTA_EXCEEDED',
-    });
-    expect(budget.getSnapshot().usedEvals).toBe(2);
+    // 3rd eval is still admitted and recorded past the advisory local quota
+    const thirdVerify = (await dispatcher.invoke('ascend_verify', {})) as { ok: boolean };
+    expect(thirdVerify.ok).toBe(true);
+    expect(dispatcher.getQuotaStatus().localEvalsUsed).toBe(3);
+    expect(dispatcher.getQuotaStatus().remainingLocalQuota).toBe(0);
+    expect(budget.getSnapshot().usedEvals).toBe(3);
 
     // Revoke blocks even non-eval tools
     dispatcher.revoke('dispatch finished');
@@ -285,7 +293,7 @@ describe('ScopedMcpToolDispatcher', () => {
       ['ascend_rag_query', true, 0],
       ['ascend_verify', true, 1],
       ['ascend_profile', true, 1],
-      ['ascend_verify', false, 0],
+      ['ascend_verify', true, 1],
       ['ascend_build', false, 0],
     ]);
     expect(audit[2]?.deviceId).toBe(0);
@@ -483,7 +491,7 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
     expect(res.failedGates).toContain('perf_target');
   });
 
-  it('intercepts global BudgetTracker exhaustion via ScopedMcpToolDispatcher and catches NaN in double-golden', async () => {
+  it('records global eval usage past advisory maxEvals and catches NaN in double-golden', async () => {
     const workDir = await createTempDir('multiops-nan-');
     const contract = makeSampleContract();
     const port = new MockAscendToolchainRunner();
@@ -497,7 +505,7 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
     expect(nanVerify.accuracy.passed).toBe(false);
     expect(nanVerify.accuracy.cases.some((c) => c.hasNanOrInf)).toBe(true);
 
-    // Global budget = 1, dispatcher local quota = 5 -> 2nd eval hits global BudgetExhaustedError
+    // Global budget = 1, dispatcher local quota = 5 -> 2nd eval is still recorded as advisory usage
     const leaseManager = new NpuDeviceLeaseManager({ deviceIds: [0] });
     const budget = new BudgetTracker({ maxEvals: 1, maxWallClockMs: 60_000, maxBranchesK: 2 });
     const dispatcher = new ScopedMcpToolDispatcher({
@@ -513,8 +521,12 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
     });
 
     await dispatcher.invoke('ascend_verify', {});
-    await expect(dispatcher.invoke('ascend_profile', {})).rejects.toThrow(BudgetExhaustedError);
-    expect(dispatcher.getAuditLog().at(-1)?.errorCode).toBe('GLOBAL_BUDGET_EXHAUSTED');
+    await expect(dispatcher.invoke('ascend_profile', {})).resolves.toBeDefined();
+    expect(budget.getSnapshot().usedEvals).toBe(2);
+    expect(budget.getSnapshot().exhausted).toBe(false);
+    const lastAudit = dispatcher.getAuditLog().at(-1);
+    expect(lastAudit?.ok).toBe(true);
+    expect(lastAudit?.errorCode).toBeUndefined();
     budget.dispose();
   });
 });

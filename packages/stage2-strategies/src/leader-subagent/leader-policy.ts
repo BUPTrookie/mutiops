@@ -3,12 +3,15 @@ import {
   RagKnowledgeSnippetSchema,
   RefactorExperienceDraftSchema,
   RunSummarySchema,
+  Stage2CoordinatorFeedbackCategorySchema,
+  StudentReportSummarySchema,
   TaskBriefLoopKindSchema,
   TaskBriefSchema,
   type FailureClass,
   type PrimaryBottleneck,
   type RefactorExperienceDraft,
   type RunSummary,
+  type Stage2CoordinatorFeedbackCategory,
   type TaskBrief,
   type TaskBriefLoopKind,
 } from '@multiops/contracts';
@@ -24,6 +27,13 @@ const nullableOptStr = z
   .nullish()
   .transform((v) => v ?? undefined);
 
+const optionalLongText = z
+  .preprocess(
+    (value) => (typeof value === 'string' && value.trim().length === 0 ? undefined : value),
+    z.string().nullish(),
+  )
+  .transform((value) => (typeof value === 'string' ? value.trim() : undefined));
+
 /**
  * Leader-authored TaskBrief proposal. Host fills omitted identifiers/budgets before dispatch.
  */
@@ -34,6 +44,8 @@ export const LeaderTaskBriefProposalSchema = z.object({
   loopKind: TaskBriefLoopKindSchema.nullish().transform((v) => v ?? 'inner_tuning'),
   objective: z.string().min(1),
   architecturePlan: ArchitecturePlanSchema.nullish().transform((v) => v ?? undefined),
+  leaderMessage: optionalLongText,
+  designDocument: optionalLongText,
   ragSnippets: z
     .array(RagKnowledgeSnippetSchema)
     .nullish()
@@ -56,18 +68,56 @@ export type LeaderTaskBriefProposal = z.infer<typeof LeaderTaskBriefProposalSche
  * Structured decision schema returned by the Stage 2 Leader harness.
  */
 export const LeaderDecisionSchema = z.object({
-  action: z.enum(['dispatch_inner', 'trigger_outer_refactor', 'converge', 'request_human']),
+  action: z.enum([
+    'dispatch_inner',
+    'trigger_outer_refactor',
+    'converge',
+    'request_human',
+    'report_coordinator',
+  ]),
   taskBrief: LeaderTaskBriefProposalSchema.nullish().transform((v) => v ?? undefined),
   newBranchName: nullableOptStr,
+  /** Concise direct dispatch message delivered to Student. */
+  messageToSubagent: optionalLongText,
+  /** Detailed design/architecture document delivered to Student and retained as artifact. */
+  designDocument: optionalLongText,
   reason: z.string().min(1),
   experienceDraft: RefactorExperienceDraftSchema.nullish().transform((v) => v ?? undefined),
   suggestedActions: z
     .array(z.string())
     .nullish()
     .transform((v) => v ?? undefined),
+  feedbackCategory: Stage2CoordinatorFeedbackCategorySchema.nullish().transform(
+    (v) => v ?? undefined,
+  ),
+  feedbackDetails: optionalLongText,
 });
 
 export type LeaderDecision = z.infer<typeof LeaderDecisionSchema>;
+
+/**
+ * 阶段3: structured output of the dedicated "answer this parked Student question" Leader turn.
+ * Deliberately separate from {@link LeaderDecisionSchema} so the normal round contract (and its
+ * prompt cache) is untouched; the host only accepts answers that name a known question id.
+ */
+export const LeaderQuestionAnswerTurnSchema = z.object({
+  decision: z.enum(['answer', 'abort_dispatch']).nullish().transform((v) => v ?? 'answer'),
+  answers: z
+    .array(
+      z
+        .object({
+          questionMessageId: z.string().min(1),
+          answer: z.string().min(1).max(16000),
+        })
+        .strict(),
+    )
+      .max(10)
+      .nullish()
+      .transform((v) => v ?? []),
+  reason: optionalLongText,
+});
+
+export type LeaderQuestionAnswerTurn = z.infer<typeof LeaderQuestionAnswerTurnSchema>;
 
 /**
  * Distilled round history entry tracked by the dual-loop strategy.
@@ -77,6 +127,7 @@ export const RoundHistoryEntrySchema = z.object({
   branchId: z.string().min(1),
   loopKind: TaskBriefLoopKindSchema,
   summary: RunSummarySchema,
+  studentReport: StudentReportSummarySchema.optional(),
 });
 
 export type RoundHistoryEntry = z.infer<typeof RoundHistoryEntrySchema>;
@@ -178,6 +229,8 @@ export interface GuardedLeaderDecision {
   reason: string;
   experienceDraft?: RefactorExperienceDraft;
   suggestedActions?: string[];
+  feedbackCategory?: Stage2CoordinatorFeedbackCategory;
+  feedbackDetails?: string;
   guardApplied: boolean;
   guardNotes: string[];
 }
@@ -259,6 +312,8 @@ function materializeTaskBrief(
     baseCandidateRef?: string;
     loopKind: TaskBriefLoopKind;
     objective: string;
+    leaderMessage?: string;
+    designDocument?: string;
     maxLocalEvalBudget: number;
   },
 ): TaskBrief {
@@ -269,6 +324,12 @@ function materializeTaskBrief(
     loopKind: proposal?.loopKind ?? defaults.loopKind,
     objective: proposal?.objective ?? defaults.objective,
     architecturePlan: proposal?.architecturePlan,
+    ...((proposal?.leaderMessage ?? defaults.leaderMessage) !== undefined
+      ? { leaderMessage: proposal?.leaderMessage ?? defaults.leaderMessage }
+      : {}),
+    ...((proposal?.designDocument ?? defaults.designDocument) !== undefined
+      ? { designDocument: proposal?.designDocument ?? defaults.designDocument }
+      : {}),
     ragSnippets: proposal?.ragSnippets ?? [],
     constraints: proposal?.constraints ?? [
       'Preserve frozen mathematical semantics and pass double-golden + msSanitizer.',
@@ -280,7 +341,7 @@ function materializeTaskBrief(
 
 /**
  * Deterministic guardrail validating and clamping Leader decisions against ablation flags
- * (`enableOuterLoop`), branch ceilings (`maxBranchesK`), rework invariants, and budgets.
+ * (`enableOuterLoop`), strategy branch limits (`maxBranchesK`), and rework invariants.
  */
 export function guardLeaderDecision(
   decision: LeaderDecision,
@@ -293,15 +354,45 @@ export function guardLeaderDecision(
   let proposal = decision.taskBrief ? { ...decision.taskBrief } : undefined;
   let newBranchName = decision.newBranchName;
 
-  const budgetSnap = ctx.budget.getSnapshot();
-  const effectiveMaxBranches = Math.min(config.maxBranchesK, budgetSnap.maxBranchesK);
+  const decisionLeaderMessage = decision.messageToSubagent;
+  const decisionDesignDocument = decision.designDocument;
+  if (proposal) {
+    if (proposal.leaderMessage === undefined && decisionLeaderMessage !== undefined) {
+      proposal.leaderMessage = decisionLeaderMessage;
+    }
+    if (proposal.designDocument === undefined && decisionDesignDocument !== undefined) {
+      proposal.designDocument = decisionDesignDocument;
+    }
+  }
+
+  const effectiveMaxBranches = config.maxBranchesK;
   const canCreateBranch =
     config.enableOuterLoop &&
-    state.branchesCount < effectiveMaxBranches &&
-    budgetSnap.remainingBranchesK > 0;
+    state.branchesCount < effectiveMaxBranches;
 
   const nextRound = state.currentRound + 1;
   const briefId = `brief-${ctx.taskId}-r${ctx.stageRevision}-${nextRound}`;
+
+  // 0. Explicit coordinator escalation is always permitted; no guardrail rewrites it.
+  if (action === 'report_coordinator') {
+    return {
+      action: 'report_coordinator',
+      reason: decision.reason,
+      feedbackCategory: decision.feedbackCategory ?? 'strategy_blocked',
+      ...(decision.feedbackDetails ?? decision.designDocument ?? decision.messageToSubagent
+        ? {
+            feedbackDetails:
+              decision.feedbackDetails ?? decision.designDocument ?? decision.messageToSubagent,
+          }
+        : {}),
+      suggestedActions: decision.suggestedActions ?? [
+        'Inspect coordinator feedback and decide whether to revise the frozen specification',
+        'Reopen Stage 1, adjust the spec/test manifest, then re-freeze and resume Stage 2',
+      ],
+      guardApplied: guardNotes.length > 0,
+      guardNotes,
+    };
+  }
 
   // 1. Rework invariant: unresolved Stage 3 rejection must be addressed before convergence.
   if (ctx.reworkDiagnostic && !state.reworkResolvedInRevision) {
@@ -337,8 +428,7 @@ export function guardLeaderDecision(
     newBranchName = undefined;
 
     const roundsExhausted = state.roundsInRevision >= config.maxTotalRounds;
-    const lowEvalBudget = !ctx.budget.hasEvalBudget(2);
-    if (state.globalBest && (roundsExhausted || lowEvalBudget)) {
+    if (state.globalBest && roundsExhausted) {
       action = 'converge';
       guardNotes.push('Fell back to converge with existing globalBest candidate.');
     } else {
@@ -389,6 +479,8 @@ export function guardLeaderDecision(
       objective:
         proposal?.objective ??
         `Execute outer-loop architectural refactor on ${candidateBranchName}: ${decision.reason}`,
+      ...(decisionLeaderMessage !== undefined ? { leaderMessage: decisionLeaderMessage } : {}),
+      ...(decisionDesignDocument !== undefined ? { designDocument: decisionDesignDocument } : {}),
       maxLocalEvalBudget: config.localEvalQuotaPerRound,
     });
 
@@ -430,6 +522,8 @@ export function guardLeaderDecision(
           (defaultLoopKind === 'initial_impl'
             ? `Implement initial ${ctx.frozenContract.operatorName} kernel on ${state.activeBranchId}.`
             : `Perform targeted inner-loop tuning on ${state.activeBranchId}: ${decision.reason}`),
+        ...(decisionLeaderMessage !== undefined ? { leaderMessage: decisionLeaderMessage } : {}),
+        ...(decisionDesignDocument !== undefined ? { designDocument: decisionDesignDocument } : {}),
         maxLocalEvalBudget: config.localEvalQuotaPerRound,
       },
     );
@@ -458,6 +552,12 @@ export function guardLeaderDecision(
     action: 'request_human',
     reason: decision.reason,
     suggestedActions: decision.suggestedActions ?? ['Provide architectural hint', 'Abort task'],
+    ...(decision.feedbackCategory !== undefined
+      ? { feedbackCategory: decision.feedbackCategory }
+      : {}),
+    ...(decision.feedbackDetails !== undefined
+      ? { feedbackDetails: decision.feedbackDetails }
+      : {}),
     guardApplied: guardNotes.length > 0,
     guardNotes,
   };

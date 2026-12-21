@@ -385,9 +385,11 @@ export function CodeWorkbenchOverlay({
       }
       if (e.key === 'Escape') {
         if (commentDraftTarget) {
+          e.preventDefault();
           setCommentDraftTarget(null);
           setCommentDraftText('');
         } else if (findOpen) {
+          e.preventDefault();
           setFindOpen(false);
         }
       }

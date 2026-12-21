@@ -5,6 +5,8 @@ import {
   FailureClassSchema,
   FidelityRungStatsSchema,
   RefactorExperienceDraftSchema,
+  Stage2CoordinatorFeedbackCategorySchema,
+  Stage2CoordinatorFeedbackFromRoleSchema,
   TriageActionSchema,
 } from '@multiops/contracts';
 import { z, type ZodType, type ZodTypeDef } from 'zod';
@@ -60,6 +62,16 @@ export const Stage2OutcomeSchema = z.discriminatedUnion('kind', [
     errorCode: z.string().min(1),
     retryable: z.boolean(),
     message: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal('escalated_to_coordinator'),
+    feedbackId: z.string().min(1),
+    fromRole: Stage2CoordinatorFeedbackFromRoleSchema,
+    category: Stage2CoordinatorFeedbackCategorySchema,
+    reason: z.string().min(1),
+    details: z.string().optional(),
+    branchId: z.string().min(1).optional(),
+    suggestedActions: z.array(z.string()).default([]),
   }),
 ]);
 

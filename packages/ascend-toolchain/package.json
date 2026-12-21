@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@multiops/contracts": "*",
+    "@multiops/kernel-language": "*",
     "zod": "^3.25.76"
   }
 }

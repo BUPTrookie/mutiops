@@ -119,22 +119,9 @@ function identityMismatch(
   );
 }
 
-function combineSignals(
-  ...signals: Array<AbortSignal | undefined>
-): AbortSignal | undefined {
-  const present = signals.filter((s): s is AbortSignal => s !== undefined);
-  if (present.length === 0) {
-    return undefined;
-  }
-  if (present.length === 1) {
-    return present[0];
-  }
-  return AbortSignal.any(present);
-}
-
 /**
- * Host-enforced facade composing AscendToolchainPort, NpuDeviceLeaseManager, and BudgetTracker.
- * Automatically acquires exclusive NPU leases for device operations, meters evaluation budget B,
+ * Host facade composing AscendToolchainPort, NpuDeviceLeaseManager, and BudgetTracker.
+ * Automatically acquires exclusive NPU leases for device operations, records usage telemetry,
  * and issues scoped per-branch MCP tool dispatchers for Stage 2 hybrid execution.
  */
 export class MeteredToolchainService {
@@ -189,14 +176,14 @@ export class MeteredToolchainService {
   initOperatorProject(req: InitProjectRequest): Promise<InitProjectResult> {
     return this.port.initOperatorProject({
       ...req,
-      signal: combineSignals(req.signal, this.budget.wallClockSignal),
+      signal: req.signal,
     });
   }
 
   build(req: BuildRequest): Promise<BuildResult> {
     return this.port.build({
       ...req,
-      signal: combineSignals(req.signal, this.budget.wallClockSignal),
+      signal: req.signal,
     });
   }
 
@@ -212,7 +199,7 @@ export class MeteredToolchainService {
       };
     }
     return this.port.buildSealedRelease(
-      { ...req, signal: combineSignals(req.signal, this.budget.wallClockSignal) },
+      { ...req, signal: req.signal },
       opts,
     );
   }
@@ -235,7 +222,7 @@ export class MeteredToolchainService {
     opts?: { refInJob?: boolean; order?: Array<'ref' | 'candidate'> },
     ownerTag = `profile:${req.contract.taskId}`,
   ): Promise<ProfileResult & { paired: PairedBenchmarkResult }> {
-    const signal = combineSignals(req.signal, this.budget.wallClockSignal);
+    const signal = req.signal;
     const operationId = this.nextOperationId('profile', ownerTag, req.operationId);
     return this.withChargedOperation(operationId, 'profile', ownerTag, signal, async (lease) => {
       const enriched = {
@@ -276,7 +263,7 @@ export class MeteredToolchainService {
     req: VerifyRequest,
     ownerTag = `verify:${req.contract.taskId}`,
   ): Promise<VerifyResult> {
-    const signal = combineSignals(req.signal, this.budget.wallClockSignal);
+    const signal = req.signal;
     const operationId = this.nextOperationId('verify', ownerTag, req.operationId);
     return this.withChargedOperation(operationId, 'verify', ownerTag, signal, (lease) =>
       this.port.verifyAccuracyAndMemory({
@@ -296,7 +283,7 @@ export class MeteredToolchainService {
     options: VerifyWithFidelityOptions = {},
     ownerTag = `verify:${req.contract.taskId}`,
   ): Promise<VerifyWithFidelityResult> {
-    const signal = combineSignals(req.signal, this.budget.wallClockSignal);
+    const signal = req.signal;
     const operationId = this.nextOperationId('verify', ownerTag, options.operationId ?? req.operationId);
     const multiFidelity = options.enableMultiFidelity !== false && options.smokeOnly !== true;
     return this.withChargedOperation(operationId, 'verify_fidelity', ownerTag, signal, async (lease) => {
@@ -366,7 +353,7 @@ export class MeteredToolchainService {
     req: ProfileRequest,
     ownerTag = `profile:${req.contract.taskId}`,
   ): Promise<ProfileResult> {
-    const signal = combineSignals(req.signal, this.budget.wallClockSignal);
+    const signal = req.signal;
     const operationId = this.nextOperationId('profile', ownerTag, req.operationId);
     return this.withChargedOperation(operationId, 'profile', ownerTag, signal, (lease) =>
       this.port.benchmarkAndProfile({
@@ -383,7 +370,7 @@ export class MeteredToolchainService {
     req: CleanBuildVerifyRequest,
     ownerTag = `clean-build:${req.contract.taskId}`,
   ): Promise<CleanBuildVerifyResult> {
-    const signal = combineSignals(req.signal, this.budget.wallClockSignal);
+    const signal = req.signal;
     const operationId = this.nextOperationId('clean_build', ownerTag, req.operationId);
     return this.withChargedOperation(operationId, 'clean_build', ownerTag, signal, (lease) =>
       this.port.runCleanBuildVerification({

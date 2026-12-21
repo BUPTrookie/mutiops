@@ -3,6 +3,7 @@ import { TensorSpecSchema } from './metrics.js';
 import { SkillInstallDirSchema, StageSkillSelectionSchema } from './stage-skills.js';
 import { AgentRoleSchema, BudgetLimitSchema, DeliveryModeSchema } from './states.js';
 import { GenerationStartModeSchema, ReferenceModeSchema } from './forgekernel.js';
+import { BaselineDeclarationSchema } from './baselines.js';
 
 /**
  * Underlying protocol driver families for heterogeneous coding agent execution.
@@ -210,6 +211,11 @@ export const TaskConfigSchema = z.object({
   stageSkills: StageSkillSelectionSchema.optional(),
   /** Additional task-scoped skill library, resolved on the daemon host. */
   skillLibraryDir: z.string().min(1).optional(),
+  /** Kernel authoring backend; defaults to the legacy Ascend C pipeline. */
+  kernelLanguage: z.string().min(1).default('ascendc'),
+  kernelLanguageOptions: z.record(z.unknown()).optional(),
+  /** Competitor baselines declared for this task (staged into immutable revisions). */
+  competitorBaselines: z.array(BaselineDeclarationSchema).optional(),
 });
 
 export type TaskConfig = z.infer<typeof TaskConfigSchema>;

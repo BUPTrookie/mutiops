@@ -1,8 +1,11 @@
 import type {
   AccuracyResult,
+  BaselineBenchmarkResult,
+  BaselineRevision,
   BinaryInspectionResult,
   FidelityRung,
   FrozenSpecContract,
+  KernelInvocationAdapter,
   PairedBenchmarkResult,
   ProfilingBottleneckSummary,
   RooflineMetrics,
@@ -29,6 +32,10 @@ export interface InitProjectResult {
   kernelSourceRelPath: string;
   tilingHeaderRelPath: string;
   cmakeRelPath: string;
+  /** Invocation adapter implied by the task's kernel language (`abi-so` or `python-callable`). */
+  invocationAdapter?: KernelInvocationAdapter;
+  /** Resolved entry point (e.g. `launch_op` or `op_kernel/foo_kernel.py::run`). */
+  entryPoint?: string;
   durationMs: number;
   message?: string;
 }
@@ -42,6 +49,12 @@ export interface BuildRequest {
   signal?: AbortSignal;
   /** Extra CMake configure flags used by sealed-release builds. */
   cmakeExtraArgs?: string[];
+  /** Frozen contract of the task being built (selects language/adapter when present). */
+  contract?: FrozenSpecContract;
+  /** Language-specific options from TaskConfig.kernelLanguageOptions. */
+  languageOptions?: Readonly<Record<string, unknown>>;
+  /** Optional runtime profile id selecting a configured Python environment. */
+  runtimeProfileId?: string;
 }
 
 export interface BuildDiagnostic {
@@ -59,6 +72,8 @@ export interface BuildResult {
   durationMs: number;
   ccacheHitRate?: number;
   artifactPath?: string;
+  artifactKind?: 'abi-so' | 'python-source';
+  sourceSha256?: string;
   diagnostics: BuildDiagnostic[];
   rawLog: string;
   failureSource?: 'candidate' | 'tool';
@@ -88,7 +103,18 @@ export interface VerifyRequest {
   maxRung?: FidelityRung;
   skipSanitizer?: boolean;
   deviceEnv?: Readonly<Record<string, string>>;
+  /** Language options from TaskConfig.kernelLanguageOptions. */
+  languageOptions?: Readonly<Record<string, unknown>>;
+  /** Runtime profile id selecting a configured Python environment. */
+  runtimeProfileId?: string;
   signal?: AbortSignal;
+}
+
+/** A persisted immutable competitor baseline alongside its local revision directory. */
+export interface RuntimeBaselineSpec {
+  revision: BaselineRevision;
+  /** Absolute local directory of the immutable revision snapshot. */
+  revisionDir: string;
 }
 
 export interface VerifyResult {
@@ -123,6 +149,14 @@ export interface ProfileRequest {
   maxRung?: FidelityRung;
   skipSanitizer?: boolean;
   deviceEnv?: Readonly<Record<string, string>>;
+  languageOptions?: Readonly<Record<string, unknown>>;
+  runtimeProfileId?: string;
+  /** Competitor baselines to measure on the same device when profiling completes. */
+  competitorBaselines?: readonly RuntimeBaselineSpec[];
+  /** Run optional one-time golden accuracy validation for runnable baselines. */
+  validateBaselineAccuracy?: boolean;
+  /** Reuse prior validated accuracy verdicts keyed by revisionId. */
+  baselineAccuracyCache?: Readonly<Record<string, { status: 'verified' | 'failed'; note?: string }>>;
   signal?: AbortSignal;
 }
 
@@ -141,6 +175,8 @@ export interface ProfileResult {
   durationMs: number;
   rawLog: string;
   verificationEvidence?: VerificationEvidence;
+  /** Competitor comparison results measured (or recorded) during profiling. */
+  baselineBenchmarks?: BaselineBenchmarkResult[];
   /** Set when profiling tooling failed or produced no usable measurement. */
   toolFailure?: { reason: string };
   failureSource?: 'candidate' | 'tool';
@@ -171,6 +207,11 @@ export interface CleanBuildVerifyRequest {
   repeatRuns?: number;
   timeoutMs?: number;
   deviceEnv?: Readonly<Record<string, string>>;
+  languageOptions?: Readonly<Record<string, unknown>>;
+  runtimeProfileId?: string;
+  competitorBaselines?: readonly RuntimeBaselineSpec[];
+  validateBaselineAccuracy?: boolean;
+  baselineAccuracyCache?: Readonly<Record<string, { status: 'verified' | 'failed'; note?: string }>>;
   signal?: AbortSignal;
 }
 

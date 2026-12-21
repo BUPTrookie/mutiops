@@ -31,9 +31,7 @@ export interface TaskCreatePayloadInput {
   enableM0HardFreeze: boolean;
   enableM0AuditOnGreen: boolean;
   enableCompanionPackageExemption: boolean;
-  maxEvals: number;
   maxBranchesK: number;
-  maxWallClockSec: number;
   deliveryKind: 'budget_optimal' | 'explicit_target';
   targetSpeedup: number;
   targetLatencyUs: string;
@@ -89,6 +87,7 @@ export function buildTaskCreateParams(input: TaskCreatePayloadInput): TaskCreate
     ...(input.supportsMultiFidelity ? { enableMultiFidelity: input.enableMultiFidelity } : {}),
     enableFailureTriage: input.enableFailureTriage,
     enableCrossBranchCrossover: input.enableCrossBranchCrossover,
+    maxBranchesK: Math.max(1, Math.round(input.maxBranchesK || 4)),
     ...(isForgeAscend
       ? {
           referenceMode: input.referenceMode,
@@ -129,11 +128,6 @@ export function buildTaskCreateParams(input: TaskCreatePayloadInput): TaskCreate
         }
       : {}),
     strategyOptions,
-    budgetLimit: {
-      maxEvals: Math.max(1, input.maxEvals),
-      maxBranchesK: Math.max(1, input.maxBranchesK),
-      maxWallClockMs: Math.max(10_000, input.maxWallClockSec * 1000),
-    },
     deliveryMode,
   };
 }

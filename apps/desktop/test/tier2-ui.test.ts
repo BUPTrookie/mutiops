@@ -312,6 +312,83 @@ describe('@multiops/desktop MultiOpsRpcClient getStage2State', () => {
   });
 });
 
+describe('@multiops/desktop MultiOpsRpcClient collaboration methods', () => {
+  it('sends task.collaboration.* RPCs over HTTP with the v2 method names', async () => {
+    const calls: Array<{ url: string; body: { method?: string; params?: unknown } }> = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        body: JSON.parse(String(init?.body ?? '{}')) as {
+          method?: string;
+          params?: unknown;
+        },
+      });
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: calls.length,
+          result: {
+            taskId: 'task-collab',
+            runId: 'run-1',
+            ok: true,
+          },
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      );
+    }) as typeof fetch;
+
+    const client = new MultiOpsRpcClient({
+      baseUrl: 'http://127.0.0.1:4210',
+      fetchImpl,
+      autoReconnect: false,
+    });
+
+    await client.collaborationSnapshot({ taskId: 'task-collab', afterSeq: 3 });
+    await client.collaborationList({ taskId: 'task-collab', view: 'inbox' });
+    await client.collaborationSend({
+      taskId: 'task-collab',
+      requestId: 'req-1',
+      to: { kind: 'role', role: 'stage2_leader' },
+      kind: 'steering',
+      subject: 'stage',
+      body: 'continue',
+    });
+    await client.collaborationArtifact({ taskId: 'task-collab', artifactId: 'art-1' });
+    await client.collaborationInteractions({ taskId: 'task-collab' });
+    await client.collaborationAnswerQuestion({
+      taskId: 'task-collab',
+      questionMessageId: 'msg-q1',
+      answer: 'use bf16',
+    });
+    await client.collaborationResolveGate({
+      taskId: 'task-collab',
+      gateId: 'gate-1',
+      decision: 'resume',
+    });
+    await client.collaborationPostSteering({
+      taskId: 'task-collab',
+      instruction: 'focus on latency',
+      targetRole: 'leader',
+    });
+
+    expect(calls.map((call) => call.body.method)).toEqual([
+      'task.collaboration.snapshot',
+      'task.collaboration.list',
+      'task.collaboration.send',
+      'task.collaboration.artifact',
+      'task.collaboration.interactions',
+      'task.collaboration.answerQuestion',
+      'task.collaboration.resolveGate',
+      'task.collaboration.postSteering',
+    ]);
+    expect(calls[0]!.url).toBe('http://127.0.0.1:4210/rpc');
+    expect(calls[0]!.body.params).toEqual({ taskId: 'task-collab', afterSeq: 3 });
+  });
+});
+
 describe('responsive workbench layout', () => {
   it('declares narrow 1440px and 1100px layouts without fixed horizontal overflow', async () => {
     const fs = await import('node:fs/promises');
@@ -354,8 +431,14 @@ describe('simplified create modal and detected harness picker', () => {
     expect(source).toContain('当前未连接到后端 Daemon');
     expect(source).toContain('双循环多分支（Dual-Loop）');
     expect(source).toContain('ForgeKernel（M0 架构优先）');
-    expect(source).toContain('预算内求最优（默认）');
-    expect(source).toContain('策略与预算');
+    expect(source).toContain('自动优化（默认）');
+    expect(source).toContain('策略配置');
+    expect(source).not.toContain('预算内求最优');
+    expect(source).not.toContain('策略与预算');
+    expect(source).not.toContain('评测次数上限');
+    expect(source).not.toContain('超时 (s)');
+    expect(source).not.toContain('maxEvals');
+    expect(source).not.toContain('maxWallClockSec');
     expect(source).toContain('专家与消融开关');
     expect(source).not.toContain('directory-picker');
     expect(source).not.toContain('数学规格与需求描述');
@@ -381,7 +464,7 @@ describe('simplified create modal and detected harness picker', () => {
     expect(source).toContain('reasoningEffort');
   });
 
-  it('collects the requirement prompt in Stage 1 and wires the native picker through App', async () => {
+  it('removes start/freeze/revision buttons and drives Stage 1 through chat', async () => {
     const fs = await import('node:fs/promises');
     const path = await import('node:path');
     const { fileURLToPath } = await import('node:url');
@@ -390,11 +473,28 @@ describe('simplified create modal and detected harness picker', () => {
       path.resolve(root, '../src/renderer/components/Stage1SpecPanel.tsx'),
       'utf8',
     );
-    expect(stage1).toContain('输入算子需求与数学规格');
-    expect(stage1).toContain('生成规格草案（运行 Stage 1）');
+    expect(stage1).toContain('原始需求');
     expect(stage1).toContain('requirementPrompt');
-    expect(stage1).toContain('onRunStage1(prompt)');
-    expect(stage1).toContain('Ctrl+Enter');
+    expect(stage1).toContain('在下方对话框直接输入算子需求');
+    expect(stage1).not.toContain('生成规格草案（运行 Stage 1）');
+    expect(stage1).not.toContain('onRunStage1');
+    expect(stage1).not.toContain('onReviseStage1');
+    expect(stage1).not.toContain('onFreezeStage1');
+    expect(stage1).not.toContain('提交修订');
+    expect(stage1).not.toContain('Ctrl+Enter');
+    expect(stage1).not.toContain('textarea');
+
+    const stage2 = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/Stage2WorkbenchPanel.tsx'),
+      'utf8',
+    );
+    expect(stage2).not.toContain('onRunTask');
+    expect(stage2).not.toContain('onInterruptTask');
+    expect(stage2).not.toContain('onRecoverTask');
+    expect(stage2).not.toContain('onSteerTask');
+    expect(stage2).not.toContain('启动 / 继续');
+    expect(stage2).not.toContain('向主控 Leader 发送任务级调整指令');
+    expect(stage2).toContain('在下方对话中发送「开始」启动演进流程');
 
     const app = await fs.readFile(
       path.resolve(root, '../src/renderer/App.tsx'),
@@ -403,6 +503,10 @@ describe('simplified create modal and detected harness picker', () => {
     expect(app).toContain('client.pickDirectory');
     expect(app).toContain('selectDirectoryWithBridge');
     expect(app).toContain('requirementPrompt');
+    expect(app).toContain('handleStage1ChatSubmit');
+    expect(app).toContain('handleStage2ChatSubmit');
+    expect(app).toContain('fallbackSubmit={chatFallbackSubmit}');
+    expect(app).not.toContain('handleInterruptTask');
   });
 });
 
@@ -422,10 +526,161 @@ describe('agent communications panel wiring', () => {
     expect(panel).toContain('裁定');
     expect(panel).toContain('回复');
     expect(panel).toContain('steering');
+    const client = await fs.readFile(path.resolve(root, '../src/renderer/lib/rpc-client.ts'), 'utf8');
+    expect(client).toContain('EVENT_AGENT_MESSAGE');
+    expect(client).toContain('listAgentComms');
+    expect(client).toContain('sendAgentComms');
+  });
+
+  it('mounts the real Stage 2 collaboration Inbox with capability-gated v2 fallback', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const root = path.dirname(fileURLToPath(import.meta.url));
+
     const app = await fs.readFile(path.resolve(root, '../src/renderer/App.tsx'), 'utf8');
-    expect(app).toContain('AgentCommsPanel');
-    expect(app).toContain('EVENT_AGENT_MESSAGE');
-    expect(app).toContain('listAgentComms');
+    expect(app).toContain('<AgentCommsPanel');
+    expect(app).toContain('systemInfo?.collaboration');
+    expect(app).toContain('handleCollaborationSnapshot');
+    expect(app).toContain('handleCollaborationArtifact');
+    expect(app).toContain('handleCollaborationInteractions');
+    expect(app).toContain('handleCollaborationAnswerQuestion');
+    expect(app).toContain('handleCollaborationResolveGate');
+    expect(app).toContain('handleCollaborationPostSteering');
+    expect(app).toContain('loadInteractions: handleCollaborationInteractions');
+    expect(app).toContain('resolveGate: handleCollaborationResolveGate');
+    expect(app).toContain('subscribeCollaborationEvents');
+    expect(app).toContain('NOTIFICATION_METHODS.EVENT_AGENT_MESSAGE');
+
+    const panel = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/AgentCommsPanel.tsx'),
+      'utf8',
+    );
+    expect(panel).toContain('collaboration?.capability?.v2');
+    expect(panel).toContain('loadSnapshot');
+    expect(panel).toContain('readArtifact');
+    expect(panel).toContain('subscribeNotifications');
+    expect(panel).toContain('isCollaborationV2UnavailableError');
+    expect(panel).toContain('mergeCollaborationSnapshot');
+    expect(panel).toContain('applyCollaborationNotification');
+    expect(panel).toContain('onList');
+    expect(panel).toContain('onSend');
+    expect(panel).toContain('pendingHumanGateEntries');
+    expect(panel).toContain('answerableQuestionEntries');
+    expect(panel).toContain('buildCollaborationResolveGateParams');
+    expect(panel).toContain('buildCollaborationAnswerQuestionParams');
+    expect(panel).toContain('buildCollaborationPostSteeringParams');
+    expect(panel).toContain('eventAffectsCollaborationInteractions');
+    expect(panel).toContain('override_instruction');
+    expect(panel).toContain('resume');
+    expect(panel).toContain('abort');
+    expect(panel).toContain('协作 v2 · 可交互');
+    expect(panel).not.toContain('只读 Inbox');
+
+    const helper = await fs.readFile(
+      path.resolve(root, '../src/renderer/lib/collaboration-inbox.ts'),
+      'utf8',
+    );
+    expect(helper).toContain('buildCollaborationSnapshotRequest');
+    expect(helper).toContain('afterSeq');
+    expect(helper).toContain('deliveriesAfterSeq');
+    expect(helper).toContain('eventsAfterSeq');
+    expect(helper).toContain('applyCollaborationGateSnapshot');
+    expect(helper).toContain('mergeCollaborationInteractions');
+    expect(helper).toContain('pendingHumanGateEntries');
+    expect(helper).toContain('answerableQuestionEntries');
+    expect(helper).toContain('eventAffectsCollaborationInteractions');
+
+    const client = await fs.readFile(
+      path.resolve(root, '../src/renderer/lib/rpc-client.ts'),
+      'utf8',
+    );
+    expect(client).toContain('TASK_COLLABORATION_SNAPSHOT');
+    expect(client).toContain('TASK_COLLABORATION_INTERACTIONS');
+    expect(client).toContain('TASK_COLLABORATION_ANSWER_QUESTION');
+    expect(client).toContain('TASK_COLLABORATION_RESOLVE_GATE');
+    expect(client).toContain('TASK_COLLABORATION_POST_STEERING');
+    expect(client).toContain('EVENT_COLLABORATION');
+    expect(client).toContain('collaborationSnapshot');
+    expect(client).toContain('collaborationArtifact');
+    expect(client).toContain('collaborationInteractions');
+    expect(client).toContain('collaborationAnswerQuestion');
+    expect(client).toContain('collaborationResolveGate');
+    expect(client).toContain('collaborationPostSteering');
+  });
+});
+
+describe('token usage display and budget-free task creation payload', () => {
+  it('formats token counts and surfaces live token telemetry', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const { formatTokenCount } = await import('../src/renderer/lib/formatters.js');
+    expect(formatTokenCount(undefined)).toBe('—');
+    expect(formatTokenCount(950)).toBe('950');
+    expect(formatTokenCount(1500)).toBe('1.5k');
+    expect(formatTokenCount(2_340_000)).toBe('2.34M');
+
+    const root = path.dirname(fileURLToPath(import.meta.url));
+    const topbar = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/TopBar.tsx'),
+      'utf8',
+    );
+    expect(topbar).toContain('formatTokenCount');
+    expect(topbar).toContain('tokens');
+    expect(topbar).toContain('Token 消耗');
+    const coordinator = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/CoordinatorPanel.tsx'),
+      'utf8',
+    );
+    expect(coordinator).toContain('Token 消耗');
+    expect(coordinator).toContain('tokenUsage?.cachedTokens');
+    const app = await fs.readFile(path.resolve(root, '../src/renderer/App.tsx'), 'utf8');
+    expect(app).toContain("entry.kind === 'usage'");
+    expect(app).toContain('totalTokens: inputTokens + outputTokens');
+  });
+
+  it('omits budgetLimit and carries maxBranchesK as a strategy option', async () => {
+    const { buildTaskCreateParams } = await import(
+      '../src/renderer/lib/task-create-payload.js'
+    );
+    const role = { presetId: 'claude-code', model: '', reasoningEffort: '' };
+    const params = buildTaskCreateParams({
+      operatorName: 'RmsNorm',
+      requirementPrompt: 'Implement RmsNorm',
+      workspaceDir: '/tmp/workspace',
+      stage2StrategyId: 'leader-subagent-dual-loop',
+      roleConfig: {
+        coordinator: role,
+        stage1_design: role,
+        stage2_leader: role,
+        stage2_subagent: role,
+        stage3_verify: role,
+      },
+      presets: [{ profileId: 'claude-code', protocolDriver: 'cli' }],
+      enableOuterLoop: true,
+      enableRag: true,
+      enableStageSkills: false,
+      stagnationWindowW: 2,
+      parallelBranches: 2,
+      enableMultiFidelity: true,
+      enableFailureTriage: true,
+      enableCrossBranchCrossover: true,
+      supportsParallelBranches: true,
+      supportsMultiFidelity: true,
+      referenceMode: 'source',
+      generationStartMode: 'clean-slate',
+      maxGenerations: 3,
+      enableM0HardFreeze: false,
+      enableM0AuditOnGreen: false,
+      enableCompanionPackageExemption: false,
+      maxBranchesK: 4,
+      deliveryKind: 'budget_optimal',
+      targetSpeedup: 0,
+      targetLatencyUs: '',
+    });
+    expect(params).not.toHaveProperty('budgetLimit');
+    expect((params.strategyOptions as Record<string, unknown>).maxBranchesK).toBe(4);
   });
 });
 
@@ -496,7 +751,7 @@ describe('ForgeKernel phase 3 evidence extraction and controls', () => {
     });
   });
 
-  it('renders all ForgeKernel controls and evidence labels in the renderer source', async () => {
+  it('renders the ForgeKernel controls in the task creation modal source', async () => {
     const fs = await import('node:fs/promises');
     const path = await import('node:path');
     const { fileURLToPath } = await import('node:url');
@@ -511,16 +766,6 @@ describe('ForgeKernel phase 3 evidence extraction and controls', () => {
     expect(modal).toContain('enableM0HardFreeze');
     expect(modal).toContain('空骨架从零重写');
     expect(modal).toContain('全员黑盒');
-
-    const panel = await fs.readFile(
-      path.resolve(root, '../src/renderer/components/Stage2WorkbenchPanel.tsx'),
-      'utf8',
-    );
-    expect(panel).toContain('ForgeKernel 证据与跨代进化');
-    expect(panel).toContain('跨代进化');
-    expect(panel).toContain('M0 硬冻结与审计');
-    expect(panel).toContain('Ascend SASS 反汇编画像');
-    expect(panel).toContain('Correctness Monitor');
   });
 });
 
@@ -534,7 +779,9 @@ describe('coordinator briefing compact display', () => {
       path.resolve(root, '../src/renderer/components/CoordinatorPanel.tsx'),
       'utf8',
     );
-    expect(source).toContain('coordinator-perf-panel');
+    expect(source).toContain('coordinator-perf-rail');
+    expect(source).toContain('原始需求');
+    expect(source).toContain('task.meta.requirementPrompt');
     expect(source).toContain('MFU');
     expect(source).toContain('MBU');
     expect(source).toContain('元件耗时占比');
@@ -546,9 +793,8 @@ describe('coordinator briefing compact display', () => {
     expect(source).not.toContain('墙钟耗时');
     expect(source).not.toContain('生成汇报');
     expect(source).not.toContain('生成首份汇报');
-    expect(source).toContain('isCompactMilestone');
-    expect(source).toContain('briefing-item-compact');
-    expect(source).toContain('阶段已完成');
+    expect(source).toContain('briefing-line');
+    expect(source).toContain('里程碑汇报');
     expect(source).toContain("briefing.kind === 'milestone_report'");
   });
 
@@ -566,9 +812,37 @@ describe('coordinator briefing compact display', () => {
     expect(source).toContain('onUpdateRoleBinding');
     expect(source).toContain('默认思考强度');
     expect(source).not.toContain('stage-chat-harness');
+    expect(source).toContain('Escape');
+    expect(source).toContain('onAbortSession');
+    expect(source).not.toContain('Square');
+    expect(source).not.toContain("'停止'");
 
     const app = await fs.readFile(path.resolve(root, '../src/renderer/App.tsx'), 'utf8');
     expect(app).toContain('client.updateRoleBinding');
     expect(app).toContain('detectedHarnesses={systemInfo?.detectedHarnesses');
+  });
+
+  it('keeps Esc from aborting the agent when a UI layer already consumed it', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const root = path.dirname(fileURLToPath(import.meta.url));
+    const overlay = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/CodeWorkbenchOverlay.tsx'),
+      'utf8',
+    );
+    expect(overlay).toContain("e.key === 'Escape'");
+    expect(overlay).toContain('e.preventDefault();');
+    const topbar = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/TopBar.tsx'),
+      'utf8',
+    );
+    expect(topbar).toContain("e.key === 'Escape'");
+    expect(topbar).toContain('e.preventDefault();');
+    const chat = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/StageAgentChat.tsx'),
+      'utf8',
+    );
+    expect(chat).toContain('e.defaultPrevented');
   });
 });

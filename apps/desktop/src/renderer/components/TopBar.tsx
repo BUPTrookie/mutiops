@@ -1,6 +1,6 @@
 import { Cpu, FolderTree, GitCompare, PanelLeftClose, PanelLeftOpen, Plug, RefreshCw } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { formatLatencyUs, TASK_STATE_META } from '../lib/formatters';
+import { formatLatencyUs, formatTokenCount, TASK_STATE_META } from '../lib/formatters';
 import type {
   ConnectionState,
   SystemHealthResult,
@@ -63,7 +63,10 @@ export function TopBar({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPopoverOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setPopoverOpen(false);
+      }
     };
     window.addEventListener('mousedown', onMouseDown);
     window.addEventListener('keydown', onKeyDown);
@@ -87,10 +90,13 @@ export function TopBar({
 
   const stateMeta = selectedTask ? TASK_STATE_META[selectedTask.checkpoint.state] : undefined;
   const bestLatency = selectedTask?.checkpoint.bestCandidate?.metrics.medianLatencyUs;
-  const coreSummary = selectedTask
-    ? bestLatency !== undefined
-      ? formatLatencyUs(bestLatency)
-      : `${selectedTask.checkpoint.budgetUsage.evalsUsed}/${selectedTask.meta.config.budgetLimit.maxEvals} evals`
+  const coreSummary = bestLatency !== undefined ? formatLatencyUs(bestLatency) : undefined;
+  const tokenUsage = selectedTask?.tokenUsage;
+  const tokenSummary = tokenUsage
+    ? `${formatTokenCount(tokenUsage.totalTokens)} tokens`
+    : undefined;
+  const tokenTitle = tokenUsage
+    ? `Token 消耗：输入 ${tokenUsage.inputTokens.toLocaleString()} · 输出 ${tokenUsage.outputTokens.toLocaleString()} · 缓存 ${tokenUsage.cachedTokens.toLocaleString()}`
     : undefined;
 
   const toolchainLabel =
@@ -130,6 +136,11 @@ export function TopBar({
               <span>{stateMeta.concise}</span>
             </span>
             {coreSummary && <span className="topbar-metric mono">{coreSummary}</span>}
+            {tokenSummary && (
+              <span className="topbar-metric mono" title={tokenTitle}>
+                {tokenSummary}
+              </span>
+            )}
           </>
         )}
       </div>

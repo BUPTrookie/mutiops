@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ExecutionPlanSchema } from './kernel-language.js';
 
 /** Whether the Teacher role may inspect reference source code. Students are always black-box. */
 export const ReferenceModeSchema = z.enum(['source', 'blackbox']);
@@ -50,8 +51,15 @@ export const BinaryInspectionResultSchema = z.object({
 });
 export type BinaryInspectionResult = z.infer<typeof BinaryInspectionResultSchema>;
 
+export const SealedSealKindSchema = z.enum(['abi-so', 'source-bundle']);
+export type SealedSealKind = z.infer<typeof SealedSealKindSchema>;
+
 export const SealedRefSchema = z.object({
   genId: z.string().min(1),
+  /** Seal artifact kind; legacy rows default to the binary ABI .so form. */
+  sealKind: SealedSealKindSchema.default('abi-so'),
+  backendId: z.string().min(1).optional(),
+  executionPlan: ExecutionPlanSchema.optional(),
   soPath: z.string().min(1),
   soSha256: z.string().min(1),
   soBytes: z.number().int().nonnegative(),
@@ -89,6 +97,9 @@ export type PairedBenchmarkResult = z.infer<typeof PairedBenchmarkResultSchema>;
 
 export const SealedBuildResultSchema = z.object({
   ok: z.boolean(),
+  sealKind: SealedSealKindSchema.optional(),
+  backendId: z.string().min(1).optional(),
+  sourceManifestSha256: z.string().min(1).optional(),
   soPath: z.string().optional(),
   soSha256: z.string().optional(),
   soBytes: z.number().int().nonnegative().optional(),

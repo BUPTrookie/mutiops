@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { BaselineBenchmarkResultSchema } from './baselines.js';
 
 /**
  * Supported Ascend NPU tensor element data types.
@@ -186,6 +187,11 @@ export const AccuracyResultSchema = z.object({
   device: z.string().optional(),
   soSha256: z.string().optional(),
   manifestSha256: z.string().optional(),
+  /** Source-tree digest reported by python-callable workers. */
+  sourceSha256: z.string().optional(),
+  invocationAdapter: z.string().optional(),
+  backendId: z.string().optional(),
+  runtimeFingerprint: z.string().optional(),
 });
 
 export type AccuracyResult = z.infer<typeof AccuracyResultSchema>;
@@ -222,6 +228,8 @@ export const SanitizerResultSchema = z.object({
   completedSummary: z.string().optional(),
   completed: z.boolean().optional(),
   executedCaseIds: z.array(z.string()).optional(),
+  /** False when the frozen execution plan declares sanitizer unavailable for the backend. */
+  applicable: z.boolean().optional(),
 });
 
 export type SanitizerResult = z.infer<typeof SanitizerResultSchema>;
@@ -234,7 +242,13 @@ export type SanitizerResult = z.infer<typeof SanitizerResultSchema>;
  * - `unavailable`: the driver could not produce trustworthy evidence (tooling error,
  *   timeout, malformed JSON, missing completion summary, or missing measurement).
  */
-export const VerificationStatusSchema = z.enum(['passed', 'failed', 'skipped', 'unavailable']);
+export const VerificationStatusSchema = z.enum([
+  'passed',
+  'failed',
+  'skipped',
+  'unavailable',
+  'not_applicable',
+]);
 
 export type VerificationStatus = z.infer<typeof VerificationStatusSchema>;
 
@@ -254,6 +268,11 @@ export const CaseExecutionEvidenceSchema = z.object({
   artifactSha256: z.string().optional(),
   sourceSha256: z.string().optional(),
   manifestSha256: z.string().optional(),
+  backendId: z.string().optional(),
+  invocationAdapter: z.string().optional(),
+  artifactKind: z.string().optional(),
+  runtimeFingerprint: z.string().optional(),
+  measurementMethod: z.string().optional(),
   /** True when the failure is caused by tooling rather than the candidate kernel. */
   toolFailure: z.boolean().optional(),
   failureReason: z.string().optional(),
@@ -265,6 +284,7 @@ export type CaseExecutionEvidence = z.infer<typeof CaseExecutionEvidenceSchema>;
 export const SanitizerExecutionEvidenceSchema = CaseExecutionEvidenceSchema.extend({
   /** Recognized msSanitizer completion summary (e.g. "Sanitizer finished ... No error detected"). */
   completedSummary: z.string().optional(),
+  applicability: z.enum(['required', 'unavailable']).optional(),
 });
 
 export type SanitizerExecutionEvidence = z.infer<typeof SanitizerExecutionEvidenceSchema>;
@@ -431,6 +451,7 @@ export const CandidateMetricsSchema = z.object({
   etaHw: z.number().nonnegative().optional(),
   roofline: RooflineMetricsSchema.optional(),
   profiling: ProfilingBottleneckSummarySchema.optional(),
+  competitorComparisons: z.array(BaselineBenchmarkResultSchema).optional(),
 });
 
 export type CandidateMetrics = z.infer<typeof CandidateMetricsSchema>;

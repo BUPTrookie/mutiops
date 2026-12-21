@@ -67,6 +67,8 @@ interface Stage2TelemetrySnapshot {
   promotedCount: number;
   revertedCount: number;
   outerLoopEvents: Array<Extract<Stage2DomainEvent, { kind: 'outer_loop.triggered' }>>;
+  coordinatorFeedbackEvents: Array<Extract<Stage2DomainEvent, { kind: 'coordinator.feedback' }>>;
+  latestCoordinatorFeedback?: Extract<Stage2DomainEvent, { kind: 'coordinator.feedback' }>;
   latestProfiling?: ProfilingBottleneckSummary;
   latestStage3Rejection?: RejectionDiagnostic;
   latestStage3ReportPath?: string;
@@ -121,6 +123,12 @@ function extractStage2Telemetry(
   let promotedCount = 0;
   let revertedCount = 0;
   const outerLoopEvents: Array<Extract<Stage2DomainEvent, { kind: 'outer_loop.triggered' }>> = [];
+  const coordinatorFeedbackEvents: Array<
+    Extract<Stage2DomainEvent, { kind: 'coordinator.feedback' }>
+  > = [];
+  let latestCoordinatorFeedback:
+    | Extract<Stage2DomainEvent, { kind: 'coordinator.feedback' }>
+    | undefined;
   let latestProfiling: ProfilingBottleneckSummary | undefined;
   let latestStage3Rejection: RejectionDiagnostic | undefined = checkpoint.latestRejection;
   let latestStage3ReportPath: string | undefined;
@@ -144,6 +152,13 @@ function extractStage2Telemetry(
         );
       } else if (domain.kind === 'profiling.collected' && domain.summary) {
         latestProfiling = domain.summary;
+      } else if (domain.kind === 'coordinator.feedback') {
+        const feedback = ev.payload as Extract<
+          Stage2DomainEvent,
+          { kind: 'coordinator.feedback' }
+        >;
+        coordinatorFeedbackEvents.push(feedback);
+        latestCoordinatorFeedback = feedback;
       }
     } else if (ev.type === 'stage3.gate_result' && ev.payload && typeof ev.payload === 'object') {
       const p = ev.payload as {
@@ -170,6 +185,8 @@ function extractStage2Telemetry(
     promotedCount,
     revertedCount,
     outerLoopEvents,
+    coordinatorFeedbackEvents,
+    latestCoordinatorFeedback,
     latestProfiling,
     latestStage3Rejection,
     latestStage3ReportPath,
@@ -338,6 +355,24 @@ function buildCoordinatorPrompts(
     );
   }
 
+  if (telemetry.latestCoordinatorFeedback) {
+    const feedback = telemetry.latestCoordinatorFeedback;
+    sections.push(
+      '',
+      '## Direct Stage 2 -> Coordinator Feedback',
+      `- Feedback ID: \`${feedback.feedbackId}\` (total feedback events: ${telemetry.coordinatorFeedbackEvents.length})`,
+      `- From Role: \`${feedback.fromRole}\``,
+      `- Category: \`${feedback.category}\``,
+      `- Blocking: ${String(feedback.blocking)}`,
+      ...(feedback.branchId ? [`- Branch: \`${feedback.branchId}\``] : []),
+      `- Summary: ${feedback.summary}`,
+      ...(feedback.details ? [`- Details: ${feedback.details}`] : []),
+      ...(feedback.suggestedActions.length > 0
+        ? [`- Suggested Actions: ${feedback.suggestedActions.join(' | ')}`]
+        : []),
+    );
+  }
+
   if (deliveryReport) {
     sections.push(
       '',
@@ -391,6 +426,70 @@ function buildDeterministicFallbackDraft(
   const bestEtaHw = deliveryReport?.roofline.etaHw ?? checkpoint.bestCandidate?.metrics.etaHw;
   const bottleneck =
     deliveryReport?.profiling.primaryBottleneck ?? telemetry.latestProfiling?.primaryBottleneck;
+
+  if (opts.triggerReason === 'stage2.coordinator_feedback') {
+    const rawContext = opts.extraContext ?? {};
+    const nested =
+      rawContext['coordinatorFeedback'] &&
+      typeof rawContext['coordinatorFeedback'] === 'object'
+        ? (rawContext['coordinatorFeedback'] as Record<string, unknown>)
+        : rawContext;
+    const latest = telemetry.latestCoordinatorFeedback;
+    const fromRole = String(nested['fromRole'] ?? latest?.fromRole ?? 'stage2_runtime');
+    const category = String(nested['category'] ?? latest?.category ?? 'other');
+    const summaryText = String(nested['summary'] ?? latest?.summary ?? 'Stage 2 阻塞反馈');
+    const details =
+      typeof nested['details'] === 'string' && nested['details'].trim().length > 0
+        ? nested['details'].trim()
+        : latest?.details;
+    const branchId =
+      typeof nested['branchId'] === 'string'
+        ? nested['branchId']
+        : latest?.branchId;
+    const blocking =
+      typeof nested['blocking'] === 'boolean' ? nested['blocking'] : (latest?.blocking ?? true);
+    const suggestedActions = Array.isArray(nested['suggestedActions'])
+      ? nested['suggestedActions'].filter((v): v is string => typeof v === 'string')
+      : (latest?.suggestedActions ?? []);
+    const actions =
+      suggestedActions.length > 0
+        ? suggestedActions
+        : [
+            '检查 Stage 2 反馈详情；若涉及规格/测试清单问题，重新打开 Stage 1 修订后重新冻结',
+            '修复环境/工具链问题后可执行 task.recover 恢复 Stage 2',
+          ];
+    const categoryLabelMap: Record<string, string> = {
+      spec_contract: '规格契约',
+      test_manifest: '测试清单/输出形状',
+      toolchain: '工具链',
+      environment: '环境/设备',
+      harness: 'Harness/会话',
+      verification: '验证/基准',
+      strategy_blocked: '策略阻塞',
+      other: '其他',
+    };
+    const categoryLabel = categoryLabelMap[category] ?? category;
+    return {
+      headline: `[Stage 2 反馈] ${op} ${categoryLabel}：${summaryText.slice(0, 48)}`,
+      summaryMarkdown: [
+        `Stage 2 执行方（\`${fromRole}\`）直接向总控上报了阻塞/反馈，当前状态 \`${triggerState}\`。`,
+        '',
+        `- **反馈摘要**：${summaryText}`,
+        `- **反馈类别**：\`${category}\`（${categoryLabel}）`,
+        `- **阻塞状态**：${blocking ? '阻塞，Stage 2 已挂起等待处理' : '非阻塞提示'}`,
+        ...(branchId ? [`- **来源分支**：\`${branchId}\``] : []),
+        ...(details ? [`- **详情**：${details}`] : []),
+        `- **建议动作**：${actions.join('；')}`,
+        `- **资源消耗**：${budgetSummary}`,
+      ].join('\n'),
+      highlights: [
+        `Stage 2 ${fromRole} 反馈（${categoryLabel}）：${summaryText}`,
+        `任务状态 ${triggerState}，${budgetSummary}`,
+      ],
+      risksOrBlockers: [summaryText, ...(details ? [details] : [])],
+      recommendedActions: actions,
+    };
+  }
 
   if (kind === 'user_qa_reply' || opts.userQuestion) {
     const q = opts.userQuestion ?? '当前任务状态与性能总结';
@@ -645,14 +744,14 @@ export class CoordinatorReporter {
     briefing: CoordinatorBriefing,
     envelope: WorkflowEventEnvelope,
   ) => void;
-  private readonly harnessTimeoutMs: number;
+  private readonly harnessTimeoutMs?: number;
 
   constructor(options: CoordinatorReporterOptions) {
     this.workspaceManager = options.workspaceManager;
     this.harnessRegistry = options.harnessRegistry;
     this.eventHub = options.eventHub;
     this.onBriefingGenerated = options.onBriefingGenerated;
-    this.harnessTimeoutMs = options.harnessTimeoutMs ?? 90_000;
+    this.harnessTimeoutMs = options.harnessTimeoutMs;
   }
 
   /**
@@ -778,6 +877,20 @@ export class CoordinatorReporter {
     });
   }
 
+  async handleCoordinatorFeedback(
+    taskId: string,
+    domainEvent: Extract<Stage2DomainEvent, { kind: 'coordinator.feedback' }>,
+  ): Promise<CoordinatorBriefing> {
+    return this.generateBriefing(taskId, {
+      kind: 'anomaly_alert',
+      triggerReason: 'stage2.coordinator_feedback',
+      extraContext: {
+        ...(domainEvent as unknown as Record<string, unknown>),
+        coordinatorFeedback: domainEvent,
+      },
+    });
+  }
+
   async handleLifecycleTransition(
     taskId: string,
     toState: TaskLifecycleState,
@@ -802,6 +915,13 @@ export class CoordinatorReporter {
           skipHarness: opts.skipHarness,
         });
       case 'S4_INTERRUPTED':
+        // A dedicated coordinator.feedback briefing is already scheduled for this transition.
+        if (
+          typeof eventPayload['coordinatorFeedbackId'] === 'string' &&
+          eventPayload['coordinatorFeedbackId'].length > 0
+        ) {
+          return undefined;
+        }
         return this.generateBriefing(taskId, {
           kind: 'anomaly_alert',
           triggerState: 'S4_INTERRUPTED',
@@ -923,7 +1043,7 @@ export class CoordinatorReporter {
           staticBriefMarkdown,
           perTurnPrompt,
           outputSchema: CoordinatorBriefingDraftSchema,
-          timeoutMs,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           abortSignal: abortController.signal,
         });
 

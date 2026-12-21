@@ -237,8 +237,8 @@ export function buildMetaDiagnosePrompt(
     [
       `## Status & Guardrails`,
       `- Trigger: ${options.plateauReason}${options.constantOutputFlag ? ' | ALERT: constant_output_flag (3 consecutive identical REVERT fingerprints)' : ''}`,
-      `- Evals Used: ${options.budget.usedEvals}/${options.budget.totalEvals} (remaining=${options.budget.remainingEvals})`,
-      `- Branches: ${options.budget.branchesCreated}/${options.budget.maxBranchesK} (remaining=${options.budget.remainingBranchesK})`,
+      `- Evals Used: ${options.budget.usedEvals}`,
+      `- Branches Created: ${options.budget.branchesCreated}/${options.budget.maxBranchesK}`,
       `- Outer Loop Enabled: ${options.enableOuterLoop} | Fruitless Reopen Streak: ${options.fruitlessReopenStreak}/${options.maxFruitlessReopens}`,
       `- Global Best: ${options.globalBest ? `${options.globalBest.candidateRef} (${options.globalBest.metrics.medianLatencyUs ?? 'n/a'} us)` : 'none'}`,
     ].join('\n'),
@@ -268,8 +268,8 @@ export function buildMetaDiagnosePrompt(
     [
       `## Required JSON Output`,
       `Return ONLY a JSON object matching MetaDiagnoseOutputSchema:`,
-      `{ "diagnosisClass": "G1" | "G2" | "G3" | "G4" | "G5" | "R1" | "CONVERGE" | "INFEASIBLE_STOP" | "REQUEST_HUMAN", "reason": string, "reopenIds"?: string[], "updatedNodes"?: AscendDecisionNode[], "newNodes"?: AscendDecisionNode[], "newBranchName"?: string, "targetLocus"?: string, "directionSummary"?: string, "experienceDraft"?: RefactorExperienceDraft, "suggestedActions"?: string[] }.`,
-      `Diagnosis classes: G1=parameter/tiling tweak, G2=missing micro-step, G3=RAG-guided kernel pattern swap, G4=sync/bubble elimination, G5=precision/sanitizer fix, R1=architectural DAG reopen/branch fork, CONVERGE=deliver best candidate, INFEASIBLE_STOP=hardware floor exceeds target.`,
+      `{ "diagnosisClass": "G1" | "G2" | "G3" | "G4" | "G5" | "R1" | "CONVERGE" | "INFEASIBLE_STOP" | "REQUEST_HUMAN" | "REPORT_COORDINATOR", "reason": string, "reopenIds"?: string[], "updatedNodes"?: AscendDecisionNode[], "newNodes"?: AscendDecisionNode[], "newBranchName"?: string, "targetLocus"?: string, "directionSummary"?: string, "experienceDraft"?: RefactorExperienceDraft, "feedbackCategory"?: "spec_contract" | "test_manifest" | "toolchain" | "environment" | "harness" | "verification" | "strategy_blocked" | "other", "feedbackDetails"?: string, "suggestedActions"?: string[] }.`,
+      `Diagnosis classes: G1=parameter/tiling tweak, G2=missing micro-step, G3=RAG-guided kernel pattern swap, G4=sync/bubble elimination, G5=precision/sanitizer fix, R1=architectural DAG reopen/branch fork, CONVERGE=deliver best candidate, INFEASIBLE_STOP=hardware floor exceeds target, REPORT_COORDINATOR=escalate to Coordinator/operator with concrete evidence when blocked by frozen spec/test-manifest/output-shape defects, platform/harness/toolchain defects, or repeated systemic verification failures (use feedbackCategory/feedbackDetails/suggestedActions; do not spin retries or silently stop).`,
     ].join('\n'),
   );
 
@@ -296,7 +296,7 @@ export function buildForgeSubagentBrief(
       `You are executing an isolated Ascend C engineering step on branch \`${options.branchId}\`.`,
       options.hasInjectableMcp === false
         ? `When MCP tools are not injected, edit the Ascend C source and return a concise summary; the host runs build, accuracy/msSanitizer and profiling.`
-        : `Use scoped MCP tools (\`ascend_build\`, \`ascend_verify\`, \`ascend_profile\`) within maxLocalEvalBudget=${options.maxLocalEvalBudget}.`,
+        : `Use scoped MCP tools (\`ascend_build\`, \`ascend_verify\`, \`ascend_profile\`) as needed; the host records every build, verification, and profile operation.`,
       `Never modify files under \`${ctx.frozenDirReadOnlyPath}\` or \`frozen/\` and never hardcode input shapes.`,
     ].join('\n'),
     [
@@ -361,9 +361,6 @@ export function buildForgeSubagentTurnPrompt(
       filesDescription,
       `- Base Candidate Ref: ${options.baseCandidateRef ?? 'none (pre-green initialization)'}`,
       `- Lineage Green: ${options.lineageGreen}`,
-      ...(options.hasInjectableMcp === false
-        ? []
-        : [`- Local MCP Eval Budget: ${options.maxLocalEvalBudget}`]),
     ].join('\n'),
     `## Assigned Decision Batch\n${batchLines.join('\n')}`,
   ];

@@ -18,8 +18,6 @@ export const LeaderSubagentConfigSchema = z.object({
   maxBranchesK: z.number().int().positive().default(4),
   localEvalQuotaPerRound: z.number().int().positive().default(4),
   maxTotalRounds: z.number().int().positive().default(12),
-  leaderTimeoutMs: z.number().int().positive().default(120_000),
-  subagentTimeoutMs: z.number().int().positive().default(300_000),
 });
 
 export type LeaderSubagentConfig = z.infer<typeof LeaderSubagentConfigSchema>;

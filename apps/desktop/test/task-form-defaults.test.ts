@@ -1,7 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  applyLateSystemInfo,
-  budgetFromDefaults,
   mergeRoleDefaults,
   mergeStageSkillRefresh,
   type RoleFormValue,
@@ -22,66 +20,39 @@ const incomingBindings = [
   { role: 'stage2_subagent', presetId: 'kimi', model: 'kimi-k2', reasoningEffort: 'xhigh' },
 ];
 
-const incomingBudget = { maxEvals: 99, maxBranchesK: 9, maxWallClockMs: 999_000 };
-
 describe('modal late system.info application', () => {
-  it('preserves edited roles and budget when a delayed response arrives', () => {
+  it('preserves edited roles when a delayed response arrives', () => {
     const editedRoles = {
       ...initialRoles,
       stage1_design: { presetId: 'claude-code', model: 'user-model', reasoningEffort: 'max' },
     };
-    const editedBudget = { maxEvals: 7, maxBranchesK: 2, maxWallClockSec: 42 };
-    const applied = applyLateSystemInfo(
-      {
-        roles: editedRoles,
-        budget: editedBudget,
-        rolesEdited: true,
-        budgetEdited: true,
-      },
-      { bindings: incomingBindings, budget: incomingBudget },
-    );
-    expect(applied.roles).toBe(editedRoles);
-    expect(applied.budget).toBe(editedBudget);
+    const applied = mergeRoleDefaults(editedRoles, incomingBindings, true);
+    expect(applied).toBe(editedRoles);
   });
 
-  it('fills only untouched fields independently', () => {
+  it('fills only untouched roles while preserving user edits', () => {
     const editedRoles = {
       ...initialRoles,
       stage2_subagent: { presetId: 'qoder', model: 'user-edit', reasoningEffort: 'low' },
     };
-    const applied = applyLateSystemInfo(
-      {
-        roles: editedRoles,
-        budget: budgetFromDefaults({ maxEvals: 1, maxBranchesK: 1, maxWallClockMs: 10_000 }),
-        rolesEdited: true,
-        budgetEdited: false,
-      },
-      { bindings: incomingBindings, budget: incomingBudget },
+    const applied = mergeRoleDefaults(
+      editedRoles,
+      [
+        { role: 'stage1_design', presetId: 'codex', model: 'gpt-5', reasoningEffort: 'high' },
+      ],
+      false,
     );
-    expect(applied.roles).toBe(editedRoles);
-    expect(applied.budget).toEqual({ maxEvals: 99, maxBranchesK: 9, maxWallClockSec: 999 });
-
-    const budgetEdited = applyLateSystemInfo(
-      {
-        roles: initialRoles,
-        budget: { maxEvals: 5, maxBranchesK: 2, maxWallClockSec: 30 },
-        rolesEdited: false,
-        budgetEdited: true,
-      },
-      { bindings: incomingBindings, budget: incomingBudget },
-    );
-    expect(budgetEdited.roles.stage1_design).toEqual({
+    expect(applied.stage1_design).toEqual({
       presetId: 'codex',
       model: 'gpt-5',
       reasoningEffort: '',
     });
-    expect(budgetEdited.roles.stage2_leader).toEqual(initialRoles.stage2_leader);
-    expect(budgetEdited.budget).toEqual({ maxEvals: 5, maxBranchesK: 2, maxWallClockSec: 30 });
+    expect(applied.stage2_leader).toEqual(initialRoles.stage2_leader);
+    expect(applied.stage2_subagent).toEqual(editedRoles.stage2_subagent);
   });
 
-  it('a new modal session re-seeds both roles and budget from the latest defaults', () => {
+  it('a new modal session re-seeds roles from the latest defaults', () => {
     const reseededRoles = mergeRoleDefaults(initialRoles, incomingBindings, false);
-    const reseededBudget = budgetFromDefaults(incomingBudget);
     expect(reseededRoles.stage1_design).toEqual({
       presetId: 'codex',
       model: 'gpt-5',
@@ -92,7 +63,6 @@ describe('modal late system.info application', () => {
       model: 'kimi-k2',
       reasoningEffort: '',
     });
-    expect(reseededBudget).toEqual({ maxEvals: 99, maxBranchesK: 9, maxWallClockSec: 999 });
   });
 
   it('never carries a model or reasoning effort across a harness preset change', () => {

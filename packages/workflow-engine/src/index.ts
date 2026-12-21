@@ -35,6 +35,12 @@ export {
 } from './host-context-factory.js';
 
 export {
+  CollaborationV2Adapter,
+  createCollaborationV2Adapter,
+  type CollaborationV2AdapterOptions,
+} from './collaboration-v2-adapter.js';
+
+export {
   normalizeStage2PublicSnapshot,
 } from './stage2-public-snapshot.js';
 

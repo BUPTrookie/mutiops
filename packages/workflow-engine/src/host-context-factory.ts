@@ -7,6 +7,7 @@ import {
   type MeteredToolchainService,
 } from '@multiops/ascend-toolchain';
 import type {
+  AgentCommsMessage,
   AgentErrorCode,
   CandidateMetrics,
   FrozenSpecContract,
@@ -55,9 +56,11 @@ import type {
 import {
   SealedArtifactStore,
   writeFileAtomic,
+  type CollaborationStore,
   type Stage2GitWorkspace,
   type TaskWorkspaceManager,
 } from '@multiops/workspace-manager';
+import { createCollaborationV2Adapter } from './collaboration-v2-adapter.js';
 import type { Stage2SkillOverlay } from './stage-skills.js';
 import { buildOutboxEntry, settleOutboxEntry } from './state-machine.js';
 
@@ -97,6 +100,21 @@ export interface CreateStage2HostContextDeps {
     snapshotSeq: number;
     stageRevision: number;
   }) => void | Promise<void>;
+  onAgentMessage?: (message: AgentCommsMessage) => void;
+  /**
+   * Durable collaboration v2 store (阶段1 `CollaborationStore`). When provided and
+   * `collaborationV2Enabled` is not false, the host context additionally exposes
+   * `collaborationV2`, which switches the Stage 2 Leader/Student dispatch and
+   * report control flow onto the persistent mailbox. Absent/unavailable stores
+   * keep the v1 JSONL mailbox semantics unchanged.
+   */
+  collaborationStore?: CollaborationStore;
+  /** Explicit capability switch (defaults to true when `collaborationStore` exists). */
+  collaborationV2Enabled?: boolean;
+  /** Notified after the engine commits collaboration records, so hosts can drain events. */
+  onCollaborationActivity?: (info: { runId: string; operation: string }) => void | Promise<void>;
+  /** Diagnostics sink for best-effort collaboration hooks. */
+  collaborationWarn?: (message: string, meta?: Record<string, unknown>) => void;
 }
 
 function candidateMetricLevel(metrics: CandidateMetrics | undefined): 0 | 1 | 2 {
@@ -109,19 +127,6 @@ function candidateMetricLevel(metrics: CandidateMetrics | undefined): 0 | 1 | 2 
     metrics.roofline?.speedup !== undefined &&
     metrics.roofline?.gainOpt !== undefined;
   return finalRatios ? 2 : 1;
-}
-
-function combineSignals(
-  ...signals: Array<AbortSignal | undefined>
-): AbortSignal {
-  const present = signals.filter((s): s is AbortSignal => s !== undefined);
-  if (present.length === 0) {
-    return new AbortController().signal;
-  }
-  if (present.length === 1) {
-    return present[0]!;
-  }
-  return AbortSignal.any(present);
 }
 
 function mapToolErrorCode(err: unknown): AgentErrorCode {
@@ -223,7 +228,7 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
   let lastProfileDevice: string | undefined;
   const verifiedBranches = new Set<string>();
 
-  const abortSignal = combineSignals(budgetTracker.signal, deps.abortSignal);
+  const abortSignal = deps.abortSignal ?? new AbortController().signal;
   let eventEmitQueue: Promise<void> = Promise.resolve();
   let gitMutationQueue: Promise<void> = Promise.resolve();
 
@@ -279,6 +284,38 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
     await writeFileAtomic(logPath, rawLog);
     return logPath;
   };
+
+  const safePathSegment = (value: string, fallback: string): string => {
+    const cleaned = value.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^[._]+|[._]+$/g, '');
+    return cleaned.length > 0 ? cleaned.slice(0, 120) : fallback;
+  };
+
+  const collaborationArtifactsDir = path.join(layout.stage2Dir, 'collaboration', 'artifacts');
+
+  /**
+   * Capability-gated v2 collaboration port. Creating the adapter performs no I/O;
+   * when no store is supplied (sqlite unavailable, feature disabled or an older
+   * host) the strategies keep using the v1 mailbox port unchanged.
+   */
+  const harnessProviderFor = (role: string): string => {
+    try {
+      return resolveHarnessByRole(taskMeta, harnessRegistry, role).presetId || 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  };
+  const collaborationV2 =
+    deps.collaborationStore !== undefined && deps.collaborationV2Enabled !== false
+      ? createCollaborationV2Adapter({
+          store: deps.collaborationStore,
+          stageRevision,
+          leaderProvider: harnessProviderFor('stage2_leader'),
+          studentProvider: harnessProviderFor('stage2_subagent'),
+          workingDir: layout.taskDir,
+          onActivity: deps.onCollaborationActivity,
+          warn: deps.collaborationWarn,
+        })
+      : undefined;
 
   const resolveWorktree = async (branchId: string): Promise<string> => {
     const cached = branchWorktrees.get(branchId);
@@ -1072,7 +1109,6 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
               staticBriefMarkdown:
                 'You are an independent hardware mechanism reviewer. Return strict JSON only.',
               perTurnPrompt: buildHardwareMechanismReviewPrompt(entry),
-              timeoutMs: 120_000,
               abortSignal,
             });
             const result = await handle.result;
@@ -1148,16 +1184,103 @@ export function createStage2HostContext(deps: CreateStage2HostContextDeps): Stag
           reason: req.reason,
           suggestedActions: req.suggestedActions,
         });
-        if (deps.onHumanAssistanceRequest) {
-          return deps.onHumanAssistanceRequest(req);
-        }
-        return {
+        const abortResponse = (): HumanAssistanceResponse => ({
           requestId: req.requestId,
           decision: 'abort',
           respondedAt: new Date().toISOString(),
-        };
+        });
+        if (abortSignal.aborted) {
+          return abortResponse();
+        }
+        if (deps.onHumanAssistanceRequest) {
+          const pending = deps.onHumanAssistanceRequest(req);
+          return new Promise<HumanAssistanceResponse>((resolve, reject) => {
+            let settled = false;
+            const onAbort = (): void => {
+              if (settled) return;
+              settled = true;
+              resolve(abortResponse());
+            };
+            abortSignal.addEventListener('abort', onAbort, { once: true });
+            pending.then(
+              (response) => {
+                if (settled) return;
+                settled = true;
+                abortSignal.removeEventListener('abort', onAbort);
+                resolve(response);
+              },
+              (err) => {
+                if (settled) return;
+                settled = true;
+                abortSignal.removeEventListener('abort', onAbort);
+                reject(err);
+              },
+            );
+          });
+        }
+        return abortResponse();
       },
     },
+
+    collaboration: {
+      async postMessage(input) {
+        const message = await workspaceManager.appendAgentCommsMessage(taskId, {
+          messageId: `msg-${crypto.randomUUID()}`,
+          taskId,
+          stageRevision,
+          timestamp: new Date().toISOString(),
+          fromRole: input.fromRole,
+          toRole: input.toRole,
+          kind: input.kind,
+          subject: input.subject,
+          body: input.body,
+          ...(input.branchId !== undefined ? { branchId: input.branchId } : {}),
+          ...(input.replyToId !== undefined ? { replyToId: input.replyToId } : {}),
+          ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+        });
+        try {
+          deps.onAgentMessage?.(message);
+        } catch {
+          // Live notification is best-effort; durable mailbox persistence already succeeded.
+        }
+        return message;
+      },
+      async saveArtifact(input) {
+        const kindDir = safePathSegment(input.kind, 'artifact');
+        const rawExt = input.extension?.trim() || '.md';
+        const normalizedExt = /^\.[a-zA-Z0-9]+$/.test(rawExt)
+          ? rawExt
+          : `.${rawExt.replace(/[^a-zA-Z0-9]/g, '') || 'md'}`;
+        const baseName = safePathSegment(input.name, 'artifact');
+        const artifactId = `art-${crypto.randomUUID()}`;
+        const createdAt = new Date().toISOString();
+        const filePath = path.join(
+          collaborationArtifactsDir,
+          kindDir,
+          `${baseName}-${artifactId.slice(4, 12)}${normalizedExt}`,
+        );
+        await writeFileAtomic(filePath, input.content);
+        return {
+          artifactId,
+          kind: input.kind,
+          name: input.name,
+          path: filePath,
+          createdAt,
+          bytes: Buffer.byteLength(input.content, 'utf8'),
+          sha256: crypto.createHash('sha256').update(input.content, 'utf8').digest('hex'),
+        };
+      },
+      async listMessages(opts) {
+        const messages = await workspaceManager.readAgentCommsMessages(
+          taskId,
+          opts?.afterSeq ?? 0,
+        );
+        return opts?.branchId === undefined
+          ? messages
+          : messages.filter((message) => message.branchId === opts.branchId);
+      },
+    },
+    ...(collaborationV2 !== undefined ? { collaborationV2 } : {}),
   };
 
   return hostContext;
