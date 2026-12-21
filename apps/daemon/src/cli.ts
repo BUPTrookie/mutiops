@@ -396,7 +396,79 @@ export interface TeamCliResult {
   result?: unknown;
 }
 
-const TEAM_USAGE = `Usage: multiops team <roster|post|send|read|status|ask-human|spawn|stop> [options]
+const OPERATOR_TOOL_ACTIONS = new Set([
+  'op_spec_get',
+  'op_spec_freeze',
+  'op_init_workspace',
+  'ascend_build',
+  'ascend_verify',
+  'ascend_profile',
+  'op_seal_baseline',
+  'op_rag_query',
+  'op_hw_kb_submit',
+  'op_deliver',
+]);
+
+function toCamelCaseOptionKey(key: string): string {
+  return key.replace(/-([a-zA-Z0-9])/g, (_match, ch: string) => ch.toUpperCase());
+}
+
+function parseOperatorOptionValue(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  if (trimmed === 'null') return null;
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"'))
+  ) {
+    try {
+      return JSON.parse(trimmed) as unknown;
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
+function buildOperatorToolRequest(
+  action: string,
+  parsed: ParsedTeamArgs,
+): { action: string; payload: Record<string, unknown> } {
+  const payload: Record<string, unknown> = {};
+  for (const positional of parsed.positionals) {
+    const trimmed = positional.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const obj = JSON.parse(trimmed) as unknown;
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          Object.assign(payload, obj as Record<string, unknown>);
+          continue;
+        }
+      } catch {
+        // Leave non-JSON positionals to the action-specific handling below.
+      }
+    }
+    if (action === 'op_rag_query') {
+      payload.query = payload.query
+        ? `${String(payload.query)} ${positional}`
+        : positional;
+    } else if (payload.input === undefined) {
+      payload.input = positional;
+    }
+  }
+  for (const [rawKey, rawValues] of parsed.options.entries()) {
+    if (rawKey === 'daemon-url' || rawKey === 'daemonUrl') continue;
+    const key = toCamelCaseOptionKey(rawKey);
+    const values = rawValues.map(parseOperatorOptionValue);
+    payload[key] = values.length > 1 ? values : values[0];
+  }
+  return { action, payload };
+}
+
+const TEAM_USAGE = `Usage: multiops team <roster|post|send|read|status|ask-human|spawn|stop|op_*> [options]
 
 Environment:
   MULTIOPS_DAEMON_URL     Daemon base URL (default: http://127.0.0.1:4210)
@@ -418,6 +490,10 @@ Actions:
   spawn --agent-id <id> --role-summary <s> [--brief <s>] [--display-name <s>]
         [--harness-preset <id>] [--model <m>] [--reasoning-effort <e>] [--branch-id <b>]
   stop --agent-id <id> [--reason <s>]
+  op_spec_get | op_spec_freeze | op_init_workspace | ascend_build | ascend_verify |
+  ascend_profile | op_seal_baseline | op_rag_query | op_hw_kb_submit | op_deliver
+        Pass tool arguments as --<camel-case-option> <value> (JSON values accepted) or as a
+        single JSON object positional, e.g. multiops team op_rag_query --query "tiling"
 `;
 
 interface ParsedTeamArgs {
@@ -517,6 +593,10 @@ function buildTeamRequest(
   action: string,
   parsed: ParsedTeamArgs,
 ): { action: string; payload: Record<string, unknown> } {
+  const operatorAction = action.replace(/-/g, '_');
+  if (OPERATOR_TOOL_ACTIONS.has(operatorAction)) {
+    return buildOperatorToolRequest(operatorAction, parsed);
+  }
   switch (action) {
     case 'roster':
       return { action, payload: {} };

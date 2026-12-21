@@ -211,7 +211,7 @@ async function fileSize(targetPath: string): Promise<number | undefined> {
   }
 }
 
-interface EvidenceGateOutcome {
+export interface EvidenceGateOutcome {
   additionalGates: RejectionGate[];
   toolFailureReason?: string;
 }
@@ -228,7 +228,7 @@ interface EvidenceGateOutcome {
  * source-set identity: backend id, adapter, artifact kind and runtime fingerprint must all
  * agree with the plan across stages.
  */
-async function evaluateVerificationEvidence(params: {
+export async function evaluateVerificationEvidence(params: {
   evidence: VerificationEvidence | undefined;
   expectedCaseIds: readonly string[];
   accuracyRows: ReadonlyArray<{ caseId: string; passed: boolean }>;

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { AsmDisasmStatusSchema } from './forgekernel.js';
 
 /**
  * Execution mode for a MultiOps project.
@@ -8,6 +9,42 @@ import { z } from 'zod';
  */
 export const ProjectExecutionModeSchema = z.enum(['mesh', 'workflow']);
 export type ProjectExecutionMode = z.infer<typeof ProjectExecutionModeSchema>;
+
+/** Built-in team templates selecting roster permissions, isolation and briefings. */
+export const MeshTemplateIdSchema = z.enum(['standard-operator', 'forgekernel-blackbox']);
+export type MeshTemplateId = z.infer<typeof MeshTemplateIdSchema>;
+
+/** Authoritative per-candidate record produced by mesh operator gate tools. */
+export const MeshCandidateRecordSchema = z.object({
+  candidateId: z.string().min(1),
+  agentId: z.string().min(1),
+  branchId: z.string().min(1),
+  specVersion: z.number().int().positive(),
+  kernelLanguage: z.string().min(1),
+  buildOk: z.boolean(),
+  verifyOk: z.boolean(),
+  antiCheatClean: z.boolean(),
+  medianLatencyUs: z.number().positive().optional(),
+  speedupVsBase: z.number().positive().optional(),
+  ratioVsSealedRef: z.number().positive().optional(),
+  sealedGenId: z.string().min(1).optional(),
+  disasmVerdict: AsmDisasmStatusSchema.optional(),
+  verificationEvidence: z.record(z.unknown()).optional(),
+  createdAt: z.string().min(1),
+});
+export type MeshCandidateRecord = z.infer<typeof MeshCandidateRecordSchema>;
+
+/** Summary row for a frozen specification version archived in the mesh store. */
+export const MeshSpecVersionSummarySchema = z.object({
+  version: z.number().int().positive(),
+  operatorName: z.string().min(1),
+  kernelLanguage: z.string().min(1),
+  frozenAt: z.string().min(1),
+  frozenByAgentId: z.string().min(1),
+  contractSha256: z.string().min(1),
+  caseCount: z.number().int().nonnegative(),
+});
+export type MeshSpecVersionSummary = z.infer<typeof MeshSpecVersionSummarySchema>;
 
 export const ProjectMemberStateSchema = z.enum([
   'working',
@@ -203,6 +240,32 @@ export const MeshEventSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('router.resumed'),
     ...meshEventBaseShape,
+  }),
+  z.object({
+    kind: z.literal('gate.spec_frozen'),
+    ...meshEventBaseShape,
+    specVersion: MeshSpecVersionSummarySchema,
+  }),
+  z.object({
+    kind: z.literal('gate.verified'),
+    ...meshEventBaseShape,
+    candidate: MeshCandidateRecordSchema,
+  }),
+  z.object({
+    kind: z.literal('gate.sealed'),
+    ...meshEventBaseShape,
+    candidateId: z.string().min(1),
+    genId: z.string().min(1),
+    disasmVerdict: AsmDisasmStatusSchema.optional(),
+  }),
+  z.object({
+    kind: z.literal('gate.delivered'),
+    ...meshEventBaseShape,
+    candidateId: z.string().min(1),
+    agentId: z.string().min(1),
+    specVersion: z.number().int().positive(),
+    deliveryDir: z.string().min(1),
+    exportedDir: z.string().min(1).optional(),
   }),
 ]);
 export type MeshEvent = z.infer<typeof MeshEventSchema>;

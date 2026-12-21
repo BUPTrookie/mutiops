@@ -5,14 +5,17 @@ import { createRequire } from 'node:module';
 import type { DatabaseSync as NodeDatabaseSync } from 'node:sqlite';
 import { ZodError, type ZodTypeAny } from 'zod';
 import {
+  MeshCandidateRecordSchema,
   MeshDeliverySchema,
   MeshEventSchema,
   MeshMessageSchema,
   MeshPostMessageInputSchema,
   MeshRouterConfigSchema,
+  MeshSpecVersionSummarySchema,
   ProjectMemberInputSchema,
   ProjectMemberSchema,
   ProjectMemberStateSchema,
+  type MeshCandidateRecord,
   type MeshChannel,
   type MeshDelivery,
   type MeshEvent,
@@ -20,6 +23,7 @@ import {
   type MeshMessage,
   type MeshPostMessageInput,
   type MeshRouterConfig,
+  type MeshSpecVersionSummary,
   type ProjectMember,
   type ProjectMemberInput,
   type ProjectMemberState,
@@ -268,6 +272,26 @@ export interface MeshMemberPatch {
   worktreePath?: string;
 }
 
+export interface RecordSpecVersionInput {
+  version?: number;
+  operatorName: string;
+  kernelLanguage: string;
+  frozenAt?: string;
+  frozenByAgentId: string;
+  contractSha256: string;
+  caseCount: number;
+}
+
+export interface ListCandidatesOptions {
+  specVersion?: number;
+  agentId?: string;
+}
+
+export interface RecordCandidateOptions {
+  /** Set false for non-verification updates (e.g. profiling metrics) to avoid duplicate gate events. */
+  emitEvent?: boolean;
+}
+
 // ---------------------------------------------------------------------------
 // MeshStore
 // ---------------------------------------------------------------------------
@@ -393,6 +417,38 @@ export class MeshStore {
         payload_json TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS mesh_spec_versions (
+        version INTEGER PRIMARY KEY CHECK(version > 0),
+        operator_name TEXT NOT NULL,
+        kernel_language TEXT NOT NULL,
+        frozen_at TEXT NOT NULL,
+        frozen_by_agent_id TEXT NOT NULL,
+        contract_sha256 TEXT NOT NULL,
+        case_count INTEGER NOT NULL CHECK(case_count >= 0),
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS mesh_candidates (
+        candidate_id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        branch_id TEXT NOT NULL,
+        spec_version INTEGER NOT NULL,
+        kernel_language TEXT NOT NULL,
+        build_ok INTEGER NOT NULL CHECK(build_ok IN (0, 1)),
+        verify_ok INTEGER NOT NULL CHECK(verify_ok IN (0, 1)),
+        anti_cheat_clean INTEGER NOT NULL CHECK(anti_cheat_clean IN (0, 1)),
+        median_latency_us REAL,
+        speedup_vs_base REAL,
+        ratio_vs_sealed_ref REAL,
+        sealed_gen_id TEXT,
+        disasm_verdict TEXT,
+        verification_evidence_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_mesh_candidates_agent_spec
+        ON mesh_candidates(agent_id, spec_version);
     `);
   }
 
@@ -541,6 +597,74 @@ export class MeshStore {
     );
   }
 
+  private rowToSpecVersion(row: Row): MeshSpecVersionSummary {
+    return parseStored<MeshSpecVersionSummary>(
+      MeshSpecVersionSummarySchema,
+      {
+        version: rowNum(row, 'version'),
+        operatorName: rowStr(row, 'operator_name'),
+        kernelLanguage: rowStr(row, 'kernel_language'),
+        frozenAt: rowStr(row, 'frozen_at'),
+        frozenByAgentId: rowStr(row, 'frozen_by_agent_id'),
+        contractSha256: rowStr(row, 'contract_sha256'),
+        caseCount: rowNum(row, 'case_count'),
+      },
+      'spec version',
+    );
+  }
+
+  private rowToCandidate(row: Row): MeshCandidateRecord {
+    const evidenceRaw = rowOptStr(row, 'verification_evidence_json');
+    let verificationEvidence: Record<string, unknown> | undefined;
+    if (evidenceRaw !== undefined) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(evidenceRaw) as unknown;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new MeshStoreError(
+          'CORRUPTED',
+          `Invalid JSON in column "verification_evidence_json": ${message}`,
+        );
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new MeshStoreError(
+          'CORRUPTED',
+          'Stored candidate verification evidence is not an object',
+        );
+      }
+      verificationEvidence = parsed as Record<string, unknown>;
+    }
+    const medianLatencyUs = rowOptNum(row, 'median_latency_us');
+    const speedupVsBase = rowOptNum(row, 'speedup_vs_base');
+    const ratioVsSealedRef = rowOptNum(row, 'ratio_vs_sealed_ref');
+    return parseStored<MeshCandidateRecord>(
+      MeshCandidateRecordSchema,
+      {
+        candidateId: rowStr(row, 'candidate_id'),
+        agentId: rowStr(row, 'agent_id'),
+        branchId: rowStr(row, 'branch_id'),
+        specVersion: rowNum(row, 'spec_version'),
+        kernelLanguage: rowStr(row, 'kernel_language'),
+        buildOk: rowBool(row, 'build_ok'),
+        verifyOk: rowBool(row, 'verify_ok'),
+        antiCheatClean: rowBool(row, 'anti_cheat_clean'),
+        ...(medianLatencyUs !== undefined ? { medianLatencyUs } : {}),
+        ...(speedupVsBase !== undefined ? { speedupVsBase } : {}),
+        ...(ratioVsSealedRef !== undefined ? { ratioVsSealedRef } : {}),
+        ...(rowOptStr(row, 'sealed_gen_id') !== undefined
+          ? { sealedGenId: rowOptStr(row, 'sealed_gen_id') }
+          : {}),
+        ...(rowOptStr(row, 'disasm_verdict') !== undefined
+          ? { disasmVerdict: rowOptStr(row, 'disasm_verdict') }
+          : {}),
+        ...(verificationEvidence !== undefined ? { verificationEvidence } : {}),
+        createdAt: rowStr(row, 'created_at'),
+      },
+      'candidate',
+    );
+  }
+
   // -------------------------------------------------------------------------
   // Events
   // -------------------------------------------------------------------------
@@ -592,6 +716,215 @@ export class MeshStore {
         },
         'event',
       );
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Authoritative spec versions & candidate gates
+  // -------------------------------------------------------------------------
+
+  recordSpecVersion(input: RecordSpecVersionInput): MeshSpecVersionSummary {
+    return this.transaction(() => {
+      const latest = this.getLatestSpecVersion();
+      const version = input.version ?? (latest ? latest.version + 1 : 1);
+      const summary = parseInput<MeshSpecVersionSummary>(
+        MeshSpecVersionSummarySchema,
+        {
+          version,
+          operatorName: input.operatorName,
+          kernelLanguage: input.kernelLanguage,
+          frozenAt: input.frozenAt ?? this.now(),
+          frozenByAgentId: input.frozenByAgentId,
+          contractSha256: input.contractSha256,
+          caseCount: input.caseCount,
+        },
+        'spec version',
+      );
+      if (this.getRow('SELECT 1 AS present FROM mesh_spec_versions WHERE version = ?', [version])) {
+        throw new MeshConflictError(`Spec version v${version} already exists`);
+      }
+      this.run(
+        `INSERT INTO mesh_spec_versions (
+          version, operator_name, kernel_language, frozen_at, frozen_by_agent_id,
+          contract_sha256, case_count, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          summary.version,
+          summary.operatorName,
+          summary.kernelLanguage,
+          summary.frozenAt,
+          summary.frozenByAgentId,
+          summary.contractSha256,
+          summary.caseCount,
+          this.now(),
+        ],
+      );
+      this.emitEvent({ kind: 'gate.spec_frozen', specVersion: summary });
+      return summary;
+    });
+  }
+
+  getLatestSpecVersion(): MeshSpecVersionSummary | undefined {
+    this.ensureOpen();
+    const row = this.getRow(
+      'SELECT * FROM mesh_spec_versions ORDER BY version DESC LIMIT 1',
+    );
+    return row ? this.rowToSpecVersion(row) : undefined;
+  }
+
+  listSpecVersions(): MeshSpecVersionSummary[] {
+    this.ensureOpen();
+    return this.allRows('SELECT * FROM mesh_spec_versions ORDER BY version ASC').map((row) =>
+      this.rowToSpecVersion(row),
+    );
+  }
+
+  recordCandidate(
+    input: MeshCandidateRecord,
+    options: RecordCandidateOptions = {},
+  ): MeshCandidateRecord {
+    const parsed = parseInput<MeshCandidateRecord>(MeshCandidateRecordSchema, input, 'candidate');
+    return this.transaction(() => {
+      const existing = this.getCandidate(parsed.candidateId);
+      const now = this.now();
+      const candidate = parseStored<MeshCandidateRecord>(
+        MeshCandidateRecordSchema,
+        {
+          ...parsed,
+          createdAt: existing?.createdAt ?? parsed.createdAt,
+        },
+        'candidate',
+      );
+      const evidenceJson =
+        candidate.verificationEvidence !== undefined
+          ? toJson(candidate.verificationEvidence)
+          : null;
+      this.run(
+        `INSERT INTO mesh_candidates (
+          candidate_id, agent_id, branch_id, spec_version, kernel_language, build_ok,
+          verify_ok, anti_cheat_clean, median_latency_us, speedup_vs_base, ratio_vs_sealed_ref,
+          sealed_gen_id, disasm_verdict, verification_evidence_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(candidate_id) DO UPDATE SET
+          agent_id = excluded.agent_id,
+          branch_id = excluded.branch_id,
+          spec_version = excluded.spec_version,
+          kernel_language = excluded.kernel_language,
+          build_ok = excluded.build_ok,
+          verify_ok = excluded.verify_ok,
+          anti_cheat_clean = excluded.anti_cheat_clean,
+          median_latency_us = excluded.median_latency_us,
+          speedup_vs_base = excluded.speedup_vs_base,
+          ratio_vs_sealed_ref = excluded.ratio_vs_sealed_ref,
+          sealed_gen_id = excluded.sealed_gen_id,
+          disasm_verdict = excluded.disasm_verdict,
+          verification_evidence_json = excluded.verification_evidence_json,
+          updated_at = excluded.updated_at`,
+        [
+          candidate.candidateId,
+          candidate.agentId,
+          candidate.branchId,
+          candidate.specVersion,
+          candidate.kernelLanguage,
+          candidate.buildOk ? 1 : 0,
+          candidate.verifyOk ? 1 : 0,
+          candidate.antiCheatClean ? 1 : 0,
+          candidate.medianLatencyUs ?? null,
+          candidate.speedupVsBase ?? null,
+          candidate.ratioVsSealedRef ?? null,
+          candidate.sealedGenId ?? null,
+          candidate.disasmVerdict ?? null,
+          evidenceJson,
+          candidate.createdAt,
+          now,
+        ],
+      );
+      if (options.emitEvent !== false) {
+        this.emitEvent({ kind: 'gate.verified', candidate });
+      }
+      return candidate;
+    });
+  }
+
+  getCandidate(candidateId: string): MeshCandidateRecord | undefined {
+    this.ensureOpen();
+    const row = this.getRow('SELECT * FROM mesh_candidates WHERE candidate_id = ?', [candidateId]);
+    return row ? this.rowToCandidate(row) : undefined;
+  }
+
+  listCandidates(options: ListCandidatesOptions = {}): MeshCandidateRecord[] {
+    this.ensureOpen();
+    const clauses: string[] = [];
+    const params: SqlParam[] = [];
+    if (options.specVersion !== undefined) {
+      clauses.push('spec_version = ?');
+      params.push(options.specVersion);
+    }
+    if (options.agentId !== undefined) {
+      clauses.push('agent_id = ?');
+      params.push(options.agentId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    return this.allRows(
+      `SELECT * FROM mesh_candidates ${where} ORDER BY created_at ASC, rowid ASC`,
+      params,
+    ).map((row) => this.rowToCandidate(row));
+  }
+
+  getBestCandidate(specVersion?: number): MeshCandidateRecord | undefined {
+    const verified = this.listCandidates(
+      specVersion !== undefined ? { specVersion } : {},
+    ).filter((candidate) => candidate.verifyOk && candidate.antiCheatClean);
+    if (verified.length === 0) return undefined;
+    const sorted = [...verified].sort((a, b) => {
+      const aLatency = a.medianLatencyUs;
+      const bLatency = b.medianLatencyUs;
+      if (aLatency !== undefined && bLatency !== undefined) {
+        if (aLatency !== bLatency) return aLatency - bLatency;
+      } else if (aLatency !== undefined) {
+        return -1;
+      } else if (bLatency !== undefined) {
+        return 1;
+      }
+      return a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0;
+    });
+    return sorted[0];
+  }
+
+  markCandidateSealed(
+    candidateId: string,
+    patch: { sealedGenId: string; disasmVerdict?: MeshCandidateRecord['disasmVerdict'] },
+  ): MeshCandidateRecord {
+    return this.transaction(() => {
+      const existing = this.getCandidate(candidateId);
+      if (!existing) {
+        throw new MeshNotFoundError(`Mesh candidate "${candidateId}" not found`);
+      }
+      const next = parseStored<MeshCandidateRecord>(
+        MeshCandidateRecordSchema,
+        {
+          ...existing,
+          sealedGenId: patch.sealedGenId,
+          ...(patch.disasmVerdict ? { disasmVerdict: patch.disasmVerdict } : {}),
+        },
+        'candidate',
+      );
+      this.run(
+        'UPDATE mesh_candidates SET sealed_gen_id = ?, disasm_verdict = ?, updated_at = ? WHERE candidate_id = ?',
+        [
+          next.sealedGenId ?? null,
+          next.disasmVerdict ?? null,
+          this.now(),
+          next.candidateId,
+        ],
+      );
+      this.emitEvent({
+        kind: 'gate.sealed',
+        candidateId: next.candidateId,
+        genId: patch.sealedGenId,
+        ...(patch.disasmVerdict ? { disasmVerdict: patch.disasmVerdict } : {}),
+      });
+      return next;
     });
   }
 

@@ -1,12 +1,18 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import path from 'node:path';
 import {
   createDefaultMeshMembers,
+  isOperatorToolName,
   ProjectAgentMesh,
+  resolveMeshTemplate,
+  type OperatorRuntimeOptions,
+  type ResolvedMeshTemplate,
 } from '@multiops/agent-mesh';
 import type {
   MeshEvent,
   ProjectMember,
   RoleHarnessBinding,
+  StandardAgentEvent,
   TaskMeta,
 } from '@multiops/contracts';
 import type { AgentHarnessInstance, AgentHarnessRegistry } from '@multiops/stage2-spi';
@@ -17,6 +23,7 @@ import {
   MeshStoreError,
   MeshUnavailableError,
   MeshValidationError,
+  type TaskWorkspaceLayout,
   type TaskWorkspaceManager,
 } from '@multiops/workspace-manager';
 
@@ -26,6 +33,23 @@ export interface DaemonMeshServiceOptions {
   mcpRelayServer: HttpMcpRelayServer;
   getDaemonUrl?: () => string | undefined;
   onEvent?: (projectId: string, event: MeshEvent) => void;
+  operatorRuntimeFactory?: (input: {
+    projectId: string;
+    meta: TaskMeta;
+    layout: TaskWorkspaceLayout;
+    template: ResolvedMeshTemplate;
+  }) => OperatorRuntimeOptions | undefined;
+  resolveMemberHarness?: (input: {
+    projectId: string;
+    meta: TaskMeta;
+    member: ProjectMember;
+  }) => AgentHarnessInstance | undefined | Promise<AgentHarnessInstance | undefined>;
+  onAgentStreamEvent?: (
+    projectId: string,
+    agentId: string,
+    dispatchId: string,
+    event: StandardAgentEvent,
+  ) => void;
 }
 
 function roleForAgent(agentId: string): string {
@@ -104,7 +128,18 @@ function mapTeamAction(
   action: string,
   record: Record<string, unknown>,
 ): { tool: string; args: Record<string, unknown> } | undefined {
-  switch (action) {
+  const canonical = action.replace(/-/g, '_');
+  if (isOperatorToolName(canonical)) {
+    const { action: _omitAction, args: nestedArgs, ...rest } = record;
+    const merged: Record<string, unknown> = {
+      ...rest,
+      ...(nestedArgs && typeof nestedArgs === 'object' && !Array.isArray(nestedArgs)
+        ? (nestedArgs as Record<string, unknown>)
+        : {}),
+    };
+    return { tool: canonical, args: merged };
+  }
+  switch (canonical) {
     case 'roster':
       return { tool: 'team_roster', args: {} };
     case 'post':
@@ -121,7 +156,6 @@ function mapTeamAction(
       return { tool: 'team_read', args: pickDefined(record, ['scope', 'afterSeq', 'limit']) };
     case 'status':
       return { tool: 'team_status', args: pickDefined(record, ['statusLine']) };
-    case 'ask-human':
     case 'ask_human':
     case 'askHuman':
       return { tool: 'team_ask_human', args: pickDefined(record, ['question', 'options']) };
@@ -157,6 +191,9 @@ export class DaemonMeshService {
   private readonly mcpRelayServer: HttpMcpRelayServer;
   private readonly getDaemonUrl?: () => string | undefined;
   private readonly onEvent?: (projectId: string, event: MeshEvent) => void;
+  private readonly operatorRuntimeFactory?: DaemonMeshServiceOptions['operatorRuntimeFactory'];
+  private readonly resolveMemberHarness?: DaemonMeshServiceOptions['resolveMemberHarness'];
+  private readonly onAgentStreamEvent?: DaemonMeshServiceOptions['onAgentStreamEvent'];
   private readonly meshes = new Map<string, Promise<ProjectAgentMesh>>();
   private closed = false;
 
@@ -166,6 +203,9 @@ export class DaemonMeshService {
     this.mcpRelayServer = options.mcpRelayServer;
     this.getDaemonUrl = options.getDaemonUrl;
     this.onEvent = options.onEvent;
+    this.operatorRuntimeFactory = options.operatorRuntimeFactory;
+    this.resolveMemberHarness = options.resolveMemberHarness;
+    this.onAgentStreamEvent = options.onAgentStreamEvent;
   }
 
   /** Lazily load (and seed for mesh-mode projects) the mesh for a project. */
@@ -210,10 +250,40 @@ export class DaemonMeshService {
     });
     try {
       const roleBindings = meta.config.roleBindings;
-      const presetFor = (role: string): string | undefined =>
-        roleBindings.find((binding) => binding.role === role)?.presetId;
+      const bindingFor = (role: string): RoleHarnessBinding | undefined =>
+        roleBindings.find((binding) => binding.role === role);
+      const roleOfAgent: Record<string, string> = {
+        coordinator: 'coordinator',
+        spec: 'stage1_design',
+        'coder-1': 'stage2_subagent',
+        verifier: 'stage3_verify',
+      };
+      const presetFor = (role: string): string | undefined => bindingFor(role)?.presetId;
+      const mapByAgent = (
+        pick: (binding: RoleHarnessBinding | undefined) => string | undefined,
+      ): Record<string, string> => {
+        const out: Record<string, string> = {};
+        for (const [agentId, role] of Object.entries(roleOfAgent)) {
+          const value = pick(bindingFor(role));
+          if (value) out[agentId] = value;
+        }
+        return out;
+      };
       const defaultHarnessPresetId = presetFor('stage2_subagent') ?? 'claude-code';
       const worktreePath = meta.config.workspaceDir ?? layout.taskDir;
+      const template = resolveMeshTemplate({
+        templateId: meta.config.meshTemplate ?? 'standard-operator',
+        referenceMode:
+          meta.config.strategyOptions?.referenceMode === 'blackbox' ? 'blackbox' : 'source',
+        frozenDir: layout.frozenDir,
+        sealedDir: path.join(layout.stage2Dir, 'sealed'),
+      });
+      const operatorRuntime = this.operatorRuntimeFactory?.({
+        projectId,
+        meta,
+        layout,
+        template,
+      });
       if (meta.config.executionMode === 'mesh' && store.listMembers().length === 0) {
         const defaultMembers = createDefaultMeshMembers({
           worktreePath,
@@ -224,6 +294,9 @@ export class DaemonMeshService {
             'coder-1': presetFor('stage2_subagent') ?? defaultHarnessPresetId,
             verifier: presetFor('stage3_verify') ?? defaultHarnessPresetId,
           },
+          modelByAgent: mapByAgent((binding) => binding?.model),
+          reasoningEffortByAgent: mapByAgent((binding) => binding?.reasoningEffort),
+          template,
         });
         for (const member of defaultMembers) {
           store.upsertMember(member);
@@ -236,6 +309,11 @@ export class DaemonMeshService {
         daemonUrl: () => this.getDaemonUrl?.(),
         defaultWorktreeRoot: worktreePath,
         defaultHarnessPresetId,
+        template,
+        ...(operatorRuntime ? { operator: operatorRuntime } : {}),
+        onAgentStreamEvent: (agentId, dispatchId, event) => {
+          this.onAgentStreamEvent?.(projectId, agentId, dispatchId, event);
+        },
       });
     } catch (err) {
       store.close();
@@ -243,7 +321,22 @@ export class DaemonMeshService {
     }
   }
 
-  private resolveHarness(meta: TaskMeta, member: ProjectMember): AgentHarnessInstance | undefined {
+  private async resolveHarness(
+    meta: TaskMeta,
+    member: ProjectMember,
+  ): Promise<AgentHarnessInstance | undefined> {
+    if (this.resolveMemberHarness) {
+      try {
+        const resolved = await this.resolveMemberHarness({
+          projectId: meta.taskId,
+          meta,
+          member,
+        });
+        if (resolved) return resolved;
+      } catch {
+        // Fall back to the static registry below.
+      }
+    }
     const registry = this.harnessRegistry;
     const mappedRole = roleForAgent(member.agentId);
     const binding: RoleHarnessBinding | undefined =

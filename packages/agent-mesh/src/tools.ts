@@ -12,6 +12,7 @@ import type {
   TeamMeshApi,
   TeamReadScope,
 } from './types.js';
+import type { OperatorToolProvider } from './operator-tools.js';
 
 function parseToolArgs<T>(schema: ZodTypeAny, args: unknown, label: string): T {
   const result = schema.safeParse(args ?? {});
@@ -241,9 +242,12 @@ export class TeamMcpToolset {
   constructor(
     private readonly mesh: TeamMeshApi,
     agentId: string,
+    private readonly operator?: OperatorToolProvider,
   ) {
     this.agentId = agentId;
-    this.tools = TEAM_TOOL_DESCRIPTORS;
+    this.tools = operator
+      ? [...TEAM_TOOL_DESCRIPTORS, ...operator.listDescriptors(agentId)]
+      : TEAM_TOOL_DESCRIPTORS;
   }
 
   async invoke(toolName: string, args: Record<string, unknown> = {}): Promise<unknown> {
@@ -253,6 +257,9 @@ export class TeamMcpToolset {
     }
     if (member.state === 'stopped') {
       throw new Error(`Mesh member "@${this.agentId}" is stopped and cannot call team tools`);
+    }
+    if (this.operator?.hasTool(toolName)) {
+      return this.operator.invoke(this.agentId, member, toolName, args);
     }
     switch (toolName) {
       case 'team_roster':
@@ -290,7 +297,7 @@ export class TeamMcpToolset {
       args,
       'team_post',
     );
-    return this.mesh.postMessage({
+    const result = this.mesh.postMessage({
       fromAgentId: this.agentId,
       channel: 'board',
       body: input.body,
@@ -299,6 +306,8 @@ export class TeamMcpToolset {
       ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
       hopCount: this.outboundAgentHop(),
     });
+    this.mesh.noteAgentReply?.(this.agentId);
+    return result;
   }
 
   private teamSend(args: Record<string, unknown>) {
@@ -307,7 +316,7 @@ export class TeamMcpToolset {
       args,
       'team_send',
     );
-    return this.mesh.postMessage({
+    const result = this.mesh.postMessage({
       fromAgentId: this.agentId,
       channel: 'direct',
       to: input.to,
@@ -317,6 +326,8 @@ export class TeamMcpToolset {
       ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
       hopCount: this.outboundAgentHop(),
     });
+    this.mesh.noteAgentReply?.(this.agentId);
+    return result;
   }
 
   private teamRead(
@@ -373,6 +384,7 @@ export class TeamMcpToolset {
       requiresHumanReply: true,
       hopCount: this.mesh.getOutboundHop(this.agentId) ?? 0,
     });
+    this.mesh.noteAgentReply?.(this.agentId);
     this.mesh.setWaiting(this.agentId, '等待用户回复');
     return result;
   }

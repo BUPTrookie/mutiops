@@ -4,13 +4,17 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type {
+  MeshCandidateRecord,
   MeshDelivery,
   MeshMessage,
   MeshPostMessageInput,
   MeshRouterConfig,
+  MeshSpecVersionSummary,
+  MeshTemplateId,
   MeshWakeupOutcome,
   ProjectMember,
   ProjectMemberInput,
+  StandardAgentEvent,
 } from '@multiops/contracts';
 import {
   MeshConflictError,
@@ -23,6 +27,12 @@ import {
 import type { AgentHarnessInstance } from '@multiops/stage2-spi';
 import { ReactiveAgentRouter } from './router.js';
 import { TeamMcpToolset } from './tools.js';
+import {
+  applyTemplateToPermissions,
+  resolveMeshTemplate,
+  type ResolvedMeshTemplate,
+} from './templates.js';
+import { OperatorToolService, type OperatorRuntimeOptions } from './operator-tools.js';
 import { toScopedEndpoint } from './types.js';
 import type {
   MeshMcpRelayLike,
@@ -52,6 +62,15 @@ export interface ProjectAgentMeshOptions {
     | Promise<{ worktreePath: string; branchId?: string }>
     | { worktreePath: string; branchId?: string };
   idFactory?: (prefix: string) => string;
+  /** Operator gate runtime; when provided, members receive op_* and ascend_* tools. */
+  operator?: OperatorRuntimeOptions;
+  /** Resolved team template (defaults to standard-operator). */
+  template?: ResolvedMeshTemplate;
+  onAgentStreamEvent?: (
+    agentId: string,
+    dispatchId: string,
+    event: StandardAgentEvent,
+  ) => void;
 }
 
 export interface MeshSnapshot {
@@ -60,6 +79,10 @@ export interface MeshSnapshot {
   members: ProjectMember[];
   messages: MeshMessage[];
   nextSeq: number;
+  templateId: MeshTemplateId;
+  latestSpecVersion?: MeshSpecVersionSummary;
+  candidates: MeshCandidateRecord[];
+  bestCandidate?: MeshCandidateRecord;
 }
 
 export interface SnapshotOptions {
@@ -123,8 +146,10 @@ export class ProjectAgentMesh implements TeamMeshApi {
   readonly projectId: string;
   readonly store: MeshStore;
   readonly router: ReactiveAgentRouter;
+  readonly template: ResolvedMeshTemplate;
 
   private readonly options: ProjectAgentMeshOptions;
+  private readonly operatorToolService?: OperatorToolService;
   private readonly toolsets = new Map<string, TeamMcpToolset>();
   private readonly endpoints = new Map<string, MeshToolSetEndpointLike>();
   private readonly agentTokens = new Map<string, string>();
@@ -134,6 +159,14 @@ export class ProjectAgentMesh implements TeamMeshApi {
     this.options = options;
     this.store = options.store;
     this.projectId = options.store.projectId;
+    this.template = options.template ?? options.operator?.template ?? resolveMeshTemplate({});
+    if (options.operator) {
+      this.operatorToolService = new OperatorToolService({
+        store: options.store,
+        runtime: { ...options.operator, template: this.template },
+        template: this.template,
+      });
+    }
     this.router = new ReactiveAgentRouter({
       store: options.store,
       resolveHarness: options.resolveHarness,
@@ -142,7 +175,11 @@ export class ProjectAgentMesh implements TeamMeshApi {
         return endpoint ? toScopedEndpoint(endpoint) : undefined;
       },
       getMemberEnv: (agentId) => this.getMemberEnv(agentId),
+      briefSection: this.template.briefSection,
       ...(options.idFactory ? { idFactory: options.idFactory } : {}),
+      ...(options.onAgentStreamEvent
+        ? { onAgentStreamEvent: options.onAgentStreamEvent }
+        : {}),
     });
   }
 
@@ -164,6 +201,11 @@ export class ProjectAgentMesh implements TeamMeshApi {
 
   snapshot(options: SnapshotOptions = {}): MeshSnapshot {
     const limit = Math.min(Math.max(Math.trunc(options.limit ?? 200), 1), 500);
+    const latestSpecVersion = this.store.getLatestSpecVersion();
+    const candidates = this.store.listCandidates();
+    const bestCandidate = this.store.getBestCandidate(
+      latestSpecVersion ? latestSpecVersion.version : undefined,
+    );
     return {
       projectId: this.projectId,
       routerState: this.store.getRouterState(),
@@ -173,6 +215,10 @@ export class ProjectAgentMesh implements TeamMeshApi {
         limit,
       }),
       nextSeq: this.store.getNextSeq(),
+      templateId: this.template.id,
+      ...(latestSpecVersion ? { latestSpecVersion } : {}),
+      candidates,
+      ...(bestCandidate ? { bestCandidate } : {}),
     };
   }
 
@@ -279,11 +325,17 @@ export class ProjectAgentMesh implements TeamMeshApi {
       branchId: allocated.branchId ?? branchId,
       state: 'waiting',
       statusLine: '新加入，等待任务简报',
-      permissions: {
+      permissions: applyTemplateToPermissions(this.template, input.agentId, {
         canSpawn: input.permissions?.canSpawn ?? false,
         canFreezeSpec: input.permissions?.canFreezeSpec ?? false,
         canDeliver: input.permissions?.canDeliver ?? false,
-      },
+        ...(input.permissions?.deniedReadPaths
+          ? { deniedReadPaths: [...input.permissions.deniedReadPaths] }
+          : {}),
+        ...(input.permissions?.deniedGlobs
+          ? { deniedGlobs: [...input.permissions.deniedGlobs] }
+          : {}),
+      }),
       ...(input.parentAgentId ? { parentAgentId: input.parentAgentId } : {}),
     };
     const member = this.store.upsertMember(memberInput);
@@ -343,6 +395,10 @@ export class ProjectAgentMesh implements TeamMeshApi {
     return this.router.getOutboundHop(agentId);
   }
 
+  noteAgentReply(agentId: string): void {
+    this.router.noteAgentReply(agentId);
+  }
+
   pauseAll(reason?: string): Promise<MeshRouterConfig> {
     return this.router.pauseAll(reason);
   }
@@ -364,7 +420,7 @@ export class ProjectAgentMesh implements TeamMeshApi {
   getTeamToolset(agentId: string): TeamMcpToolset {
     let toolset = this.toolsets.get(agentId);
     if (!toolset) {
-      toolset = new TeamMcpToolset(this, agentId);
+      toolset = new TeamMcpToolset(this, agentId, this.operatorToolService);
       this.toolsets.set(agentId, toolset);
     }
     return toolset;

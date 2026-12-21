@@ -4,6 +4,7 @@ import type {
   MeshRouterConfig,
   MeshWakeupOutcome,
   ProjectMember,
+  StandardAgentEvent,
 } from '@multiops/contracts';
 import type { MeshStore } from '@multiops/workspace-manager';
 import type {
@@ -21,6 +22,13 @@ export interface ReactiveAgentRouterOptions {
   getMemberEndpoint?: (agentId: string) => ScopedMcpEndpoint | undefined;
   getMemberEnv?: (agentId: string) => Record<string, string>;
   idFactory?: (prefix: string) => string;
+  onAgentStreamEvent?: (
+    agentId: string,
+    dispatchId: string,
+    event: StandardAgentEvent,
+  ) => void;
+  /** Extra static brief section (e.g. team template guidance). */
+  briefSection?: string;
 }
 
 interface RunningWakeup {
@@ -30,15 +38,22 @@ interface RunningWakeup {
   abortReason?: string;
   handle?: AgentSessionHandle;
   done: Promise<void>;
+  humanOrigin: boolean;
+  humanChannel?: 'board' | 'direct';
+  replied: boolean;
 }
 
 interface PendingEntry {
   priority: boolean;
 }
 
-export function buildMeshStaticBrief(member: ProjectMember, projectId: string): string {
+export function buildMeshStaticBrief(
+  member: ProjectMember,
+  projectId: string,
+  extraSection?: string,
+): string {
   const perms = member.permissions;
-  return [
+  const lines = [
     `# MultiOps Agent Mesh 成员简报`,
     ``,
     `- 项目：${projectId}`,
@@ -54,7 +69,11 @@ export function buildMeshStaticBrief(member: ProjectMember, projectId: string): 
     `- 公共板发言用 team_post（正文中 @agentId / @all / @user 自动唤醒对应成员）；定向沟通用 team_send。`,
     `- 进展变化用 team_status 更新一句话状态；需要人类决策时用 team_ask_human。`,
     `- 处理完本轮未读消息后直接输出简洁结论；如无需继续协作，不要空转等待。`,
-  ].join('\n');
+  ];
+  if (extraSection && extraSection.trim().length > 0) {
+    lines.push('', extraSection.trim());
+  }
+  return lines.join('\n');
 }
 
 export function buildMeshPerTurnPrompt(
@@ -110,6 +129,8 @@ export class ReactiveAgentRouter {
   private readonly getMemberEndpoint?: (agentId: string) => ScopedMcpEndpoint | undefined;
   private readonly getMemberEnv?: (agentId: string) => Record<string, string>;
   private readonly idFactory: (prefix: string) => string;
+  private readonly onAgentStreamEvent?: ReactiveAgentRouterOptions['onAgentStreamEvent'];
+  private readonly briefSection?: string;
 
   private readonly running = new Map<string, RunningWakeup>();
   private readonly pending = new Map<string, PendingEntry>();
@@ -125,6 +146,14 @@ export class ReactiveAgentRouter {
     this.getMemberEndpoint = options.getMemberEndpoint;
     this.getMemberEnv = options.getMemberEnv;
     this.idFactory = options.idFactory ?? ((prefix) => `${prefix}-${crypto.randomUUID()}`);
+    this.onAgentStreamEvent = options.onAgentStreamEvent;
+    this.briefSection = options.briefSection;
+  }
+
+  /** Mark the currently running turn as having produced an explicit team reply. */
+  noteAgentReply(agentId: string): void {
+    const run = this.running.get(agentId);
+    if (run) run.replied = true;
   }
 
   /** Outbound hop count used by the member's currently running wakeup turn. */
@@ -294,12 +323,18 @@ export class ReactiveAgentRouter {
     this.hopContext.set(agentId, outboundHop);
     this.store.markDeliveriesDelivered(agentId, messageIds);
     this.store.updateMemberState(agentId, 'working');
+    const humanMessage =
+      unread.find((message) => message.fromAgentId === 'user' && message.channel === 'direct') ??
+      unread.find((message) => message.fromAgentId === 'user');
     const abortController = new AbortController();
     const run: RunningWakeup = {
       agentId,
       messageIds,
       abortController,
       done: Promise.resolve(),
+      humanOrigin: humanMessage !== undefined,
+      ...(humanMessage ? { humanChannel: humanMessage.channel === 'direct' ? 'direct' as const : 'board' as const } : {}),
+      replied: false,
     };
     this.running.set(agentId, run);
     this.store.appendEvent({ kind: 'router.wakeup_started', agentId, messageIds });
@@ -329,8 +364,9 @@ export class ReactiveAgentRouter {
         const endpoint = this.getMemberEndpoint?.(agentId);
         const env = this.getMemberEnv?.(agentId) ?? {};
         const roster = this.store.listMembers();
+        const dispatchId = this.idFactory('mesh-turn');
         const envelope: AgentTaskEnvelope = {
-          dispatchId: this.idFactory('mesh-turn'),
+          dispatchId,
           role: 'stage2_subagent',
           workingDirectory: member.worktreePath,
           readOnlyPaths: [],
@@ -343,7 +379,7 @@ export class ReactiveAgentRouter {
           permissionMode: 'workspace_write',
           ...(member.model ? { modelOverride: member.model } : {}),
           ...(member.providerSessionId ? { resumeSessionId: member.providerSessionId } : {}),
-          staticBriefMarkdown: buildMeshStaticBrief(member, this.store.projectId),
+          staticBriefMarkdown: buildMeshStaticBrief(member, this.store.projectId, this.briefSection),
           perTurnPrompt: buildMeshPerTurnPrompt(roster, unread),
           mcpEndpoints: endpoint ? [endpoint] : [],
           envOverrides: env,
@@ -355,7 +391,35 @@ export class ReactiveAgentRouter {
         if (run.abortController.signal.aborted) {
           await handle.abort(run.abortReason ?? 'aborted').catch(() => undefined);
         }
+        const onStream = this.onAgentStreamEvent;
+        let eventsDone: Promise<void> | undefined;
+        if (onStream && handle.events) {
+          eventsDone = (async () => {
+            try {
+              for await (const event of handle.events) {
+                try {
+                  onStream(agentId, dispatchId, event);
+                } catch {
+                  // Ignore subscriber failures; streaming is best-effort.
+                }
+              }
+            } catch {
+              // Ignore event stream failures; result remains authoritative.
+            }
+          })();
+        }
         const result = await handle.result;
+        if (eventsDone) {
+          await Promise.race([
+            eventsDone,
+            new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, 250);
+              if (typeof (timer as { unref?: () => void }).unref === 'function') {
+                (timer as { unref: () => void }).unref();
+              }
+            }),
+          ]);
+        }
         if (result.providerSessionId) providerSessionId = result.providerSessionId;
         if (run.abortController.signal.aborted) {
           outcome = 'aborted';
@@ -373,6 +437,23 @@ export class ReactiveAgentRouter {
         }
         if (outcome === 'completed') {
           this.store.markDeliveriesAcked(agentId, run.messageIds);
+          if (run.humanOrigin && !run.replied) {
+            const rawOutput = (result as { outputText?: unknown }).outputText;
+            const text = typeof rawOutput === 'string' ? rawOutput.trim() : '';
+            if (text.length > 0) {
+              const maxLength = 4000;
+              const bounded =
+                text.length > maxLength ? `${text.slice(0, maxLength)}
+…（内容已截断）` : text;
+              const channel = run.humanChannel ?? 'board';
+              this.store.postMessage({
+                fromAgentId: agentId,
+                channel,
+                ...(channel === 'direct' ? { to: ['user'] } : { subject: '成员回复' }),
+                body: channel === 'direct' ? bounded : `@user ${bounded}`,
+              });
+            }
+          }
         }
       }
     } catch (err) {

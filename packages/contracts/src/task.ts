@@ -4,7 +4,7 @@ import { SkillInstallDirSchema, StageSkillSelectionSchema } from './stage-skills
 import { AgentRoleSchema, BudgetLimitSchema, DeliveryModeSchema } from './states.js';
 import { GenerationStartModeSchema, ReferenceModeSchema } from './forgekernel.js';
 import { BaselineDeclarationSchema } from './baselines.js';
-import { ProjectExecutionModeSchema } from './mesh.js';
+import { MeshTemplateIdSchema, ProjectExecutionModeSchema } from './mesh.js';
 
 /**
  * Underlying protocol driver families for heterogeneous coding agent execution.
@@ -192,6 +192,8 @@ export type Stage2StrategyOptionsInput = z.input<typeof Stage2StrategyOptionsSch
 export const TaskConfigSchema = z.object({
   /** Project execution mode; new projects default to `mesh`, legacy projects stay `workflow`. */
   executionMode: ProjectExecutionModeSchema.default('workflow'),
+  /** Built-in mesh team template; historical tasks default to `standard-operator`. */
+  meshTemplate: MeshTemplateIdSchema.default('standard-operator'),
   stage2StrategyId: z.string().min(1).default('leader-subagent-dual-loop'),
   roleBindings: z.array(RoleHarnessBindingSchema).min(1),
   /** User-selected workspace directory; empty means daemon homeDir. */

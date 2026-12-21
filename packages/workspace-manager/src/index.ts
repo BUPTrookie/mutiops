@@ -115,6 +115,9 @@ export {
   type MeshMemberPatch,
   type MeshStoreErrorCode,
   type MeshStoreOptions,
+  type ListCandidatesOptions,
   type PostMessageResult,
+  type RecordCandidateOptions,
+  type RecordSpecVersionInput,
   type UpdateMemberStateOptions,
 } from './mesh-store.js';

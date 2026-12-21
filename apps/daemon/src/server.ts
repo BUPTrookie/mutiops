@@ -473,6 +473,13 @@ function computeProfileFingerprint(profile: RuntimeProfile): string {
     .slice(0, 16);
 }
 
+function meshMemberRole(agentId: string): AgentRole {
+  if (agentId === 'coordinator') return 'coordinator';
+  if (agentId === 'spec' || agentId.startsWith('spec-')) return 'stage1_design';
+  if (agentId.startsWith('verifier')) return 'stage3_verify';
+  return 'stage2_subagent';
+}
+
 /**
  * Mutable, collision-free harness registry delegating to a base registry and pooling
  * task-specific RoleHarnessBindings by `(instanceId, profileFingerprint)` and `(taskId, role)`.
@@ -520,6 +527,13 @@ class DynamicTaskHarnessRegistry implements TaskAwareHarnessRegistry {
       const fingerprint = computeProfileFingerprint(profile);
       this.getOrCreatePooledInstance(binding.instanceId, profile, fingerprint);
     }
+  }
+
+  /** Instantiate (or reuse) a harness for an arbitrary binding, e.g. dynamically spawned mesh members. */
+  instantiateBinding(binding: RoleHarnessBinding): AgentHarnessInstance {
+    const profile = this.resolveProfile(binding);
+    const fingerprint = computeProfileFingerprint(profile);
+    return this.getOrCreatePooledInstance(binding.instanceId, profile, fingerprint);
   }
 
   resolveForTaskRole(taskMeta: TaskMeta, role: string): AgentHarnessInstance {
@@ -834,6 +848,66 @@ export class MultiOpsDaemonServer {
       getDaemonUrl: () => this.address?.httpUrl,
       onEvent: (projectId, event) => {
         this.broadcastNotification(NOTIFICATION_METHODS.EVENT_MESH, { projectId, event });
+      },
+      operatorRuntimeFactory: ({ meta, layout, template }) => ({
+        taskMeta: meta,
+        layout,
+        toolchain: this.toolchainPort,
+        template,
+        ragEngine: this.ragEngine,
+        leaseManager: this.leaseManager,
+      }),
+      resolveMemberHarness: ({ projectId, meta, member }) => {
+        const dynamic = this.dynamicHarnessRegistry;
+        if (!dynamic) return undefined;
+        try {
+          const role = meshMemberRole(member.agentId);
+          const binding = meta.config.roleBindings.find((item) => item.role === role);
+          const matchesModel = (member.model ?? undefined) === (binding?.model ?? undefined);
+          const matchesEffort =
+            (member.reasoningEffort ?? undefined) === (binding?.reasoningEffort ?? undefined);
+          const matchesPreset =
+            !binding ||
+            member.harnessPresetId === binding.presetId ||
+            (!binding.presetId && Boolean(binding.customProfile));
+          const isDefaultMember = ['coordinator', 'spec', 'coder-1', 'verifier'].includes(
+            member.agentId,
+          );
+          if (binding && isDefaultMember && matchesModel && matchesEffort && matchesPreset) {
+            return dynamic.resolveForTaskRole(meta, role);
+          }
+          const dynamicBinding = this.bindExecutionExecutable({
+            role,
+            instanceId: `mesh-${projectId}-${member.agentId}`,
+            ...(member.harnessPresetId
+              ? { presetId: member.harnessPresetId }
+              : binding?.presetId
+                ? { presetId: binding.presetId }
+                : binding?.customProfile
+                  ? { customProfile: binding.customProfile }
+                  : { presetId: 'claude-code' }),
+            ...(member.model ? { model: member.model } : {}),
+            ...(member.reasoningEffort ? { reasoningEffort: member.reasoningEffort } : {}),
+          });
+          return dynamic.instantiateBinding(dynamicBinding);
+        } catch {
+          return undefined;
+        }
+      },
+      onAgentStreamEvent: (projectId, agentId, dispatchId, event) => {
+        try {
+          const mapped = standardEventToTranscriptPayload(event);
+          void this.appendAndBroadcastSessionEntry({
+            dispatchId,
+            taskId: projectId,
+            role: `mesh:${agentId}`,
+            kind: mapped.kind,
+            ...(mapped.content !== undefined ? { content: mapped.content } : {}),
+            meta: { ...(mapped.meta ?? {}), meshAgentId: agentId },
+          }).catch(() => undefined);
+        } catch {
+          // Streaming is best-effort; never fail the mesh turn.
+        }
       },
     });
 
@@ -1943,6 +2017,7 @@ export class MultiOpsDaemonServer {
           ...(p.initialInputs ? { initialInputs: p.initialInputs } : {}),
           config: {
             executionMode: p.executionMode ?? 'mesh',
+            meshTemplate: p.meshTemplate ?? 'standard-operator',
             stage2StrategyId: strategyId,
             kernelLanguage,
             ...(p.kernelLanguageOptions !== undefined

@@ -1,9 +1,9 @@
 # 实施进度（按模块）— 可扩展内核语言（TileLang 优先）+ 竞品基线
 
-> 最后更新：2026-12-21 18:03（每完成一个模块改动就追加「更新日志」并改状态，避免上下文丢失）
+> 最后更新：2026-12-21 18:43（每完成一个模块改动就追加「更新日志」并改状态，避免上下文丢失）
 > 协作约定见 `agents.md` 第四节：**每次跑完测试必须更新本文档**。
 > 方案来源：本仓库既有设计与阶段性评审记录（不复写本机绝对路径）
-> 工作范围：Phase M1 已提交到 `main`（分支 `main`）
+> 工作范围：Phase M1 / M2 已提交到 `main`（分支 `main`）
 
 ## 状态图例
 
@@ -32,6 +32,7 @@
 | 15 | Stage 2 协作 v2 阶段 3（question / 人工闸门 / 持久 steer 执行链） | ✅ | `packages/stage2-strategies/src/leader-subagent/{strategy.ts,subagent-runner.ts,prompts.ts}`、`packages/stage2-spi/src/host-context.ts`、`packages/workflow-engine/src/collaboration-v2-adapter.ts`、`packages/contracts/src/payloads.ts` | `needs_input` 汇报不再被当成完成回合：`submitQuestion` 落 durable question 并把派发 park 成 `waiting_reply`（Leader 目标）或 `waiting_gate`（人类目标），跳过宿主评测与 `worker_done`；Leader 用**专用**结构化回答回合（`LeaderQuestionAnswerTurnSchema`）认领问题、`deliverAnswerToDispatch` 幂等投递后按 `continuation+1` 在**同一 dispatch/同一 provider session** 上恢复；人类闸门只由人决议（abort → `closeParkedDispatch(cancelled)`，override → 由邮箱在决议时自己落 steering，策略不得二次注入）；持久 steer 必须精确寻址 Leader 或「分支/派发」，读取永不 ack；重启按 checkpoint `parked` 重放，不重复派发也不重复回答；daemon RPC/事件投影与 Desktop Inbox 操作入口见第 16 行。剩余缺口：真实 Electron `node:sqlite` 冒烟、实时人类协助唤醒（`assistanceResolved:true`）端到端用例 |
 | 16 | Stage 2 协作 v2 阶段 3 后段（控制面 RPC/事件投影 + Desktop Inbox 操作入口） | ✅ | `apps/daemon/src/{rpc-protocol.ts,collaboration-service.ts,server.ts}`、`packages/workflow-engine/src/collaboration-v2-adapter.ts`、`packages/stage2-strategies/src/leader-subagent/strategy.ts`、`apps/desktop/src/renderer/{App.tsx,components/AgentCommsPanel.tsx,styles.css,lib/rpc-client.ts,lib/collaboration-inbox.ts}` | 新增 4 个 RPC `task.collaboration.{interactions,answerQuestion,resolveGate,postSteering}`（Zod + superRefine：override 需非空 instruction、steering 非空且 student 目标必须给 `branchId`）；daemon 每调用复用 `CollaborationV2Adapter`（注入既有 session provider，不改写 provider）；`resolveGate` CAS/重放/离线 adopt、abort 后 dispatch 停驻由策略关闭、`pendingAssistance` 按 gateId 桥接实时等待并返回 `assistanceResolved`/广播 `EVENT_ASSISTANCE_RESOLVED`；`event.collaboration` 补齐 `params.gate`/`params.dispatch`；Desktop Inbox v2 待办卡片（问题回答、闸门 resume/override/abort、按分支 steering）与 `collaboration-inbox.ts` 纯逻辑。决策：`messageToSubagent` 保持精确分支寻址不广播；闸门绑定问题只能经 `resolveGate`；interaction 去重键 `kind:messageId??gateId??seq`；人类回答非闸门问题补 ack Leader 收件箱。缺口：真实 Electron `node:sqlite` 冒烟、`assistanceResolved:true` 端到端用例、v1 artifact 元数据投影、真实浏览器手工点击 |
 | 17 | MultiOps Agent Mesh Phase M1（核心底座 + 双通道通信 + 反应式唤醒） | ✅ | `packages/contracts/src/mesh.ts`、`packages/workspace-manager/src/mesh-store.ts`、`packages/agent-mesh/src/{defaults,tools,router,mesh,types,index}.ts`、`apps/daemon/src/{mesh-service.ts,rpc-protocol.ts,server.ts,cli.ts}` | 架构转向 Orca 式 Agent Mesh：契约、每任务 SQLite `MeshStore`、默认 4 成员班底、`team_*` 工具与 HTTP MCP 挂载、反应式唤醒路由（跳数熔断/并发上限/单成员串行合并回合/pause-resume）、daemon `mesh.*` RPC + `event.mesh` 广播 + `/team-api/:projectId` + `multiops team` CLI 兜底、新任务默认 `executionMode:'mesh'` 并播种 4 成员（`workflow` 保留兼容）；新增 20 例测试，全量 build/typecheck/test 全绿；缺口：Desktop Mesh 视图、真实 harness 端到端冒烟、旧 workflow 退役（待 M2+） |
+| 18 | MultiOps Agent Mesh Phase M2（权威算子门禁工具 + 双团队模板 + M1 复核收口） | ✅ | `packages/contracts/src/{mesh.ts,task.ts}`、`packages/workspace-manager/src/{mesh-store.ts,sealed-store.ts}`、`packages/agent-mesh/src/{operator-tools.ts,templates.ts,router.ts,mesh.ts,tools.ts,defaults.ts,types.ts,index.ts}`、`apps/daemon/src/{mesh-service.ts,rpc-protocol.ts,server.ts,cli.ts}`、`packages/stage3-verify/src/verify-runner.ts` | 把 Ascend C（`ascendc`）与 TileLang（`tilelang`）及 ForgeKernel 的权威工程门禁下沉为按角色授权的原生 MCP 工具（`op_spec_get/op_spec_freeze/op_init_workspace/ascend_build/ascend_verify/ascend_profile/op_seal_baseline/op_rag_query/op_hw_kb_submit/op_deliver`），新增 `standard-operator` 与 `forgekernel-blackbox` 双模板（黑盒隔离 + 动态招募继承 + 反作弊/交付扫描跳过宿主目录）；M1 复核 3 项收口（默认成员继承 `roleBindings` 的 `presetId/model/reasoningEffort`、`DynamicTaskHarnessRegistry.instantiateBinding` 实测动态 harness、`onAgentStreamEvent` 转发与静默回合 `@user` 代发兜底）；新增 `operator-gates.test.ts` 6 例、`mesh-rpc.test.ts` 扩至 8 例，全量 build/typecheck/test 全绿；缺口同 M1（Desktop Mesh 视图、真实 harness 冒烟、旧 workflow 退役） |
 
 ### Stage 2 Leader ↔ Student 直接通信与结构化产物（2026-12-18）
 
@@ -189,6 +190,69 @@
 - **已知缺口 / 下一步（M2+）**：Desktop 端 Mesh 视图（成员花名册/公共板/消息流/暂停恢复/招募停止）尚未接入；真实 harness（claude-code/qoder/workbuddy）下 Mesh 回合端到端冒烟未跑；旧 `workflow` 编排模式暂未退役；生命周期结束后是否保留/回收 worktree 待后续决策。
 - **有意调整的测试断言（决策）**：`packages/workspace-manager/test/workspace-manager.test.ts` 的 `createSampleTaskMeta` 补上显式 `executionMode: 'workflow'`。原因：`TaskConfigSchema.executionMode` 新增默认值 `'workflow'` 以兼容历史任务，读回时会被规范化；测试原断言直接与未带该字段的原始对象 `toEqual`。不改契约默认值，补测试数据以反映规范化后的权威 meta。
 
+## MultiOps Agent Mesh（Phase M2，2026-12-21）
+
+### 目标与范围
+
+- 把昇腾算子（Ascend C & TileLang）与 ForgeKernel 的权威工程门禁下沉为按角色授权的原生工具，让自由协作的 Mesh 团队完整走通「定规格 → 写算子 → 真验证/封存 → 权威交付」闭环，同时保持既有 `team_*` 自由通信。
+- 同轮收口 M1 代码复核 3 项：默认成员模型配置继承、动态招募 harness 真实实例化、Agent 流事件转发与静默回合兜底；以及 `team_spawn` 在黑盒模板下的隔离继承。
+
+### 契约与持久化
+
+- `packages/contracts/src/mesh.ts`：新增 `MeshTemplateIdSchema`（`standard-operator | forgekernel-blackbox`）、`MeshCandidateRecordSchema`、`MeshSpecVersionSummarySchema`；`MeshEventSchema` 增补 `gate.spec_frozen` / `gate.verified` / `gate.sealed` / `gate.delivered`。
+- `packages/contracts/src/task.ts`：`TaskConfigSchema.meshTemplate` 默认 `standard-operator`。
+- `packages/workspace-manager/src/mesh-store.ts`：新增 `mesh_spec_versions` / `mesh_candidates` 表与 `recordSpecVersion` / `getLatestSpecVersion` / `listSpecVersions` / `recordCandidate` / `getCandidate` / `listCandidates` / `getBestCandidate` / `markCandidateSealed`，仍走每任务 `mesh.sqlite` 显式事务。
+- `packages/workspace-manager/src/sealed-store.ts` / `packages/stage3-verify/src/verify-runner.ts`：沿用并补齐 M2 封存与证据门禁所需字段/兼容路径。
+
+### 权威算子门禁工具（`packages/agent-mesh/src/operator-tools.ts`）
+
+- `TeamMcpToolset` 在同一 HTTP MCP 端点按成员权限暴露 `team_*` + `op_*` / `ascend_*`；`ProjectAgentMesh` 在注入 operator runtime 时挂载 `OperatorToolService`，daemon `/team-api` 与 CLI 同样按工具名路由。`packages/agent-mesh` 新增依赖 `@multiops/ascend-toolchain`、`@multiops/kernel-language`、`@multiops/rag-engine`、`@multiops/stage3-verify`（项目引用与 vitest alias 同步补齐，依赖图无环）。
+- 工具清单与权限：
+  - `op_spec_get`（全员；对隔离成员隐藏 `frozenFiles` / `caseIds` 与 golden 相关信息）；
+  - `op_spec_freeze`（`canFreezeSpec`；输出 1.1 契约 + `executionPlan`，归档旧版到 `frozen/versions/vN`，写 `mesh_spec_versions`，发 `gate.spec_frozen`）；
+  - `op_init_workspace`（coder/coordinator；黑盒 coder `skeletonOnly`）；
+  - `ascend_build` / `ascend_profile` / `ascend_verify`（coder/verifier/coordinator；verify 执行反作弊扫描 + 双精度黄金 + msSanitizer + 证据门禁，写候选并触发 `gate.verified`；profile 支持计时/Roofline 与可选 `compareSealed` 配对基线）；
+  - `op_seal_baseline`（coordinator/verifier/`canDeliver`；`buildSealedRelease` + `inspectArtifact` + `SealedArtifactStore`，发 `gate.sealed`，播报不含源码摘要）；
+  - `op_rag_query`（全员）、`op_hw_kb_submit`（coordinator/verifier/coder）；
+  - `op_deliver`（`canDeliver`；强校验最新 Spec 版本 / `verifyOk` / `antiCheatClean` / 证据链 / 可选 CorrectnessMonitor，写 `delivery/` 与 `workspaceDir` 导出，发 `gate.delivered` 并 `@user` 汇报）。
+- 反作弊与交付复制统一跳过宿主管理目录（`frozen/sealed/ref_bin/stage1/stage2/stage3/delivery/mesh`），避免共享 `taskDir` 下冻结标记触发误报或污染交付源码。
+
+### 双团队模板（`packages/agent-mesh/src/templates.ts`）
+
+- `resolveMeshTemplate` 支持 `standard-operator`（默认）与 `forgekernel-blackbox`。
+- 黑盒模板对 `@coder-*`（含动态 `team_spawn` 的新 coder）注入 `deniedReadPaths: [frozenDir, sealedDir]` 与 `deniedGlobs: ['**/sealed/**','**/frozen/golden_reference.py','**/ref_bin/**']`；当 `strategyOptions.referenceMode === 'blackbox'` 时同样施加到 coordinator/spec。
+- 模板简报追加 ForgeKernel 指引；`ProjectAgentMesh.spawnMember` 通过 `applyTemplateToPermissions` 保证动态成员权限/隔离继承。
+
+### M1 复核三项收口
+
+1. **默认成员继承 `roleBindings`**：daemon `DaemonMeshService` 建 mesh 时按角色读取 binding 的 `presetId`、`model`、`reasoningEffort` 传入 `createDefaultMeshMembers`；`mesh.snapshot.members` 可见。
+2. **动态 harness 真实实例化**：`resolveHarness(meta, member)` 优先走动态构建（`DynamicTaskHarnessRegistry.instantiateBinding`，按 member 的 `harnessPresetId/model/reasoningEffort` 构造运行时 profile 并复用 `resolveHarnessExecutable`），失败再回退静态 registry 链。
+3. **流事件与静默回合兜底**：`ReactiveAgentRouter` 新增 `onAgentStreamEvent(agentId, dispatchId, event)` 并发消费 `handle.events`（daemon 接入 `SessionStore` 持久化 + `EVENT_SESSION_STREAM` 广播，回合结束后最多等待 250ms）；对 `@user` 直接唤醒且回合 `completed`、`outputText` 非空但未调用任何 `team_post/team_send/team_ask_human` 的静默回合，路由器自动将输出（上限 4000 字符，超出追加截断标记）代发回原通道（公共板 `subject:'成员回复'` 且正文带 `@user`，或 `@user` 私信）；显式 `team_*` 回复后不再重复代发，Agent 来源的招募唤醒不触发兜底（`TeamMcpToolset` 成功回复后调用 `noteAgentReply`）。
+
+### daemon / CLI 接线
+
+- `rpc-protocol.ts`：`task.create` 接受 `meshTemplate?`；`mesh.snapshot` 返回 `templateId`、`latestSpecVersion`、`candidates`、`bestCandidate`。
+- `server.ts`：`task.create` 持久化 `meshTemplate`（默认 `standard-operator`）；`DynamicTaskHarnessRegistry.instantiateBinding`；mesh 事件流接入 session stream 持久化/广播。
+- `mesh-service.ts`：模板解析、模型/推理强度继承、operator runtime 组装、`onAgentStreamEvent` 转发；`mapTeamAction` 支持 `isOperatorToolName` 与 `args` 合并。
+- `cli.ts`：`multiops team` 支持 `op_*` / `ascend_*` 动作（JSON 对象参数、`op_rag_query --query` 等）。
+
+### 测试与决策
+
+- 新增 `packages/agent-mesh/test/operator-gates.test.ts` 6 例（真 SQLite + Mock Toolchain + Mock Harness）：`standard-operator` 权威闭环（v1 freeze → init/build/verify/profile → v2 升级 → 旧 v1 deliver 被拒 → v2 re-verify → verifier deliver 写 `delivery/` 与导出）、黑盒隔离与反作弊/封存（动态 `team_spawn` coder-2 继承隔离、`op_seal_baseline` 产出 `SealedRef` 与 SASS 摘要、配对 profile 比率）、TileLang 流程（1.1 + `python-callable` + `ASM-WAIVED` source-bundle + deliver）、`onAgentStreamEvent` 事件顺序、静默回合 `@user` 回复及显式回复抑制兜底、RAG 查询与硬件知识库提交。
+- 扩展 `apps/daemon/test/mesh-rpc.test.ts` 6→8 例：`tools/list` 18 工具；`task.create` 的 `meshTemplate:'forgekernel-blackbox'` 与 `roleBindings` 的 `model`/`reasoningEffort` 继承到 `mesh.snapshot.members`；`/team-api` 与 `mesh.snapshot` 返回 `latestSpecVersion`/`candidates`/`bestCandidate`、权限拦截（coder 冻结/交付 403）、`op_spec_freeze` → build/verify/profile → deliver 与 `gate.*` 事件、`multiops team op_spec_get --json` CLI。
+- 决策/修正记录：
+  1. `operator-tools.ts` 中 `toolchain.buildSealedRelease` 与 `benchmarkAgainstSealed` 必须以方法形式调用（`this.runtime.toolchain.xxx(...)`），不能解构/裸传引用，否则 Mock runner 丢失 `this` 报 `undefined build`；
+  2. 共享 `taskDir` 作为 worktree 时，反作弊扫描与交付源码复制跳过宿主管理目录（`frozen/sealed/ref_bin/stage1/stage2/stage3/delivery/mesh`），避免冻结黄金文件被误判为作弊或复制进交付物；
+  3. 静默回合兜底仅针对人类直接唤醒（board/direct），避免 Agent 自动招募回合产生重复播报，且已有显式 `team_*` 回复时不重复代发；
+  4. `workspace-manager.test.ts` 的 `createSampleTaskMeta` 补显式 `meshTemplate:'standard-operator'`，与上轮 `executionMode:'workflow'` 同理，适配 `TaskConfigSchema` 新默认值导致读回规范化；
+  5. daemon 继承用例显式传 `stage2StrategyId:'forge-ascend-loop'` 才能同时验证 `strategyOptions.referenceMode:'blackbox'`（默认 `leader-subagent-dual-loop` 不接受该选项）。
+
+### 已知缺口 / 下一步（M2 后）
+
+- Desktop 端 Mesh 视图（成员花名册/公共板/算子门禁状态/暂停恢复/招募停止）与门禁候选/规格版本展示尚未接入桌面 UI；当前通过 daemon RPC / `/team-api` / `multiops team` CLI 操作。
+- 真实 harness（claude-code / qoder / workbuddy）下 Mesh 完整闭环冒烟未跑（`operator-gates.test.ts` 使用 Mock toolchain 与 Mock harness）。
+- 旧 `workflow` 编排模式仍保留兼容；生命周期结束后 worktree 保留/回收策略待定。
+
 ## 本轮（2026-12-16）已完成的具体改动
 
 1. `mock-runner.ts`
@@ -296,6 +360,12 @@
 
 ## 验证记录
 
+- 2026-12-21 18:43 — **MultiOps Agent Mesh Phase M2 全量验证通过**：
+  - 定向：`operator-gates.test.ts` ✅ **6/6**（权威闭环/v2 交付门禁、黑盒隔离与反作弊/封存、TileLang、流事件、静默回合兜底、RAG/硬件知识库）；`mesh-rpc.test.ts` ✅ **8/8**（含模板/模型继承与 `/team-api` 门禁工具链路）；`workspace-manager.test.ts` ✅ **10/10**。
+  - `npm run build` ✅（`tsc -b` + desktop main + vite renderer，`index-bp4agDqa.js` 442.64 kB、`index-B6xp9XzA.css` 57.16 kB，2217 modules）；`npm run typecheck` ✅（`tsc -b` + desktop main/renderer）。
+  - `npm test`：首跑 69 files / 679 tests 中 678 通过、1 失败（`workspace-manager.test.ts` 严格 `toEqual` 未含 `TaskConfigSchema.meshTemplate` 新默认值 `'standard-operator'`）；在 `createSampleTaskMeta` 补显式 `meshTemplate` 后该文件 ✅ 10/10，全量重跑 ✅ **69 files / 679 tests 全部通过**（231.31s，新增 `operator-gates.test.ts` 6 例 + `mesh-rpc.test.ts` +2 例）。
+  - `git diff --check` ✅ 无空白错误；敏感信息扫描（变更/新增文件 + 文档）✅ 零命中（无工号、内网 IP、本机绝对路径；仅保留既有的环回地址帮助文本 `http://127.0.0.1:4210`）。
+  - 环境：Node v26（`node:sqlite` 打印 `ExperimentalWarning`）；真实 Electron / 真实 harness 冒烟未做。
 - 2026-12-21 18:03 — **MultiOps Agent Mesh Phase M1 全量验证通过**：
   - 定向：`mesh-store.test.ts` ✅ **8/8**；`agent-mesh.test.ts` ✅ **6/6**；`mesh-rpc.test.ts` ✅ **6/6**。
   - `npm run build` ✅（`tsc -b` + desktop main + vite renderer，`assets/index-bp4agDqa.js` 442.64 kB、`index-B6xp9XzA.css` 57.16 kB，2217 modules）。
@@ -385,6 +455,8 @@
 6. 补测试（计划 §验证 2 剩余清单：python worker/benchmark/paired 脚本生成、证据协议、基线存储）。
 
 ## 更新日志
+
+- 2026-12-21 18:43 — **Phase M2 完成并提交 `main`**（未 `git push`）：新增 `packages/agent-mesh/src/operator-tools.ts`（按角色授权的 10 个权威门禁工具 `op_spec_get / op_spec_freeze / op_init_workspace / ascend_build / ascend_verify / ascend_profile / op_seal_baseline / op_rag_query / op_hw_kb_submit / op_deliver`，复用 HTTP MCP 端点）与 `templates.ts`（`standard-operator` / `forgekernel-blackbox` 双模板、黑盒 `deniedReadPaths/deniedGlobs` 隔离与动态 `team_spawn` coder 继承），contracts 增补 `MeshTemplateIdSchema` / 候选记录 / 规格版本摘要 / `gate.*` 事件，`mesh-store` 增补 `mesh_spec_versions` / `mesh_candidates` 表与方法，`TaskConfigSchema.meshTemplate` 默认 `standard-operator`，daemon `mesh.snapshot` 投影 `templateId/latestSpecVersion/candidates/bestCandidate`、`/team-api` 与 `multiops team` 支持 `op_*`/`ascend_*`。M1 复核三项收口：默认 4 成员继承 `roleBindings` 的 `presetId/model/reasoningEffort`、`DaemonMeshService.resolveHarness` 优先经 `DynamicTaskHarnessRegistry.instantiateBinding` 动态构造、`ReactiveAgentRouter.onAgentStreamEvent` 转发（daemon 持久化 + `EVENT_SESSION_STREAM`）与静默人类回合 `@user` 自动代发（显式 `team_*` 回复抑制、Agent 来源不触发）。决策/修正：反作弊扫描与交付复制跳过宿主管理目录（`frozen/sealed/ref_bin/stage1/stage2/stage3/delivery/mesh`）；`toolchain.buildSealedRelease`/`benchmarkAgainstSealed` 以方法调用保留 `this`；`buildMeshStaticBrief` 追加模板 `extraSection`；`workspace-manager.test.ts` 测试数据补 `meshTemplate:'standard-operator'` 以适配契约默认值；daemon 继承用例显式使用 `forge-ascend-loop` 验证 `referenceMode:'blackbox'`。测试：`operator-gates.test.ts` 6 例、`mesh-rpc.test.ts` 6→8 例；验证 `npm run build` ✅、`npm run typecheck` ✅、`npm test` ✅ **69 files / 679 tests 全部通过**、`git diff --check` ✅、敏感信息零命中。下一步：Desktop Mesh 视图、真实 harness 冒烟、旧 workflow 退役评估。
 
 - 2026-12-21 18:03 — **Phase M1 全量验证通过并提交 `main`**：`npm run build` ✅、`npm run typecheck` ✅、`npm test` ✅ **68 files / 671 tests 全部通过**（新增 20 例）。首跑唯一失败为 `workspace-manager.test.ts` 严格 `toEqual` 未包含 `TaskConfigSchema.executionMode` 新默认值 `'workflow'`，已在 `createSampleTaskMeta` 补显式 `executionMode:'workflow'`（保留契约默认值，决策记录于 Mesh 章节）；重跑该文件 10/10 后全量重跑全绿。未 `git push`。下一步：M2（Desktop Mesh 视图、真实 harness 冒烟、旧 workflow 退役评估）。
 

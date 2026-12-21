@@ -8,6 +8,10 @@
   "references": [
     { "path": "../contracts" },
     { "path": "../stage2-spi" },
-    { "path": "../workspace-manager" }
+    { "path": "../workspace-manager" },
+    { "path": "../ascend-toolchain" },
+    { "path": "../kernel-language" },
+    { "path": "../rag-engine" },
+    { "path": "../stage3-verify" }
   ]
 }

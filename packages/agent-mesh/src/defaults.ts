@@ -1,4 +1,8 @@
 import type { ProjectMemberInput } from '@multiops/contracts';
+import {
+  applyTemplateToPermissions,
+  type ResolvedMeshTemplate,
+} from './templates.js';
 
 export interface DefaultMeshMemberSpec {
   agentId: string;
@@ -44,6 +48,10 @@ export interface CreateDefaultMeshMembersOptions {
   /** Preset used when no per-agent preset is supplied. */
   harnessPresetId?: string;
   presetByAgent?: Partial<Record<string, string>>;
+  modelByAgent?: Partial<Record<string, string>>;
+  reasoningEffortByAgent?: Partial<Record<string, string>>;
+  /** When present, template isolation (deniedReadPaths/deniedGlobs) is merged into permissions. */
+  template?: ResolvedMeshTemplate;
   overrides?: Partial<Record<string, Partial<ProjectMemberInput>>>;
 }
 
@@ -54,10 +62,16 @@ export function createDefaultMeshMembers(
   const defaultPreset = options.harnessPresetId ?? 'claude-code';
   return DEFAULT_MESH_MEMBERS.map((spec) => {
     const override = options.overrides?.[spec.agentId] ?? {};
-    const permissions = {
+    const basePermissions = {
       ...spec.permissions,
       ...(override.permissions ?? {}),
     };
+    const permissions = options.template
+      ? applyTemplateToPermissions(options.template, spec.agentId, basePermissions)
+      : basePermissions;
+    const model = override.model ?? options.modelByAgent?.[spec.agentId];
+    const reasoningEffort =
+      override.reasoningEffort ?? options.reasoningEffortByAgent?.[spec.agentId];
     return {
       agentId: spec.agentId,
       displayName: spec.displayName,
@@ -68,6 +82,8 @@ export function createDefaultMeshMembers(
       state: 'waiting',
       statusLine: '待命中',
       ...override,
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       permissions,
     } as ProjectMemberInput;
   });

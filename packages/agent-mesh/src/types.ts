@@ -21,7 +21,7 @@ export interface SpawnMemberInput {
   parentAgentId?: string;
   /** Member or `'user'` performing the spawn; non-user actors must have `canSpawn`. */
   actorAgentId?: string;
-  permissions?: Partial<Pick<ProjectMemberPermissions, 'canSpawn' | 'canFreezeSpec' | 'canDeliver'>>;
+  permissions?: Partial<ProjectMemberPermissions>;
 }
 
 export interface SpawnMemberResult {
@@ -44,6 +44,8 @@ export interface TeamMeshApi {
   spawnMember(input: SpawnMemberInput): Promise<SpawnMemberResult>;
   stopMember(agentId: string, reason?: string, actorAgentId?: string): Promise<ProjectMember>;
   getOutboundHop(agentId: string): number | undefined;
+  /** Mark that the currently running wakeup turn produced an explicit team reply. */
+  noteAgentReply?(agentId: string): void;
 }
 
 export interface MeshToolDescriptor {

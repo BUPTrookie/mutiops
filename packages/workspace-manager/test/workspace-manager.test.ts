@@ -142,6 +142,7 @@ function createSampleTaskMeta(taskId = 'task-rmsnorm-001'): TaskMeta {
     config: {
       stage2StrategyId: 'leader-subagent-dual-loop',
       executionMode: 'workflow',
+      meshTemplate: 'standard-operator',
       kernelLanguage: 'ascendc',
       roleBindings: [
         {

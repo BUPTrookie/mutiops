@@ -47,12 +47,15 @@ import {
   TensorSpecSchema,
   WorkflowEventEnvelopeSchema,
   BestCandidatePointerSchema,
+  MeshCandidateRecordSchema,
   MeshChannelSchema,
   MeshDeliverySchema,
   MeshEventSchema,
   MeshMessageRefSchema,
   MeshMessageSchema,
   MeshRouterConfigSchema,
+  MeshSpecVersionSummarySchema,
+  MeshTemplateIdSchema,
   ProjectExecutionModeSchema,
   ProjectMemberSchema,
 } from '@multiops/contracts';
@@ -497,6 +500,8 @@ export const TaskCreateParamsSchema = z.object({
   competitorBaselines: z.array(BaselineDeclarationSchema).optional(),
   /** Execution architecture; daemon defaults new tasks to `mesh` when omitted. */
   executionMode: ProjectExecutionModeSchema.optional(),
+  /** Built-in mesh team template; historical clients default to standard-operator. */
+  meshTemplate: MeshTemplateIdSchema.optional(),
 });
 export const TaskCreateResultSchema = z.object({
   taskId: z.string().min(1),
@@ -1563,6 +1568,10 @@ export const MeshSnapshotResultSchema = z.object({
   members: z.array(ProjectMemberSchema),
   messages: z.array(MeshMessageSchema),
   nextSeq: z.number().int().nonnegative(),
+  templateId: MeshTemplateIdSchema,
+  latestSpecVersion: MeshSpecVersionSummarySchema.optional(),
+  candidates: z.array(MeshCandidateRecordSchema),
+  bestCandidate: MeshCandidateRecordSchema.optional(),
 });
 
 export const MeshRosterParamsSchema = MeshProjectParamsSchema;

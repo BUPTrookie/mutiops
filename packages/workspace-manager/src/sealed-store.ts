@@ -4,7 +4,9 @@ import path from 'node:path';
 import {
   SealedRefSchema,
   type BinaryInspectionResult,
+  type ExecutionPlan,
   type SealedRef,
+  type SealedSealKind,
 } from '@multiops/contracts';
 
 const SO_FILE_NAME = 'libmultiops_op.so';
@@ -41,6 +43,9 @@ export interface WriteSealedGenerationInput {
   /** Raw shared-library bytes, or an existing path to copy. */
   soBytes?: Uint8Array;
   soPath?: string;
+  sealKind?: SealedSealKind;
+  backendId?: string;
+  executionPlan?: ExecutionPlan;
   abiVersion: string;
   entryPoint: string;
   socVersion: string;
@@ -143,6 +148,9 @@ export class SealedArtifactStore {
 
     const sealedRef: SealedRef = SealedRefSchema.parse({
       genId,
+      ...(input.sealKind ? { sealKind: input.sealKind } : {}),
+      ...(input.backendId ? { backendId: input.backendId } : {}),
+      ...(input.executionPlan ? { executionPlan: input.executionPlan } : {}),
       soPath: localSoPath,
       soSha256,
       soBytes: soBytes.byteLength,
@@ -188,6 +196,8 @@ export class SealedArtifactStore {
       genId,
       soSha256,
       soBytes: soBytes.byteLength,
+      ...(input.sealKind ? { sealKind: input.sealKind } : {}),
+      ...(input.backendId ? { backendId: input.backendId } : {}),
       abiVersion: input.abiVersion,
       entryPoint: input.entryPoint,
       socVersion: input.socVersion,

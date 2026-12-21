@@ -14,6 +14,7 @@ for (const [pkgName, relPath] of [
   ['@multiops/workspace-manager', 'packages/workspace-manager/src/index.ts'],
   ['@multiops/rag-engine', 'packages/rag-engine/src/index.ts'],
   ['@multiops/ascend-toolchain', 'packages/ascend-toolchain/src/index.ts'],
+  ['@multiops/kernel-language', 'packages/kernel-language/src/index.ts'],
   ['@multiops/agent-harness', 'packages/agent-harness/src/index.ts'],
   ['@multiops/agent-mesh', 'packages/agent-mesh/src/index.ts'],
   ['@multiops/stage1-design', 'packages/stage1-design/src/index.ts'],

@@ -281,7 +281,8 @@ async function createTask(
   client: WsRpcClient,
   taskId: string,
   executionMode?: 'mesh' | 'workflow',
-): Promise<{ taskId: string; meta: { config: { executionMode: string; roleBindings: Array<{ role: string; presetId: string }> } } }> {
+  extra: Record<string, unknown> = {},
+): Promise<{ taskId: string; meta: { config: { executionMode: string; meshTemplate?: string; roleBindings: Array<{ role: string; presetId: string; model?: string; reasoningEffort?: string }> } } }> {
   return client.call(RPC_METHODS.TASK_CREATE, {
     taskId,
     operatorName: 'RmsNorm',
@@ -289,6 +290,7 @@ async function createTask(
     stage2StrategyId: 'leader-subagent-dual-loop',
     budgetLimit: { maxEvals: 4, maxBranchesK: 1, maxWallClockMs: 60_000 },
     ...(executionMode ? { executionMode } : {}),
+    ...extra,
   });
 }
 
@@ -298,6 +300,28 @@ interface MeshSnapshotLike {
   members: ProjectMember[];
   messages: MeshMessage[];
   nextSeq: number;
+  templateId?: string;
+  latestSpecVersion?: {
+    version: number;
+    operatorName: string;
+    kernelLanguage: string;
+    caseCount: number;
+    frozenByAgentId: string;
+  };
+  candidates?: Array<{
+    candidateId: string;
+    agentId: string;
+    specVersion: number;
+    verifyOk: boolean;
+    antiCheatClean: boolean;
+    medianLatencyUs?: number;
+  }>;
+  bestCandidate?: {
+    candidateId: string;
+    specVersion: number;
+    verifyOk: boolean;
+    medianLatencyUs?: number;
+  };
 }
 
 function meshEvents(client: WsRpcClient, projectId: string): MeshEvent[] {
@@ -395,6 +419,16 @@ describe('mesh daemon: MCP toolset mounting', () => {
     expect(list.status).toBe(200);
     const tools = (list.body.result as { tools: Array<{ name: string }> }).tools;
     expect(tools.map((tool) => tool.name).sort()).toEqual([
+      'ascend_build',
+      'ascend_profile',
+      'ascend_verify',
+      'op_deliver',
+      'op_hw_kb_submit',
+      'op_init_workspace',
+      'op_rag_query',
+      'op_seal_baseline',
+      'op_spec_freeze',
+      'op_spec_get',
       'team_ask_human',
       'team_post',
       'team_read',
@@ -454,6 +488,10 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
       projectId: 'mesh-default',
     });
     expect(snapshot.projectId).toBe('mesh-default');
+    expect(snapshot.templateId).toBe('standard-operator');
+    expect(snapshot.latestSpecVersion).toBeUndefined();
+    expect(snapshot.candidates).toEqual([]);
+    expect(snapshot.bestCandidate).toBeUndefined();
     expect(snapshot.routerState).toEqual({
       paused: false,
       maxConcurrentAgents: 4,
@@ -533,6 +571,7 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
     expect(envelope.role).toBe('stage2_subagent');
     expect(envelope.workingDirectory).toBe(layout.taskDir);
     expect(envelope.staticBriefMarkdown).toContain('Task ID: mesh-default');
+    expect(envelope.staticBriefMarkdown).toContain('权威算子门禁工具');
     expect(envelope.perTurnPrompt).toContain('开始 RmsNorm 任务');
     expect(envelope.perTurnPrompt).toContain('最新成员花名册');
     expect(envelope.envOverrides).toMatchObject({
@@ -553,8 +592,14 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
     const after = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
       projectId: 'mesh-default',
     });
-    expect(after.nextSeq).toBe(2);
-    expect(after.messages).toHaveLength(1);
+    expect(after.nextSeq).toBe(3);
+    expect(after.messages).toHaveLength(2);
+    expect(after.messages[1]).toMatchObject({
+      channel: 'board',
+      fromAgentId: 'coordinator',
+      subject: '成员回复',
+    });
+    expect(after.messages[1]!.body).toContain('@user coordinator turn 1 completed');
     const coordinatorAfter = after.members.find((member) => member.agentId === 'coordinator');
     expect(coordinatorAfter).toMatchObject({
       state: 'waiting',
@@ -1046,6 +1091,356 @@ describe('mesh daemon: /team-api HTTP endpoint', () => {
     });
     expect(revoked.status).toBe(401);
     expect(revoked.json.error).toBe('Invalid agent token');
+  });
+});
+
+
+function daemonContract(taskId: string): Record<string, unknown> {
+  return {
+    schemaVersion: '1.0',
+    taskId,
+    operatorName: 'RmsNorm',
+    operatorCategory: 'normalization',
+    mathSpec: 'y = x / sqrt(mean(x^2) + eps) * gamma',
+    inputs: [
+      { name: 'x', dtype: 'FP16', format: 'ND', targetShapes: [[1024]] },
+      { name: 'gamma', dtype: 'FP16', format: 'ND', targetShapes: [[1024]] },
+    ],
+    outputs: [{ name: 'y', dtype: 'FP16', format: 'ND', targetShapes: [[1024]] }],
+    attributes: { eps: 1e-5 },
+    theoreticalCost: { ops: 4096, minBytes: 8192, dominantUnit: 'vector' },
+    accuracyPolicy: {
+      tau: 1e-3,
+      delta: 1e-3,
+      eta: 1e-3,
+      k: 2,
+      kRmse: 2,
+      epsRmse: 1e-3,
+      epsEb: 1e-3,
+      requireSanitizerZeroError: true,
+    },
+    deliveryMode: { kind: 'budget_optimal' },
+    frozenFiles: {
+      goldenScriptRelPath: 'golden_reference.py',
+      testCasesRelPath: 'test_cases.json',
+      manifestSha256: '0'.repeat(64),
+    },
+  };
+}
+
+function daemonTestCases(): Record<string, unknown> {
+  return {
+    randomSeed: 2026,
+    cases: [
+      { caseId: 'c0', category: 'normal', inputShapes: { x: [1024], gamma: [1024] } },
+      { caseId: 'c1', category: 'tail', inputShapes: { x: [33], gamma: [1024] } },
+    ],
+  };
+}
+
+describe('mesh daemon: template inheritance and role model bindings', () => {
+  it('inherits meshTemplate, role model/reasoningEffort and blackbox isolation into mesh.snapshot', async () => {
+    const fixture = await setupDaemon();
+    const { server, client } = fixture;
+    const bindings = [
+      {
+        role: 'coordinator',
+        instanceId: 'mesh-inherit-coordinator',
+        presetId: 'claude-code',
+        model: 'model-coordinator',
+        reasoningEffort: 'high',
+      },
+      {
+        role: 'stage1_design',
+        instanceId: 'mesh-inherit-spec',
+        presetId: 'qoder',
+        model: 'model-spec',
+        reasoningEffort: 'medium',
+      },
+      {
+        role: 'stage2_subagent',
+        instanceId: 'mesh-inherit-coder',
+        presetId: 'qoder',
+        model: 'model-coder',
+        reasoningEffort: 'low',
+      },
+      {
+        role: 'stage3_verify',
+        instanceId: 'mesh-inherit-verifier',
+        presetId: 'workbuddy',
+        model: 'model-verifier',
+        reasoningEffort: 'high',
+      },
+    ];
+    const created = await createTask(client, 'mesh-inherit', undefined, {
+      stage2StrategyId: 'forge-ascend-loop',
+      meshTemplate: 'forgekernel-blackbox',
+      roleBindings: bindings,
+      strategyOptions: { referenceMode: 'blackbox' },
+    });
+    expect(created.meta.config.meshTemplate).toBe('forgekernel-blackbox');
+    const layout = server.workspaceManager.getLayout('mesh-inherit');
+    const snapshot = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
+      projectId: 'mesh-inherit',
+    });
+    expect(snapshot.templateId).toBe('forgekernel-blackbox');
+    expect(snapshot.latestSpecVersion).toBeUndefined();
+    expect(snapshot.candidates).toEqual([]);
+    const members = new Map(snapshot.members.map((member) => [member.agentId, member]));
+    expect(members.get('coordinator')).toMatchObject({
+      harnessPresetId: 'claude-code',
+      model: 'model-coordinator',
+      reasoningEffort: 'high',
+    });
+    expect(members.get('spec')).toMatchObject({
+      harnessPresetId: 'qoder',
+      model: 'model-spec',
+      reasoningEffort: 'medium',
+    });
+    expect(members.get('coder-1')).toMatchObject({
+      harnessPresetId: 'qoder',
+      model: 'model-coder',
+      reasoningEffort: 'low',
+    });
+    expect(members.get('verifier')).toMatchObject({
+      harnessPresetId: 'workbuddy',
+      model: 'model-verifier',
+      reasoningEffort: 'high',
+    });
+
+    const frozenDir = path.resolve(layout.frozenDir);
+    const sealedDir = path.resolve(path.join(layout.stage2Dir, 'sealed'));
+    for (const agentId of ['coordinator', 'spec', 'coder-1', 'verifier']) {
+      const member = members.get(agentId)!;
+      expect(member.permissions.deniedReadPaths).toEqual(
+        expect.arrayContaining([frozenDir, sealedDir]),
+      );
+      expect(member.permissions.deniedGlobs).toEqual(
+        expect.arrayContaining([
+          '**/sealed/**',
+          '**/frozen/golden_reference.py',
+          '**/ref_bin/**',
+        ]),
+      );
+    }
+    const mesh = await server.meshService.getMesh('mesh-inherit');
+    const coderGet = (await mesh.invokeTool('coder-1', 'op_spec_get', {})) as Record<
+      string,
+      unknown
+    >;
+    expect(coderGet).toMatchObject({ available: false });
+  });
+});
+
+describe('mesh daemon: operator gate tools over /team-api', () => {
+  it('freezes specs via HTTP, gates permissions per member, verifies/delivers and projects snapshot fields', async () => {
+    const fixture = await setupDaemon();
+    const { server, address, client } = fixture;
+    await createTask(client, 'mesh-ops');
+    const mesh = await server.meshService.getMesh('mesh-ops');
+    const layout = server.workspaceManager.getLayout('mesh-ops');
+    const specToken = mesh.getMemberToken('spec');
+    const coderToken = mesh.getMemberToken('coder-1');
+    const verifierToken = mesh.getMemberToken('verifier');
+
+    const initialSnapshot = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
+      projectId: 'mesh-ops',
+    });
+    expect(initialSnapshot.templateId).toBe('standard-operator');
+    expect(initialSnapshot.latestSpecVersion).toBeUndefined();
+    expect(initialSnapshot.candidates).toEqual([]);
+    expect(initialSnapshot.bestCandidate).toBeUndefined();
+
+    const forbiddenFreeze = await callTeamApi(address, 'mesh-ops', {
+      token: coderToken,
+      body: {
+        action: 'op_spec_freeze',
+        contract: daemonContract('mesh-ops'),
+        goldenReference: 'def golden(x, gamma):\n    return x\n',
+        testCases: daemonTestCases(),
+      },
+    });
+    expect(forbiddenFreeze.status).toBe(403);
+    expect(String(forbiddenFreeze.json.error)).toContain(
+      'FORBIDDEN: member "@coder-1" lacks canFreezeSpec permission',
+    );
+    const forbiddenDeliver = await callTeamApi(address, 'mesh-ops', {
+      token: coderToken,
+      body: { action: 'op_deliver' },
+    });
+    expect(forbiddenDeliver.status).toBe(403);
+    expect(String(forbiddenDeliver.json.error)).toContain(
+      'FORBIDDEN: member "@coder-1" lacks canDeliver permission',
+    );
+
+    const freeze = await callTeamApi(address, 'mesh-ops', {
+      token: specToken,
+      body: {
+        action: 'op_spec_freeze',
+        contract: daemonContract('mesh-ops'),
+        goldenReference: 'def golden(x, gamma):\n    return x\n',
+        testCases: daemonTestCases(),
+      },
+    });
+    expect(freeze.status).toBe(200);
+    expect(freeze.json.result).toMatchObject({
+      ok: true,
+      version: 1,
+      schemaVersion: '1.1',
+      operatorName: 'RmsNorm',
+      kernelLanguage: 'ascendc',
+      caseCount: 2,
+    });
+
+    const afterFreeze = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
+      projectId: 'mesh-ops',
+    });
+    expect(afterFreeze.latestSpecVersion).toMatchObject({
+      version: 1,
+      operatorName: 'RmsNorm',
+      kernelLanguage: 'ascendc',
+      caseCount: 2,
+      frozenByAgentId: 'spec',
+    });
+    expect(afterFreeze.candidates).toEqual([]);
+
+    const specGet = await callTeamApi(address, 'mesh-ops', {
+      token: coderToken,
+      body: { action: 'op_spec_get' },
+    });
+    expect(specGet.status).toBe(200);
+    expect(specGet.json.result).toMatchObject({
+      available: true,
+      version: 1,
+      operatorName: 'RmsNorm',
+      kernelLanguage: 'ascendc',
+      caseCount: 2,
+    });
+    expect(
+      (specGet.json.result as { frozenFiles: { goldenScriptRelPath: string } }).frozenFiles
+        .goldenScriptRelPath,
+    ).toBe('golden_reference.py');
+
+    const init = await callTeamApi(address, 'mesh-ops', {
+      token: coderToken,
+      body: { action: 'op_init_workspace' },
+    });
+    expect(init.status).toBe(200);
+    expect(init.json.result).toMatchObject({ ok: true, kernelLanguage: 'ascendc' });
+
+    const build = await callTeamApi(address, 'mesh-ops', {
+      token: coderToken,
+      body: { action: 'ascend_build', clean: true },
+    });
+    expect(build.status).toBe(200);
+    expect(build.json.result).toMatchObject({ ok: true });
+
+    const verify = await callTeamApi(address, 'mesh-ops', {
+      token: coderToken,
+      body: { action: 'ascend_verify' },
+    });
+    expect(verify.status).toBe(200);
+    expect(verify.json.result).toMatchObject({
+      ok: true,
+      verifyOk: true,
+      antiCheatClean: true,
+      candidateId: 'cand-coder-1-v1',
+      specVersion: 1,
+    });
+
+    const profile = await callTeamApi(address, 'mesh-ops', {
+      token: coderToken,
+      body: { action: 'ascend_profile' },
+    });
+    expect(profile.status).toBe(200);
+    expect(profile.json.result).toMatchObject({ ok: true });
+    expect(
+      typeof (profile.json.result as { medianLatencyUs: unknown }).medianLatencyUs,
+    ).toBe('number');
+
+    const afterProfile = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
+      projectId: 'mesh-ops',
+    });
+    expect(afterProfile.candidates).toHaveLength(1);
+    expect(afterProfile.candidates?.[0]).toMatchObject({
+      candidateId: 'cand-coder-1-v1',
+      agentId: 'coder-1',
+      specVersion: 1,
+      verifyOk: true,
+      antiCheatClean: true,
+    });
+    expect(afterProfile.bestCandidate).toMatchObject({
+      candidateId: 'cand-coder-1-v1',
+      specVersion: 1,
+      verifyOk: true,
+    });
+    expect(afterProfile.bestCandidate?.medianLatencyUs).toBeGreaterThan(0);
+
+    const deliver = await callTeamApi(address, 'mesh-ops', {
+      token: verifierToken,
+      body: { action: 'op_deliver', candidateId: 'cand-coder-1-v1' },
+    });
+    expect(deliver.status).toBe(200);
+    expect(deliver.json.result).toMatchObject({
+      ok: true,
+      delivered: true,
+      candidateId: 'cand-coder-1-v1',
+      operatorName: 'RmsNorm',
+      kernelLanguage: 'ascendc',
+      specVersion: 1,
+      deliveryDir: layout.deliveryDir,
+    });
+    await expect(
+      fs.stat(path.join(layout.deliveryDir, 'verification_report.json')),
+    ).resolves.toBeTruthy();
+
+    await waitFor(() =>
+      meshEvents(client, 'mesh-ops').some(
+        (event) =>
+          event.kind === 'gate.delivered' &&
+          event.candidateId === 'cand-coder-1-v1' &&
+          event.agentId === 'verifier',
+      ),
+    );
+    expect(
+      meshEvents(client, 'mesh-ops').some(
+        (event) => event.kind === 'gate.spec_frozen' && event.specVersion.version === 1,
+      ),
+    ).toBe(true);
+
+    let cliBuffer = '';
+    const cliCapture = {
+      ctx: {
+        stdout: {
+          write(chunk: string): unknown {
+            cliBuffer += chunk;
+            return true;
+          },
+        },
+      },
+      text: () => cliBuffer,
+    };
+    const cliResult = await runTeamCommand(['op_spec_get', '--json'], {
+      env: {
+        MULTIOPS_DAEMON_URL: address.httpUrl,
+        MULTIOPS_PROJECT_ID: 'mesh-ops',
+        MULTIOPS_AGENT_ID: 'coder-1',
+        MULTIOPS_AGENT_TOKEN: coderToken,
+      },
+      ...cliCapture.ctx,
+    });
+    expect(cliResult).toMatchObject({ action: 'op_spec_get', status: 200, ok: true });
+    expect((cliResult.result as Record<string, unknown>).available).toBe(true);
+    const parsed = JSON.parse(cliCapture.text()) as {
+      ok: boolean;
+      action: string;
+      result: { available: boolean; version: number };
+    };
+    expect(parsed).toMatchObject({
+      ok: true,
+      action: 'op_spec_get',
+      result: { available: true, version: 1 },
+    });
   });
 });
 
