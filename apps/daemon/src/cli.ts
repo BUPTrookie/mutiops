@@ -20,6 +20,20 @@ function printUsage(): void {
 Usage:
   multiopsd serve [options]
   multiopsd benchmark --suite <file.json> --out <report.json> [options]
+  multiopsd team <roster|post|send|read|status|ask-human|spawn|stop> [options]
+
+Team Options (Agent Mesh CLI fallback; reads MULTIOPS_DAEMON_URL / MULTIOPS_PROJECT_ID /
+MULTIOPS_AGENT_ID / MULTIOPS_AGENT_TOKEN from the environment):
+  roster                                  List project members with state, branch and unread count
+  post [--subject <s>] <body>             Post to the shared board (@mentions wake members)
+  send --to <agent[,agent]> <body>        Send a direct message (repeatable --to)
+  read [--scope board|inbox|all] [--after-seq <n>] [--limit <n>]
+  status <statusLine>                     Update your one-line status
+  ask-human [--option <text>] <question>  Ask @user for a decision and wait
+  spawn --agent-id <id> --role-summary <s> --brief <s> [--display-name <s>]
+        [--harness-preset <id>] [--model <m>] [--branch-id <b>]
+  stop --agent-id <id> [--reason <s>]     Stop a member and abort its active turn
+  Global: --json (raw JSON output), --daemon-url <url> (override MULTIOPS_DAEMON_URL)
 
 Serve Options:
   --host <addr>                           Bind host (default: 127.0.0.1)
@@ -369,7 +383,414 @@ async function runBenchmarkCommand(args: string[]): Promise<void> {
   }
 }
 
-export async function runCli(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+export interface TeamCliContext {
+  env?: Record<string, string | undefined>;
+  stdout?: { write(chunk: string): unknown };
+  fetchImpl?: typeof fetch;
+}
+
+export interface TeamCliResult {
+  action: string;
+  status: number;
+  ok: boolean;
+  result?: unknown;
+}
+
+const TEAM_USAGE = `Usage: multiops team <roster|post|send|read|status|ask-human|spawn|stop> [options]
+
+Environment:
+  MULTIOPS_DAEMON_URL     Daemon base URL (default: http://127.0.0.1:4210)
+  MULTIOPS_PROJECT_ID     Project (task) id
+  MULTIOPS_AGENT_ID       Member agent id (optional sanity check)
+  MULTIOPS_AGENT_TOKEN    Per-member bearer token injected into the wakeup environment
+
+Options:
+  --json                  Print the raw JSON result
+  --daemon-url <url>      Override MULTIOPS_DAEMON_URL
+
+Actions:
+  roster
+  post [--subject <s>] [--ref <kind:id>] [--reply-to <messageId>] <body>
+  send --to <agent[,agent]> [--subject <s>] [--ref <kind:id>] <body>
+  read [--scope board|inbox|all] [--after-seq <n>] [--limit <n>]
+  status <statusLine>
+  ask-human [--option <text>]... [--options <a|b|c>] <question>
+  spawn --agent-id <id> --role-summary <s> [--brief <s>] [--display-name <s>]
+        [--harness-preset <id>] [--model <m>] [--reasoning-effort <e>] [--branch-id <b>]
+  stop --agent-id <id> [--reason <s>]
+`;
+
+interface ParsedTeamArgs {
+  positionals: string[];
+  options: Map<string, string[]>;
+  flags: Set<string>;
+}
+
+function parseTeamOptionArgs(args: readonly string[]): ParsedTeamArgs {
+  const positionals: string[] = [];
+  const options = new Map<string, string[]>();
+  const flags = new Set<string>();
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === '--') {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
+    if (arg === '--json' || arg === '-j') {
+      flags.add('json');
+      continue;
+    }
+    if (arg === '-h' || arg === '--help') {
+      flags.add('help');
+      continue;
+    }
+    if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const key = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
+      let value: string | undefined = eq >= 0 ? arg.slice(eq + 1) : undefined;
+      if (value === undefined) {
+        const next = args[i + 1];
+        if (next !== undefined && !next.startsWith('--')) {
+          value = next;
+          i += 1;
+        }
+      }
+      if (value === undefined) {
+        throw new Error(`Option "--${key}" requires a value`);
+      }
+      const bucket = options.get(key) ?? [];
+      bucket.push(value);
+      options.set(key, bucket);
+      continue;
+    }
+    positionals.push(arg);
+  }
+  return { positionals, options, flags };
+}
+
+function teamOptionValue(parsed: ParsedTeamArgs, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = parsed.options.get(key)?.[0];
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+function teamOptionValues(parsed: ParsedTeamArgs, ...keys: string[]): string[] {
+  const out: string[] = [];
+  for (const key of keys) {
+    const values = parsed.options.get(key);
+    if (values) out.push(...values);
+  }
+  return out;
+}
+
+function parseOptionalInteger(raw: string | undefined, name: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed)) {
+    throw new Error(`Option "--${name}" expects an integer, got "${raw}"`);
+  }
+  return parsed;
+}
+
+const TEAM_REF_KINDS = new Set(['file', 'commit', 'branch', 'artifact', 'verify_result', 'spec']);
+
+function parseTeamRefs(
+  rawValues: readonly string[],
+): Array<{ kind: string; id: string }> | undefined {
+  if (rawValues.length === 0) return undefined;
+  return rawValues.map((raw) => {
+    const idx = raw.indexOf(':');
+    const kind = idx >= 0 ? raw.slice(0, idx) : '';
+    const id = idx >= 0 ? raw.slice(idx + 1) : '';
+    if (!TEAM_REF_KINDS.has(kind) || id.length === 0) {
+      throw new Error(
+        `Invalid --ref "${raw}" (expected <kind:id> with kind in ${[...TEAM_REF_KINDS].join(', ')})`,
+      );
+    }
+    return { kind, id };
+  });
+}
+
+function buildTeamRequest(
+  action: string,
+  parsed: ParsedTeamArgs,
+): { action: string; payload: Record<string, unknown> } {
+  switch (action) {
+    case 'roster':
+      return { action, payload: {} };
+    case 'post': {
+      const body = (teamOptionValue(parsed, 'body') ?? parsed.positionals.join(' ')).trim();
+      if (!body) throw new Error('team post requires a message body');
+      const subject = teamOptionValue(parsed, 'subject');
+      const replyTo = teamOptionValue(parsed, 'reply-to', 'replyToMessageId');
+      const refs = parseTeamRefs(teamOptionValues(parsed, 'ref'));
+      return {
+        action,
+        payload: {
+          body,
+          ...(subject ? { subject } : {}),
+          ...(replyTo ? { replyToMessageId: replyTo } : {}),
+          ...(refs ? { refs } : {}),
+        },
+      };
+    }
+    case 'send': {
+      const to = teamOptionValues(parsed, 'to')
+        .flatMap((value) => value.split(','))
+        .map((value) => value.trim())
+        .filter((value) => value.length > 0);
+      if (to.length === 0) throw new Error('team send requires --to <agentId[,agentId]>');
+      const body = (teamOptionValue(parsed, 'body') ?? parsed.positionals.join(' ')).trim();
+      if (!body) throw new Error('team send requires a message body');
+      const subject = teamOptionValue(parsed, 'subject');
+      const replyTo = teamOptionValue(parsed, 'reply-to', 'replyToMessageId');
+      const refs = parseTeamRefs(teamOptionValues(parsed, 'ref'));
+      return {
+        action,
+        payload: {
+          to,
+          body,
+          ...(subject ? { subject } : {}),
+          ...(replyTo ? { replyToMessageId: replyTo } : {}),
+          ...(refs ? { refs } : {}),
+        },
+      };
+    }
+    case 'read': {
+      const scope = teamOptionValue(parsed, 'scope') ?? 'all';
+      if (scope !== 'board' && scope !== 'inbox' && scope !== 'all') {
+        throw new Error(`Invalid --scope "${scope}" (expected board, inbox, or all)`);
+      }
+      const afterSeq = parseOptionalInteger(teamOptionValue(parsed, 'after-seq', 'afterSeq'), 'after-seq');
+      const limit = parseOptionalInteger(teamOptionValue(parsed, 'limit'), 'limit');
+      return {
+        action,
+        payload: {
+          scope,
+          ...(afterSeq !== undefined ? { afterSeq } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        },
+      };
+    }
+    case 'status': {
+      const statusLine =
+        teamOptionValue(parsed, 'status-line', 'statusLine') ??
+        (parsed.positionals.length > 0 ? parsed.positionals.join(' ') : undefined);
+      if (statusLine === undefined) throw new Error('team status requires a status line');
+      return { action, payload: { statusLine } };
+    }
+    case 'ask-human': {
+      const question = (teamOptionValue(parsed, 'question') ?? parsed.positionals.join(' ')).trim();
+      if (!question) throw new Error('team ask-human requires a question');
+      const options: string[] = [];
+      for (const raw of teamOptionValues(parsed, 'options')) {
+        const trimmed = raw.trim();
+        if (trimmed.startsWith('[')) {
+          let parsedJson: unknown;
+          try {
+            parsedJson = JSON.parse(trimmed) as unknown;
+          } catch {
+            throw new Error(`Invalid --options JSON: ${raw}`);
+          }
+          if (!Array.isArray(parsedJson) || parsedJson.some((item) => typeof item !== 'string')) {
+            throw new Error(`Invalid --options JSON: ${raw}`);
+          }
+          options.push(...(parsedJson as string[]));
+        } else {
+          options.push(
+            ...trimmed
+              .split('|')
+              .map((item) => item.trim())
+              .filter((item) => item.length > 0),
+          );
+        }
+      }
+      options.push(
+        ...teamOptionValues(parsed, 'option')
+          .map((item) => item.trim())
+          .filter((item) => item.length > 0),
+      );
+      return {
+        action,
+        payload: { question, ...(options.length > 0 ? { options } : {}) },
+      };
+    }
+    case 'spawn': {
+      const agentId = teamOptionValue(parsed, 'agent-id', 'agentId');
+      if (!agentId) throw new Error('team spawn requires --agent-id <id>');
+      const roleSummary = teamOptionValue(parsed, 'role-summary', 'roleSummary');
+      if (!roleSummary) throw new Error('team spawn requires --role-summary <text>');
+      const brief = (teamOptionValue(parsed, 'brief') ?? parsed.positionals.join(' ')).trim();
+      if (!brief) throw new Error('team spawn requires --brief <text>');
+      const displayName = teamOptionValue(parsed, 'display-name', 'displayName');
+      const harnessPresetId = teamOptionValue(
+        parsed,
+        'harness-preset',
+        'harness-preset-id',
+        'harnessPresetId',
+      );
+      const model = teamOptionValue(parsed, 'model');
+      const reasoningEffort = teamOptionValue(parsed, 'reasoning-effort', 'reasoningEffort');
+      const branchId = teamOptionValue(parsed, 'branch-id', 'branchId');
+      return {
+        action,
+        payload: {
+          agentId,
+          roleSummary,
+          brief,
+          ...(displayName ? { displayName } : {}),
+          ...(harnessPresetId ? { harnessPresetId } : {}),
+          ...(model ? { model } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(branchId ? { branchId } : {}),
+        },
+      };
+    }
+    case 'stop': {
+      const agentId = teamOptionValue(parsed, 'agent-id', 'agentId') ?? parsed.positionals[0];
+      if (!agentId) throw new Error('team stop requires --agent-id <id>');
+      const reason = teamOptionValue(parsed, 'reason');
+      return { action, payload: { agentId, ...(reason ? { reason } : {}) } };
+    }
+    default:
+      throw new Error(
+        `Unknown team action "${action}". Expected roster|post|send|read|status|ask-human|spawn|stop.`,
+      );
+  }
+}
+
+function formatTeamMemberLine(member: unknown): string {
+  const record = (member ?? {}) as Record<string, unknown>;
+  const unread = typeof record.unreadCount === 'number' ? ` unread=${record.unreadCount}` : '';
+  const branch = typeof record.branchId === 'string' && record.branchId ? ` branch=${record.branchId}` : '';
+  const status = typeof record.statusLine === 'string' && record.statusLine ? ` | ${record.statusLine}` : '';
+  return `@${String(record.agentId ?? '')}（${String(record.displayName ?? '')}，${String(record.state ?? '')}${unread}${branch}）：${String(record.roleSummary ?? '')}${status}`;
+}
+
+function formatTeamMessageLine(message: unknown): string {
+  const record = (message ?? {}) as Record<string, unknown>;
+  const to = Array.isArray(record.toAgentIds)
+    ? (record.toAgentIds as unknown[]).map((id) => `@${String(id)}`).join(' ')
+    : '';
+  const subject = typeof record.subject === 'string' && record.subject ? ` [${record.subject}]` : '';
+  return `[seq ${String(record.seq ?? '?')}] @${String(record.fromAgentId ?? '')} → ${to}${subject}: ${String(record.body ?? '')}`;
+}
+
+function renderTeamResponse(action: string, result: unknown): string {
+  if (result && typeof result === 'object' && !Array.isArray(result)) {
+    const record = result as Record<string, unknown>;
+    if (action === 'roster' && Array.isArray(record.members)) {
+      return record.members.map(formatTeamMemberLine).join('\n');
+    }
+    if ((action === 'post' || action === 'send') && record.message) {
+      return formatTeamMessageLine(record.message);
+    }
+    if (action === 'read' && Array.isArray(record.messages)) {
+      return record.messages.length > 0
+        ? record.messages.map(formatTeamMessageLine).join('\n')
+        : '（无消息）';
+    }
+    if (action === 'status' && typeof record.agentId === 'string') {
+      return `@${record.agentId} 状态已更新：${String(record.statusLine ?? '')}`;
+    }
+    if (action === 'ask-human' && record.message) {
+      return formatTeamMessageLine(record.message);
+    }
+    if (action === 'spawn' && record.member) {
+      return `已招募 ${formatTeamMemberLine(record.member)}`;
+    }
+    if (action === 'stop' && record.member) {
+      return `已停止 ${formatTeamMemberLine(record.member)}`;
+    }
+  }
+  return JSON.stringify(result, null, 2);
+}
+
+/**
+ * `multiops team <action>` CLI fallback backed by `POST /team-api/:projectId`.
+ * Reads daemon URL, project id and per-agent bearer token from `MULTIOPS_*` env vars.
+ */
+export async function runTeamCommand(
+  args: readonly string[],
+  ctx: TeamCliContext = {},
+): Promise<TeamCliResult> {
+  const stdout = ctx.stdout ?? process.stdout;
+  const env = ctx.env ?? process.env;
+  const fetchImpl = ctx.fetchImpl ?? fetch;
+  const [action, ...rest] = args;
+  if (!action || action === '-h' || action === '--help' || action === 'help') {
+    stdout.write(TEAM_USAGE);
+    return { action: 'help', status: 0, ok: true };
+  }
+  const parsed = parseTeamOptionArgs(rest);
+  if (parsed.flags.has('help')) {
+    stdout.write(TEAM_USAGE);
+    return { action: 'help', status: 0, ok: true };
+  }
+  const { action: normalizedAction, payload } = buildTeamRequest(action, parsed);
+  const daemonUrl = (
+    teamOptionValue(parsed, 'daemon-url', 'daemonUrl') ??
+    env.MULTIOPS_DAEMON_URL ??
+    'http://127.0.0.1:4210'
+  ).replace(/\/+$/, '');
+  const projectId = env.MULTIOPS_PROJECT_ID?.trim();
+  const token = env.MULTIOPS_AGENT_TOKEN?.trim();
+  const agentId = env.MULTIOPS_AGENT_ID?.trim();
+  if (!projectId) {
+    throw new Error('MULTIOPS_PROJECT_ID is required (run inside a mesh member environment)');
+  }
+  if (!token) {
+    throw new Error('MULTIOPS_AGENT_TOKEN is required (run inside a mesh member environment)');
+  }
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+  if (agentId) {
+    headers['X-MultiOps-Agent-Id'] = agentId;
+  }
+  const url = `${daemonUrl}/team-api/${encodeURIComponent(projectId)}`;
+  let response: Response;
+  try {
+    response = await fetchImpl(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action: normalizedAction, ...payload }),
+    });
+  } catch (err) {
+    throw new Error(
+      `Failed to reach MultiOps daemon at ${daemonUrl}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  let data: unknown;
+  try {
+    data = await response.json();
+  } catch {
+    data = undefined;
+  }
+  const record =
+    data && typeof data === 'object' && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : {};
+  if (!response.ok || record.ok !== true) {
+    const message =
+      typeof record.error === 'string' ? record.error : `Daemon returned HTTP ${response.status}`;
+    throw new Error(message);
+  }
+  const result = record.result;
+  const output = parsed.flags.has('json')
+    ? JSON.stringify({ ok: true, action: normalizedAction, result }, null, 2)
+    : renderTeamResponse(normalizedAction, result);
+  stdout.write(`${output}\n`);
+  return { action: normalizedAction, status: response.status, ok: true, result };
+}
+
+export async function runCli(
+  argv: readonly string[] = process.argv.slice(2),
+  ctx: TeamCliContext = {},
+): Promise<void> {
   const [subcommand, ...rest] = argv;
   if (!subcommand || subcommand === '-h' || subcommand === '--help') {
     printUsage();
@@ -383,6 +804,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 
   if (subcommand === 'benchmark') {
     await runBenchmarkCommand(rest);
+    return;
+  }
+
+  if (subcommand === 'team') {
+    await runTeamCommand(rest, ctx);
     return;
   }
 

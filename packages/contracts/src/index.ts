@@ -10,3 +10,4 @@ export * from './campaign.js';
 export * from './kernel-language.js';
 export * from './baselines.js';
 export * from './collaboration.js';
+export * from './mesh.js';

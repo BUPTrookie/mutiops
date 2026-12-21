@@ -74,6 +74,8 @@ import {
 import {
   CANDIDATE_REF_PREFIX,
   CollaborationStoreError,
+  MeshStoreError,
+  MeshUnavailableError,
   readJsonFile,
   Stage2GitWorkspace,
   TaskWorkspaceManager,
@@ -91,6 +93,7 @@ import {
 } from './config.js';
 import { CoordinatorReporter } from './coordinator-reporter.js';
 import { DaemonCollaborationService } from './collaboration-service.js';
+import { DaemonMeshService } from './mesh-service.js';
 import {
   createDemoHarnessRegistry,
   wrapHarnessRegistryWithSessionTracking,
@@ -592,6 +595,7 @@ export class MultiOpsDaemonServer {
   readonly eventHub: WorkflowEventHub;
   readonly coordinatorReporter: CoordinatorReporter;
   readonly collaborationService: DaemonCollaborationService;
+  readonly meshService: DaemonMeshService;
   readonly engine: DurableWorkflowEngine;
   readonly stageSkillLoader: StageSkillLoader;
 
@@ -823,6 +827,16 @@ export class MultiOpsDaemonServer {
       },
     });
 
+    this.meshService = new DaemonMeshService({
+      workspaceManager: this.workspaceManager,
+      harnessRegistry: this.harnessRegistry,
+      mcpRelayServer: this.mcpRelayServer,
+      getDaemonUrl: () => this.address?.httpUrl,
+      onEvent: (projectId, event) => {
+        this.broadcastNotification(NOTIFICATION_METHODS.EVENT_MESH, { projectId, event });
+      },
+    });
+
     // Prime the synchronous snapshot so the first SYSTEM_INFO is a cheap cache read;
     // live CLI probes still warm in the background after RPC traffic starts.
     this.detectedHarnessesCache = {
@@ -1023,6 +1037,7 @@ export class MultiOpsDaemonServer {
 
     this.address = undefined;
     this.collaborationService.close();
+    await this.meshService.close().catch(() => undefined);
     await this.mcpRelayServer.close().catch(() => undefined);
   }
 
@@ -1078,6 +1093,27 @@ export class MultiOpsDaemonServer {
         return;
       }
       sendJson(res, 200, response);
+      return;
+    }
+
+    if (pathname.startsWith('/team-api/')) {
+      if (method !== 'POST') {
+        res.setHeader('Allow', 'POST, OPTIONS');
+        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+        return;
+      }
+      let projectId: string;
+      try {
+        projectId = decodeURIComponent(pathname.slice('/team-api/'.length));
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Malformed project id' });
+        return;
+      }
+      if (!projectId || projectId.includes('/')) {
+        sendJson(res, 400, { ok: false, error: 'Invalid project id' });
+        return;
+      }
+      await this.meshService.handleTeamApiRequest(projectId, req, res);
       return;
     }
 
@@ -1370,6 +1406,29 @@ export class MultiOpsDaemonServer {
         case 'CORRUPTED':
           return { code: JSON_RPC_ERROR_CODES.INTERNAL_ERROR, message: err.message, data };
       }
+    }
+    if (err instanceof MeshStoreError) {
+      const data = { kind: 'mesh', meshCode: err.code };
+      switch (err.code) {
+        case 'NOT_FOUND':
+          return { code: JSON_RPC_ERROR_CODES.NOT_FOUND, message: err.message, data };
+        case 'CONFLICT':
+          return { code: JSON_RPC_ERROR_CODES.CONFLICT, message: err.message, data };
+        case 'VALIDATION':
+          return { code: JSON_RPC_ERROR_CODES.INVALID_PARAMS, message: err.message, data };
+        case 'FORBIDDEN':
+          return { code: JSON_RPC_ERROR_CODES.FORBIDDEN, message: err.message, data };
+        case 'UNAVAILABLE':
+          return { code: JSON_RPC_ERROR_CODES.INVALID_STATE, message: err.message, data };
+        case 'CORRUPTED':
+          return { code: JSON_RPC_ERROR_CODES.INTERNAL_ERROR, message: err.message, data };
+      }
+    }
+    if (err instanceof Error && err.message.startsWith('FORBIDDEN:')) {
+      return { code: JSON_RPC_ERROR_CODES.FORBIDDEN, message: err.message };
+    }
+    if (err instanceof Error && err.message.startsWith('Invalid arguments')) {
+      return { code: JSON_RPC_ERROR_CODES.INVALID_PARAMS, message: err.message };
     }
     if (isErrnoException(err) && err.code === 'ENOENT') {
       return {
@@ -1883,6 +1942,7 @@ export class MultiOpsDaemonServer {
           requirementPrompt: p.requirementPrompt,
           ...(p.initialInputs ? { initialInputs: p.initialInputs } : {}),
           config: {
+            executionMode: p.executionMode ?? 'mesh',
             stage2StrategyId: strategyId,
             kernelLanguage,
             ...(p.kernelLanguageOptions !== undefined
@@ -1939,6 +1999,13 @@ export class MultiOpsDaemonServer {
         });
 
         const snap = await this.engine.createTask(taskMeta);
+        if (snap.taskMeta.config.executionMode === 'mesh') {
+          try {
+            await this.meshService.getMesh(snap.taskId);
+          } catch (err) {
+            if (!(err instanceof MeshUnavailableError)) throw err;
+          }
+        }
         return {
           taskId: snap.taskId,
           meta: snap.taskMeta,
@@ -2904,6 +2971,95 @@ export class MultiOpsDaemonServer {
             : { kind: 'on_demand_summary' },
         );
         return { briefing };
+      }
+
+      case RPC_METHODS.MESH_SNAPSHOT: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.MESH_SNAPSHOT]['params']['parse']
+        >;
+        const mesh = await this.meshService.getMesh(p.projectId);
+        return mesh.snapshot({
+          ...(p.afterSeq !== undefined ? { afterSeq: p.afterSeq } : {}),
+          ...(p.limit !== undefined ? { limit: p.limit } : {}),
+        });
+      }
+
+      case RPC_METHODS.MESH_ROSTER: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.MESH_ROSTER]['params']['parse']
+        >;
+        const mesh = await this.meshService.getMesh(p.projectId);
+        return { projectId: p.projectId, members: mesh.roster() };
+      }
+
+      case RPC_METHODS.MESH_POST: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.MESH_POST]['params']['parse']
+        >;
+        const mesh = await this.meshService.getMesh(p.projectId);
+        return mesh.postMessage({
+          fromAgentId: p.fromAgentId ?? 'user',
+          channel: p.channel,
+          body: p.body,
+          ...(p.subject !== undefined ? { subject: p.subject } : {}),
+          ...(p.to !== undefined ? { to: p.to } : {}),
+          ...(p.refs !== undefined ? { refs: p.refs } : {}),
+          ...(p.replyToMessageId !== undefined ? { replyToMessageId: p.replyToMessageId } : {}),
+          ...(p.requiresHumanReply !== undefined
+            ? { requiresHumanReply: p.requiresHumanReply }
+            : {}),
+        });
+      }
+
+      case RPC_METHODS.MESH_MEMBER_SPAWN: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.MESH_MEMBER_SPAWN]['params']['parse']
+        >;
+        const mesh = await this.meshService.getMesh(p.projectId);
+        const result = await mesh.spawnMember({
+          agentId: p.agentId,
+          ...(p.displayName !== undefined ? { displayName: p.displayName } : {}),
+          roleSummary: p.roleSummary,
+          ...(p.harnessPresetId !== undefined ? { harnessPresetId: p.harnessPresetId } : {}),
+          ...(p.model !== undefined ? { model: p.model } : {}),
+          ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
+          ...(p.branchId !== undefined ? { branchId: p.branchId } : {}),
+          brief: p.brief,
+          ...(p.parentAgentId !== undefined ? { parentAgentId: p.parentAgentId } : {}),
+          actorAgentId: p.actorAgentId ?? 'user',
+          ...(p.permissions !== undefined ? { permissions: p.permissions } : {}),
+        });
+        return {
+          member: result.member,
+          ...(result.message ? { message: result.message } : {}),
+        };
+      }
+
+      case RPC_METHODS.MESH_MEMBER_STOP: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.MESH_MEMBER_STOP]['params']['parse']
+        >;
+        const mesh = await this.meshService.getMesh(p.projectId);
+        const member = await mesh.stopMember(p.agentId, p.reason, p.actorAgentId ?? 'user');
+        return { member };
+      }
+
+      case RPC_METHODS.MESH_PAUSE: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.MESH_PAUSE]['params']['parse']
+        >;
+        const mesh = await this.meshService.getMesh(p.projectId);
+        const routerState = await mesh.pauseAll(p.reason);
+        return { projectId: p.projectId, routerState };
+      }
+
+      case RPC_METHODS.MESH_RESUME: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.MESH_RESUME]['params']['parse']
+        >;
+        const mesh = await this.meshService.getMesh(p.projectId);
+        const routerState = await mesh.resumeAll();
+        return { projectId: p.projectId, routerState };
       }
 
       case RPC_METHODS.SUBSCRIBE_TASK: {

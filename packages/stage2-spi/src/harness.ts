@@ -99,6 +99,8 @@ export interface AgentTaskEnvelope {
   /** Dynamic per-turn error diagnostics, profiling summaries, or steering instructions. */
   perTurnPrompt: string;
   mcpEndpoints?: ScopedMcpEndpoint[];
+  /** Extra environment variables passed to CLI harness processes (e.g. MULTIOPS_* mesh context). */
+  envOverrides?: Record<string, string>;
   outputSchema?: ZodTypeAny;
   /** Optional execution deadline; omit to run without a timeout. */
   timeoutMs?: number;

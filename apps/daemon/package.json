@@ -6,6 +6,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
+    "multiops": "./dist/cli.js",
     "multiopsd": "./dist/cli.js"
   },
   "exports": {
@@ -21,6 +22,7 @@
   },
   "dependencies": {
     "@multiops/agent-harness": "*",
+    "@multiops/agent-mesh": "*",
     "@multiops/ascend-toolchain": "*",
     "@multiops/contracts": "*",
     "@multiops/kernel-language": "*",

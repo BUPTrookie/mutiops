@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { BudgetExhaustedError } from './budget.js';
@@ -41,6 +41,75 @@ interface McpToolDescriptor {
   name: McpToolName;
   description: string;
   inputSchema: Record<string, unknown>;
+}
+
+/** Generic MCP tool descriptor mounted via `HttpMcpRelayServer.mountToolSet`. */
+export interface HttpMcpCustomToolDescriptor {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface HttpMcpToolSetOptions {
+  /** Human-readable label used in logs and MCP `serverInfo.name`. */
+  label?: string;
+  endpointId?: string;
+  tools: readonly HttpMcpCustomToolDescriptor[];
+  invoke: (
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => unknown | Promise<unknown>;
+  /** Optional fixed Bearer token; generated when omitted. */
+  token?: string;
+  branchId?: string;
+  maxEvalQuota?: number;
+  allowRag?: boolean;
+  onRevoke?: (reason?: string) => void;
+}
+
+/**
+ * Live HTTP-backed generic toolset endpoint returned by `mountToolSet`.
+ * Structurally compatible with `ScopedMcpEndpoint` / `HttpScopedMcpEndpoint`.
+ */
+export interface HttpMcpToolSetEndpoint {
+  readonly endpointId: string;
+  readonly label: string;
+  readonly url: string;
+  readonly bearerToken: string;
+  readonly branchId: string;
+  readonly allowedTools: string[];
+  readonly maxEvalQuota: number;
+  readonly allowRag: boolean;
+  invokeTool(call: HttpScopedMcpToolCall): Promise<HttpScopedMcpToolResult>;
+  revoke(reason?: string): Promise<void>;
+}
+
+interface MountedToolSet {
+  label: string;
+  endpointId: string;
+  token: string;
+  branchId: string;
+  maxEvalQuota: number;
+  allowRag: boolean;
+  tools: HttpMcpCustomToolDescriptor[];
+  toolsByName: Map<string, HttpMcpCustomToolDescriptor>;
+  invoke: (
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => unknown | Promise<unknown>;
+  onRevoke?: (reason?: string) => void;
+  revoked: boolean;
+}
+
+interface McpJsonRpcAdapter {
+  serverName: string;
+  listTools(): Array<{
+    name: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
+  }>;
+  invoke(toolName: string, args: unknown): Promise<unknown>;
+  describeError(err: unknown): { errorCode: string; message: string };
 }
 
 const MCP_TOOL_CATALOG: Readonly<Record<McpToolName, McpToolDescriptor>> = {
@@ -188,6 +257,7 @@ export class HttpMcpRelayServer {
   private server?: http.Server;
   private address?: HttpMcpServerAddress;
   private readonly dispatchers = new Map<string, ScopedMcpToolDispatcher>();
+  private readonly toolSets = new Map<string, MountedToolSet>();
 
   async start(opts: { host?: string; port?: number } = {}): Promise<HttpMcpServerAddress> {
     if (this.server && this.address) {
@@ -290,8 +360,121 @@ export class HttpMcpRelayServer {
     };
   }
 
+  /**
+   * Mount a generic custom toolset (e.g. Agent Mesh `team_*` collaboration tools) on the
+   * same authenticated Streamable HTTP JSON-RPC relay used by `mountDispatcher`.
+   */
+  mountToolSet(options: HttpMcpToolSetOptions): HttpMcpToolSetEndpoint {
+    if (!this.address) {
+      throw new Error('HttpMcpRelayServer must be started before mounting toolsets');
+    }
+    if (!Array.isArray(options.tools) || options.tools.length === 0) {
+      throw new Error('mountToolSet requires at least one tool descriptor');
+    }
+    const toolsByName = new Map<string, HttpMcpCustomToolDescriptor>();
+    for (const tool of options.tools) {
+      if (
+        typeof tool.name !== 'string' ||
+        tool.name.length === 0 ||
+        !/^[A-Za-z0-9._-]+$/.test(tool.name)
+      ) {
+        throw new Error(`Invalid custom MCP tool name: "${String(tool.name)}"`);
+      }
+      if (toolsByName.has(tool.name)) {
+        throw new Error(`Duplicate custom MCP tool name: "${tool.name}"`);
+      }
+      toolsByName.set(tool.name, {
+        name: tool.name,
+        description: tool.description ?? '',
+        inputSchema: tool.inputSchema ?? { type: 'object', properties: {} },
+      });
+    }
+
+    const endpointId = options.endpointId ?? `toolset-${randomUUID()}`;
+    if (this.dispatchers.has(endpointId) || this.toolSets.has(endpointId)) {
+      throw new Error(`MCP endpoint "${endpointId}" is already mounted`);
+    }
+    const token = options.token ?? randomBytes(24).toString('hex');
+    const label = options.label ?? endpointId;
+    const record: MountedToolSet = {
+      label,
+      endpointId,
+      token,
+      branchId: options.branchId ?? label,
+      maxEvalQuota: options.maxEvalQuota ?? 0,
+      allowRag: options.allowRag ?? false,
+      tools: Array.from(toolsByName.values()),
+      toolsByName,
+      invoke: options.invoke,
+      onRevoke: options.onRevoke,
+      revoked: false,
+    };
+    this.toolSets.set(endpointId, record);
+
+    const url = `${this.address.baseUrl}/mcp/${endpointId}`;
+    const allowedTools = record.tools.map((tool) => tool.name);
+
+    return {
+      endpointId,
+      label,
+      url,
+      bearerToken: token,
+      branchId: record.branchId,
+      allowedTools,
+      maxEvalQuota: record.maxEvalQuota,
+      allowRag: record.allowRag,
+      invokeTool: async (call: HttpScopedMcpToolCall): Promise<HttpScopedMcpToolResult> => {
+        const startedMs = Date.now();
+        try {
+          if (record.revoked) {
+            return {
+              ok: false,
+              errorCode: 'DISPATCH_REVOKED',
+              errorMessage: `MCP toolset endpoint revoked: ${endpointId}`,
+              durationMs: Math.max(0, Date.now() - startedMs),
+            };
+          }
+          if (!record.toolsByName.has(call.toolName)) {
+            return {
+              ok: false,
+              errorCode: 'UNKNOWN_TOOL',
+              errorMessage: `Tool "${call.toolName}" is not mounted on endpoint "${endpointId}"`,
+              durationMs: Math.max(0, Date.now() - startedMs),
+            };
+          }
+          const output = await record.invoke(call.toolName, call.arguments ?? {});
+          return {
+            ok: true,
+            output,
+            textSummary: typeof output === 'string' ? output : JSON.stringify(output),
+            durationMs: Math.max(0, Date.now() - startedMs),
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            errorCode: 'EXECUTION_ERROR',
+            errorMessage: err instanceof Error ? err.message : String(err),
+            durationMs: Math.max(0, Date.now() - startedMs),
+          };
+        }
+      },
+      revoke: async (reason?: string): Promise<void> => {
+        if (record.revoked) return;
+        record.revoked = true;
+        try {
+          record.onRevoke?.(reason);
+        } catch {
+          // Ignore revoke listener failures.
+        }
+        this.unmount(endpointId);
+      },
+    };
+  }
+
   unmount(endpointId: string): boolean {
-    return this.dispatchers.delete(endpointId);
+    const removedDispatcher = this.dispatchers.delete(endpointId);
+    const removedToolSet = this.toolSets.delete(endpointId);
+    return removedDispatcher || removedToolSet;
   }
 
   getActiveEndpointCount(): number {
@@ -300,11 +483,17 @@ export class HttpMcpRelayServer {
         this.dispatchers.delete(id);
       }
     }
-    return this.dispatchers.size;
+    for (const [id, record] of this.toolSets.entries()) {
+      if (record.revoked) {
+        this.toolSets.delete(id);
+      }
+    }
+    return this.dispatchers.size + this.toolSets.size;
   }
 
   async close(): Promise<void> {
     this.dispatchers.clear();
+    this.toolSets.clear();
     const server = this.server;
     this.server = undefined;
     this.address = undefined;
@@ -354,20 +543,28 @@ export class HttpMcpRelayServer {
 
     const endpointId = decodeURIComponent(mcpMatch[1]!);
     const dispatcher = this.dispatchers.get(endpointId);
-    if (!dispatcher) {
+    const toolSet = dispatcher ? undefined : this.toolSets.get(endpointId);
+    if (!dispatcher && !toolSet) {
       sendJson(res, 404, { error: `Unknown or unmounted MCP endpoint: ${endpointId}` });
       return;
     }
 
-    if (dispatcher.isRevoked()) {
-      this.dispatchers.delete(endpointId);
+    if (dispatcher) {
+      if (dispatcher.isRevoked()) {
+        this.dispatchers.delete(endpointId);
+        sendJson(res, 401, { error: `MCP endpoint revoked: ${endpointId}` });
+        return;
+      }
+    } else if (toolSet?.revoked) {
+      this.toolSets.delete(endpointId);
       sendJson(res, 401, { error: `MCP endpoint revoked: ${endpointId}` });
       return;
     }
 
+    const expectedToken = dispatcher ? dispatcher.token : (toolSet as MountedToolSet).token;
     const authHeader = req.headers.authorization;
     const bearerMatch = typeof authHeader === 'string' ? /^Bearer\s+(.+)$/i.exec(authHeader) : null;
-    if (!bearerMatch?.[1] || !constantTimeTokenMatch(bearerMatch[1].trim(), dispatcher.token)) {
+    if (!bearerMatch?.[1] || !constantTimeTokenMatch(bearerMatch[1].trim(), expectedToken)) {
       sendJson(res, 401, { error: 'Unauthorized: missing or invalid Bearer token' });
       return;
     }
@@ -418,7 +615,10 @@ export class HttpMcpRelayServer {
     }
 
     try {
-      const result = await this.dispatchJsonRpcMethod(dispatcher, rpcMethod, rpcReq.params);
+      const adapter = dispatcher
+        ? this.buildDispatcherAdapter(dispatcher)
+        : this.buildToolSetAdapter(toolSet as MountedToolSet);
+      const result = await this.dispatchJsonRpcMethod(adapter, rpcMethod, rpcReq.params);
       sendJson(res, 200, {
         jsonrpc: '2.0',
         id: rpcId,
@@ -442,8 +642,58 @@ export class HttpMcpRelayServer {
     }
   }
 
+  private buildDispatcherAdapter(dispatcher: ScopedMcpToolDispatcher): McpJsonRpcAdapter {
+    return {
+      serverName: 'multiops-ascend-mcp-relay',
+      listTools: () => {
+        const endpoint = dispatcher.getEndpoint();
+        return endpoint.allowedTools
+          .filter((name): name is McpToolName => name in MCP_TOOL_CATALOG)
+          .map((name) => MCP_TOOL_CATALOG[name]);
+      },
+      invoke: (toolName, args) => dispatcher.invoke(toolName, args),
+      describeError: (err) => {
+        const errorCode =
+          err instanceof McpRelayError
+            ? err.code
+            : err instanceof BudgetExhaustedError
+              ? 'GLOBAL_BUDGET_EXHAUSTED'
+              : 'EXECUTION_ERROR';
+        return { errorCode, message: err instanceof Error ? err.message : String(err) };
+      },
+    };
+  }
+
+  private buildToolSetAdapter(record: MountedToolSet): McpJsonRpcAdapter {
+    const safeLabel = record.label.replace(/[^A-Za-z0-9_-]+/g, '-');
+    return {
+      serverName: `multiops-${safeLabel}`,
+      listTools: () =>
+        record.tools.map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+        })),
+      invoke: async (toolName, args) => {
+        if (!record.toolsByName.has(toolName)) {
+          throw new RpcInvalidParamsError(
+            `Unknown tool "${toolName}" on endpoint "${record.endpointId}"`,
+          );
+        }
+        if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+          throw new RpcInvalidParamsError('tools/call requires object params.arguments');
+        }
+        return record.invoke(toolName, args as Record<string, unknown>);
+      },
+      describeError: (err) => ({
+        errorCode: 'EXECUTION_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      }),
+    };
+  }
+
   private async dispatchJsonRpcMethod(
-    dispatcher: ScopedMcpToolDispatcher,
+    adapter: McpJsonRpcAdapter,
     method: string,
     params: unknown,
   ): Promise<unknown> {
@@ -457,7 +707,7 @@ export class HttpMcpRelayServer {
             },
           },
           serverInfo: {
-            name: 'multiops-ascend-mcp-relay',
+            name: adapter.serverName,
             version: '0.1.0',
           },
         };
@@ -466,11 +716,7 @@ export class HttpMcpRelayServer {
         return {};
       }
       case 'tools/list': {
-        const endpoint = dispatcher.getEndpoint();
-        const tools = endpoint.allowedTools
-          .filter((name): name is McpToolName => name in MCP_TOOL_CATALOG)
-          .map((name) => MCP_TOOL_CATALOG[name]);
-        return { tools };
+        return { tools: adapter.listTools() };
       }
       case 'tools/call': {
         if (typeof params !== 'object' || params === null || Array.isArray(params)) {
@@ -484,7 +730,7 @@ export class HttpMcpRelayServer {
         const toolArgs = paramsObj.arguments ?? {};
 
         try {
-          const output = await dispatcher.invoke(toolName, toolArgs);
+          const output = await adapter.invoke(toolName, toolArgs);
           return {
             content: [
               {
@@ -496,13 +742,10 @@ export class HttpMcpRelayServer {
             isError: false,
           };
         } catch (err) {
-          const errorCode =
-            err instanceof McpRelayError
-              ? err.code
-              : err instanceof BudgetExhaustedError
-                ? 'GLOBAL_BUDGET_EXHAUSTED'
-                : 'EXECUTION_ERROR';
-          const message = err instanceof Error ? err.message : String(err);
+          if (err instanceof RpcMethodNotFoundError || err instanceof RpcInvalidParamsError) {
+            throw err;
+          }
+          const { errorCode, message } = adapter.describeError(err);
           return {
             content: [
               {

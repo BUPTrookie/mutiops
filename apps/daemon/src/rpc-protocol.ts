@@ -47,6 +47,14 @@ import {
   TensorSpecSchema,
   WorkflowEventEnvelopeSchema,
   BestCandidatePointerSchema,
+  MeshChannelSchema,
+  MeshDeliverySchema,
+  MeshEventSchema,
+  MeshMessageRefSchema,
+  MeshMessageSchema,
+  MeshRouterConfigSchema,
+  ProjectExecutionModeSchema,
+  ProjectMemberSchema,
 } from '@multiops/contracts';
 import {
   Stage1ConfirmOverridesSchema,
@@ -155,6 +163,15 @@ export const RPC_METHODS = {
   COORDINATOR_LIST_BRIEFINGS: 'coordinator.listBriefings',
   COORDINATOR_REQUEST_BRIEFING: 'coordinator.requestBriefing',
 
+  // Agent Mesh (project-level multi-agent collaborative workspace)
+  MESH_SNAPSHOT: 'mesh.snapshot',
+  MESH_ROSTER: 'mesh.roster',
+  MESH_POST: 'mesh.post',
+  MESH_MEMBER_SPAWN: 'mesh.member.spawn',
+  MESH_MEMBER_STOP: 'mesh.member.stop',
+  MESH_PAUSE: 'mesh.pause',
+  MESH_RESUME: 'mesh.resume',
+
   // Real-time WS subscriptions
   SUBSCRIBE_TASK: 'subscribe.task',
   UNSUBSCRIBE_TASK: 'unsubscribe.task',
@@ -171,6 +188,7 @@ export const NOTIFICATION_METHODS = {
   COORDINATOR_BRIEFING: 'event.coordinator_briefing',
   EVENT_AGENT_MESSAGE: 'event.agent_message',
   EVENT_COLLABORATION: 'event.collaboration',
+  EVENT_MESH: 'event.mesh',
 } as const;
 
 export type NotificationMethod =
@@ -477,6 +495,8 @@ export const TaskCreateParamsSchema = z.object({
   kernelLanguage: z.string().min(1).optional(),
   kernelLanguageOptions: z.record(z.unknown()).optional(),
   competitorBaselines: z.array(BaselineDeclarationSchema).optional(),
+  /** Execution architecture; daemon defaults new tasks to `mesh` when omitted. */
+  executionMode: ProjectExecutionModeSchema.optional(),
 });
 export const TaskCreateResultSchema = z.object({
   taskId: z.string().min(1),
@@ -1525,6 +1545,106 @@ export type EventCollaborationNotificationParams = z.infer<
   typeof EventCollaborationNotificationSchema
 >['params'];
 
+// ---------------------------------------------------------------------------
+// Agent Mesh RPC contracts
+// ---------------------------------------------------------------------------
+
+export const MeshProjectParamsSchema = z.object({
+  projectId: z.string().min(1),
+});
+
+export const MeshSnapshotParamsSchema = MeshProjectParamsSchema.extend({
+  afterSeq: z.number().int().nonnegative().optional(),
+  limit: z.number().int().positive().max(500).optional(),
+});
+export const MeshSnapshotResultSchema = z.object({
+  projectId: z.string().min(1),
+  routerState: MeshRouterConfigSchema,
+  members: z.array(ProjectMemberSchema),
+  messages: z.array(MeshMessageSchema),
+  nextSeq: z.number().int().nonnegative(),
+});
+
+export const MeshRosterParamsSchema = MeshProjectParamsSchema;
+export const MeshRosterResultSchema = z.object({
+  projectId: z.string().min(1),
+  members: z.array(ProjectMemberSchema),
+});
+
+export const MeshPostParamsSchema = MeshProjectParamsSchema.extend({
+  /** Defaults to the human `user` when omitted. */
+  fromAgentId: z.string().min(1).optional(),
+  channel: MeshChannelSchema.default('board'),
+  body: z.string().min(1),
+  subject: z.string().min(1).optional(),
+  to: z.array(z.string().min(1)).optional(),
+  refs: z.array(MeshMessageRefSchema).optional(),
+  replyToMessageId: z.string().min(1).optional(),
+  requiresHumanReply: z.boolean().optional(),
+});
+export const MeshPostResultSchema = z.object({
+  message: MeshMessageSchema,
+  deliveries: z.array(MeshDeliverySchema),
+});
+
+export const MeshMemberSpawnParamsSchema = MeshProjectParamsSchema.extend({
+  agentId: z.string().min(1),
+  displayName: z.string().min(1).optional(),
+  roleSummary: z.string().min(1),
+  harnessPresetId: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  reasoningEffort: z.string().min(1).optional(),
+  branchId: z.string().min(1).optional(),
+  brief: z.string().min(1),
+  parentAgentId: z.string().min(1).optional(),
+  /** Member or `'user'` performing the spawn; non-user actors must have `canSpawn`. */
+  actorAgentId: z.string().min(1).optional(),
+  permissions: z
+    .object({
+      canSpawn: z.boolean().optional(),
+      canFreezeSpec: z.boolean().optional(),
+      canDeliver: z.boolean().optional(),
+    })
+    .optional(),
+});
+export const MeshMemberSpawnResultSchema = z.object({
+  member: ProjectMemberSchema,
+  message: MeshMessageSchema.optional(),
+});
+
+export const MeshMemberStopParamsSchema = MeshProjectParamsSchema.extend({
+  agentId: z.string().min(1),
+  reason: z.string().min(1).optional(),
+  actorAgentId: z.string().min(1).optional(),
+});
+export const MeshMemberStopResultSchema = z.object({
+  member: ProjectMemberSchema,
+});
+
+export const MeshPauseParamsSchema = MeshProjectParamsSchema.extend({
+  reason: z.string().min(1).optional(),
+});
+export const MeshPauseResultSchema = z.object({
+  projectId: z.string().min(1),
+  routerState: MeshRouterConfigSchema,
+});
+
+export const MeshResumeParamsSchema = MeshProjectParamsSchema;
+export const MeshResumeResultSchema = z.object({
+  projectId: z.string().min(1),
+  routerState: MeshRouterConfigSchema,
+});
+
+export const EventMeshNotificationSchema = z.object({
+  jsonrpc: z.literal('2.0'),
+  method: z.literal(NOTIFICATION_METHODS.EVENT_MESH),
+  params: z.object({
+    projectId: z.string().min(1),
+    event: MeshEventSchema,
+  }),
+});
+export type EventMeshNotificationParams = z.infer<typeof EventMeshNotificationSchema>['params'];
+
 export const DaemonNotificationSchema = z.discriminatedUnion('method', [
   EventWorkflowNotificationSchema,
   EventSessionNotificationSchema,
@@ -1534,6 +1654,7 @@ export const DaemonNotificationSchema = z.discriminatedUnion('method', [
   EventCoordinatorBriefingNotificationSchema,
   EventAgentMessageNotificationSchema,
   EventCollaborationNotificationSchema,
+  EventMeshNotificationSchema,
 ]);
 
 export type DaemonNotification = z.infer<typeof DaemonNotificationSchema>;
@@ -1754,6 +1875,34 @@ export interface RpcMethodSchemaMap {
   'coordinator.requestBriefing': {
     params: typeof CoordinatorRequestBriefingParamsSchema;
     result: typeof CoordinatorRequestBriefingResultSchema;
+  };
+  'mesh.snapshot': {
+    params: typeof MeshSnapshotParamsSchema;
+    result: typeof MeshSnapshotResultSchema;
+  };
+  'mesh.roster': {
+    params: typeof MeshRosterParamsSchema;
+    result: typeof MeshRosterResultSchema;
+  };
+  'mesh.post': {
+    params: typeof MeshPostParamsSchema;
+    result: typeof MeshPostResultSchema;
+  };
+  'mesh.member.spawn': {
+    params: typeof MeshMemberSpawnParamsSchema;
+    result: typeof MeshMemberSpawnResultSchema;
+  };
+  'mesh.member.stop': {
+    params: typeof MeshMemberStopParamsSchema;
+    result: typeof MeshMemberStopResultSchema;
+  };
+  'mesh.pause': {
+    params: typeof MeshPauseParamsSchema;
+    result: typeof MeshPauseResultSchema;
+  };
+  'mesh.resume': {
+    params: typeof MeshResumeParamsSchema;
+    result: typeof MeshResumeResultSchema;
   };
   'subscribe.task': {
     params: typeof SubscribeTaskParamsSchema;
@@ -1977,6 +2126,34 @@ export const RPC_METHOD_SCHEMAS: RpcMethodSchemaMap = {
   [RPC_METHODS.COORDINATOR_REQUEST_BRIEFING]: {
     params: CoordinatorRequestBriefingParamsSchema,
     result: CoordinatorRequestBriefingResultSchema,
+  },
+  [RPC_METHODS.MESH_SNAPSHOT]: {
+    params: MeshSnapshotParamsSchema,
+    result: MeshSnapshotResultSchema,
+  },
+  [RPC_METHODS.MESH_ROSTER]: {
+    params: MeshRosterParamsSchema,
+    result: MeshRosterResultSchema,
+  },
+  [RPC_METHODS.MESH_POST]: {
+    params: MeshPostParamsSchema,
+    result: MeshPostResultSchema,
+  },
+  [RPC_METHODS.MESH_MEMBER_SPAWN]: {
+    params: MeshMemberSpawnParamsSchema,
+    result: MeshMemberSpawnResultSchema,
+  },
+  [RPC_METHODS.MESH_MEMBER_STOP]: {
+    params: MeshMemberStopParamsSchema,
+    result: MeshMemberStopResultSchema,
+  },
+  [RPC_METHODS.MESH_PAUSE]: {
+    params: MeshPauseParamsSchema,
+    result: MeshPauseResultSchema,
+  },
+  [RPC_METHODS.MESH_RESUME]: {
+    params: MeshResumeParamsSchema,
+    result: MeshResumeResultSchema,
   },
   [RPC_METHODS.SUBSCRIBE_TASK]: {
     params: SubscribeTaskParamsSchema,

@@ -1,0 +1,368 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  createDefaultMeshMembers,
+  ProjectAgentMesh,
+} from '@multiops/agent-mesh';
+import type {
+  MeshEvent,
+  ProjectMember,
+  RoleHarnessBinding,
+  TaskMeta,
+} from '@multiops/contracts';
+import type { AgentHarnessInstance, AgentHarnessRegistry } from '@multiops/stage2-spi';
+import type { HttpMcpRelayServer } from '@multiops/ascend-toolchain';
+import {
+  MeshNotFoundError,
+  MeshStore,
+  MeshStoreError,
+  MeshUnavailableError,
+  MeshValidationError,
+  type TaskWorkspaceManager,
+} from '@multiops/workspace-manager';
+
+export interface DaemonMeshServiceOptions {
+  workspaceManager: TaskWorkspaceManager;
+  harnessRegistry: AgentHarnessRegistry;
+  mcpRelayServer: HttpMcpRelayServer;
+  getDaemonUrl?: () => string | undefined;
+  onEvent?: (projectId: string, event: MeshEvent) => void;
+}
+
+function roleForAgent(agentId: string): string {
+  if (agentId === 'coordinator') return 'coordinator';
+  if (agentId === 'spec' || agentId.startsWith('spec-')) return 'stage1_design';
+  if (agentId.startsWith('verifier')) return 'stage3_verify';
+  return 'stage2_subagent';
+}
+
+function mapMeshHttpError(err: unknown): { status: number; message: string } {
+  if (err instanceof MeshStoreError) {
+    const statusByCode: Record<MeshStoreError['code'], number> = {
+      VALIDATION: 400,
+      NOT_FOUND: 404,
+      FORBIDDEN: 403,
+      CONFLICT: 409,
+      UNAVAILABLE: 503,
+      CORRUPTED: 500,
+    };
+    return { status: statusByCode[err.code], message: err.message };
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  if (message.startsWith('FORBIDDEN')) return { status: 403, message };
+  if (message.startsWith('Invalid arguments')) return { status: 400, message };
+  if (message.startsWith('Unknown team tool')) return { status: 400, message };
+  if (message.startsWith('Unknown mesh member')) return { status: 404, message };
+  if (message.includes('is stopped and cannot call')) return { status: 403, message };
+  return { status: 500, message };
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = 1_048_576): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    total += buffer.length;
+    if (total > maxBytes) {
+      throw new MeshValidationError('Request body too large');
+    }
+    chunks.push(buffer);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (raw.length === 0) return {};
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new MeshValidationError('Malformed JSON body');
+  }
+}
+
+function setTeamApiCors(res: ServerResponse): void {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-MultiOps-Agent-Id');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+}
+
+function sendTeamJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.writableEnded) return;
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(JSON.stringify(body));
+}
+
+function pickDefined(
+  record: Record<string, unknown>,
+  keys: readonly string[],
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (record[key] !== undefined) out[key] = record[key];
+  }
+  return out;
+}
+
+function mapTeamAction(
+  action: string,
+  record: Record<string, unknown>,
+): { tool: string; args: Record<string, unknown> } | undefined {
+  switch (action) {
+    case 'roster':
+      return { tool: 'team_roster', args: {} };
+    case 'post':
+      return {
+        tool: 'team_post',
+        args: pickDefined(record, ['body', 'subject', 'refs', 'replyToMessageId']),
+      };
+    case 'send':
+      return {
+        tool: 'team_send',
+        args: pickDefined(record, ['to', 'body', 'subject', 'refs', 'replyToMessageId']),
+      };
+    case 'read':
+      return { tool: 'team_read', args: pickDefined(record, ['scope', 'afterSeq', 'limit']) };
+    case 'status':
+      return { tool: 'team_status', args: pickDefined(record, ['statusLine']) };
+    case 'ask-human':
+    case 'ask_human':
+    case 'askHuman':
+      return { tool: 'team_ask_human', args: pickDefined(record, ['question', 'options']) };
+    case 'spawn':
+      return {
+        tool: 'team_spawn',
+        args: pickDefined(record, [
+          'agentId',
+          'displayName',
+          'roleSummary',
+          'harnessPresetId',
+          'model',
+          'reasoningEffort',
+          'branchId',
+          'brief',
+        ]),
+      };
+    case 'stop':
+      return { tool: 'team_stop', args: pickDefined(record, ['agentId', 'reason']) };
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Hosts every project's `ProjectAgentMesh` inside the daemon and exposes the single
+ * `/team-api/:projectId` HTTP endpoint used by the `multiops team` CLI fallback (Bearer token
+ * per agent -> `team_*` tool dispatch).
+ */
+export class DaemonMeshService {
+  private readonly workspaceManager: TaskWorkspaceManager;
+  private readonly harnessRegistry: AgentHarnessRegistry;
+  private readonly mcpRelayServer: HttpMcpRelayServer;
+  private readonly getDaemonUrl?: () => string | undefined;
+  private readonly onEvent?: (projectId: string, event: MeshEvent) => void;
+  private readonly meshes = new Map<string, Promise<ProjectAgentMesh>>();
+  private closed = false;
+
+  constructor(options: DaemonMeshServiceOptions) {
+    this.workspaceManager = options.workspaceManager;
+    this.harnessRegistry = options.harnessRegistry;
+    this.mcpRelayServer = options.mcpRelayServer;
+    this.getDaemonUrl = options.getDaemonUrl;
+    this.onEvent = options.onEvent;
+  }
+
+  /** Lazily load (and seed for mesh-mode projects) the mesh for a project. */
+  getMesh(projectId: string): Promise<ProjectAgentMesh> {
+    if (this.closed) {
+      return Promise.reject(new MeshUnavailableError('Daemon mesh service is closed'));
+    }
+    if (!projectId || /[\\/:*?"<>|]/.test(projectId) || projectId === '.' || projectId === '..') {
+      return Promise.reject(new MeshValidationError(`Invalid projectId "${projectId}"`));
+    }
+    const existing = this.meshes.get(projectId);
+    if (existing) return existing;
+    const created = this.createMesh(projectId);
+    this.meshes.set(projectId, created);
+    created.catch(() => {
+      if (this.meshes.get(projectId) === created) {
+        this.meshes.delete(projectId);
+      }
+    });
+    return created;
+  }
+
+  private async createMesh(projectId: string): Promise<ProjectAgentMesh> {
+    if (this.closed) {
+      throw new MeshUnavailableError('Daemon mesh service is closed');
+    }
+    const layout = this.workspaceManager.getLayout(projectId);
+    let meta: TaskMeta;
+    try {
+      meta = await this.workspaceManager.loadTaskMeta(projectId);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        throw new MeshNotFoundError(`Mesh project "${projectId}" not found`);
+      }
+      throw err;
+    }
+    const store = new MeshStore(layout, {
+      onEvent: (event) => {
+        this.onEvent?.(projectId, event);
+      },
+    });
+    try {
+      const roleBindings = meta.config.roleBindings;
+      const presetFor = (role: string): string | undefined =>
+        roleBindings.find((binding) => binding.role === role)?.presetId;
+      const defaultHarnessPresetId = presetFor('stage2_subagent') ?? 'claude-code';
+      const worktreePath = meta.config.workspaceDir ?? layout.taskDir;
+      if (meta.config.executionMode === 'mesh' && store.listMembers().length === 0) {
+        const defaultMembers = createDefaultMeshMembers({
+          worktreePath,
+          harnessPresetId: defaultHarnessPresetId,
+          presetByAgent: {
+            coordinator: presetFor('coordinator') ?? defaultHarnessPresetId,
+            spec: presetFor('stage1_design') ?? defaultHarnessPresetId,
+            'coder-1': presetFor('stage2_subagent') ?? defaultHarnessPresetId,
+            verifier: presetFor('stage3_verify') ?? defaultHarnessPresetId,
+          },
+        });
+        for (const member of defaultMembers) {
+          store.upsertMember(member);
+        }
+      }
+      return new ProjectAgentMesh({
+        store,
+        resolveHarness: (member) => this.resolveHarness(meta, member),
+        mcpRelay: this.mcpRelayServer,
+        daemonUrl: () => this.getDaemonUrl?.(),
+        defaultWorktreeRoot: worktreePath,
+        defaultHarnessPresetId,
+      });
+    } catch (err) {
+      store.close();
+      throw err;
+    }
+  }
+
+  private resolveHarness(meta: TaskMeta, member: ProjectMember): AgentHarnessInstance | undefined {
+    const registry = this.harnessRegistry;
+    const mappedRole = roleForAgent(member.agentId);
+    const binding: RoleHarnessBinding | undefined =
+      meta.config.roleBindings.find((item) => item.role === mappedRole) ??
+      meta.config.roleBindings.find((item) => item.role === 'stage2_subagent');
+    const candidates = [member.harnessPresetId, binding?.instanceId, binding?.presetId];
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      try {
+        const found = registry.get(candidate);
+        if (found) return found;
+      } catch {
+        // Try the next candidate.
+      }
+    }
+    for (const role of [mappedRole, 'stage2_subagent', 'coordinator']) {
+      try {
+        const found = registry.resolveForRole(role);
+        if (found) return found;
+      } catch {
+        // Try the next role.
+      }
+    }
+    try {
+      return registry.list()[0];
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Handle `POST /team-api/:projectId` for the `multiops team` CLI:
+   * Bearer agent token authenticates the caller; `{ action, ... }` maps to a `team_*` tool.
+   */
+  async handleTeamApiRequest(
+    projectId: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    setTeamApiCors(res);
+    let mesh: ProjectAgentMesh;
+    try {
+      mesh = await this.getMesh(projectId);
+    } catch (err) {
+      const mapped = mapMeshHttpError(err);
+      sendTeamJson(res, mapped.status, { ok: false, error: mapped.message });
+      return;
+    }
+
+    const authorization = req.headers.authorization;
+    const tokenMatch =
+      typeof authorization === 'string' ? /^Bearer\s+(.+)$/i.exec(authorization.trim()) : null;
+    const token = tokenMatch?.[1]?.trim() ?? '';
+    if (!token) {
+      sendTeamJson(res, 401, {
+        ok: false,
+        error: 'Missing Authorization: Bearer <agent token>',
+      });
+      return;
+    }
+    const agentId = mesh.authenticateAgentToken(token);
+    if (!agentId) {
+      sendTeamJson(res, 401, { ok: false, error: 'Invalid agent token' });
+      return;
+    }
+    const claimedHeader = req.headers['x-multiops-agent-id'];
+    const claimed = Array.isArray(claimedHeader) ? claimedHeader[0] : claimedHeader;
+    if (typeof claimed === 'string' && claimed.trim().length > 0 && claimed.trim() !== agentId) {
+      sendTeamJson(res, 403, {
+        ok: false,
+        error: `Agent token belongs to "@${agentId}", not "${claimed.trim()}"`,
+      });
+      return;
+    }
+
+    let body: unknown;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      const mapped = mapMeshHttpError(err);
+      sendTeamJson(res, mapped.status, { ok: false, error: mapped.message });
+      return;
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      sendTeamJson(res, 400, { ok: false, error: 'Request body must be a JSON object' });
+      return;
+    }
+    const record = body as Record<string, unknown>;
+    const action = typeof record.action === 'string' ? record.action.trim() : '';
+    const mapped = mapTeamAction(action, record);
+    if (!mapped) {
+      sendTeamJson(res, 400, {
+        ok: false,
+        error: `Unknown team action "${action || '(missing)'}"`,
+      });
+      return;
+    }
+
+    try {
+      const result = await mesh.invokeTool(agentId, mapped.tool, mapped.args);
+      sendTeamJson(res, 200, { ok: true, action, result });
+    } catch (err) {
+      const mappedError = mapMeshHttpError(err);
+      sendTeamJson(res, mappedError.status, { ok: false, error: mappedError.message });
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    const pending = Array.from(this.meshes.values());
+    this.meshes.clear();
+    for (const promise of pending) {
+      try {
+        const mesh = await promise;
+        mesh.close();
+      } catch {
+        // Ignore meshes that failed to load.
+      }
+    }
+  }
+}

@@ -1,9 +1,9 @@
 # 实施进度（按模块）— 可扩展内核语言（TileLang 优先）+ 竞品基线
 
-> 最后更新：2026-12-21 15:47（每完成一个模块改动就追加「更新日志」并改状态，避免上下文丢失）
+> 最后更新：2026-12-21 18:03（每完成一个模块改动就追加「更新日志」并改状态，避免上下文丢失）
 > 协作约定见 `agents.md` 第四节：**每次跑完测试必须更新本文档**。
 > 方案来源：本仓库既有设计与阶段性评审记录（不复写本机绝对路径）
-> 工作范围：只改本仓库工作树，未提交（分支 `main`，HEAD = f692be9）
+> 工作范围：Phase M1 已提交到 `main`（分支 `main`）
 
 ## 状态图例
 
@@ -31,6 +31,7 @@
 | 14 | Stage 2 协作 v2 阶段 2（执行链切换） | ✅ | `packages/workflow-engine/src/{collaboration-v2-adapter.ts,host-context-factory.ts,orchestrator.ts}`、`packages/stage2-spi/src/host-context.ts`、`packages/stage2-strategies/src/leader-subagent/{strategy.ts,subagent-runner.ts,prompts.ts}`、`packages/workspace-manager/src/collaboration-store.ts` | 每个真实 Leader 派发（主简报/兄弟分支/debug 续跑/并行波次）都先 `planWave` 落 assignment+attempt+dispatch message+delivery+artifact 引用再启动 harness；Student 回合走 claim/begin → 持久化汇报产物 → `completeTurn` ack；重启按确定性 ID 幂等重放、绝不重复执行；汇报提交失败显式降级为 `unknown` 栅栏并暂停回合。question/gate/人工接管/跨轮 steer 消费见第 15 行；真实 Electron `node:sqlite` 冒烟待授权 |
 | 15 | Stage 2 协作 v2 阶段 3（question / 人工闸门 / 持久 steer 执行链） | ✅ | `packages/stage2-strategies/src/leader-subagent/{strategy.ts,subagent-runner.ts,prompts.ts}`、`packages/stage2-spi/src/host-context.ts`、`packages/workflow-engine/src/collaboration-v2-adapter.ts`、`packages/contracts/src/payloads.ts` | `needs_input` 汇报不再被当成完成回合：`submitQuestion` 落 durable question 并把派发 park 成 `waiting_reply`（Leader 目标）或 `waiting_gate`（人类目标），跳过宿主评测与 `worker_done`；Leader 用**专用**结构化回答回合（`LeaderQuestionAnswerTurnSchema`）认领问题、`deliverAnswerToDispatch` 幂等投递后按 `continuation+1` 在**同一 dispatch/同一 provider session** 上恢复；人类闸门只由人决议（abort → `closeParkedDispatch(cancelled)`，override → 由邮箱在决议时自己落 steering，策略不得二次注入）；持久 steer 必须精确寻址 Leader 或「分支/派发」，读取永不 ack；重启按 checkpoint `parked` 重放，不重复派发也不重复回答；daemon RPC/事件投影与 Desktop Inbox 操作入口见第 16 行。剩余缺口：真实 Electron `node:sqlite` 冒烟、实时人类协助唤醒（`assistanceResolved:true`）端到端用例 |
 | 16 | Stage 2 协作 v2 阶段 3 后段（控制面 RPC/事件投影 + Desktop Inbox 操作入口） | ✅ | `apps/daemon/src/{rpc-protocol.ts,collaboration-service.ts,server.ts}`、`packages/workflow-engine/src/collaboration-v2-adapter.ts`、`packages/stage2-strategies/src/leader-subagent/strategy.ts`、`apps/desktop/src/renderer/{App.tsx,components/AgentCommsPanel.tsx,styles.css,lib/rpc-client.ts,lib/collaboration-inbox.ts}` | 新增 4 个 RPC `task.collaboration.{interactions,answerQuestion,resolveGate,postSteering}`（Zod + superRefine：override 需非空 instruction、steering 非空且 student 目标必须给 `branchId`）；daemon 每调用复用 `CollaborationV2Adapter`（注入既有 session provider，不改写 provider）；`resolveGate` CAS/重放/离线 adopt、abort 后 dispatch 停驻由策略关闭、`pendingAssistance` 按 gateId 桥接实时等待并返回 `assistanceResolved`/广播 `EVENT_ASSISTANCE_RESOLVED`；`event.collaboration` 补齐 `params.gate`/`params.dispatch`；Desktop Inbox v2 待办卡片（问题回答、闸门 resume/override/abort、按分支 steering）与 `collaboration-inbox.ts` 纯逻辑。决策：`messageToSubagent` 保持精确分支寻址不广播；闸门绑定问题只能经 `resolveGate`；interaction 去重键 `kind:messageId??gateId??seq`；人类回答非闸门问题补 ack Leader 收件箱。缺口：真实 Electron `node:sqlite` 冒烟、`assistanceResolved:true` 端到端用例、v1 artifact 元数据投影、真实浏览器手工点击 |
+| 17 | MultiOps Agent Mesh Phase M1（核心底座 + 双通道通信 + 反应式唤醒） | ✅ | `packages/contracts/src/mesh.ts`、`packages/workspace-manager/src/mesh-store.ts`、`packages/agent-mesh/src/{defaults,tools,router,mesh,types,index}.ts`、`apps/daemon/src/{mesh-service.ts,rpc-protocol.ts,server.ts,cli.ts}` | 架构转向 Orca 式 Agent Mesh：契约、每任务 SQLite `MeshStore`、默认 4 成员班底、`team_*` 工具与 HTTP MCP 挂载、反应式唤醒路由（跳数熔断/并发上限/单成员串行合并回合/pause-resume）、daemon `mesh.*` RPC + `event.mesh` 广播 + `/team-api/:projectId` + `multiops team` CLI 兜底、新任务默认 `executionMode:'mesh'` 并播种 4 成员（`workflow` 保留兼容）；新增 20 例测试，全量 build/typecheck/test 全绿；缺口：Desktop Mesh 视图、真实 harness 端到端冒烟、旧 workflow 退役（待 M2+） |
 
 ### Stage 2 Leader ↔ Student 直接通信与结构化产物（2026-12-18）
 
@@ -156,6 +157,38 @@
   - `apps/desktop/test/collaboration-inbox.test.ts` 10→16 例（新逻辑），`tier2-ui.test.ts` 26 例断言同步更新到新 Inbox 接线。
 - **已知缺口**：真实 Electron/daemon 运行时 `node:sqlite` 冒烟仍未做；`assistanceResolved:true`（策略真实在内存中等待 `requestHumanAssistance` 时被 RPC 决议唤醒）没有 RPC 端到端用例（实时路径由策略层 fake 覆盖，RPC 用例只断言离线 `false` 分支）；v1 历史 artifact 元数据尚未批量投影到 `collab_artifacts`；未在真实浏览器手工点击 Inbox（由纯逻辑/接线断言 + build 覆盖）。
 
+## MultiOps Agent Mesh（Phase M1，2026-12-21）
+
+### 架构转向决策（用户已拍板）
+
+- 停止在旧硬编排状态机上继续叠 `coordinator.feedback / escalated_to_coordinator` 补丁；转向 Orca 式「项目内 Agent 互相看见 + 自由通信（Agent Mesh）」。
+- 默认 4 成员班底：`@coordinator`（总控）、`@spec`（规格设计）、`@coder-1`（算子实现）、`@verifier`（验收审计）；建项目与运行中均可动态增删成员。
+- 新建项目默认 `executionMode: 'mesh'` 并自动播种默认班底；旧 `executionMode: 'workflow'` 编排模式保留以兼容历史任务与既有全部测试，待 Mesh 跑稳后再退役。
+- Step 0 已先行提交 checkpoint `caa1434`（保留 12-16～12-21 全部协作 v2 改动、`.qoder/` 加入 `.gitignore`、重写 `AGENTS.md`、敏感信息清理），Phase M1 在此基础上施工。
+
+### Phase M1 实现（已提交 `main`）
+
+- **契约（`packages/contracts/src/mesh.ts`）**：`ProjectExecutionModeSchema`（`mesh | workflow`）、成员/权限/状态、公共板与定向消息（`MeshMessage` + `refs` + `hopCount` + `requiresHumanReply`）、投递 `MeshDelivery`、路由配置 `MeshRouterConfig`（`maxConcurrentAgents=4`、`maxAutoHops=16`、`paused=false`）、`MeshEvent` 判别联合（成员增删改、消息发布、唤醒排队/开始/完成、跳数熔断、暂停/恢复）；`TaskConfig.executionMode` 默认 `'workflow'` 保持既有契约兼容。
+- **持久化（`packages/workspace-manager/src/mesh-store.ts`）**：每任务 SQLite（`tasks/<taskId>/mesh/mesh.sqlite`，`node:sqlite`），显式事务 + 事务内事件缓冲（回滚丢弃）、成员 CRUD 与状态/会话持久化、消息单调 `seq`、`@mention` / `@all` / `@user` 公共板路由、定向消息校验收件人、回复继承 `hopCount+1`、投递生命周期 `pending → delivered → acked`（不隐式 ack、读操作不改状态）、路由暂停/限额与事件日志、重启恢复。
+- **`packages/agent-mesh`**：
+  - `defaults.ts`：`DEFAULT_MESH_MEMBERS` 四人班底及权限（coordinator 全权；spec 可冻结规格；coder-1 无特权；verifier 可交付），预设按角色绑定构造（coordinator/spec → `claude-code`，coder-1 → `qoder`，verifier → `workbuddy`）。
+  - `tools.ts`：8 个原生协作工具 `team_roster / team_post / team_send / team_read / team_status / team_ask_human / team_spawn / team_stop`；按 `canSpawn` 鉴权；`team_post` / `team_send` 默认使用当前回合的 outbound hop；`team_ask_human` 发 `requiresHumanReply` 定向消息并把成员置为等待。
+  - `router.ts`：`ReactiveAgentRouter` 反应式唤醒——人类消息重置 hop 并优先排队；Agent 消息达到 `maxAutoHops` 触发跳数熔断（不再唤醒目标，仅发 `@user` 系统告警并记录 `router.hop_limit_reached`）；系统消息不唤醒任何 Agent；并发上限 `maxConcurrentAgents`；单成员严格串行且运行期间的未读消息合并到下一回合；回合成功后才 ack 投递；`pauseAll` 中止运行中会话并保留未读，`resumeAll` 重扫未读继续执行；每回合注入静态身份简报 + 最新花名册 + 未读消息 + MCP 端点/环境变量（`MULTIOPS_DAEMON_URL / PROJECT_ID / AGENT_ID / AGENT_TOKEN / TEAM_MCP_URL`）。
+  - `mesh.ts`：`ProjectAgentMesh` 门面组合 store/router/toolset/每成员 Bearer token 与 HTTP MCP 端点（`mountToolSet`）；`spawnMember` 校验 agentId/brief/权限并默认分配 `mesh/<projectId>/<agentId>` 分支与 worktree；`stopMember/removeMember` 中止回合并吊销 token/端点。
+- **daemon（`apps/daemon/src/{mesh-service.ts,rpc-protocol.ts,server.ts,cli.ts}`）**：
+  - `DaemonMeshService` 按任务惰性缓存 mesh；`executionMode:'mesh'` 且成员为空时自动播种默认 4 成员；按成员 `harnessPresetId`/角色绑定/回退链解析 harness；`MeshStoreError` 统一映射 JSON-RPC 错误码（NOT_FOUND `-32001`、CONFLICT `-32002`、UNAVAILABLE `-32003`、FORBIDDEN `-32005`、INVALID_PARAMS `-32602` 等，`data.kind='mesh'`）。
+  - 新增 RPC：`mesh.snapshot / mesh.roster / mesh.post / mesh.member.spawn / mesh.member.stop / mesh.pause / mesh.resume`；事件通过 `event.mesh`（`params:{projectId,event}`）广播所有 WS 客户端。
+  - `task.create` 接受可选 `executionMode`，默认 `'mesh'`。
+  - `POST /team-api/:projectId`：按成员 Bearer token 鉴权（缺失/无效 401，`X-MultiOps-Agent-Id` 与 token 身份不符 403），JSON 体校验（400），`GET` 405（`Allow: POST, OPTIONS`），未知项目 404；动作 `roster/status/post/send/read/spawn/stop/ask-human`。
+  - `multiops team <action>` CLI 兜底（`runTeamCommand`）：通过 `MULTIOPS_DAEMON_URL / PROJECT_ID / AGENT_ID / AGENT_TOKEN` 调 `/team-api`，支持 `--json` 与人类可读输出。
+  - `HttpMcpRelayServer.mountToolSet` 通用工具集挂载（`/mcp/<endpointId>`，Bearer 鉴权，`tools/list` + `tools/call`）。
+- **测试（新增 3 个文件，共 20 例）**：
+  - `packages/workspace-manager/test/mesh-store.test.ts`（8 例）：mention 路由、成员 CRUD/事件、投递状态机与不隐式 ack、hop/回复继承、事务回滚无半写、暂停/限额、重启恢复。
+  - `packages/agent-mesh/test/agent-mesh.test.ts`（6 例）：经 HTTP MCP 工具的 4 成员端到端反应式编排（含 hop 递增、会话续接与 token 复用）、动态招募/权限/提问人工/自停、并发上限、单成员串行合并回合、`maxAutoHops` 跳数熔断与人工回复重置 hop、pause/关闭重启/resume 恢复。
+  - `apps/daemon/test/mesh-rpc.test.ts`（6 例）：MCP 挂载与 Bearer 鉴权、`task.create` 默认 mesh 播种与 `workflow` 兼容、`mesh.*` RPC 与 `event.mesh` 推送、spawn/stop 权限、`mesh.pause/resume`、`/team-api` 鉴权与错误映射、`multiops team` CLI 全动作链路。
+- **已知缺口 / 下一步（M2+）**：Desktop 端 Mesh 视图（成员花名册/公共板/消息流/暂停恢复/招募停止）尚未接入；真实 harness（claude-code/qoder/workbuddy）下 Mesh 回合端到端冒烟未跑；旧 `workflow` 编排模式暂未退役；生命周期结束后是否保留/回收 worktree 待后续决策。
+- **有意调整的测试断言（决策）**：`packages/workspace-manager/test/workspace-manager.test.ts` 的 `createSampleTaskMeta` 补上显式 `executionMode: 'workflow'`。原因：`TaskConfigSchema.executionMode` 新增默认值 `'workflow'` 以兼容历史任务，读回时会被规范化；测试原断言直接与未带该字段的原始对象 `toEqual`。不改契约默认值，补测试数据以反映规范化后的权威 meta。
+
 ## 本轮（2026-12-16）已完成的具体改动
 
 1. `mock-runner.ts`
@@ -263,6 +296,17 @@
 
 ## 验证记录
 
+- 2026-12-21 18:03 — **MultiOps Agent Mesh Phase M1 全量验证通过**：
+  - 定向：`mesh-store.test.ts` ✅ **8/8**；`agent-mesh.test.ts` ✅ **6/6**；`mesh-rpc.test.ts` ✅ **6/6**。
+  - `npm run build` ✅（`tsc -b` + desktop main + vite renderer，`assets/index-bp4agDqa.js` 442.64 kB、`index-B6xp9XzA.css` 57.16 kB，2217 modules）。
+  - `npm run typecheck` ✅（`tsc -b` + desktop main/renderer）。
+  - `npm test`：首跑 68 files / 671 tests 中 670 通过、1 失败（`workspace-manager.test.ts` 因 `executionMode` 默认值规范化导致 `toEqual` 差一字段）；补测试数据 `executionMode:'workflow'` 后该文件 ✅ 10/10，全量重跑 ✅ **68 files / 671 tests 全部通过**（新增 3 files / +20 tests）。
+  - 环境：Node v26（`node:sqlite` 打印 `ExperimentalWarning`）；真实 Electron/harness 冒烟未做。
+- 2026-12-21 17:54 — **MultiOps Agent Mesh Phase M1 定向测试通过（全量验证待跑）**：
+  - `npx vitest run packages/workspace-manager/test/mesh-store.test.ts` ✅ **8/8**。
+  - `npx vitest run packages/agent-mesh/test/agent-mesh.test.ts` ✅ **6/6**。
+  - `npx vitest run apps/daemon/test/mesh-rpc.test.ts` ✅ **6/6**。
+  - 环境：Node v26（`node:sqlite` 打印 `ExperimentalWarning`）；改动基于 `caa1434`，尚未提交。
 - 2026-12-21 15:47 — **Stage 2 协作 v2 阶段 3 后段（控制面 RPC/事件投影 + Desktop Inbox 操作入口）验证通过**：
   - `npx vitest run apps/daemon/test/collaboration-rpc.test.ts` ✅ **7/7**（新增端到端控制面用例覆盖 interactions/answerQuestion/resolveGate/postSteering + CAS/重放/事件补齐，旧 daemon 回退用例扩展四个新 RPC `-32003`）。
   - `npx vitest run packages/workflow-engine/test/collaboration-v2-interactions.test.ts` ✅ **10/10**（含 `postSteering` 重放 `targetRole` 推导修复后回归）。
@@ -341,6 +385,10 @@
 6. 补测试（计划 §验证 2 剩余清单：python worker/benchmark/paired 脚本生成、证据协议、基线存储）。
 
 ## 更新日志
+
+- 2026-12-21 18:03 — **Phase M1 全量验证通过并提交 `main`**：`npm run build` ✅、`npm run typecheck` ✅、`npm test` ✅ **68 files / 671 tests 全部通过**（新增 20 例）。首跑唯一失败为 `workspace-manager.test.ts` 严格 `toEqual` 未包含 `TaskConfigSchema.executionMode` 新默认值 `'workflow'`，已在 `createSampleTaskMeta` 补显式 `executionMode:'workflow'`（保留契约默认值，决策记录于 Mesh 章节）；重跑该文件 10/10 后全量重跑全绿。未 `git push`。下一步：M2（Desktop Mesh 视图、真实 harness 冒烟、旧 workflow 退役评估）。
+
+- 2026-12-21 17:54 — **架构转向 MultiOps Agent Mesh，完成 Phase M1 核心底座**（基于 Step 0 checkpoint `caa1434`，未 commit）。决策：停止在旧硬编排状态机上叠补丁，新建项目默认 `executionMode:'mesh'` 并播种 4 成员班底（coordinator/spec/coder-1/verifier），`workflow` 保留兼容历史任务。新增：`packages/contracts/src/mesh.ts`（成员/消息/投递/路由/事件契约）、`packages/workspace-manager/src/mesh-store.ts`（每任务 SQLite，事务回滚无半写、显式 ack、重启恢复）、`packages/agent-mesh`（默认班底、8 个 `team_*` 工具、`ReactiveAgentRouter` 反应式唤醒含 hop 熔断/并发上限/单成员串行合并回合/pause-resume、`ProjectAgentMesh` 门面与 per-member HTTP MCP 端点）、daemon `DaemonMeshService` + `mesh.*` RPC + `event.mesh` + `/team-api/:projectId` + `multiops team` CLI 兜底、`HttpMcpRelayServer.mountToolSet`、harness envelope `envOverrides`。测试：`mesh-store.test.ts` 8 例、`agent-mesh.test.ts` 6 例、`mesh-rpc.test.ts` 6 例，定向全绿（20/20）；全量 build/typecheck/test 待跑。下一步：全量验证、Desktop Mesh 视图、真实 harness 冒烟、旧 workflow 退役。
 
 - 2026-12-21 15:47 — 完成 **Stage 2 协作 v2 阶段 3 后段：控制面 RPC/事件投影 + Desktop Inbox 操作入口**（未 commit，保留全部前序未提交改动）。daemon：新增 `task.collaboration.{interactions,answerQuestion,resolveGate,postSteering}` 四个 RPC（Zod + superRefine），`controlPlaneAdapter` 每调用复用 `CollaborationV2Adapter` 并转发既有 session provider；`answerQuestion` 拒绝闸门绑定问题（CONFLICT 提示用 `resolveGate`），人类回答非闸门绑定问题时适配器补 ack Leader 收件箱；`resolveGate` 支持 `expectedVersion` CAS、override 落 Leader steering、abort 写 status 消息并保持 dispatch 停驻、人类问题投递按决议 ack/cancel、离线返回 `already_resolved` 重放，`pendingAssistance`（key=gateId）命中时唤醒实时等待并返回 `assistanceResolved`/广播 `EVENT_ASSISTANCE_RESOLVED`；`postSteering` 精确寻址（student 必须 branchId、绝不广播）并修复适配器重放 `targetRole` 由 `existing.to.kind` 推导；`event.collaboration` 补齐 `params.gate`/`params.dispatch`。Desktop：`collaboration-inbox.ts` 新增 interaction 合并/去重排序/过滤、闸门快照合并、待办筛选、闸门绑定问题识别、事件相关性、三个写请求构造；`rpc-client` 加四个 typed 方法；`AgentCommsPanel`/`App` 加待办操作卡片与表单（问题回答、闸门 resume/override/abort、按分支 steering）；`tier2-ui` 断言同步更新。决策：`messageToSubagent` 保持精确分支寻址不广播；闸门绑定问题只能经 `resolveGate`；interaction 去重键 `kind:messageId??gateId??seq`；RPC 回答/决议不直接 resume/settle；每调用适配器必须注入现有 session providers。测试：daemon `collaboration-rpc` 新增端到端大用例（6→7）+ 回退用例扩四方法，engine interactions 保持 10/10，desktop collaboration-inbox 10→16、tier2-ui 26。验证：定向 ✅；`npm run typecheck` ✅；`npm run build` ✅（renderer `index-CE3mHOCN.js`）；`npm test` 65 files / 646 tests 中 643 通过、3 例并行负载超时（daemon benchmark/anomaly_alert、stage3-verify RAG），单跑两文件 ✅ 27/27，判定为负载偶发而非回归。下一步：真实 Electron/daemon `node:sqlite` 冒烟、live `assistanceResolved:true` 端到端用例、v1 artifact 元数据投影、真实浏览器手工点击 Inbox。关键文件：`apps/daemon/src/{rpc-protocol.ts,collaboration-service.ts,server.ts}`、`packages/workflow-engine/src/collaboration-v2-adapter.ts`、`packages/workflow-engine/test/collaboration-v2-interactions.test.ts`、`apps/daemon/test/collaboration-rpc.test.ts`、`apps/desktop/src/renderer/{App.tsx,components/AgentCommsPanel.tsx,styles.css,lib/rpc-client.ts,lib/collaboration-inbox.ts}`、`apps/desktop/test/{collaboration-inbox.test.ts,tier2-ui.test.ts}`。
 

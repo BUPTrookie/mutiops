@@ -67,6 +67,10 @@ export class TaskWorkspaceLayout {
   readonly collaborationDbFile: string;
   /** Controlled root directory for collaboration artifacts (v2 blobs and legacy files). */
   readonly collaborationArtifactsDir: string;
+  /** Agent Mesh project directory (`mesh`). */
+  readonly meshDir: string;
+  /** Per-project SQLite database for Agent Mesh roster, messages, deliveries and events. */
+  readonly meshDbFile: string;
 
   constructor(baseDir: string, taskId: string) {
     assertSafeIdentifier(taskId, 'taskId');
@@ -90,6 +94,8 @@ export class TaskWorkspaceLayout {
     this.collaborationDir = path.join(this.stage2Dir, 'collaboration');
     this.collaborationDbFile = path.join(this.collaborationDir, 'collaboration.sqlite');
     this.collaborationArtifactsDir = path.join(this.collaborationDir, 'artifacts');
+    this.meshDir = path.join(this.taskDir, 'mesh');
+    this.meshDbFile = path.join(this.meshDir, 'mesh.sqlite');
   }
 
   /** Return the Stage 3 clean-build directory path for a given verification attempt (>= 1). */

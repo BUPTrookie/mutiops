@@ -35,6 +35,9 @@
       "path": "./packages/workflow-engine"
     },
     {
+      "path": "./packages/agent-mesh"
+    },
+    {
       "path": "./apps/daemon"
     }
   ]

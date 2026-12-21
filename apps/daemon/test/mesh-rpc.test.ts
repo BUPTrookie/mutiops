@@ -1,0 +1,1275 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  MeshDelivery,
+  MeshEvent,
+  MeshMessage,
+  MeshRouterConfig,
+  ProjectMember,
+} from '@multiops/contracts';
+import type {
+  AgentExecutionResult,
+  AgentHarnessInstance,
+  AgentHarnessRegistry,
+  AgentSessionHandle,
+  AgentTaskEnvelope,
+  HarnessCapabilities,
+} from '@multiops/stage2-spi';
+import { afterEach, describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
+import {
+  JSON_RPC_ERROR_CODES,
+  NOTIFICATION_METHODS,
+  RPC_METHODS,
+  getDefaultDaemonConfig,
+  runTeamCommand,
+  startDaemonServer,
+  type DaemonListenAddress,
+  type DaemonNotification,
+  type MultiOpsDaemonServer,
+  type TeamCliContext,
+} from '../src/index.js';
+
+const cleanup: string[] = [];
+const servers: Array<{ close(): Promise<void> }> = [];
+const clients: Array<{ close(): Promise<void> }> = [];
+
+afterEach(async () => {
+  for (const client of clients.splice(0)) await client.close().catch(() => undefined);
+  for (const server of servers.splice(0)) await server.close().catch(() => undefined);
+  for (const dir of cleanup.splice(0)) {
+    await fs
+      .rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+      .catch(() => undefined);
+  }
+});
+
+class RpcCallError extends Error {
+  readonly code: number;
+  readonly data?: unknown;
+
+  constructor(error: { code: number; message: string; data?: unknown }) {
+    super(error.message);
+    this.name = 'RpcCallError';
+    this.code = error.code;
+    this.data = error.data;
+  }
+}
+
+interface WsRpcClient {
+  call<T>(method: string, params?: unknown): Promise<T>;
+  notifications: DaemonNotification[];
+  close: () => Promise<void>;
+}
+
+async function wsClient(wsUrl: string): Promise<WsRpcClient> {
+  const ws = new WebSocket(wsUrl);
+  await new Promise<void>((resolve, reject) => {
+    ws.once('open', () => resolve());
+    ws.once('error', reject);
+  });
+  let nextId = 1;
+  const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  const notifications: DaemonNotification[] = [];
+  ws.on('message', (data) => {
+    const raw = JSON.parse(data.toString()) as Record<string, unknown>;
+    if (typeof raw.id === 'number') {
+      const entry = pending.get(raw.id);
+      pending.delete(raw.id);
+      if (raw.error) {
+        const error = raw.error as { code: number; message: string; data?: unknown };
+        entry?.reject(new RpcCallError(error));
+      } else {
+        entry?.resolve(raw.result);
+      }
+    } else if (typeof raw.method === 'string') {
+      notifications.push(raw as unknown as DaemonNotification);
+    }
+  });
+  return {
+    call: <T>(method: string, params?: unknown): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const id = nextId++;
+        pending.set(id, { resolve: (v) => resolve(v as T), reject });
+        ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+      }),
+    notifications,
+    close: async () => {
+      ws.close();
+    },
+  };
+}
+
+async function expectRpcError(
+  promise: Promise<unknown>,
+  expected: { code: number; data?: Record<string, unknown> },
+): Promise<RpcCallError> {
+  try {
+    await promise;
+  } catch (err) {
+    expect(err).toBeInstanceOf(RpcCallError);
+    const rpcErr = err as RpcCallError;
+    expect(rpcErr.code).toBe(expected.code);
+    if (expected.data) {
+      expect(rpcErr.data).toMatchObject(expected.data);
+    }
+    return rpcErr;
+  }
+  throw new Error('Expected an RPC error but the call succeeded');
+}
+
+interface HarnessTurnContext {
+  agentId: string;
+  agentCallIndex: number;
+}
+
+type DaemonHarnessHandler = (
+  envelope: AgentTaskEnvelope,
+  context: HarnessTurnContext,
+) => AgentExecutionResult | Promise<AgentExecutionResult>;
+
+class ScriptedDaemonHarness implements AgentHarnessInstance {
+  readonly instanceId = 'mesh-rpc-mock-harness';
+  readonly presetId = 'claude-code';
+  readonly protocolDriver = 'stream-json' as const;
+  readonly calls: AgentTaskEnvelope[] = [];
+  readonly callsByAgent = new Map<string, AgentTaskEnvelope[]>();
+
+  constructor(private readonly handler?: DaemonHarnessHandler) {}
+
+  getCapabilities(): HarnessCapabilities {
+    return {
+      supportsSessionResume: true,
+      supportsActiveSteering: false,
+      supportsStructuredOutput: false,
+      supportsMcpInjection: true,
+      supportsToolApprovalHooks: false,
+      maxContextTokens: 128000,
+    };
+  }
+
+  async healthCheck() {
+    return { ok: true, version: 'mock' };
+  }
+
+  async execute<T = unknown>(envelope: AgentTaskEnvelope): Promise<AgentSessionHandle<T>> {
+    const agentId = envelope.envOverrides?.MULTIOPS_AGENT_ID ?? 'unknown';
+    this.calls.push(envelope);
+    const agentCalls = this.callsByAgent.get(agentId) ?? [];
+    agentCalls.push(envelope);
+    this.callsByAgent.set(agentId, agentCalls);
+    const agentCallIndex = agentCalls.length;
+
+    let settleResult!: (result: AgentExecutionResult) => void;
+    const resultPromise = new Promise<AgentExecutionResult>((resolve) => {
+      settleResult = resolve;
+    });
+    let settled = false;
+    const finish = (result: AgentExecutionResult): void => {
+      if (settled) return;
+      settled = true;
+      settleResult(result);
+    };
+    const abortWith = (reason: string): void => {
+      finish({ status: 'interrupted', outputText: '', errorMessage: reason || 'aborted' });
+    };
+
+    if (envelope.abortSignal.aborted) {
+      abortWith('aborted-before-start');
+    } else {
+      envelope.abortSignal.addEventListener(
+        'abort',
+        () => abortWith(String(envelope.abortSignal.reason ?? 'aborted')),
+        { once: true },
+      );
+      Promise.resolve()
+        .then(() => {
+          if (this.handler) return this.handler(envelope, { agentId, agentCallIndex });
+          return {
+            status: 'completed' as const,
+            outputText: `${agentId} turn ${agentCallIndex} completed`,
+            providerSessionId: `sess-${agentId}-${agentCallIndex}`,
+          };
+        })
+        .then((result) => finish(result))
+        .catch((err: unknown) =>
+          finish({
+            status: 'failed',
+            outputText: '',
+            errorMessage: err instanceof Error ? err.message : String(err),
+          }),
+        );
+    }
+
+    return {
+      dispatchId: envelope.dispatchId,
+      events: (async function* () {})(),
+      result: resultPromise as Promise<AgentExecutionResult<T>>,
+      abort: async (reason: string) => {
+        abortWith(reason);
+      },
+    };
+  }
+}
+
+function registryFor(harness: AgentHarnessInstance): AgentHarnessRegistry {
+  const match = (id: string): AgentHarnessInstance | undefined =>
+    id === harness.instanceId || id === harness.presetId ? harness : undefined;
+  return {
+    resolveForRole: () => harness,
+    get: (id) => match(id),
+    require: (id) => {
+      const found = match(id);
+      if (!found) throw new Error(`No harness "${id}"`);
+      return found;
+    },
+    list: () => [harness],
+  };
+}
+
+function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T | PromiseLike<T>) => void } {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('waitFor timed out');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface TestDaemon {
+  home: string;
+  server: MultiOpsDaemonServer;
+  address: DaemonListenAddress;
+  client: WsRpcClient;
+  harness: ScriptedDaemonHarness;
+}
+
+async function setupDaemon(options: { handler?: DaemonHarnessHandler } = {}): Promise<TestDaemon> {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-mesh-rpc-'));
+  cleanup.push(home);
+  const harness = new ScriptedDaemonHarness(options.handler);
+  const { server, address } = await startDaemonServer({
+    config: getDefaultDaemonConfig({
+      homeDir: home,
+      host: '127.0.0.1',
+      port: 0,
+      toolchainMode: 'mock',
+      npuDeviceIds: [0],
+      demoStepDelayMs: 0,
+    }),
+    harnessRegistry: registryFor(harness),
+  });
+  servers.push(server);
+  const client = await wsClient(address.wsUrl);
+  clients.push(client);
+  return { home, server, address, client, harness };
+}
+
+async function createTask(
+  client: WsRpcClient,
+  taskId: string,
+  executionMode?: 'mesh' | 'workflow',
+): Promise<{ taskId: string; meta: { config: { executionMode: string; roleBindings: Array<{ role: string; presetId: string }> } } }> {
+  return client.call(RPC_METHODS.TASK_CREATE, {
+    taskId,
+    operatorName: 'RmsNorm',
+    requirementPrompt: 'Implement RmsNorm for mesh RPC tests.',
+    stage2StrategyId: 'leader-subagent-dual-loop',
+    budgetLimit: { maxEvals: 4, maxBranchesK: 1, maxWallClockMs: 60_000 },
+    ...(executionMode ? { executionMode } : {}),
+  });
+}
+
+interface MeshSnapshotLike {
+  projectId: string;
+  routerState: MeshRouterConfig;
+  members: ProjectMember[];
+  messages: MeshMessage[];
+  nextSeq: number;
+}
+
+function meshEvents(client: WsRpcClient, projectId: string): MeshEvent[] {
+  return client.notifications
+    .filter(
+      (notification): notification is Extract<DaemonNotification, { method: 'event.mesh' }> =>
+        notification.method === NOTIFICATION_METHODS.EVENT_MESH,
+    )
+    .filter((notification) => notification.params.projectId === projectId)
+    .map((notification) => notification.params.event);
+}
+
+async function mcpRpc(
+  url: string,
+  token: string | undefined,
+  method: string,
+  params?: unknown,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token !== undefined) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method,
+      ...(params !== undefined ? { params } : {}),
+    }),
+  });
+  const body = (await response.json()) as Record<string, unknown>;
+  return { status: response.status, body };
+}
+
+interface TeamApiOptions {
+  method?: string;
+  token?: string;
+  agentHeader?: string;
+  body?: unknown;
+  rawBody?: string;
+}
+
+async function callTeamApi(
+  address: DaemonListenAddress,
+  projectId: string,
+  options: TeamApiOptions = {},
+): Promise<{ status: number; headers: Headers; json: Record<string, unknown> }> {
+  const headers: Record<string, string> = {};
+  if (options.token !== undefined) headers.Authorization = `Bearer ${options.token}`;
+  if (options.agentHeader !== undefined) headers['X-MultiOps-Agent-Id'] = options.agentHeader;
+  let body: string | undefined;
+  if (options.rawBody !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = options.rawBody;
+  } else if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(options.body);
+  }
+  const response = await fetch(`${address.httpUrl}/team-api/${encodeURIComponent(projectId)}`, {
+    method: options.method ?? 'POST',
+    headers,
+    ...(body !== undefined ? { body } : {}),
+  });
+  const json = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  return { status: response.status, headers: response.headers, json };
+}
+
+describe('mesh daemon: MCP toolset mounting', () => {
+  it('serves team_* tools over Streamable HTTP MCP with per-member Bearer auth', async () => {
+    const fixture = await setupDaemon();
+    await createTask(fixture.client, 'mesh-mcp');
+    const mesh = await fixture.server.meshService.getMesh('mesh-mcp');
+
+    const endpoint = mesh.getMemberEndpoint('coordinator');
+    if (!endpoint) throw new Error('expected coordinator MCP endpoint');
+    const relayAddress = fixture.server.mcpRelayServer.getAddress();
+    expect(relayAddress).toBeDefined();
+    expect(fixture.address.mcpRelayUrl).toBe(relayAddress?.baseUrl);
+    expect(endpoint.url).toBe(`${relayAddress!.baseUrl}/mcp/${endpoint.endpointId}`);
+    expect(endpoint.bearerToken).toBe(mesh.getMemberEnv('coordinator').MULTIOPS_AGENT_TOKEN);
+    expect(mesh.getMemberToken('coordinator')).toBe(endpoint.bearerToken);
+
+    const unauth = await mcpRpc(endpoint.url, undefined, 'initialize');
+    expect(unauth.status).toBe(401);
+    const wrongToken = await mcpRpc(endpoint.url, 'mesh-wrong-token', 'initialize');
+    expect(wrongToken.status).toBe(401);
+
+    const init = await mcpRpc(endpoint.url, endpoint.bearerToken, 'initialize');
+    expect(init.status).toBe(200);
+    expect((init.body.result as { serverInfo?: { name?: string } })?.serverInfo?.name).toBe(
+      'multiops-team-mesh-mcp-coordinator',
+    );
+
+    const list = await mcpRpc(endpoint.url, endpoint.bearerToken, 'tools/list');
+    expect(list.status).toBe(200);
+    const tools = (list.body.result as { tools: Array<{ name: string }> }).tools;
+    expect(tools.map((tool) => tool.name).sort()).toEqual([
+      'team_ask_human',
+      'team_post',
+      'team_read',
+      'team_roster',
+      'team_send',
+      'team_spawn',
+      'team_status',
+      'team_stop',
+    ]);
+
+    const statusCall = await mcpRpc(endpoint.url, endpoint.bearerToken, 'tools/call', {
+      name: 'team_status',
+      arguments: { statusLine: 'MCP 在线' },
+    });
+    expect(statusCall.status).toBe(200);
+    const statusResult = statusCall.body.result as {
+      isError?: boolean;
+      structuredContent?: Record<string, unknown>;
+    };
+    expect(statusResult.isError).toBe(false);
+    expect(statusResult.structuredContent).toMatchObject({
+      agentId: 'coordinator',
+      state: 'waiting',
+      statusLine: 'MCP 在线',
+    });
+    expect(mesh.getMember('coordinator')?.statusLine).toBe('MCP 在线');
+
+    const rosterCall = await mcpRpc(endpoint.url, endpoint.bearerToken, 'tools/call', {
+      name: 'team_roster',
+      arguments: {},
+    });
+    const rosterResult = rosterCall.body.result as {
+      isError?: boolean;
+      structuredContent?: { members: Array<{ agentId: string }> };
+    };
+    expect(rosterResult.isError).toBe(false);
+    expect(rosterResult.structuredContent?.members.map((member) => member.agentId).sort()).toEqual([
+      'coder-1',
+      'coordinator',
+      'spec',
+      'verifier',
+    ]);
+  });
+});
+
+describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
+  it('defaults new tasks to mesh mode, seeds the default roster, and wakes members via mesh.post', async () => {
+    const fixture = await setupDaemon();
+    const { server, address, client, harness } = fixture;
+
+    const created = await createTask(client, 'mesh-default');
+    expect(created.meta.config.executionMode).toBe('mesh');
+    const mesh = await server.meshService.getMesh('mesh-default');
+    const layout = server.workspaceManager.getLayout('mesh-default');
+
+    const snapshot = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
+      projectId: 'mesh-default',
+    });
+    expect(snapshot.projectId).toBe('mesh-default');
+    expect(snapshot.routerState).toEqual({
+      paused: false,
+      maxConcurrentAgents: 4,
+      maxAutoHops: 16,
+    });
+    expect(snapshot.messages).toEqual([]);
+    expect(snapshot.nextSeq).toBe(1);
+    const membersById = new Map(snapshot.members.map((member) => [member.agentId, member]));
+    expect([...membersById.keys()].sort()).toEqual(['coder-1', 'coordinator', 'spec', 'verifier']);
+    expect(membersById.get('coordinator')).toMatchObject({
+      displayName: '总控',
+      state: 'waiting',
+      unreadCount: 0,
+      worktreePath: layout.taskDir,
+      harnessPresetId: 'claude-code',
+      permissions: { canSpawn: true, canFreezeSpec: true, canDeliver: true },
+    });
+    expect(membersById.get('spec')).toMatchObject({
+      harnessPresetId: 'claude-code',
+      permissions: { canSpawn: false, canFreezeSpec: true, canDeliver: false },
+    });
+    expect(membersById.get('coder-1')).toMatchObject({
+      harnessPresetId: 'qoder',
+      permissions: { canSpawn: false, canFreezeSpec: false, canDeliver: false },
+    });
+    expect(membersById.get('verifier')).toMatchObject({
+      harnessPresetId: 'workbuddy',
+      permissions: { canSpawn: false, canFreezeSpec: false, canDeliver: true },
+    });
+
+    const roster = await client.call<{ projectId: string; members: ProjectMember[] }>(
+      RPC_METHODS.MESH_ROSTER,
+      { projectId: 'mesh-default' },
+    );
+    expect(roster.projectId).toBe('mesh-default');
+    expect(roster.members.map((member) => member.agentId).sort()).toEqual([
+      'coder-1',
+      'coordinator',
+      'spec',
+      'verifier',
+    ]);
+
+    await waitFor(
+      () =>
+        meshEvents(client, 'mesh-default').filter((event) => event.kind === 'member.added').length >= 4,
+    );
+    expect(
+      meshEvents(client, 'mesh-default')
+        .filter((event): event is Extract<MeshEvent, { kind: 'member.added' }> =>
+          event.kind === 'member.added',
+        )
+        .map((event) => event.member.agentId)
+        .sort(),
+    ).toEqual(['coder-1', 'coordinator', 'spec', 'verifier']);
+
+    const posted = await client.call<{ message: MeshMessage; deliveries: MeshDelivery[] }>(
+      RPC_METHODS.MESH_POST,
+      {
+        projectId: 'mesh-default',
+        subject: '启动',
+        body: '@coordinator 开始 RmsNorm 任务',
+      },
+    );
+    expect(posted.message.seq).toBe(1);
+    expect(posted.message.channel).toBe('board');
+    expect(posted.message.fromAgentId).toBe('user');
+    expect(posted.message.subject).toBe('启动');
+    expect(posted.message.hopCount).toBe(0);
+    expect(posted.message.toAgentIds).toEqual(['coordinator']);
+    expect(posted.deliveries.map((delivery) => delivery.agentId)).toEqual(['coordinator']);
+
+    await mesh.waitForIdle(15_000);
+    await sleep(20);
+
+    expect(harness.calls).toHaveLength(1);
+    const envelope = harness.calls[0]!;
+    expect(envelope.role).toBe('stage2_subagent');
+    expect(envelope.workingDirectory).toBe(layout.taskDir);
+    expect(envelope.staticBriefMarkdown).toContain('Task ID: mesh-default');
+    expect(envelope.perTurnPrompt).toContain('开始 RmsNorm 任务');
+    expect(envelope.perTurnPrompt).toContain('最新成员花名册');
+    expect(envelope.envOverrides).toMatchObject({
+      MULTIOPS_PROJECT_ID: 'mesh-default',
+      MULTIOPS_AGENT_ID: 'coordinator',
+      MULTIOPS_DAEMON_URL: address.httpUrl,
+    });
+    expect(envelope.envOverrides?.MULTIOPS_AGENT_TOKEN).toBe(
+      mesh.getMemberToken('coordinator'),
+    );
+    expect(envelope.envOverrides?.MULTIOPS_TEAM_MCP_URL).toContain('/mcp/');
+    expect(envelope.mcpEndpoints).toHaveLength(1);
+    expect(envelope.mcpEndpoints?.[0]?.url).toBe(envelope.envOverrides?.MULTIOPS_TEAM_MCP_URL);
+    expect(envelope.mcpEndpoints?.[0]?.bearerToken).toBe(
+      envelope.envOverrides?.MULTIOPS_AGENT_TOKEN,
+    );
+
+    const after = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
+      projectId: 'mesh-default',
+    });
+    expect(after.nextSeq).toBe(2);
+    expect(after.messages).toHaveLength(1);
+    const coordinatorAfter = after.members.find((member) => member.agentId === 'coordinator');
+    expect(coordinatorAfter).toMatchObject({
+      state: 'waiting',
+      unreadCount: 0,
+      providerSessionId: 'sess-coordinator-1',
+      statusLine: '待命中',
+    });
+    expect(mesh.store.listDeliveriesForMember('coordinator').map((d) => d.status)).toEqual([
+      'acked',
+    ]);
+
+    await waitFor(() => {
+      const events = meshEvents(client, 'mesh-default');
+      return (
+        events.some((event) => event.kind === 'message.posted') &&
+        events.some((event) => event.kind === 'router.wakeup_queued') &&
+        events.some((event) => event.kind === 'router.wakeup_started') &&
+        events.some((event) => event.kind === 'router.wakeup_completed')
+      );
+    });
+    const events = meshEvents(client, 'mesh-default');
+    const messageEvent = events.find(
+      (event): event is Extract<MeshEvent, { kind: 'message.posted' }> =>
+        event.kind === 'message.posted',
+    );
+    expect(messageEvent?.message.seq).toBe(1);
+    const completedEvent = events.find(
+      (event): event is Extract<MeshEvent, { kind: 'router.wakeup_completed' }> =>
+        event.kind === 'router.wakeup_completed',
+    );
+    expect(completedEvent).toMatchObject({
+      agentId: 'coordinator',
+      outcome: 'completed',
+      providerSessionId: 'sess-coordinator-1',
+    });
+
+    // Legacy workflow mode is preserved and does not seed mesh members.
+    const legacy = await createTask(client, 'legacy-wf', 'workflow');
+    expect(legacy.meta.config.executionMode).toBe('workflow');
+    const legacyRoster = await client.call<{ members: ProjectMember[] }>(RPC_METHODS.MESH_ROSTER, {
+      projectId: 'legacy-wf',
+    });
+    expect(legacyRoster.members).toEqual([]);
+    const legacySnapshot = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
+      projectId: 'legacy-wf',
+    });
+    expect(legacySnapshot.routerState.paused).toBe(false);
+    expect(legacySnapshot.messages).toEqual([]);
+    await sleep(20);
+    expect(meshEvents(client, 'legacy-wf')).toEqual([]);
+
+    const missing = await expectRpcError(
+      client.call(RPC_METHODS.MESH_SNAPSHOT, { projectId: 'missing-project' }),
+      {
+        code: JSON_RPC_ERROR_CODES.NOT_FOUND,
+        data: { kind: 'mesh', meshCode: 'NOT_FOUND' },
+      },
+    );
+    expect(missing.message).toContain('not found');
+  });
+});
+
+describe('mesh daemon: spawn/stop permissions', () => {
+  it('spawns members with worktree/branch defaults and enforces canSpawn', async () => {
+    const fixture = await setupDaemon();
+    const { server, client, harness } = fixture;
+    await createTask(client, 'mesh-spawn');
+    const mesh = await server.meshService.getMesh('mesh-spawn');
+    const layout = server.workspaceManager.getLayout('mesh-spawn');
+
+    const spawned = await client.call<{ member: ProjectMember; message?: MeshMessage }>(
+      RPC_METHODS.MESH_MEMBER_SPAWN,
+      {
+        projectId: 'mesh-spawn',
+        agentId: 'coder-2',
+        displayName: '第二实现',
+        roleSummary: '并行算子实现',
+        brief: '实现 Softmax 算子',
+      },
+    );
+    expect(spawned.member).toMatchObject({
+      agentId: 'coder-2',
+      displayName: '第二实现',
+      roleSummary: '并行算子实现',
+      state: 'waiting',
+      harnessPresetId: 'qoder',
+      branchId: 'mesh/mesh-spawn/coder-2',
+      worktreePath: path.join(layout.taskDir, '.multiops-mesh', 'worktrees', 'coder-2'),
+      permissions: { canSpawn: false, canFreezeSpec: false, canDeliver: false },
+    });
+    expect(spawned.member.parentAgentId).toBeUndefined();
+    expect(spawned.message).toMatchObject({
+      channel: 'direct',
+      fromAgentId: 'user',
+      toAgentIds: ['coder-2'],
+      subject: '任务简报',
+      body: '实现 Softmax 算子',
+    });
+    expect((await fs.stat(spawned.member.worktreePath)).isDirectory()).toBe(true);
+
+    await mesh.waitForIdle(15_000);
+    await sleep(20);
+    const coder2Calls = harness.callsByAgent.get('coder-2') ?? [];
+    expect(coder2Calls).toHaveLength(1);
+    expect(coder2Calls[0]?.workingDirectory).toBe(spawned.member.worktreePath);
+    expect(coder2Calls[0]?.perTurnPrompt).toContain('实现 Softmax 算子');
+    expect(mesh.getMember('coder-2')).toMatchObject({ state: 'waiting', unreadCount: 0 });
+    expect(mesh.store.listDeliveriesForMember('coder-2').map((d) => d.status)).toEqual(['acked']);
+
+    // coder-1 lacks canSpawn -> FORBIDDEN.
+    const forbiddenSpawn = await expectRpcError(
+      client.call(RPC_METHODS.MESH_MEMBER_SPAWN, {
+        projectId: 'mesh-spawn',
+        agentId: 'coder-3',
+        roleSummary: '越权招募',
+        brief: '不应成功',
+        actorAgentId: 'coder-1',
+      }),
+      {
+        code: JSON_RPC_ERROR_CODES.FORBIDDEN,
+        data: { kind: 'mesh', meshCode: 'FORBIDDEN' },
+      },
+    );
+    expect(forbiddenSpawn.message).toContain('lacks canSpawn permission');
+
+    const duplicate = await expectRpcError(
+      client.call(RPC_METHODS.MESH_MEMBER_SPAWN, {
+        projectId: 'mesh-spawn',
+        agentId: 'coder-2',
+        roleSummary: '重复',
+        brief: '重复招募',
+      }),
+      {
+        code: JSON_RPC_ERROR_CODES.CONFLICT,
+        data: { kind: 'mesh', meshCode: 'CONFLICT' },
+      },
+    );
+    expect(duplicate.message).toContain('already exists');
+
+    const forbiddenStop = await expectRpcError(
+      client.call(RPC_METHODS.MESH_MEMBER_STOP, {
+        projectId: 'mesh-spawn',
+        agentId: 'coder-2',
+        reason: '越权停止',
+        actorAgentId: 'coder-1',
+      }),
+      {
+        code: JSON_RPC_ERROR_CODES.FORBIDDEN,
+        data: { kind: 'mesh', meshCode: 'FORBIDDEN' },
+      },
+    );
+    expect(forbiddenStop.message).toContain('lacks canSpawn permission');
+
+    const coder2Token = mesh.getMemberToken('coder-2');
+    expect(mesh.authenticateAgentToken(coder2Token)).toBe('coder-2');
+    const stopped = await client.call<{ member: ProjectMember }>(RPC_METHODS.MESH_MEMBER_STOP, {
+      projectId: 'mesh-spawn',
+      agentId: 'coder-2',
+      reason: '任务取消',
+    });
+    expect(stopped.member).toMatchObject({
+      agentId: 'coder-2',
+      state: 'stopped',
+      statusLine: '任务取消',
+    });
+    expect(mesh.authenticateAgentToken(coder2Token)).toBeUndefined();
+    await expect(mesh.invokeTool('coder-2', 'team_roster', {})).rejects.toThrow(
+      /stopped and cannot call/,
+    );
+
+    const roster = await client.call<{ members: ProjectMember[] }>(RPC_METHODS.MESH_ROSTER, {
+      projectId: 'mesh-spawn',
+    });
+    expect(roster.members.find((member) => member.agentId === 'coder-2')?.state).toBe('stopped');
+
+    await waitFor(() =>
+      meshEvents(client, 'mesh-spawn').some(
+        (event) => event.kind === 'member.added' && event.member.agentId === 'coder-2',
+      ),
+    );
+  });
+});
+
+describe('mesh daemon: pause and resume', () => {
+  it('aborts running turns on mesh.pause and drains unread messages on mesh.resume', async () => {
+    const gate = deferred();
+    const fixture = await setupDaemon({
+      handler: async (_envelope, context) => {
+        if (context.agentId === 'coder-1' && context.agentCallIndex === 1) {
+          await gate.promise;
+        }
+        return {
+          status: 'completed' as const,
+          outputText: `${context.agentId} done`,
+          providerSessionId: `sess-${context.agentId}-${context.agentCallIndex}`,
+        };
+      },
+    });
+    const { server, client, harness } = fixture;
+    await createTask(client, 'mesh-pause');
+    const mesh = await server.meshService.getMesh('mesh-pause');
+
+    const posted = await client.call<{ message: MeshMessage }>(RPC_METHODS.MESH_POST, {
+      projectId: 'mesh-pause',
+      channel: 'direct',
+      to: ['coder-1'],
+      body: '@coder-1 开始长任务',
+    });
+    expect(posted.message.channel).toBe('direct');
+    expect(posted.message.toAgentIds).toEqual(['coder-1']);
+
+    await waitFor(() => (harness.callsByAgent.get('coder-1') ?? []).length === 1);
+    await waitFor(() => mesh.getMember('coder-1')?.state === 'working');
+    expect(mesh.store.listDeliveriesForMember('coder-1').map((d) => d.status)).toEqual([
+      'delivered',
+    ]);
+
+    const paused = await client.call<{ projectId: string; routerState: MeshRouterConfig }>(
+      RPC_METHODS.MESH_PAUSE,
+      { projectId: 'mesh-pause', reason: '维护窗口' },
+    );
+    expect(paused.projectId).toBe('mesh-pause');
+    expect(paused.routerState).toEqual({
+      paused: true,
+      maxConcurrentAgents: 4,
+      maxAutoHops: 16,
+    });
+    expect(mesh.getMember('coder-1')).toMatchObject({ state: 'paused', unreadCount: 1 });
+    expect(mesh.store.listDeliveriesForMember('coder-1').map((d) => d.status)).toEqual([
+      'delivered',
+    ]);
+    expect((harness.callsByAgent.get('coder-1') ?? []).length).toBe(1);
+
+    const pausedEvents = mesh.store.listEvents(0, 500);
+    expect(
+      pausedEvents.some(
+        (event) => event.kind === 'router.paused' && event.reason === '维护窗口',
+      ),
+    ).toBe(true);
+    expect(
+      pausedEvents.some(
+        (event) =>
+          event.kind === 'router.wakeup_completed' &&
+          event.agentId === 'coder-1' &&
+          event.outcome === 'aborted',
+      ),
+    ).toBe(true);
+
+    // New messages while paused never wake agents.
+    await client.call(RPC_METHODS.MESH_POST, {
+      projectId: 'mesh-pause',
+      channel: 'board',
+      body: '@coder-1 恢复前补充要求',
+    });
+    await sleep(30);
+    expect((harness.callsByAgent.get('coder-1') ?? []).length).toBe(1);
+    expect(mesh.getMember('coder-1')).toMatchObject({ state: 'paused', unreadCount: 2 });
+    expect(mesh.store.listDeliveriesForMember('coder-1').map((d) => d.status)).toEqual([
+      'delivered',
+      'pending',
+    ]);
+
+    gate.resolve();
+    await sleep(20);
+    expect((harness.callsByAgent.get('coder-1') ?? []).length).toBe(1);
+
+    const resumed = await client.call<{ routerState: MeshRouterConfig }>(
+      RPC_METHODS.MESH_RESUME,
+      { projectId: 'mesh-pause' },
+    );
+    expect(resumed.routerState.paused).toBe(false);
+    await mesh.waitForIdle(15_000);
+    await sleep(20);
+
+    const coderCalls = harness.callsByAgent.get('coder-1') ?? [];
+    expect(coderCalls).toHaveLength(2);
+    expect(coderCalls[1]?.perTurnPrompt).toContain('开始长任务');
+    expect(coderCalls[1]?.perTurnPrompt).toContain('恢复前补充要求');
+    expect(coderCalls[1]?.resumeSessionId).toBeUndefined();
+    expect(mesh.getMember('coder-1')).toMatchObject({
+      state: 'waiting',
+      unreadCount: 0,
+      providerSessionId: 'sess-coder-1-2',
+    });
+    expect(mesh.store.listDeliveriesForMember('coder-1').map((d) => d.status)).toEqual([
+      'acked',
+      'acked',
+    ]);
+    const snapshot = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
+      projectId: 'mesh-pause',
+    });
+    expect(snapshot.routerState.paused).toBe(false);
+    expect(
+      mesh.store
+        .listEvents(0, 500)
+        .some((event) => event.kind === 'router.wakeup_queued' && event.reason === 'resume'),
+    ).toBe(true);
+
+    await waitFor(() => {
+      const events = meshEvents(client, 'mesh-pause');
+      return (
+        events.some((event) => event.kind === 'router.paused') &&
+        events.some((event) => event.kind === 'router.resumed')
+      );
+    });
+  });
+});
+
+describe('mesh daemon: /team-api HTTP endpoint', () => {
+  it('authenticates per-member tokens, maps actions, and rejects malformed requests', async () => {
+    const fixture = await setupDaemon();
+    const { server, address, client } = fixture;
+    await createTask(client, 'mesh-http-api');
+    const mesh = await server.meshService.getMesh('mesh-http-api');
+    const coordinatorToken = mesh.getMemberToken('coordinator');
+    const specToken = mesh.getMemberToken('spec');
+    const coder1Token = mesh.getMemberToken('coder-1');
+
+    const missingAuth = await callTeamApi(address, 'mesh-http-api', {
+      body: { action: 'roster' },
+    });
+    expect(missingAuth.status).toBe(401);
+    expect(missingAuth.json).toMatchObject({
+      ok: false,
+      error: 'Missing Authorization: Bearer <agent token>',
+    });
+
+    const wrongToken = await callTeamApi(address, 'mesh-http-api', {
+      token: 'mesh-not-a-real-token',
+      body: { action: 'roster' },
+    });
+    expect(wrongToken.status).toBe(401);
+    expect(wrongToken.json).toMatchObject({ ok: false, error: 'Invalid agent token' });
+
+    const mismatch = await callTeamApi(address, 'mesh-http-api', {
+      token: coordinatorToken,
+      agentHeader: 'spec',
+      body: { action: 'roster' },
+    });
+    expect(mismatch.status).toBe(403);
+    expect(mismatch.json.error).toBe('Agent token belongs to "@coordinator", not "spec"');
+
+    const malformed = await callTeamApi(address, 'mesh-http-api', {
+      token: coordinatorToken,
+      rawBody: '{broken json',
+    });
+    expect(malformed.status).toBe(400);
+    expect(malformed.json.error).toContain('Malformed JSON body');
+
+    const nonObject = await callTeamApi(address, 'mesh-http-api', {
+      token: coordinatorToken,
+      rawBody: '[1,2,3]',
+    });
+    expect(nonObject.status).toBe(400);
+    expect(nonObject.json.error).toContain('Request body must be a JSON object');
+
+    const unknownAction = await callTeamApi(address, 'mesh-http-api', {
+      token: coordinatorToken,
+      body: { action: 'dance' },
+    });
+    expect(unknownAction.status).toBe(400);
+    expect(unknownAction.json.error).toContain('Unknown team action "dance"');
+
+    const getMethod = await callTeamApi(address, 'mesh-http-api', {
+      method: 'GET',
+      token: coordinatorToken,
+    });
+    expect(getMethod.status).toBe(405);
+    expect(getMethod.headers.get('allow')).toBe('POST, OPTIONS');
+    expect(getMethod.json.error).toBe('Method Not Allowed');
+
+    const preflight = await fetch(`${address.httpUrl}/team-api/mesh-http-api`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'http://localhost:5173',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'authorization,content-type',
+      },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get('access-control-allow-origin')).toBe('*');
+
+    const unknownProject = await callTeamApi(address, 'ghost-project', {
+      token: coordinatorToken,
+      body: { action: 'roster' },
+    });
+    expect(unknownProject.status).toBe(404);
+    expect(String(unknownProject.json.error)).toContain('not found');
+
+    const roster = await callTeamApi(address, 'mesh-http-api', {
+      token: coordinatorToken,
+      body: { action: 'roster' },
+    });
+    expect(roster.status).toBe(200);
+    expect(roster.json).toMatchObject({ ok: true, action: 'roster' });
+    expect(
+      (roster.json.result as { members: Array<{ agentId: string }> }).members
+        .map((member) => member.agentId)
+        .sort(),
+    ).toEqual(['coder-1', 'coordinator', 'spec', 'verifier']);
+
+    const status = await callTeamApi(address, 'mesh-http-api', {
+      token: coordinatorToken,
+      agentHeader: 'coordinator',
+      body: { action: 'status', statusLine: 'HTTP 在线' },
+    });
+    expect(status.status).toBe(200);
+    expect(status.json.result).toMatchObject({
+      agentId: 'coordinator',
+      statusLine: 'HTTP 在线',
+    });
+    expect(mesh.getMember('coordinator')?.statusLine).toBe('HTTP 在线');
+
+    const send = await callTeamApi(address, 'mesh-http-api', {
+      token: coordinatorToken,
+      body: { action: 'send', to: ['spec'], subject: '定向', body: '请撰写规格' },
+    });
+    expect(send.status).toBe(200);
+    const sentMessage = (send.json.result as { message: MeshMessage }).message;
+    expect(sentMessage).toMatchObject({
+      fromAgentId: 'coordinator',
+      channel: 'direct',
+      toAgentIds: ['spec'],
+      subject: '定向',
+    });
+    await mesh.waitForIdle(15_000);
+    await sleep(20);
+    expect(mesh.getMember('spec')).toMatchObject({ state: 'waiting', unreadCount: 0 });
+
+    const post = await callTeamApi(address, 'mesh-http-api', {
+      token: coordinatorToken,
+      body: { action: 'post', body: '@user 汇报进展' },
+    });
+    expect(post.status).toBe(200);
+    expect((post.json.result as { message: MeshMessage }).message).toMatchObject({
+      channel: 'board',
+      toAgentIds: ['user'],
+    });
+
+    const read = await callTeamApi(address, 'mesh-http-api', {
+      token: specToken,
+      body: { action: 'read', scope: 'board', limit: 5 },
+    });
+    expect(read.status).toBe(200);
+    const readResult = read.json.result as { scope: string; messages: MeshMessage[] };
+    expect(readResult.scope).toBe('board');
+    expect(readResult.messages.some((m) => m.body === '@user 汇报进展')).toBe(true);
+
+    const forbiddenSpawn = await callTeamApi(address, 'mesh-http-api', {
+      token: coder1Token,
+      body: {
+        action: 'spawn',
+        agentId: 'coder-2',
+        roleSummary: '越权',
+        brief: '不应成功',
+      },
+    });
+    expect(forbiddenSpawn.status).toBe(403);
+    expect(String(forbiddenSpawn.json.error)).toContain(
+      'FORBIDDEN: member "@coder-1" lacks canSpawn permission',
+    );
+
+    const askHuman = await callTeamApi(address, 'mesh-http-api', {
+      token: coordinatorToken,
+      body: { action: 'ask-human', question: '是否交付？', options: ['是', '否'] },
+    });
+    expect(askHuman.status).toBe(200);
+    expect((askHuman.json.result as { message: MeshMessage }).message).toMatchObject({
+      channel: 'direct',
+      toAgentIds: ['user'],
+      subject: '需要人工确认',
+      requiresHumanReply: true,
+    });
+    expect(mesh.getMember('coordinator')?.statusLine).toBe('等待用户回复');
+
+    const stop = await callTeamApi(address, 'mesh-http-api', {
+      token: coordinatorToken,
+      body: { action: 'stop', agentId: 'coder-1', reason: '完成' },
+    });
+    expect(stop.status).toBe(200);
+    expect((stop.json.result as { member: ProjectMember }).member).toMatchObject({
+      agentId: 'coder-1',
+      state: 'stopped',
+      statusLine: '完成',
+    });
+    const revoked = await callTeamApi(address, 'mesh-http-api', {
+      token: coder1Token,
+      body: { action: 'roster' },
+    });
+    expect(revoked.status).toBe(401);
+    expect(revoked.json.error).toBe('Invalid agent token');
+  });
+});
+
+describe('mesh daemon: multiops team CLI fallback', () => {
+  function captureStdout(): { ctx: { stdout: { write(chunk: string): unknown } }; text: () => string } {
+    let buffer = '';
+    return {
+      ctx: {
+        stdout: {
+          write(chunk: string): unknown {
+            buffer += chunk;
+            return true;
+          },
+        },
+      },
+      text: () => buffer,
+    };
+  }
+
+  it('drives roster/status/post/read/send/spawn/ask-human/stop through runTeamCommand', async () => {
+    const fixture = await setupDaemon();
+    const { server, address, client } = fixture;
+    await createTask(client, 'mesh-cli');
+    const mesh = await server.meshService.getMesh('mesh-cli');
+    const coordinatorToken = mesh.getMemberToken('coordinator');
+    const coder1Token = mesh.getMemberToken('coder-1');
+    const baseEnv: Record<string, string> = {
+      MULTIOPS_DAEMON_URL: address.httpUrl,
+      MULTIOPS_PROJECT_ID: 'mesh-cli',
+      MULTIOPS_AGENT_ID: 'coordinator',
+      MULTIOPS_AGENT_TOKEN: coordinatorToken,
+    };
+
+    const helpCapture = captureStdout();
+    const help = await runTeamCommand(['--help'], {
+      env: baseEnv,
+      ...helpCapture.ctx,
+    });
+    expect(help).toMatchObject({ action: 'help', status: 0, ok: true });
+    expect(helpCapture.text()).toContain('Usage: multiops team');
+
+    const rosterCapture = captureStdout();
+    const rosterResult = await runTeamCommand(['roster'], {
+      env: baseEnv,
+      ...rosterCapture.ctx,
+    });
+    expect(rosterResult).toMatchObject({ action: 'roster', status: 200, ok: true });
+    expect(rosterCapture.text()).toContain('@coordinator');
+    expect(rosterCapture.text()).toContain('@spec');
+    expect(rosterCapture.text()).toContain('@coder-1');
+    expect(rosterCapture.text()).toContain('@verifier');
+
+    const statusCapture = captureStdout();
+    const statusResult = await runTeamCommand(['status', '总控在线'], {
+      env: baseEnv,
+      ...statusCapture.ctx,
+    });
+    expect(statusResult.status).toBe(200);
+    expect(statusCapture.text()).toContain('@coordinator 状态已更新：总控在线');
+    expect(mesh.getMember('coordinator')?.statusLine).toBe('总控在线');
+
+    const postCapture = captureStdout();
+    const postResult = await runTeamCommand(
+      ['post', '--subject', '分工', '@spec 请撰写规格'],
+      { env: baseEnv, ...postCapture.ctx },
+    );
+    expect(postResult.status).toBe(200);
+    expect(postCapture.text()).toContain('[seq 1] @coordinator → @spec [分工]: @spec 请撰写规格');
+    await mesh.waitForIdle(15_000);
+    await sleep(20);
+    expect(mesh.getMember('spec')).toMatchObject({ state: 'waiting', unreadCount: 0 });
+
+    const readCapture = captureStdout();
+    const readJson = await runTeamCommand(['read', '--scope', 'board', '--json'], {
+      env: baseEnv,
+      ...readCapture.ctx,
+    });
+    expect(readJson.status).toBe(200);
+    const parsedRead = JSON.parse(readCapture.text()) as {
+      ok: boolean;
+      action: string;
+      result: { messages: MeshMessage[] };
+    };
+    expect(parsedRead).toMatchObject({ ok: true, action: 'read' });
+    expect(parsedRead.result.messages.some((m) => m.body === '@spec 请撰写规格')).toBe(true);
+
+    const readHumanCapture = captureStdout();
+    await runTeamCommand(['read', '--scope', 'board', '--limit', '1'], {
+      env: baseEnv,
+      ...readHumanCapture.ctx,
+    });
+    expect(readHumanCapture.text()).toContain(
+      '[seq 1] @coordinator → @spec [分工]: @spec 请撰写规格',
+    );
+
+    const sendCapture = captureStdout();
+    const sendResult = await runTeamCommand(['send', '--to', 'verifier', '请检查实现'], {
+      env: baseEnv,
+      ...sendCapture.ctx,
+    });
+    expect(sendResult.status).toBe(200);
+    expect(sendCapture.text()).toContain('[seq 2] @coordinator → @verifier: 请检查实现');
+    await mesh.waitForIdle(15_000);
+    await sleep(20);
+
+    const spawnCapture = captureStdout();
+    const spawnResult = await runTeamCommand(
+      [
+        'spawn',
+        '--agent-id',
+        'coder-3',
+        '--role-summary',
+        '第三实现',
+        '--brief',
+        '实现 LayerNorm',
+        '--display-name',
+        '三号实现',
+      ],
+      { env: baseEnv, ...spawnCapture.ctx },
+    );
+    expect(spawnResult.status).toBe(200);
+    const spawned = spawnResult.result as {
+      member: ProjectMember;
+      message?: MeshMessage;
+    };
+    expect(spawned.member).toMatchObject({
+      agentId: 'coder-3',
+      displayName: '三号实现',
+      roleSummary: '第三实现',
+      parentAgentId: 'coordinator',
+      branchId: 'mesh/mesh-cli/coder-3',
+    });
+    expect(spawnCapture.text()).toContain('已招募 @coder-3');
+    await mesh.waitForIdle(15_000);
+    await sleep(20);
+    expect(mesh.getMember('coder-3')).toMatchObject({ state: 'waiting', unreadCount: 0 });
+    const coder3Token = mesh.getMemberToken('coder-3');
+
+    const coder1Env: Record<string, string> = {
+      ...baseEnv,
+      MULTIOPS_AGENT_ID: 'coder-1',
+      MULTIOPS_AGENT_TOKEN: coder1Token,
+    };
+    await expect(
+      runTeamCommand(
+        [
+          'spawn',
+          '--agent-id',
+          'coder-4',
+          '--role-summary',
+          '越权',
+          '--brief',
+          '不应成功',
+        ],
+        { env: coder1Env, ...captureStdout().ctx },
+      ),
+    ).rejects.toThrow(/FORBIDDEN: member "@coder-1" lacks canSpawn permission/);
+
+    await expect(
+      runTeamCommand(['roster'], {
+        env: { ...baseEnv, MULTIOPS_AGENT_ID: 'spec' },
+        ...captureStdout().ctx,
+      }),
+    ).rejects.toThrow('Agent token belongs to "@coordinator", not "spec"');
+
+    await expect(
+      runTeamCommand(['roster'], {
+        env: { MULTIOPS_AGENT_TOKEN: coordinatorToken },
+        ...captureStdout().ctx,
+      }),
+    ).rejects.toThrow(/MULTIOPS_PROJECT_ID is required/);
+
+    await expect(
+      runTeamCommand(['dance'], { env: baseEnv, ...captureStdout().ctx }),
+    ).rejects.toThrow(/Unknown team action "dance"/);
+
+    const askCapture = captureStdout();
+    const askResult = await runTeamCommand(
+      ['ask-human', '--option', '通过', '--option', '驳回', '是否交付？'],
+      { env: baseEnv, ...askCapture.ctx },
+    );
+    expect(askResult.status).toBe(200);
+    const asked = askResult.result as { message: MeshMessage };
+    expect(asked.message).toMatchObject({
+      channel: 'direct',
+      fromAgentId: 'coordinator',
+      toAgentIds: ['user'],
+      subject: '需要人工确认',
+      requiresHumanReply: true,
+    });
+    expect(asked.message.body).toContain('是否交付？');
+    expect(asked.message.body).toContain('1. 通过');
+    expect(asked.message.body).toContain('2. 驳回');
+    expect(askCapture.text()).toContain('[需要人工确认]');
+    expect(mesh.getMember('coordinator')).toMatchObject({
+      state: 'waiting',
+      statusLine: '等待用户回复',
+    });
+
+    const stopCapture = captureStdout();
+    const stopResult = await runTeamCommand(
+      ['stop', '--agent-id', 'coder-3', '--reason', '任务完成'],
+      { env: baseEnv, ...stopCapture.ctx },
+    );
+    expect(stopResult.status).toBe(200);
+    expect((stopResult.result as { member: ProjectMember }).member).toMatchObject({
+      agentId: 'coder-3',
+      state: 'stopped',
+      statusLine: '任务完成',
+    });
+    expect(stopCapture.text()).toContain('已停止 @coder-3');
+    expect(mesh.authenticateAgentToken(coder3Token)).toBeUndefined();
+    const revokedCall = await callTeamApi(address, 'mesh-cli', {
+      token: coder3Token,
+      body: { action: 'roster' },
+    });
+    expect(revokedCall.status).toBe(401);
+
+    const finalRosterCapture = captureStdout();
+    await runTeamCommand(['roster'], { env: baseEnv, ...finalRosterCapture.ctx });
+    expect(finalRosterCapture.text()).toContain('@coder-3');
+    expect(finalRosterCapture.text()).toContain('stopped');
+    expect(finalRosterCapture.text()).toContain('任务完成');
+    expect(finalRosterCapture.text()).toContain('@coordinator（总控，waiting');
+    expect(finalRosterCapture.text()).toContain('等待用户回复');
+  });
+});

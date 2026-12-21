@@ -124,6 +124,7 @@ class JsonlCliHarnessInstance implements AgentHarnessInstance {
     const env = {
       ...(this.profile.env ?? {}),
       ...mcp.env,
+      ...(envelope.envOverrides ?? {}),
     };
 
     const transport = await transportFactory({

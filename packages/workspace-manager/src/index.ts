@@ -100,3 +100,21 @@ export {
   type UpdateDeliveryStatusInput,
   type UpdateSessionOwnershipInput,
 } from './collaboration-store.js';
+
+export {
+  MeshConflictError,
+  MeshNotFoundError,
+  MeshStore,
+  MeshStoreError,
+  MeshUnavailableError,
+  MeshValidationError,
+  extractMentions,
+  isMeshSqliteAvailable,
+  type MeshListInboxOptions,
+  type MeshListMessagesOptions,
+  type MeshMemberPatch,
+  type MeshStoreErrorCode,
+  type MeshStoreOptions,
+  type PostMessageResult,
+  type UpdateMemberStateOptions,
+} from './mesh-store.js';
