@@ -1276,6 +1276,7 @@ export class MultiOpsDaemonServer {
       harnessRegistry: this.harnessRegistry,
       mcpRelayServer: this.mcpRelayServer,
       getDaemonUrl: () => this.address?.httpUrl,
+      cliPath: fileURLToPath(new URL('./cli.js', import.meta.url)),
       onEvent: (projectId, event) => {
         this.broadcastNotification(NOTIFICATION_METHODS.EVENT_MESH, { projectId, event });
       },

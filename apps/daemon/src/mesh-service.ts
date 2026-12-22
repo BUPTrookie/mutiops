@@ -34,6 +34,7 @@ export interface DaemonMeshServiceOptions {
   harnessRegistry: AgentHarnessRegistry;
   mcpRelayServer: HttpMcpRelayServer;
   getDaemonUrl?: () => string | undefined;
+  cliPath?: string;
   onEvent?: (projectId: string, event: MeshEvent) => void;
   operatorRuntimeFactory?: (input: {
     projectId: string;
@@ -208,6 +209,7 @@ export class DaemonMeshService {
   private readonly harnessRegistry: AgentHarnessRegistry;
   private readonly mcpRelayServer: HttpMcpRelayServer;
   private readonly getDaemonUrl?: () => string | undefined;
+  private readonly cliPath?: string;
   private readonly onEvent?: (projectId: string, event: MeshEvent) => void;
   private readonly operatorRuntimeFactory?: DaemonMeshServiceOptions['operatorRuntimeFactory'];
   private readonly resolveMemberHarness?: DaemonMeshServiceOptions['resolveMemberHarness'];
@@ -220,6 +222,7 @@ export class DaemonMeshService {
     this.harnessRegistry = options.harnessRegistry;
     this.mcpRelayServer = options.mcpRelayServer;
     this.getDaemonUrl = options.getDaemonUrl;
+    this.cliPath = options.cliPath;
     this.onEvent = options.onEvent;
     this.operatorRuntimeFactory = options.operatorRuntimeFactory;
     this.resolveMemberHarness = options.resolveMemberHarness;
@@ -343,6 +346,7 @@ export class DaemonMeshService {
         defaultWorktreeRoot: worktreePath,
         defaultHarnessPresetId,
         template,
+        ...(this.cliPath ? { cliPath: this.cliPath } : {}),
         ...(operatorRuntime ? { operator: operatorRuntime } : {}),
         onAgentStreamEvent: (agentId, dispatchId, event) => {
           this.onAgentStreamEvent?.(projectId, agentId, dispatchId, event);

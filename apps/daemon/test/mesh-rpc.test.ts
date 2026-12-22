@@ -605,6 +605,10 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
       MULTIOPS_AGENT_ID: 'coordinator',
       MULTIOPS_DAEMON_URL: address.httpUrl,
     });
+    const cliPath = envelope.envOverrides?.MULTIOPS_CLI_PATH;
+    expect(cliPath).toBeTruthy();
+    expect(cliPath).toMatch(/cli\.js$/);
+    expect(envelope.staticBriefMarkdown).toContain(`node "${cliPath}" team`);
     expect(envelope.envOverrides?.MULTIOPS_AGENT_TOKEN).toBe(
       mesh.getMemberToken('coordinator'),
     );

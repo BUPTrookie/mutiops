@@ -514,6 +514,14 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     expect(isIsolatedWorkerAgent('profiler-a')).toBe(false);
     expect(isIsolatedWorkerAgent('tiling-guru')).toBe(true);
     expect(isIsolatedWorkerAgent('coder-x', 'profiler')).toBe(false);
+    expect(isIsolatedWorkerAgent({ agentId: 'tiling-guru', roleProfile: 'profiler' })).toBe(false);
+    expect(
+      isIsolatedWorkerAgent({
+        agentId: 'tiling-guru',
+        roleProfile: 'profiler',
+        permissions: { isolationLevel: 'blackbox' },
+      }),
+    ).toBe(true);
 
     const legacyWorker = resolveMemberCapabilities({
       agentId: 'tiling-guru',

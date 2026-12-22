@@ -88,11 +88,9 @@ export function isIsolatedWorkerAgent(
   const explicit = agentIdOrMember.permissions?.isolationLevel;
   if (explicit === 'blackbox') return true;
   if (agentIdOrMember.roleProfile) {
-    if (profileIsBlackbox(agentIdOrMember.roleProfile)) return true;
-    if (explicit === 'trusted') return false;
-    return legacyIsolatedWorkerAgent(agentIdOrMember.agentId);
+    return profileIsBlackbox(agentIdOrMember.roleProfile);
   }
-  if (explicit) return false;
+  if (explicit === 'trusted') return false;
   return legacyIsolatedWorkerAgent(agentIdOrMember.agentId);
 }
 

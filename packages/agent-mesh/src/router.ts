@@ -42,6 +42,8 @@ export interface ReactiveAgentRouterOptions {
   briefSection?: string;
   /** Dynamic brief builder (preferred over briefSection when provided). */
   briefBuilder?: (member: ProjectMember) => string;
+  /** Absolute path to the MultiOps CLI entry script used in the shell fallback command. */
+  cliPath?: string;
 }
 
 interface RunningWakeup {
@@ -64,8 +66,10 @@ export function buildMeshStaticBrief(
   member: ProjectMember,
   projectId: string,
   extraSection?: string,
+  cliPath?: string,
 ): string {
   const perms = member.permissions;
+  const teamCommand = cliPath ? `node "${cliPath}" team` : 'multiops team';
   const lines = [
     `# MultiOps Agent Mesh 成员简报`,
     ``,
@@ -78,7 +82,7 @@ export function buildMeshStaticBrief(
     `## 协作方式`,
     `- 你是项目中的平等成员：与同伴通过公共留言板、定向消息、状态栏与任务简报协作。`,
     `- 原生 MCP 工具：team_roster / team_post / team_send / team_read / team_status / team_ask_human / team_spawn / team_stop。`,
-    `- 若 MCP 工具不可用，可在 shell 使用 \`multiops team <roster|post|send|read|status|spawn|stop|ask-human> --json\`（环境变量 MULTIOPS_DAEMON_URL / MULTIOPS_PROJECT_ID / MULTIOPS_AGENT_ID / MULTIOPS_AGENT_TOKEN 已注入）。`,
+    `- 若 MCP 工具不可用，可在 shell 使用 \`${teamCommand} <roster|post|send|read|status|spawn|stop|ask-human> --json\`（环境变量 MULTIOPS_DAEMON_URL / MULTIOPS_PROJECT_ID / MULTIOPS_AGENT_ID / MULTIOPS_AGENT_TOKEN 已注入；等价于全局安装时的 \`multiops team ...\`）。`,
     `- 公共板发言用 team_post（正文中 @agentId / @all / @user 自动唤醒对应成员）；定向沟通用 team_send。`,
     `- 进展变化用 team_status 更新一句话状态；需要人类决策时用 team_ask_human。`,
     `- 处理完本轮未读消息后直接输出简洁结论；如无需继续协作，不要空转等待。`,
@@ -234,6 +238,7 @@ export class ReactiveAgentRouter {
   private readonly onAgentStreamEvent?: ReactiveAgentRouterOptions['onAgentStreamEvent'];
   private readonly briefSection?: string;
   private readonly briefBuilder?: (member: ProjectMember) => string;
+  private readonly cliPath?: string;
 
   private readonly running = new Map<string, RunningWakeup>();
   private readonly pending = new Map<string, PendingEntry>();
@@ -254,6 +259,7 @@ export class ReactiveAgentRouter {
     this.onAgentStreamEvent = options.onAgentStreamEvent;
     this.briefSection = options.briefSection;
     this.briefBuilder = options.briefBuilder;
+    this.cliPath = options.cliPath;
   }
 
   /**
@@ -531,6 +537,7 @@ export class ReactiveAgentRouter {
             member,
             this.store.projectId,
             this.briefBuilder ? this.briefBuilder(member) : this.briefSection,
+            this.cliPath,
           ),
           perTurnPrompt: buildMeshPerTurnPrompt(roster, unread, this.store),
           mcpEndpoints: endpoint ? [endpoint] : [],

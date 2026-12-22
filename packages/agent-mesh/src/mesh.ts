@@ -74,6 +74,8 @@ export interface ProjectAgentMeshOptions {
   operator?: OperatorRuntimeOptions;
   /** Resolved team template (defaults to standard-operator). */
   template?: ResolvedMeshTemplate;
+  /** Absolute path to the MultiOps CLI entry script for the shell fallback command. */
+  cliPath?: string;
   onAgentStreamEvent?: (
     agentId: string,
     dispatchId: string,
@@ -194,6 +196,7 @@ export class ProjectAgentMesh implements TeamMeshApi {
       },
       getMemberEnv: (agentId) => this.getMemberEnv(agentId),
       briefBuilder: (member) => this.buildMemberBrief(member),
+      ...(options.cliPath ? { cliPath: options.cliPath } : {}),
       ...(options.idFactory ? { idFactory: options.idFactory } : {}),
       ...(options.onAgentStreamEvent
         ? { onAgentStreamEvent: options.onAgentStreamEvent }
@@ -615,6 +618,7 @@ export class ProjectAgentMesh implements TeamMeshApi {
       MULTIOPS_AGENT_TOKEN: token,
     };
     if (daemonUrl) env.MULTIOPS_DAEMON_URL = daemonUrl;
+    if (this.options.cliPath) env.MULTIOPS_CLI_PATH = this.options.cliPath;
     const endpoint = this.ensureEndpoint(agentId);
     if (endpoint) env.MULTIOPS_TEAM_MCP_URL = endpoint.url;
     return env;

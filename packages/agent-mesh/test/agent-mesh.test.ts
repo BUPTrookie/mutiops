@@ -189,7 +189,8 @@ async function createFixture(options: {
   existingLayout?: TaskWorkspaceLayout;
   existingRelay?: HttpMcpRelayServer;
   store?: MeshStore;
-} ): Promise<MeshFixture> {
+  cliPath?: string;
+}): Promise<MeshFixture> {
   const { projectId } = options;
   let layout = options.existingLayout;
   let projectDir: string;
@@ -228,6 +229,7 @@ async function createFixture(options: {
     daemonUrl: 'http://127.0.0.1:4210',
     defaultWorktreeRoot: projectDir,
     defaultHarnessPresetId: 'claude-code',
+    ...(options.cliPath ? { cliPath: options.cliPath } : {}),
   });
   meshes.push(mesh);
   return {
@@ -431,6 +433,23 @@ describe('agent mesh: reactive orchestration end to end', () => {
       false,
     );
     expect(mesh.router.getRunningAgentIds()).toEqual([]);
+  });
+
+  it('exposes MULTIOPS_CLI_PATH and a node-runnable CLI fallback command in the static brief', async () => {
+    const cliPath = path.join(os.tmpdir(), 'multiops-test-cli', 'cli.js');
+    const fixture = await createFixture({ projectId: 'mesh-cli-fallback', cliPath });
+    fixture.mesh.postMessage({
+      fromAgentId: 'user',
+      channel: 'board',
+      body: '@coordinator 验证 CLI 回退命令',
+    });
+    await fixture.mesh.waitForIdle(10_000);
+    await sleep(20);
+    expect(fixture.harness.calls).toHaveLength(1);
+    const envelope = fixture.harness.calls[0]!;
+    expect(envelope.envOverrides?.MULTIOPS_CLI_PATH).toBe(cliPath);
+    expect(envelope.staticBriefMarkdown).toContain(`node "${cliPath}" team`);
+    expect(envelope.staticBriefMarkdown).toContain('multiops team');
   });
 });
 
