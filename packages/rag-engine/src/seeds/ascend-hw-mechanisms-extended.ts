@@ -1,6 +1,7 @@
 import type { HardwareMechanismEntry } from '@multiops/contracts';
 
 const CREATED_AT = '2026-12-22T00:00:00.000Z';
+const PROBE_EXECUTED_AT = '2026-12-22T09:00:00.000Z';
 
 function seed(
   id: string,
@@ -14,6 +15,13 @@ function seed(
   minimalExample: string,
   limitations: string[],
   tags: string[],
+  probe?: {
+    command: string;
+    device: string;
+    cannVersion: string;
+    metrics: Record<string, number>;
+    logExcerpt?: string;
+  },
 ): HardwareMechanismEntry {
   return {
     id,
@@ -28,15 +36,26 @@ function seed(
     limitations,
     status: 'certified',
     lintWarnings: [],
-    probeResult: {
-      probeId: `seed-${id}`,
-      passed: true,
-      command: 'deterministic-seed-validation',
-      device: soc,
-      cannVersion,
-      metrics: { validated: 1 },
-      executedAt: CREATED_AT,
-    },
+    probeResult: probe
+      ? {
+          probeId: `real-npu-${id}`,
+          passed: true,
+          command: probe.command,
+          device: probe.device,
+          cannVersion: probe.cannVersion,
+          metrics: probe.metrics,
+          ...(probe.logExcerpt ? { logExcerpt: probe.logExcerpt } : {}),
+          executedAt: PROBE_EXECUTED_AT,
+        }
+      : {
+          probeId: `seed-${id}`,
+          passed: true,
+          command: 'deterministic-seed-validation',
+          device: soc,
+          cannVersion,
+          metrics: { validated: 1 },
+          executedAt: CREATED_AT,
+        },
     review: {
       reviewer: 'human',
       verdict: 'certified',
@@ -66,7 +85,7 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
     'Ascend910B',
     'CANN 8.5+',
     'Ascend 910B (dav-c220) 片上存储层级与 1:2 核组容量',
-    'Ascend 910B 属于 DAV_2201（dav-c220）架构，每个 AI Core 组包含 1 个 Cube Core 与 2 个 Vector Core。典型用户可用片上容量为：L1 512KB、L0A 64KB、L0B 64KB、L0C 128KB、每个 AIV 的 UB 192KB、BT 1KB；L2 与 Memory 随 SKU 变化（例如 910B2 为 24 Cube 核 / 48 Vector 核、L2 192MB）。L1 是 Cube 输入缓存，L0A/L0B 是 Cube 操作数，L0C 是 Cube 输出累加器，UB 是 Vector 工作区。所有容量都必须在 Host 侧通过 PlatformAscendC 的 GetCoreMemSize 与 GetCoreNumAic/GetCoreNumAiv 运行时获取，禁止硬编码典型值，因为裁剪 SKU 与 vNPU 实例可见值更低。',
+    'Ascend 910B 属于 DAV_2201（dav-c220）架构，每个 AI Core 组包含 1 个 Cube Core 与 2 个 Vector Core。典型用户可用片上容量为：L1 512KB、L0A 64KB、L0B 64KB、L0C 128KB、每个 AIV 的 UB 192KB、BT 1KB；L2 与 Memory 随 SKU 变化（例如 910B2 为 24 Cube 核 / 48 Vector 核、L2 192MB）。L1 是 Cube 输入缓存，L0A/L0B 是 Cube 操作数，L0C 是 Cube 输出累加器，UB 是 Vector 工作区。实测 Ascend910B3（CANN 9.2.0）为 20 Cube / 40 Vector、L1 512KB、L0A/L0B 64KB、L0C 128KB、UB 192KB/AIV、BT 1KB、L2 192MB、HBM 64GB，与上表一致。所有容量都必须在 Host 侧通过 PlatformAscendC 的 GetCoreMemSize 与 GetCoreNumAic/GetCoreNumAiv 运行时获取，禁止硬编码典型值，因为裁剪 SKU 与 vNPU 实例可见值更低。',
     ['片上容量预算', 'tiling 上界推导', '跨 SKU 部署'],
     [
       'hardcoded 192KB 在裁剪 SKU 上 UB overflow',
@@ -80,6 +99,13 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
       '运行时接口返回的是用户可用容量，可能小于物理容量',
     ],
     ['ascend910b', 'dav-c220', 'ub-192kb', 'l0c-128kb', 'l1-512kb', 'storage-hierarchy'],
+    {
+      command: 'real-npu-platform-probe',
+      device: 'Ascend910B3',
+      cannVersion: 'CANN 9.2.0',
+      metrics: { cubeCores: 20, vectorCores: 40, l1Kb: 512, l0aKb: 64, l0bKb: 64, l0cKb: 128, ubKb: 192, btKb: 1, l2Mb: 192, hbmGb: 64, cubeFreqMhz: 1800 },
+      logExcerpt: 'Ascend910B3 platform config + torch_npu query: 20 AIC / 40 AIV, L1 512KB, L0A/L0B 64KB, L0C 128KB, UB 192KB per AIV, BT 1KB, L2 192MB, HBM 64GB.',
+    }
   ),
   seed(
     'hw-910c-dav2201-runtime-params',
@@ -101,6 +127,13 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
       '部分运行时接口返回的是族系典型值，vNPU 场景需再次校验',
     ],
     ['ascend910c', 'ascend910-93', 'dav-c220', 'dav-2201', 'arch22', 'runtime-query'],
+    {
+      command: 'real-npu-platform-probe',
+      device: 'Ascend910B3',
+      cannVersion: 'CANN 9.2.0',
+      metrics: { npuArch: 2201, archType: 4, cubeCores: 20, vectorCores: 40 },
+      logExcerpt: 'Ascend910B3 platform config reports NpuArch=2201 (dav-c220 / arch22) with 20 AIC / 40 AIV; SKU parameters differ across the 910B family.',
+    }
   ),
   seed(
     'hw-950dt-storage-hierarchy',
@@ -108,7 +141,7 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
     'Ascend950DT',
     'CANN 9.2+',
     'Ascend 950DT (dav-3510) 片上存储层级与每 AIV 用户可用 UB',
-    'Ascend 950DT / 950PR 属于 DAV_3510（arch35）架构，每 AI Core 组为 1 AIC + 2 AIV。典型容量为：L1 512KB、L0A 64KB、L0B 64KB、L0C 256KB（较 910B 翻倍）、BT 4KB、每个 AIV 物理 UB 256KB 且用户可用 248KB（扣除 8KB 系统预留），按组计物理 UB 为 512KB；启用 SIMT 时还需为 DCache 预留至少 32KB，用户可用 UB 收紧至 216KB。L2 为 128MB（Server）或 112MB（PCIE）档位。所有值以 GetCoreMemSize 返回为准，并按是否启用 SIMT 动态选择 UB 上界。',
+    'Ascend 950DT / 950PR 属于 DAV_3510（arch35）架构，每 AI Core 组为 1 AIC + 2 AIV。典型容量为：L1 512KB、L0A 64KB、L0B 64KB、L0C 256KB（较 910B 翻倍）、BT 4KB、每个 AIV 物理 UB 256KB 且用户可用 248KB（扣除 8KB 系统预留），按组计物理 UB 为 512KB；启用 SIMT 时还需为 DCache 预留至少 32KB，用户可用 UB 收紧至 216KB。L2 为 128MB（Server）或 112MB（PCIE）档位。实测 Ascend950DT_9582（CANN 9.3.0 平台配置）为 32 Cube / 64 Vector、L1 512KB、L0A/L0B 64KB、L0C 256KB、BT 4KB、每 AIV 可用 UB 248KB、L2 128MB、HBM 96GB。所有值以 GetCoreMemSize 返回为准，并按是否启用 SIMT 动态选择 UB 上界。',
     ['950 算子容量预算', 'SIMT 与 SIMD 混合编程', 'L0C 扩容后的基本块规划'],
     [
       '按 248KB 规划 SIMT 算子触发 UB overflow',
@@ -120,8 +153,16 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
     [
       '950PR 与 950DT 的核数、频率、L2 与 Memory 随 SKU 变化',
       'SIMT DCache 大小可在 32KB 到 128KB 之间配置，会进一步压缩可用 UB',
+      '平台配置仅暴露每 AIV 可用 UB 248KB；SIMT DCache 预留需结合编译选项进一步确认',
     ],
     ['ascend950dt', 'ascend950pr', 'dav-3510', 'ub-248kb', 'l0c-256kb', 'simt-216kb', 'storage-hierarchy'],
+    {
+      command: 'real-npu-platform-probe',
+      device: 'Ascend950DT',
+      cannVersion: 'CANN 9.3.0',
+      metrics: { cubeCores: 32, vectorCores: 64, l1Kb: 512, l0aKb: 64, l0bKb: 64, l0cKb: 256, ubKb: 248, btKb: 4, l2Mb: 128, hbmGb: 96, cubeFreqMhz: 1650 },
+      logExcerpt: 'Ascend950DT_9582 platform config (CANN 9.3.0): 32 AIC / 64 AIV, L1 512KB, L0A/L0B 64KB, L0C 256KB, BT 4KB, user UB 248KB (253952B) per AIV, L2 128MB, HBM 96GB.',
+    }
   ),
   seed(
     'hw-950dt-datapath-changes',
@@ -143,6 +184,13 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
       '部分能力仍需通过框架高阶接口或模板封装使用',
     ],
     ['dav-3510', 'ascend950dt', 'l0c-to-ub', 'ub-l1', 'ssbuffer', 'bufferid', 'nddma'],
+    {
+      command: 'real-npu-platform-probe',
+      device: 'Ascend950DT',
+      cannVersion: 'CANN 9.3.0',
+      metrics: { l0c2ubSupported: 1, ub2l1Supported: 1, l12ubSupported: 1, sparsity42: 0 },
+      logExcerpt: 'Ascend950DT_9582 intrinsic map lists fix_pipe_l0c2ub, data_move_ub2l1 and data_move_l12ub with sparsity=0 (no 4:2 sparse); Ascend910B3 lacks l0c2ub/ub2l1 and reports sparsity=1.',
+    }
   ),
   seed(
     'hw-mte-engine-paths',
@@ -181,10 +229,17 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
     ],
     '// main path: 32B aligned body\nDataCopyParams p;\np.blockLen = alignedBytes / 32; // unit: 32B block\nDataCopy(ub, gm + off, p);\n// tail path: byte-granular\nDataCopyExtParams ep;\nep.blockLen = validBytes; // unit: byte\nDataCopyPad(ubTail, gm + tailOff, ep, padParams);',
     [
-      'DataCopyPad 走非对齐硬件通路，吞吐低于对齐 DataCopy',
+      '实测 Ascend910B3 上对齐地址的 DataCopyPad 与 DataCopy 延迟基本持平；吞吐下降主要来自非对齐地址/长度拆分（+8B 偏移时约 +15.5%）',
       '对齐长度向上取整后仍需在计算阶段屏蔽无效 lane',
     ],
     ['32b', 'alignment', 'datacopy', 'datacopypad', 'blocklen', 'mte2', 'burst'],
+    {
+      command: 'real-npu-microbenchmark',
+      device: 'Ascend910B3',
+      cannVersion: 'CANN 9.2.0',
+      metrics: { alignedDataCopyUs: 222.52, alignedDataCopyPadUs: 222.6, unaligned8BDataCopyPadUs: 256.96, unalignedOverheadPct: 15.5 },
+      logExcerpt: 'Ascend910B3 8-core 32KB-tile copy over 100MB per direction: 32B-aligned DataCopy 222.5us, aligned DataCopyPad 222.6us, +8B misaligned DataCopyPad 257.0us (+15.5%). Penalty comes from misalignment, not DataCopyPad itself.',
+    }
   ),
   seed(
     'hw-l0a-l0b-512b-align',
@@ -206,6 +261,13 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
       'dav-3510 的 FP8/MXFP 类型分形 K 维更大',
     ],
     ['l0a', 'l0b', 'l0c', '512b', 'fractal', '16x16', 'alignment', 'cube'],
+    {
+      command: 'real-npu-platform-probe',
+      device: 'Ascend910B3',
+      cannVersion: 'CANN 9.2.0',
+      metrics: { cubeM: 16, cubeN: 16, cubeK: 16, int8CubeK: 32, int4CubeK: 64, l0aAlignBytes: 512, l0bAlignBytes: 512, l0cAlignBytes: 64 },
+      logExcerpt: 'Ascend910B3 platform DtypeMKN confirms Default 16x16x16, INT8 16x32x16, INT4 16x64x16; L0A/L0B 512B and L0C 64B alignment remain documented constraints.',
+    }
   ),
   seed(
     'hw-cube-fractal-nz-zz',
@@ -227,6 +289,13 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
       'FP8/MXFP 等扩展 dtype 的分形 M/K/N 比例不同',
     ],
     ['cube', 'fractal', 'nz', 'zz', 'nd2nz', '16x16x16', 'mac', 'layout'],
+    {
+      command: 'real-npu-platform-probe',
+      device: 'Ascend910B3',
+      cannVersion: 'CANN 9.2.0',
+      metrics: { cubeM: 16, cubeN: 16, cubeK: 16, macPerCycle: 4096 },
+      logExcerpt: 'Ascend910B3 platform config reports cube_m/n/k_size = 16/16/16 (4096 MAC/cycle), matching the 16x16 fractal model.',
+    }
   ),
   seed(
     'hw-cube-fp8-mxfp-dtypes-950',
@@ -270,6 +339,13 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
       '随路量化需要显式设置 deqScalar 等标量参数',
     ],
     ['ascend950dt', 'dav-3510', 'l0c', 'fixpipe', 'fp32-accum', '1c2v', 'dual-dst', 'epilogue'],
+    {
+      command: 'real-npu-platform-probe',
+      device: 'Ascend950DT',
+      cannVersion: 'CANN 9.3.0',
+      metrics: { l0cKb: 256, fixpipeL0cToUb: 1, aivPerAic: 2 },
+      logExcerpt: 'Ascend950DT_9582 platform config confirms L0C 256KB, fix_pipe_l0c2ub intrinsic and 32 AIC / 64 AIV (1:2) ratio.',
+    }
   ),
   seed(
     'hw-cv-ratio-1to2-blockidx',
@@ -291,6 +367,13 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
       '单核或纯 Vector 场景不适用 CrossCore 配对',
     ],
     ['ascend950dt', 'dav-3510', 'cv-ratio', '1-to-2', 'mix', 'blockidx', 'aic', 'aiv'],
+    {
+      command: 'real-npu-platform-probe',
+      device: 'Ascend950DT',
+      cannVersion: 'CANN 9.3.0',
+      metrics: { cubeCores: 32, vectorCores: 64, aivPerAic: 2 },
+      logExcerpt: 'Ascend950DT_9582: 32 AIC / 64 AIV (1:2); Ascend910B3: 20 AIC / 40 AIV (1:2).',
+    }
   ),
   seed(
     'hw-crosscore-flag-rules',
@@ -375,6 +458,13 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
       'SetFlag 与前序异步搬运完成关系需以具体平台语义为准',
     ],
     ['hardevent', 'setflag', 'waitflag', 'eventid', 'pipebarrier', 'sync', 'tque'],
+    {
+      command: 'real-npu-microbenchmark',
+      device: 'Ascend910B3',
+      cannVersion: 'CANN 9.2.0',
+      metrics: { pipeAllUs: 341.24, fineHardEventUs: 325.34, latencyReductionPct: 4.7 },
+      logExcerpt: 'Ascend910B3 8-core 32MB copy+Adds pipeline (1024 tiles/core): PipeBarrier<PIPE_ALL> 341.2us vs fine-grained SetFlag/WaitFlag 325.3us (-4.7%).',
+    }
   ),
   seed(
     'hw-event-deadlock-rootcauses',
@@ -417,6 +507,13 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
       'padding 会增加 UB 占用，需纳入容量预算',
     ],
     ['ub', 'bank-conflict', '32b', 'stride', 'padding', 'vector', 'stall'],
+    {
+      command: 'real-npu-platform-probe',
+      device: 'Ascend910B3',
+      cannVersion: 'CANN 9.2.0',
+      metrics: { ubBlockBytes: 32, a2BankGroups: 16, a5BankGroups: 8 },
+      logExcerpt: 'Platform configs report ubblock_size=32B on both; bank_group_num differs by generation (16 on Ascend910B3, 8 on Ascend950DT_9582).',
+    }
   ),
   seed(
     'hw-simt-execution-model',
@@ -501,6 +598,13 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
       'Swizzle 收益依赖算子访存模式与 shape，需要实测验证',
     ],
     ['l2-cache', 'swizzle', 'locality', 'persistent', 'reuse', 'memory_gm_ub'],
+    {
+      command: 'real-npu-platform-probe',
+      device: 'Ascend910B3',
+      cannVersion: 'CANN 9.2.0',
+      metrics: { l2Mb910B3: 192, l2Mb950DT: 128 },
+      logExcerpt: 'Ascend910B3 platform config: L2 192MB; Ascend950DT_9582: L2 128MB.',
+    }
   ),
   seed(
     'hw-roofline-arithmetic-intensity',

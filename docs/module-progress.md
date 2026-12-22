@@ -1,6 +1,6 @@
 # 实施进度（按模块）— 可扩展内核语言（TileLang 优先）+ 竞品基线
 
-> 最后更新：2026-12-22 16:12（每完成一个模块改动就追加「更新日志」并改状态，避免上下文丢失）
+> 最后更新：2026-12-22 17:35（每完成一个模块改动就追加「更新日志」并改状态，避免上下文丢失）
 > 协作约定见 `agents.md` 第四节：**每次跑完测试必须更新本文档**。
 > 方案来源：本仓库既有设计与阶段性评审记录（不复写本机绝对路径）
 > 工作范围：Phase M1 / M2 / M3 / M4 / M5 已全部完成并提交到 `main`（分支 `main`）
@@ -41,6 +41,7 @@
 | 24 | ForgeKernel 明盒模式（`forgekernel-whitebox`） | ✅ | `packages/contracts/src/mesh.ts`、`packages/workspace-manager/src/{sealed-store.ts,index.ts}`、`packages/agent-mesh/src/{templates.ts,playbooks.ts,operator-tools.ts}`、`packages/agent-mesh/test/forgekernel-whitebox.test.ts`、`packages/workspace-manager/test/sealed-store.test.ts`、`apps/daemon/src/{mesh-service.ts,cli.ts}`、`apps/daemon/test/mesh-rpc.test.ts`、`apps/desktop/src/renderer/{lib/task-create-payload.ts,components/CreateTaskModal.tsx,components/MeshWorkbench.tsx,styles.css}`、`apps/desktop/test/{mesh-workbench.test.ts,tier2-ui.test.ts}` | 新增第三种团队模板：保留 M0 架构优先、跨代封存基线（`op_seal_baseline` 归档 `sealed/<genId>/src/`、`ratioVsSealedRef`、`ARCH_REF`）与黄金参考隔离（仅 deniedGlobs `**/frozen/golden_reference.py`，不屏蔽 sealed/ref_bin）；新增 `readSealedSourceFiles`（genId/相对路径/symlink 越界校验 + 单文件/总量截断）、`op_sealed_source_read`（MCP + `/team-api` + CLI，省略 genId 默认最新，`listOnly` 列目录，黑盒隔离成员 `FORBIDDEN`）、`op_branch_promote(sourceGenId)` 拉取上一代封存源码热启动（写入前全量反作弊扫描，黑盒隔离 `FORBIDDEN`）、`op_candidate_diff` 在明盒返回指标/反汇编 + 源码 diff 摘要；Desktop 3 模板选项、明盒徽章/基线卡与 `referenceMode:'source'` 强制映射；`standard-operator` 与 `forgekernel-blackbox` 行为保持不变 |
 
 | 25 | 本地一手仓 hw_kb / RAG 种子扩充与自动校验（2026-12-22） | ✅ | `packages/rag-engine/src/seeds/{ascend-hw-mechanisms-extended,curated-cann-tilelang-specs,curated-experiences-antipatterns}.ts`、`packages/rag-engine/src/{rag-engine.ts,index.ts}`、`scripts/validate-knowledge-seeds.mjs`、`packages/rag-engine/test/curated-knowledge-seeds.test.ts` | 从 3 个本地一手仓（cannbot-skills / TileKernels / tilelang-ascend）提炼并交叉核验：新增 22 条算子无关 `hw_kb`（dav-c220 910B/910C + dav-3510 950DT）、32 条 Ascend C/TileLang 规范（16+16）、20 条反模式（9 Ascend C + 11 TileLang）、15 条通用 `refactor_experiences`；内置种子总计 82 static specs / 40 anti_patterns / 15 refactor_experiences / 27 hw_mechanisms；校验脚本与 6 例新单测覆盖 Schema/Lint/去重/脱敏/Top-3 召回；已重启 4210 daemon 刷新本机 rag_store |
+| 26 | 远端昇腾真机实测验证与兼容修复（2026-12-22） | ✅ | `packages/ascend-toolchain/src/{generic-a5-harness,ssh-cann-runner,runner-driver}.ts`、`packages/rag-engine/src/seeds/{ascend-hw-mechanisms-extended,ascend-a5-mechanisms}.ts`、对应单测 | 在远端 A2 真机（Ascend910B3 / dav-c220 / CANN 9.2.0）与远端 A5 真机（Ascend950DT / dav-3510 / CANN 9.3.0）完成真实 SSH CANN 全链路（build/verify+msSanitizer/profile+msprof/strip 封存/msobjdump 反汇编/paired 压测）与 A2 TileLang python-callable 真机链路；修复 4 类真机兼容问题（aicore 浮点↔无符号转换、Rsqrt 精度偏差、CANN 9.2 msobjdump 无 --sass 回退、paired bench 真实计时与 JSON）；A2 真机微基准核验并更新 16 条 hw_kb probeResult 与 1 条限制描述；A5 阶段三微基准因远端 SSH 超时未跑，A5 机理条目以跨代 A2 实测 + A5 平台配置标注 |
 
 ### Stage 2 Leader ↔ Student 直接通信与结构化产物（2026-12-18）
 
@@ -490,6 +491,14 @@
 
 ## 验证记录
 
+- 2026-12-22 17:35 — **远端昇腾 A2/A5 真机实测验证与真机兼容修复完成（提交 `main`，不 push）**：
+  - 环境：远端 A2 真机（Ascend910B3 / dav-c220 / CANN 9.2.0 / bisheng clang 15.0.5，空闲 NPU 2）；远端 A5 真机（Ascend950DT_9582 / dav-3510 / CANN 9.3.0 / 空闲 NPU 4，使用已存在的 CANN 9.3.0 与 torch_npu 2.14 环境）。
+  - 阶段二（真实 `SshRemoteCannToolchainRunner` + ForgeKernel）：RmsNorm（FP16 x / FP32 weight，normal_16x1024 + tail_7x257）在 A2/A5 均跑通 init → build（真实 bisheng 编译 .so）→ verify（FP64 黄金比对通过 + msSanitizer 0 error）→ profile（NPU event + msprof）→ buildSealedRelease(stripDebug:true，llvm-strip + CDLL 加载成功) → inspectArtifact（A2：ASM-OK，4902 指令，vector 200 / sync 215 / scalar 1812 / memory 1350；A5：ASM-OK，5707 指令，vector 179 / sync 5 / scalar 2621 / memory 1187）→ benchmarkAgainstSealed（paired confirmed:true；A5 ratio 1.0599、spread 0.16%；A2 ratio 1.337、spread 24.6%）。TileLang python-callable 链路在 A2 实跑 VectorAdd FP32 256×256：build 成功、verify 65536 元素零误差通过。
+  - 真机修复：① `generic-a5-harness.ts` 生成的 RmsNorm/LayerNorm 中 `static_cast<float>(uint64_t)` 被 bisheng aicore 拒绝，改为先转 `int64_t`；② dav-c220 上 Ascend C `Rsqrt` 实测约 1.5e-3 相对偏差（RmsNorm rmse 5.56e-4、maxRel 2.9e-3 致 verify 失败），改用 `Sqrt` + 标量倒数后 rmse 1.24e-4、maxRel 4.8e-4，A2/A5 verify 均通过；③ CANN 9.2 `msobjdump` 不支持 `--sass`，`inspectArtifact` 增加提取 `.aicore.o` 后回退 `llvm-objdump -d`（A5 仍走 `msobjdump --sass`）；④ `bench_main.cpp` 原 paired 模式为占位实现（无计时/无 JSON），补齐 dlopen/dlsym 双 `.so`、进程内 SHA-256 校验、ACL event 计时（批量摊销 host 入队开销）与 `{"paired":{...,"confirmed":true}}` 输出，`RUNNER_DRIVER_GENERATOR_VERSION` 4→5。
+  - 阶段三（A2 真机微基准，CANN 9.2.0 / Ascend910B3）：硬件规格核对 20 AIC / 40 AIV、L1 512KB、L0A/L0B 64KB、L0C 128KB、UB 192KB、BT 1KB、L2 192MB、HBM 64GB、sparsity=1；A5 平台配置核对 32 AIC / 64 AIV、L1 512KB、L0A/L0B 64KB、L0C 256KB、BT 4KB、UB 248KB、L2 128MB、HBM 96GB、sparsity=0、l0c2ub/ub2l1 intrinsic 存在。DMA：对齐 DataCopy 222.52us、对齐 DataCopyPad 222.60us、+8B 非对齐 DataCopyPad 256.96us（+15.5%）；TQue depth1 128.84us vs depth2 89.94us（-30.2%）；`PipeBarrier<PIPE_ALL>` 341.24us vs 细粒度 SetFlag/WaitFlag 325.34us（-4.7%）；FP16 长轴累加 0.1×1M 总量 103040 vs FP64 黄金 104832（-1.71%，RMSE 0.4375），FP32 精确；300×1M 时 FP16 溢出 inf（每 lane 76800 > 65504），FP32 精确 76800。据此更新种子 `probeResult` 与 `hw-32b-alignment-burst` 限制（对齐 DataCopyPad 与 DataCopy 持平，惩罚来自非对齐）。
+  - A5 阶段三微基准未跑：阶段二结束后远端 A5 与随后 A2 SSH 均出现连接超时（网络不可达），A5 机理条目以 A5 平台配置核对 + 跨代 A2 实测数据更新并在 `probeResult.logExcerpt` 标注 `Cross-generation probe on Ascend910B3`；批量计时版的 paired bench 未能在硬件上二次复跑，仅经单测覆盖。
+  - 验证命令：`npm run typecheck` ✅；`npm run build` ✅；`node scripts/validate-knowledge-seeds.mjs` ✅ `ok:true, failureCount:0`；`git diff --check` ✅；敏感信息扫描 ✅ 零命中；`npm test -- --maxWorkers=3` 752/755 通过，3 例（`daemon.test.ts` 2 + `agent-comms.test.ts` 1）为并行负载下 WS 超时，单跑 `daemon.test.ts` 18/18、`agent-comms.test.ts` 2/2、`stage3-verify.test.ts` 10/10 均通过（并行负载偶发，非本轮改动路径）。
+
 - 2026-12-22 16:12 — **本地一手仓 hw_kb / RAG 种子扩充完成并通过全量验证与 4210 在线刷新**：
   - 源仓：`TileKernels`（main）已是最新 `370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18`；`tilelang-ascend`（ascendc_pto）`de7438b5` → `3e6b80b3f5f7ff3ab7a4528580c96b81e02faf6a` 快进且保留未跟踪 `examples_experiment/grouped_gemm/tilelang_gmm/`；`cannbot-skills`（feat/ascendc-code-review-gmm-rules）fetch 后已是最新 `c72c467cb72a4a0da97f7af29d531bc8264ab608`，保留 `.workbuddy/`。
   - 新增种子：22 条 `hw_kb`（22/22 certified、lint 通过、minimalExample ≤80 行、author `multiops-curated-kb`；dav-c220 910B 12 + 910C 1、dav-3510 950DT 9，含旧 A5 5 条后共 27）、32 条 `cann_static_specs`（16 Ascend C + 16 TileLang）、20 条 `anti_patterns`（9 Ascend C + 11 TileLang，7 类 failureClass 全覆盖）、15 条 `refactor_experiences`；内置种子总计 `cann_static_specs 82 / anti_patterns 40 / refactor_experiences 15 / hw_mechanisms 27`（语言分布 ascendc 90 / tilelang 47）。
@@ -614,8 +623,8 @@
   ```sh
   node apps/daemon/dist/cli.js serve --toolchain ssh-cann --npu-devices 4 \
     --ssh-target <user@a5-host> --cann-env /usr/local/Ascend/.../set_env.sh \
-    --language-runtime     tilelang=/home/<user>/tilelang-venv/bin/python \
-    --language-runtime-env tilelang=/home/<user>/tilelang-venv/env.sh
+    --language-runtime     tilelang=<remote-tilelang-venv>/bin/python \
+    --language-runtime-env tilelang=<remote-tilelang-venv>/env.sh
   ```
 
   任务侧创建时需带 `kernelLanguage: 'tilelang'`（`task.create` 已支持该字段；桌面表单还没有选择器，
@@ -644,6 +653,8 @@
 6. 补测试（计划 §验证 2 剩余清单：python worker/benchmark/paired 脚本生成、证据协议、基线存储）。
 
 ## 更新日志
+
+- 2026-12-22 17:35 — **远端昇腾 A2/A5 真机实测验证与兼容修复（提交 `main`，不 push）**：真实 `SshRemoteCannToolchainRunner` 在远端 A2（Ascend910B3 / dav-c220 / CANN 9.2.0）与 A5（Ascend950DT / dav-3510 / CANN 9.3.0）跑通 RmsNorm init/build/verify(msSanitizer 0 error)/profile(msprof)/buildSealedRelease(stripDebug)/inspectArtifact/benchmarkAgainstSealed(paired confirmed:true)；A2 上 TileLang python-callable VectorAdd 256×256 build+verify 零误差通过。修复：aicore 浮点↔无符号 cast 改经 int64、dav-c220 `Rsqrt` 偏差改用 `Sqrt`+标量倒数（verify rmse 5.56e-4→1.24e-4）、CANN 9.2 `msobjdump` 无 `--sass` 时回退 `llvm-objdump -d` 提取的 `.aicore.o`、`bench_main.cpp` 补齐真实 paired 计时/dlopen/SHA-256/JSON（generator 4→5）。A2 微基准实测并更新 16 条 hw_kb probeResult 与 1 条限制；A5 阶段三微基准因后续远端 SSH 超时未跑，A5 条目以 A5 平台配置 + 跨代 A2 实测标注。新增脱敏回归单测（A2 llvm-objdump 样例解析、paired bench/反汇编回退断言、dav-c220-safe kernel 断言）。验证：typecheck/build/validate-knowledge-seeds/git diff --check/敏感扫描通过；`npm test -- --maxWorkers=3` 752/755（3 例并行负载 WS 超时单跑全过）。
 
 - 2026-12-22 16:12 — **从 3 个本地一手仓提取、交叉验证并扩充 MultiOps hw_kb 与 RAG 种子（提交 `main`，不 push）**：安全更新/确认 TileKernels（`370fc7f`）、tilelang-ascend（`de7438b5` → `3e6b80b3`）、cannbot-skills（`c72c467`）三个源仓并保留未跟踪文件；新增 `ascend-hw-mechanisms-extended.ts`（22 条 certified 算子无关机理）、`curated-cann-tilelang-specs.ts`（32 条 Ascend C/TileLang 规范）、`curated-experiences-antipatterns.ts`（20 条反模式 + 15 条通用重构经验）；接入 `LocalHybridRagEngine.initialize` 幂等增量播种与 `index.ts` 导出；新增 `scripts/validate-knowledge-seeds.mjs` 与 `curated-knowledge-seeds.test.ts`（6 例）覆盖 Schema/Lint/去重/脱敏与 Top-3 召回；按源码核验修正 TileLang 两代 API、`T.gemm_v0`/`T.gemm`、`T.copy` 跨 CV 参数与 `T.reduce_*` 精度约束；全量 `npm run typecheck` ✅、`npm run build` ✅、校验脚本 `ok:true`、`npm test -- --maxWorkers=3` ✅ **76 files / 753 tests**、`git diff --check` ✅、敏感扫描零命中；`npm run restart:daemon`（26708→10088）后在线 `rag.stats` 为 82/16/42/27（vectorCount 140）、`rag.mechanisms.list` 27 条全 certified。
 

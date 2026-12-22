@@ -331,7 +331,7 @@ public:
       Duplicate(w32, 1.0f, this->cols);
     }
 
-    const float invCols = 1.0f / static_cast<float>(this->cols);
+    const float invCols = 1.0f / static_cast<float>(static_cast<int64_t>(this->cols));
     for (uint64_t r = 0; r < this->coreRows; r++) {
       LocalTensor<T> xLocalIn = inQueueX.AllocTensor<T>();
       DataCopyPad(xLocalIn, xGm[r * this->cols], rowCopyParams, padParams);
@@ -360,11 +360,12 @@ public:
       PipeBarrier<PIPE_V>();
       Adds(sum32, sum32, this->eps, 8);
       PipeBarrier<PIPE_V>();
-      Rsqrt(sum32, sum32, 8);
+      Sqrt(sum32, sum32, 8);
       PipeBarrier<PIPE_V>();
 
-      float rsqrtVal = sum32.GetValue(0);
-      Muls(x32, x32, rsqrtVal, this->cols);
+      float rmsVal = sum32.GetValue(0);
+      float invRmsVal = rmsVal > 0.0f ? (1.0f / rmsVal) : 0.0f;
+      Muls(x32, x32, invRmsVal, this->cols);
       PipeBarrier<PIPE_V>();
       Mul(x32, x32, w32, this->cols);
       PipeBarrier<PIPE_V>();
@@ -883,7 +884,7 @@ public:
       Duplicate(b32, 0.0f, this->cols);
     }
 
-    const float invCols = 1.0f / static_cast<float>(this->cols);
+    const float invCols = 1.0f / static_cast<float>(static_cast<int64_t>(this->cols));
     for (uint64_t r = 0; r < this->coreRows; r++) {
       LocalTensor<T> xIn = inQueueX.AllocTensor<T>();
       DataCopyPad(xIn, xGm[r * this->cols], rowCopyParams, padParams);
@@ -919,10 +920,11 @@ public:
       PipeBarrier<PIPE_V>();
       Adds(sum32, sum32, this->eps, 8);
       PipeBarrier<PIPE_V>();
-      Rsqrt(sum32, sum32, 8);
+      Sqrt(sum32, sum32, 8);
       PipeBarrier<PIPE_V>();
 
-      float invStd = sum32.GetValue(0);
+      float stdVal = sum32.GetValue(0);
+      float invStd = stdVal > 0.0f ? (1.0f / stdVal) : 0.0f;
       Muls(diff32, diff32, invStd, this->cols);
       PipeBarrier<PIPE_V>();
       Mul(diff32, diff32, g32, this->cols);
@@ -2078,13 +2080,134 @@ export function buildA5BenchMain(
 
 static const char* kPairedOrder[] = {"ref", "candidate", "candidate", "ref"};
 
+typedef int (*MultiOpsLaunchOpFn)(
+    int32_t num_inputs, const MultiOpsTensorDesc* inputs,
+    int32_t num_outputs, MultiOpsTensorDesc* outputs,
+    const char* attrs_json, void* stream);
+
+static inline uint32_t multiops_rotr32(uint32_t x, uint32_t n) {
+  return (x >> n) | (x << (32u - n));
+}
+
+static void multiops_sha256_block(uint32_t state[8], const uint8_t block[64]) {
+  static const uint32_t k[64] = {
+      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+      0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+      0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+      0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+      0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+      0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+      0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+  uint32_t w[64];
+  for (int i = 0; i < 16; ++i) {
+    w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+           (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+           (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+           static_cast<uint32_t>(block[i * 4 + 3]);
+  }
+  for (int i = 16; i < 64; ++i) {
+    const uint32_t s0 = multiops_rotr32(w[i - 15], 7) ^ multiops_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+    const uint32_t s1 = multiops_rotr32(w[i - 2], 17) ^ multiops_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+  uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+  for (int i = 0; i < 64; ++i) {
+    const uint32_t s1 = multiops_rotr32(e, 6) ^ multiops_rotr32(e, 11) ^ multiops_rotr32(e, 25);
+    const uint32_t ch = (e & f) ^ (~e & g);
+    const uint32_t temp1 = h + s1 + ch + k[i] + w[i];
+    const uint32_t s0 = multiops_rotr32(a, 2) ^ multiops_rotr32(a, 13) ^ multiops_rotr32(a, 22);
+    const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+    const uint32_t temp2 = s0 + maj;
+    h = g; g = f; f = e; e = d + temp1;
+    d = c; c = b; b = a; a = temp1 + temp2;
+  }
+  state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+  state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+static std::string multiops_sha256_file_hex(const std::string& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) return {};
+  uint32_t state[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                       0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+  uint64_t totalBytes = 0;
+  uint8_t buffer[64];
+  size_t filled = 0;
+  char chunk[8192];
+  while (ifs.good()) {
+    ifs.read(chunk, sizeof(chunk));
+    const std::streamsize got = ifs.gcount();
+    for (std::streamsize i = 0; i < got; ++i) {
+      buffer[filled++] = static_cast<uint8_t>(chunk[i]);
+      if (filled == 64) {
+        multiops_sha256_block(state, buffer);
+        filled = 0;
+      }
+    }
+    totalBytes += static_cast<uint64_t>(got);
+  }
+  const uint64_t bitLen = totalBytes * 8u;
+  buffer[filled++] = 0x80u;
+  if (filled > 56) {
+    while (filled < 64) buffer[filled++] = 0;
+    multiops_sha256_block(state, buffer);
+    filled = 0;
+  }
+  while (filled < 56) buffer[filled++] = 0;
+  for (int i = 7; i >= 0; --i) {
+    buffer[filled++] = static_cast<uint8_t>((bitLen >> (i * 8)) & 0xffu);
+  }
+  multiops_sha256_block(state, buffer);
+  static const char* hex = "0123456789abcdef";
+  std::string out;
+  out.reserve(64);
+  for (int i = 0; i < 8; ++i) {
+    for (int shift = 28; shift >= 0; shift -= 4) {
+      out.push_back(hex[(state[i] >> shift) & 0xfu]);
+    }
+  }
+  return out;
+}
+
 template <typename LaunchFn>
-static double measure_handle(LaunchFn launchFn, int warmup, int repeat) {
-  // Device-event / chrono sampling entry point shared by ref and candidate phases.
-  (void)launchFn;
-  (void)warmup;
-  (void)repeat;
-  return 0.0;
+static double measure_handle(LaunchFn launchFn, int warmup, int repeat, aclrtStream stream) {
+  // Device-event sampling shared by ref and candidate phases in the same NPU context.
+  for (int w = 0; w < warmup; ++w) {
+    if (launchFn() != 0) return -1.0;
+  }
+  if (aclrtSynchronizeStream(stream) != ACL_ERROR_NONE) return -1.0;
+  aclrtEvent startEvent = nullptr;
+  aclrtEvent endEvent = nullptr;
+  if (aclrtCreateEvent(&startEvent) != ACL_ERROR_NONE) return -1.0;
+  if (aclrtCreateEvent(&endEvent) != ACL_ERROR_NONE) {
+    aclrtDestroyEvent(startEvent);
+    return -1.0;
+  }
+  const int runs = std::max(1, repeat);
+  bool ok = aclrtRecordEvent(startEvent, stream) == ACL_ERROR_NONE;
+  for (int r = 0; r < runs && ok; ++r) {
+    if (launchFn() != 0) {
+      ok = false;
+      break;
+    }
+  }
+  if (ok) {
+    ok = aclrtRecordEvent(endEvent, stream) == ACL_ERROR_NONE &&
+         aclrtSynchronizeStream(stream) == ACL_ERROR_NONE;
+  }
+  float elapsedMs = 0.0f;
+  if (ok) {
+    ok = aclrtEventElapsedTime(&elapsedMs, startEvent, endEvent) == ACL_ERROR_NONE;
+  }
+  aclrtDestroyEvent(startEvent);
+  aclrtDestroyEvent(endEvent);
+  if (!ok) return -1.0;
+  // Batch timing amortizes host enqueue latency across repeat back-to-back launches.
+  const double us = static_cast<double>(elapsedMs) * 1000.0 / static_cast<double>(runs);
+  if (!(us > 0.0) || !std::isfinite(us)) return -1.0;
+  return us;
 }
 
 static std::string multiops_paired_json(
@@ -2094,13 +2217,16 @@ static std::string multiops_paired_json(
   const double ratio = candidateLatencyUs > 0.0 ? refLatencyUs / candidateLatencyUs : 0.0;
   const double minRef = std::min(ref1, ref2);
   const double spreadPct = minRef > 0.0 ? std::fabs(ref1 - ref2) / minRef * 100.0 : 0.0;
+  const bool confirmed = ref1 > 0.0 && cand1 > 0.0 && cand2 > 0.0 && ref2 > 0.0 &&
+                         ratio > 0.0 && std::isfinite(ratio) && std::isfinite(spreadPct);
   std::ostringstream os;
-  os << "\\"paired\\": {\\"order\\": [\\"ref\\", \\"candidate\\", \\"candidate\\", \\"ref\\"], "
+  os << "{\\"paired\\": {\\"order\\": [\\"ref\\", \\"candidate\\", \\"candidate\\", \\"ref\\"], "
      << "\\"refSamplesUs\\": [" << ref1 << ", " << ref2 << "], "
      << "\\"candidateSamplesUs\\": [" << cand1 << ", " << cand2 << "], "
      << "\\"refLatencyUs\\": " << refLatencyUs << ", "
      << "\\"candidateLatencyUs\\": " << candidateLatencyUs << ", "
-     << "\\"ratio\\": " << ratio << ", \\"spreadPct\\": " << spreadPct << "}";
+     << "\\"ratio\\": " << ratio << ", \\"spreadPct\\": " << spreadPct
+     << ", \\"confirmed\\": " << (confirmed ? "true" : "false") << "}}";
   return os.str();
 }
 
@@ -2446,10 +2572,38 @@ int main(int argc, char** argv) {
   }
 #if defined(__linux__)
   void* refHandle = nullptr;
+  MultiOpsLaunchOpFn refLaunchOp = nullptr;
   if (pairedMode) {
+    const std::string actualRefSha = multiops_sha256_file_hex(refSoPath);
+    if (actualRefSha.empty() || actualRefSha != expectRefSoSha256) {
+      std::fprintf(stderr, "[multiops_bench] sealed ref SHA-256 mismatch: got %s\\n",
+                   actualRefSha.empty() ? "<unreadable>" : actualRefSha.c_str());
+      return 3;
+    }
     refHandle = dlopen(refSoPath.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (refHandle == nullptr) {
       std::fprintf(stderr, "[multiops_bench] failed to dlopen sealed ref: %s\\n", refSoPath.c_str());
+      return 3;
+    }
+    refLaunchOp = reinterpret_cast<MultiOpsLaunchOpFn>(dlsym(refHandle, "launch_op"));
+    if (refLaunchOp == nullptr) {
+      std::fprintf(stderr, "[multiops_bench] sealed ref does not export launch_op\\n");
+      return 3;
+    }
+    int (*refAbiFn)() = reinterpret_cast<int (*)()>(
+        dlsym(refHandle, "multiops_abi_version"));
+    if (refAbiFn == nullptr) {
+      std::fprintf(stderr, "[multiops_bench] sealed ref does not export multiops_abi_version\\n");
+      return 3;
+    }
+    const int refAbiVersion = refAbiFn();
+    if (refAbiVersion != multiops_abi_version()) {
+      std::fprintf(stderr, "[multiops_bench] sealed ref ABI %d does not match candidate ABI %d\\n",
+                   refAbiVersion, multiops_abi_version());
+      return 3;
+    }
+    if (refLaunchOp == reinterpret_cast<MultiOpsLaunchOpFn>(&launch_op)) {
+      std::fprintf(stderr, "[multiops_bench] sealed ref resolved to the candidate binary\\n");
       return 3;
     }
     // Paired order is ref -> candidate -> candidate -> ref in the same NPU context.
@@ -2528,6 +2682,7 @@ int main(int argc, char** argv) {
 
   int exitCode = 0;
   std::string executedIds;
+  double pairedPhaseLatencyUs[4] = {0.0, 0.0, 0.0, 0.0};
   for (const auto& tc : cases) {
     const std::string& attrs = !attrsOverrideCli.empty() ? attrsOverrideCli : tc.attrsJson;
     std::vector<void*> devInputs(tc.inputs.size(), nullptr);
@@ -2570,33 +2725,64 @@ int main(int argc, char** argv) {
     }
 
     if (exitCode == 0) {
-      for (int w = 0; w < warmup; w++) {
-        const int rc = launch_op(static_cast<int32_t>(inDescs.size()), inDescs.data(),
-                                 static_cast<int32_t>(outDescs.size()), outDescs.data(),
-                                 attrs.c_str(), stream);
-        if (rc != 0) {
-          std::fprintf(stderr, "launch_op warmup rejected case %s with ABI status %d\\n", tc.caseId.c_str(), rc);
-          exitCode = 1;
-          break;
+      if (pairedMode) {
+#if defined(__linux__)
+        auto candidateLaunch = [&]() -> int {
+          return launch_op(static_cast<int32_t>(inDescs.size()), inDescs.data(),
+                           static_cast<int32_t>(outDescs.size()), outDescs.data(),
+                           attrs.c_str(), stream);
+        };
+        auto refLaunch = [&]() -> int {
+          return refLaunchOp(static_cast<int32_t>(inDescs.size()), inDescs.data(),
+                             static_cast<int32_t>(outDescs.size()), outDescs.data(),
+                             attrs.c_str(), stream);
+        };
+        for (int pairedPhase = 0; pairedPhase < 4 && exitCode == 0; ++pairedPhase) {
+          const bool isRefPhase = std::strcmp(kPairedOrder[pairedPhase], "ref") == 0;
+          const double phaseUs = isRefPhase
+              ? measure_handle(refLaunch, warmup, repeat, stream)
+              : measure_handle(candidateLaunch, warmup, repeat, stream);
+          if (!(phaseUs > 0.0)) {
+            std::fprintf(stderr, "[multiops_bench] paired phase %d (%s) failed for case %s\\n",
+                         pairedPhase, kPairedOrder[pairedPhase], tc.caseId.c_str());
+            exitCode = 4;
+          } else {
+            pairedPhaseLatencyUs[pairedPhase] += phaseUs;
+          }
         }
-      }
-      if (exitCode == 0 && aclrtSynchronizeStream(stream) != ACL_ERROR_NONE) {
-        std::fprintf(stderr, "aclrtSynchronizeStream warmup failed\\n");
-        exitCode = 1;
-      }
-      for (int r = 0; exitCode == 0 && r < repeat; r++) {
-        const int rc = launch_op(static_cast<int32_t>(inDescs.size()), inDescs.data(),
-                                 static_cast<int32_t>(outDescs.size()), outDescs.data(),
-                                 attrs.c_str(), stream);
-        if (rc != 0) {
-          std::fprintf(stderr, "launch_op rejected case %s with ABI status %d\\n", tc.caseId.c_str(), rc);
-          exitCode = 1;
-          break;
+#else
+        std::fprintf(stderr, "[multiops_bench] paired mode requires Linux dlopen support\\n");
+        exitCode = 5;
+#endif
+      } else {
+        for (int w = 0; w < warmup; w++) {
+          const int rc = launch_op(static_cast<int32_t>(inDescs.size()), inDescs.data(),
+                                   static_cast<int32_t>(outDescs.size()), outDescs.data(),
+                                   attrs.c_str(), stream);
+          if (rc != 0) {
+            std::fprintf(stderr, "launch_op warmup rejected case %s with ABI status %d\\n", tc.caseId.c_str(), rc);
+            exitCode = 1;
+            break;
+          }
         }
-      }
-      if (exitCode == 0 && aclrtSynchronizeStream(stream) != ACL_ERROR_NONE) {
-        std::fprintf(stderr, "aclrtSynchronizeStream repeat failed\\n");
-        exitCode = 1;
+        if (exitCode == 0 && aclrtSynchronizeStream(stream) != ACL_ERROR_NONE) {
+          std::fprintf(stderr, "aclrtSynchronizeStream warmup failed\\n");
+          exitCode = 1;
+        }
+        for (int r = 0; exitCode == 0 && r < repeat; r++) {
+          const int rc = launch_op(static_cast<int32_t>(inDescs.size()), inDescs.data(),
+                                   static_cast<int32_t>(outDescs.size()), outDescs.data(),
+                                   attrs.c_str(), stream);
+          if (rc != 0) {
+            std::fprintf(stderr, "launch_op rejected case %s with ABI status %d\\n", tc.caseId.c_str(), rc);
+            exitCode = 1;
+            break;
+          }
+        }
+        if (exitCode == 0 && aclrtSynchronizeStream(stream) != ACL_ERROR_NONE) {
+          std::fprintf(stderr, "aclrtSynchronizeStream repeat failed\\n");
+          exitCode = 1;
+        }
       }
     }
 
@@ -2615,6 +2801,12 @@ int main(int argc, char** argv) {
 #endif
   if (exitCode != 0) return exitCode;
   std::printf("multiops_bench ok (%zu cases: %s) abi=%d artifact=%s\\n", cases.size(), executedIds.c_str(), multiops_abi_version(), artifactPath.c_str());
+  if (pairedMode) {
+    std::printf("%s\\n", multiops_paired_json(
+        pairedPhaseLatencyUs[0], pairedPhaseLatencyUs[1],
+        pairedPhaseLatencyUs[2], pairedPhaseLatencyUs[3]).c_str());
+    std::fflush(stdout);
+  }
   return 0;
 }
 `;

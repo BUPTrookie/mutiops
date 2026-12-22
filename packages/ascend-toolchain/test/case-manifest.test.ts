@@ -340,6 +340,32 @@ describe('frozen case manifest (G2)', () => {
     expect(benchMain).toContain('multiops_dtype_size(spec.dtype)');
   });
 
+  it('generates dav-c220-safe kernels with accurate reciprocal-sqrt reductions', () => {
+    const rms = buildA5KernelSource(makeContract());
+    const layerNorm = buildA5KernelSource(
+      makeContract({
+        operatorName: 'LayerNorm',
+        inputs: [
+          { name: 'x', dtype: 'FP16', format: 'ND', targetShapes: [[16, 1024]] },
+          { name: 'gamma', dtype: 'FP32', format: 'ND', targetShapes: [[1024]] },
+          { name: 'beta', dtype: 'FP32', format: 'ND', targetShapes: [[1024]] },
+        ],
+        outputs: [{ name: 'y', dtype: 'FP16', format: 'ND', targetShapes: [[16, 1024]] }],
+      }),
+    );
+    for (const kernel of [rms, layerNorm]) {
+      // bisheng rejects floating<->unsigned casts inside aicore functions.
+      expect(kernel).not.toContain('static_cast<float>(this->cols)');
+      expect(kernel).toContain('static_cast<float>(static_cast<int64_t>(this->cols))');
+      // Ascend C Rsqrt on dav-c220 showed ~1.5e-3 relative bias; Sqrt + scalar
+      // reciprocal matched the FP64 golden to FP16 rounding on real hardware.
+      expect(kernel).not.toContain('Rsqrt(sum32, sum32, 8)');
+      expect(kernel).toContain('Sqrt(sum32, sum32, 8)');
+    }
+    expect(rms).toContain('1.0f / rmsVal');
+    expect(layerNorm).toContain('1.0f / stdVal');
+  });
+
   it('emits ABI admission guards and mixed-precision kernels', () => {
     const abiHeader = buildA5MultiOpsAbiHeader();
     expect(abiHeader).toContain('multiops_dtype_supported');

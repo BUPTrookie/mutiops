@@ -40,6 +40,46 @@ describe('Ascend SASS artifact inspector', () => {
     expect(result.rawExcerpt!.length).toBeLessThanOrEqual(4096);
   });
 
+  it('parses real elf64-hiipu llvm-objdump output from CANN 9.2 hosts', () => {
+    const realA2Sass = [
+      'libmultiops_op.so.aicore.o:\tfile format elf64-hiipu',
+      '',
+      'Disassembly of section .text:',
+      '',
+      '0000000000000000 <rms_norm_fp16_w_fp32_kernel>:',
+      '       0:\t\t\t\t073a7f80\tMOV \t\tX29, #32640',
+      '       4:\t\t\t\t077b0010\tMOVK \t\tX29, #16, #1',
+      '       8:\t\t\t\t029e3880\tMOV\t\tX15, SYS_VA_BASE',
+      '       c:\t\t\t\t003bd781\tADD.s64 \tX29, X29, X15',
+      '      10:\t\t\t\t021f0880\tMOV\t\tX15, COREID',
+      '      14:\t\t\t\t07207fff\tMOV \t\tX16, #32767',
+      '      18:\t\t\t\t07000001\tMOV \t\tX0, #1',
+      '      1c:\t\t\t\t00def80a\tAND.b64  \tX15, X15, X16',
+      '      20:\t\t\t\t07228000\tMOV \t\tX17, #32768',
+      '      24:\t\t\t\t02000080\tNEG.s64 \tX0, X0',
+      '      28:\t\t\t\t003af884\tMADD.s64 \tX29, X15, X17',
+      '      2c:\t\t\t\t80400000\tMOVEMASK \tMASK[0], X0 <rms_norm_fp16_w_fp32_kernel>',
+      '      30:\t\t\t\t80400080\tMOVEMASK \tMASK[1], X0 <rms_norm_fp16_w_fp32_kernel+0x1>',
+      '      34:\t\t\t\t083dd080\tADD.s64 \tX30, X29, #128',
+      '      38:\t\t\t\t020c4880\tMOV \t\tX6, PARA_BASE',
+      '      3c:\t\t\t\t08066028\tADD.s64 \tX3, X6, #40',
+      '      40:\t\t\t\t09ca6030\tLDP.b64 \tX5, X0, [X6], #24',
+      '      44:\t\t\t\t09c46090\tLDP.b64 \tX2, X1, [X6], #8',
+      '      48:\t\t\t\t03c86000\tLD.b64 \t\tX4, [X6], #0, #0',
+      '      4c:\t\t\t\t098c3180\tLDP.b32 \tX6, X3, [X3], #0',
+    ].join('\n');
+    const result = parseAscendSassDisassembly(realA2Sass);
+    expect(result.verdict).toBe('ASM-OK');
+    expect(result.available).toBe(true);
+    expect(result.kernelSymbols).toEqual(['rms_norm_fp16_w_fp32_kernel']);
+    expect(result.sections).toContain('.text');
+    expect(result.totalInstructions).toBe(20);
+    expect(result.isaCategoryCounts.vector).toBe(2);
+    expect(result.isaCategoryCounts.scalar).toBeGreaterThan(0);
+    expect(result.isaCategoryCounts.memory).toBeGreaterThan(0);
+    expect(result.sourceLeakFree).toBe(true);
+  });
+
   it('flags source path and line-number leakage', () => {
     const leaked = `${REAL_A5_SASS}\n; source: op_kernel/softmax.cpp:42`;
     const result = parseAscendSassDisassembly(leaked);

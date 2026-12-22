@@ -998,6 +998,12 @@ describe('ForgeKernel phase 2 SSH paired bench and remote strip guards', () => {
     expect(benchSource).toContain('kPairedOrder');
     expect(benchSource).toContain('\\"paired\\":');
     expect(benchSource).toContain('refSamplesUs');
+    // Real paired timing: ACL device events, sealed-ref SHA check, and confirmed verdict.
+    expect(benchSource).toContain('aclrtEventElapsedTime');
+    expect(benchSource).toContain('aclrtRecordEvent');
+    expect(benchSource).toContain('multiops_sha256_file_hex(refSoPath)');
+    expect(benchSource).toContain('\\"confirmed\\": ');
+    expect(benchSource).toContain('dlsym(refHandle, "launch_op")');
 
     const runnerSource = await fs.readFile(
       path.resolve(process.cwd(), 'packages/ascend-toolchain/src/ssh-cann-runner.ts'),
@@ -1007,5 +1013,9 @@ describe('ForgeKernel phase 2 SSH paired bench and remote strip guards', () => {
     expect(runnerSource).toContain('ctypes.CDLL');
     expect(runnerSource).toContain('__MULTIOPS_STRIP_LOAD_OK__');
     expect(runnerSource).toContain('stripDebug=fallback_cdll_load_failed');
+    // CANN 9.2 msobjdump has no --sass; fall back to llvm-objdump on the extracted aicore ELF.
+    expect(runnerSource).toContain('--extract-elf libmultiops_op.so');
+    expect(runnerSource).toContain('llvm-objdump -d');
+    expect(runnerSource).toContain('--sass');
   });
 });
