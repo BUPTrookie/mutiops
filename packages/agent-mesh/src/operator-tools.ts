@@ -16,6 +16,7 @@ import {
   type PairedBenchmarkResult,
   type PrimaryBottleneck,
   type ProjectMember,
+  type SealedRef,
   type TaskMeta,
   type VerificationEvidence,
 } from '@multiops/contracts';
@@ -609,7 +610,7 @@ const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
   {
     name: 'op_seal_baseline',
     description:
-      '将已验证候选封存为不可变黑盒基线（buildSealedRelease + inspectArtifact 去源码 SASS 画像 + SealedArtifactStore），并在公共板播报指令画像。coordinator/verifier 可用。',
+      '将已验证候选封存为不可变基线（buildSealedRelease + inspectArtifact 去源码 SASS 画像 + SealedArtifactStore），并归档当前工作区核心源码快照到 sealed/<genId>/src/（forgekernel-whitebox 可读），在公共板播报指令画像。coordinator/verifier 可用。',
     inputSchema: {
       type: 'object',
       additionalProperties: true,
@@ -617,6 +618,20 @@ const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
         candidateId: { type: 'string' },
         genId: { type: 'string' },
         referenceLatencyUs: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'op_sealed_source_read',
+    description:
+      '读取上一代封存基线源码（sealed/<genId>/src/，省略 genId 默认最新代际，listOnly=true 仅列文件）。forgekernel-blackbox 隔离成员严格禁止（FORBIDDEN）；forgekernel-whitebox、standard-operator 及信任角色可读。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        genId: { type: 'string', description: '封存代际 ID；省略时读取最新封存代际。' },
+        filePath: { type: 'string', description: '可选：仅读取指定相对路径源码文件。' },
+        listOnly: { type: 'boolean', description: '为 true 时仅返回源码文件列表。' },
       },
     },
   },
@@ -688,7 +703,7 @@ const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
   {
     name: 'op_candidate_diff',
     description:
-      '对比两个候选的延迟差、加速比、瓶颈与反汇编画像；standard-operator 追加工作区核心源码 diff 摘要，forgekernel-blackbox 隔离成员严格仅返回指标与无源码汇编画像。全员可用。',
+      '对比两个候选的延迟差、加速比、瓶颈与反汇编画像；standard-operator 与 forgekernel-whitebox 追加工作区核心源码 diff 摘要，forgekernel-blackbox 隔离成员严格仅返回指标与无源码汇编画像。全员可用。',
     inputSchema: {
       type: 'object',
       additionalProperties: true,
@@ -723,11 +738,12 @@ const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
   {
     name: 'op_branch_promote',
     description:
-      '将源成员/候选工作区中受控的算子源码文件迁移到调用者自己的 worktree（跳过 .git/node_modules/build/dist/frozen/sealed/ref_bin/stage*/delivery/mesh/.multiops-* 与符号链接/越界路径）；forgekernel-blackbox 隔离成员禁止迁移未通过反作弊的候选或请求命中隔离边界的路径。需要 canInitWorkspace 或 canBuildVerify 且 workspaceWrite !== false。',
+      '将源成员/候选工作区或封存代际（sourceGenId）中受控的算子源码文件迁移到调用者自己的 worktree（跳过 .git/node_modules/build/dist/frozen/sealed/ref_bin/stage*/delivery/mesh/.multiops-* 与符号链接/越界路径）；sourceGenId 路径会先通过反作弊扫描，适用于 forgekernel-whitebox 热启动演进；forgekernel-blackbox 隔离成员禁止使用 sourceGenId、禁止迁移未通过反作弊的候选或请求命中隔离边界的路径。需要 canInitWorkspace 或 canBuildVerify 且 workspaceWrite !== false。',
     inputSchema: {
       type: 'object',
       additionalProperties: true,
       properties: {
+        sourceGenId: { type: 'string', description: '封存代际 ID（从 sealed/<genId>/src/ 拉取上一代源码热启动；forgekernel-blackbox 隔离成员禁用）。' },
         sourceCandidateId: { type: 'string', description: '源候选 ID（优先按其归属成员定位源工作区）。' },
         sourceAgentId: { type: 'string', description: '源成员 agentId（未提供 sourceCandidateId 时使用）。' },
         files: {
@@ -808,6 +824,8 @@ export class OperatorToolService implements OperatorToolProvider {
         return this.profile(member, input);
       case 'op_seal_baseline':
         return this.sealBaseline(member, input);
+      case 'op_sealed_source_read':
+        return this.sealedSourceRead(member, input);
       case 'op_rag_query':
         return this.ragQuery(member, input);
       case 'op_rag_record':
@@ -837,6 +855,7 @@ export class OperatorToolService implements OperatorToolProvider {
     const capabilities = resolveMemberCapabilities(member);
     switch (toolName) {
       case 'op_spec_get':
+      case 'op_sealed_source_read':
       case 'op_rag_query':
       case 'op_leaderboard':
       case 'op_candidate_diff':
@@ -2359,6 +2378,7 @@ export class OperatorToolService implements OperatorToolProvider {
     }
     const referenceLatencyUs =
       positiveNumber(args.referenceLatencyUs) ?? candidate.medianLatencyUs;
+    const sourceFiles = await collectWorktreeTextFiles(workDir);
     const sealedRef = await sealedStore.writeSealedGeneration({
       genId,
       soPath: sealedBuild.soPath,
@@ -2378,6 +2398,7 @@ export class OperatorToolService implements OperatorToolProvider {
       ...(referenceLatencyUs !== undefined ? { referenceLatencyUs } : {}),
       disasmStatus: disasmVerdict,
       ...(inspection ? { inspection } : {}),
+      sourceFiles,
       provenance: {
         candidateId: candidate.candidateId,
         sourceBranchId: candidate.branchId,
@@ -2407,6 +2428,7 @@ export class OperatorToolService implements OperatorToolProvider {
       genId: sealedRef.genId,
       sealedRef,
       candidate: updated,
+      sourceFiles: Object.keys(sourceFiles).sort(),
       disasmVerdict,
       sourceLeakFree: inspection?.sourceLeakFree ?? true,
       inspection: inspection
@@ -2427,6 +2449,84 @@ export class OperatorToolService implements OperatorToolProvider {
             sourceLeakFree: true,
           },
       summary: summaryText,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // op_sealed_source_read
+  // -------------------------------------------------------------------------
+
+  private async sealedSourceRead(
+    member: ProjectMember,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (this.template.id === 'forgekernel-blackbox' && isIsolatedWorkerAgent(member)) {
+      throw new MeshStoreError(
+        'FORBIDDEN',
+        `FORBIDDEN: op_sealed_source_read rejected: isolated member "@${member.agentId}" cannot read previous-generation sealed source under forgekernel-blackbox`,
+      );
+    }
+    const sealedStore = new SealedArtifactStore(this.runtime.layout.stage2Dir);
+    const requestedGenId = nonEmptyString(args.genId);
+    let genId: string;
+    let sealedRef: SealedRef | undefined;
+    if (requestedGenId) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(requestedGenId)) {
+        throw new MeshValidationError(
+          `Invalid arguments for op_sealed_source_read: invalid genId "${requestedGenId}"`,
+        );
+      }
+      const manifest = await sealedStore.loadManifest(requestedGenId).catch(() => undefined);
+      if (!manifest) {
+        throw new MeshNotFoundError(
+          `op_sealed_source_read rejected: sealed generation "${requestedGenId}" not found`,
+        );
+      }
+      genId = requestedGenId;
+      sealedRef = manifest.sealedRef;
+    } else {
+      sealedRef = await sealedStore.getLatestSealed();
+      if (!sealedRef) {
+        throw new MeshValidationError(
+          'op_sealed_source_read rejected: no sealed generation is available yet',
+        );
+      }
+      genId = sealedRef.genId;
+    }
+    const rawFilePath = nonEmptyString(args.filePath);
+    let paths: string[] | undefined;
+    if (rawFilePath) {
+      const normalized = normalizeRelativeSourcePath(rawFilePath);
+      if (!normalized) {
+        throw new MeshValidationError(
+          `Invalid arguments for op_sealed_source_read: filePath "${rawFilePath}" must stay inside sealed source`,
+        );
+      }
+      paths = [normalized];
+    }
+    let snapshot;
+    try {
+      snapshot = await sealedStore.readSealedSourceFiles(genId, paths ? { paths } : {});
+    } catch (err) {
+      throw new MeshValidationError(
+        `op_sealed_source_read rejected: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (paths && snapshot.files.length === 0) {
+      throw new MeshValidationError(
+        `op_sealed_source_read rejected: source file "${paths[0]}" not found in sealed generation "${genId}"`,
+      );
+    }
+    const listOnly = args.listOnly === true;
+    return {
+      ok: true,
+      genId,
+      referenceLatencyUs: sealedRef.referenceLatencyUs ?? null,
+      disasmStatus: sealedRef.disasmStatus,
+      listOnly,
+      files: snapshot.files,
+      contents: listOnly ? {} : snapshot.contents,
+      truncated: listOnly ? false : snapshot.truncated,
     };
   }
 
@@ -3271,6 +3371,20 @@ export class OperatorToolService implements OperatorToolProvider {
     member: ProjectMember,
     args: Record<string, unknown>,
   ): Promise<unknown> {
+    const sourceGenIdInput = nonEmptyString(args.sourceGenId);
+    const blackbox = this.template.id === 'forgekernel-blackbox';
+    const callerCaps = resolveMemberCapabilities(member);
+    const callerIsolated =
+      blackbox && (isIsolatedWorkerAgent(member) || callerCaps.isolationLevel === 'blackbox');
+    if (sourceGenIdInput) {
+      if (blackbox && callerIsolated) {
+        throw new MeshStoreError(
+          'FORBIDDEN',
+          `FORBIDDEN: op_branch_promote rejected: isolated member "@${member.agentId}" cannot pull sealed source from generation "${sourceGenIdInput}" under forgekernel-blackbox`,
+        );
+      }
+      return this.branchPromoteFromSealedGeneration(member, sourceGenIdInput, args);
+    }
     const sourceCandidateId = nonEmptyString(args.sourceCandidateId);
     const sourceAgentInput = nonEmptyString(args.sourceAgentId);
     if (!sourceCandidateId && !sourceAgentInput) {
@@ -3294,10 +3408,6 @@ export class OperatorToolService implements OperatorToolProvider {
         `op_branch_promote rejected: source member "@${sourceAgentId}" not found`,
       );
     }
-    const blackbox = this.template.id === 'forgekernel-blackbox';
-    const callerCaps = resolveMemberCapabilities(member);
-    const callerIsolated =
-      blackbox && (isIsolatedWorkerAgent(member) || callerCaps.isolationLevel === 'blackbox');
     if (blackbox && callerIsolated && sourceCandidate && sourceCandidate.antiCheatClean !== true) {
       throw new MeshStoreError(
         'FORBIDDEN',
@@ -3518,6 +3628,138 @@ export class OperatorToolService implements OperatorToolProvider {
       targetAgentId: member.agentId,
       copiedFiles,
       skippedCount,
+      ...(reason ? { reason } : {}),
+    };
+  }
+
+  private async branchPromoteFromSealedGeneration(
+    member: ProjectMember,
+    sourceGenId: string,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(sourceGenId)) {
+      throw new MeshValidationError(
+        `op_branch_promote rejected: invalid sourceGenId "${sourceGenId}"`,
+      );
+    }
+    const sealedStore = new SealedArtifactStore(this.runtime.layout.stage2Dir);
+    const manifest = await sealedStore.loadManifest(sourceGenId).catch(() => undefined);
+    if (!manifest) {
+      throw new MeshValidationError(
+        `op_branch_promote rejected: sealed generation "${sourceGenId}" not found`,
+      );
+    }
+    let snapshot;
+    try {
+      snapshot = await sealedStore.readSealedSourceFiles(sourceGenId, {
+        maxBytesPerFile: 4 * 1024 * 1024,
+        maxTotalBytes: 32 * 1024 * 1024,
+      });
+    } catch (err) {
+      throw new MeshValidationError(
+        `op_branch_promote rejected: unable to read sealed source for "${sourceGenId}": ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+    if (snapshot.truncated) {
+      throw new MeshValidationError(
+        `op_branch_promote rejected: sealed source for "${sourceGenId}" exceeds promotion limits and could not be fully anti-cheat scanned`,
+      );
+    }
+    let skippedCount = 0;
+    const selectedRels: string[] = [];
+    if (args.files !== undefined) {
+      if (!Array.isArray(args.files)) {
+        throw new MeshValidationError(
+          'op_branch_promote rejected: files must be an array of relative paths',
+        );
+      }
+      for (const raw of args.files) {
+        if (typeof raw !== 'string' || raw.trim().length === 0) {
+          throw new MeshValidationError(
+            'op_branch_promote rejected: files must contain non-empty relative paths',
+          );
+        }
+        const rel = normalizeRelativeSourcePath(raw);
+        if (!rel) {
+          throw new MeshValidationError(
+            `op_branch_promote rejected: path "${raw}" escapes or is outside the sealed source snapshot`,
+          );
+        }
+        if (isPromoteExcludedRelPath(rel)) {
+          skippedCount += 1;
+          continue;
+        }
+        if (!snapshot.files.includes(rel)) {
+          skippedCount += 1;
+          continue;
+        }
+        selectedRels.push(rel);
+      }
+    } else {
+      for (const rel of snapshot.files) {
+        if (isPromoteExcludedRelPath(rel)) {
+          skippedCount += 1;
+          continue;
+        }
+        selectedRels.push(rel);
+      }
+    }
+    const antiCheat = detectSourceForwardingAntiCheat(snapshot.contents);
+    if (!antiCheat.clean) {
+      throw new MeshStoreError(
+        'FORBIDDEN',
+        `FORBIDDEN: op_branch_promote rejected: sealed source for generation "${sourceGenId}" failed anti-cheat scan: ${antiCheat.violations
+          .slice(0, 4)
+          .join('; ')}`,
+      );
+    }
+    await fs.mkdir(member.worktreePath, { recursive: true });
+    let targetRoot: string;
+    try {
+      targetRoot = await fs.realpath(member.worktreePath);
+    } catch {
+      throw new MeshValidationError(
+        `op_branch_promote rejected: target workspace for "@${member.agentId}" is unavailable`,
+      );
+    }
+    const isInsideRoot = (root: string, candidate: string): boolean =>
+      candidate === root || candidate.startsWith(`${root}${path.sep}`);
+    const copiedFiles: string[] = [];
+    for (const rel of Array.from(new Set(selectedRels)).sort()) {
+      const content = snapshot.contents[rel];
+      if (content === undefined) {
+        skippedCount += 1;
+        continue;
+      }
+      const destPath = path.join(targetRoot, ...rel.split('/'));
+      if (!isInsideRoot(targetRoot, destPath)) {
+        skippedCount += 1;
+        continue;
+      }
+      try {
+        await fs.mkdir(path.dirname(destPath), { recursive: true });
+        await fs.writeFile(destPath, content, 'utf8');
+        copiedFiles.push(rel);
+      } catch {
+        skippedCount += 1;
+      }
+    }
+    const reason = nonEmptyString(args.reason);
+    const summary = `【分支迁移】@${member.agentId} 从封存基线 ${sourceGenId} 迁移 ${copiedFiles.length} 个源码文件到自己的 worktree（跳过 ${skippedCount} 项）${reason ? `：${reason}` : ''}`;
+    this.postSystemBoard(summary.slice(0, 500), '分支迁移完成');
+    this.noteProgress(`op_branch_promote:${member.agentId}`, member.agentId);
+    return {
+      ok: true,
+      sourceGenId,
+      ...(manifest.sealedRef.sourceCandidateRef
+        ? { sourceCandidateId: manifest.sealedRef.sourceCandidateRef }
+        : {}),
+      targetAgentId: member.agentId,
+      copiedFiles,
+      skippedCount,
+      antiCheatClean: true,
       ...(reason ? { reason } : {}),
     };
   }

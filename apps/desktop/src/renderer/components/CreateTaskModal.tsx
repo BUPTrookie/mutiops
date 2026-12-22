@@ -99,9 +99,9 @@ export function CreateTaskModal({
 }: CreateTaskModalProps) {
   const [operatorName, setOperatorName] = useState('');
   const [executionMode, setExecutionMode] = useState<'mesh' | 'workflow'>('mesh');
-  const [meshTemplate, setMeshTemplate] = useState<'standard-operator' | 'forgekernel-blackbox'>(
-    'standard-operator',
-  );
+  const [meshTemplate, setMeshTemplate] = useState<
+    'standard-operator' | 'forgekernel-whitebox' | 'forgekernel-blackbox'
+  >('standard-operator');
   const [kernelLanguage, setKernelLanguage] = useState('ascendc');
   const [workspaceDir, setWorkspaceDir] = useState('');
   const [pickingDirectory, setPickingDirectory] = useState(false);
@@ -303,7 +303,7 @@ export function CreateTaskModal({
 
     const effectiveStrategyId =
       executionMode === 'mesh'
-        ? meshTemplate === 'forgekernel-blackbox'
+        ? meshTemplate === 'forgekernel-blackbox' || meshTemplate === 'forgekernel-whitebox'
           ? 'forge-ascend-loop'
           : 'leader-subagent-dual-loop'
         : stage2StrategyId;
@@ -338,7 +338,7 @@ export function CreateTaskModal({
       enableCrossBranchCrossover,
       supportsParallelBranches: effectiveSupportsParallelBranches,
       supportsMultiFidelity: effectiveSupportsMultiFidelity,
-      referenceMode,
+      referenceMode: meshTemplate === 'forgekernel-whitebox' ? 'source' : referenceMode,
       generationStartMode,
       maxGenerations,
       enableM0HardFreeze,
@@ -480,19 +480,23 @@ export function CreateTaskModal({
                     <select
                       className="select"
                       value={meshTemplate}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const value = e.target.value;
                         setMeshTemplate(
-                          e.target.value === 'forgekernel-blackbox'
-                            ? 'forgekernel-blackbox'
+                          value === 'forgekernel-whitebox' || value === 'forgekernel-blackbox'
+                            ? value
                             : 'standard-operator',
-                        )
-                      }
+                        );
+                      }}
                     >
                       <option value="standard-operator">
-                        标准算子团队（@coordinator / @spec / @coder-1 / @verifier）
+                        标准团队（自由协作 + 权威门禁）
+                      </option>
+                      <option value="forgekernel-whitebox">
+                        ForgeKernel 明盒（允许读上一代源码 + 跨代基线对齐）
                       </option>
                       <option value="forgekernel-blackbox">
-                        ForgeKernel 黑盒自进化团队（coder 零源码泄漏 + 封存基线）
+                        ForgeKernel 黑盒（禁读上一代源码 + 二进制/反汇编对齐）
                       </option>
                     </select>
                   </div>
@@ -520,6 +524,15 @@ export function CreateTaskModal({
                   <div className="text-muted" style={{ fontSize: 11, marginTop: 4 }}>
                     ForgeKernel 黑盒模板默认封存基线，并隔离 coder 对 frozen / sealed 参考源码的访问；
                     Teacher 参考模式决定是否允许读取源码参考。
+                  </div>
+                </div>
+              )}
+              {executionMode === 'mesh' && meshTemplate === 'forgekernel-whitebox' && (
+                <div style={{ marginTop: 10 }}>
+                  <label className="form-label">明盒参考模式</label>
+                  <div className="text-muted" style={{ fontSize: 11, marginTop: 4 }}>
+                    source · 允许读取上一代封存源码（sealed/&lt;genId&gt;/src/），仍隔离 frozen/golden_reference.py
+                    并通过反作弊门禁与跨代基线对齐演进。
                   </div>
                 </div>
               )}

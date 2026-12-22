@@ -38,6 +38,22 @@ export interface SealedGenerationIndex {
   generations: SealedGenerationIndexEntry[];
 }
 
+export interface ReadSealedSourceFilesOptions {
+  paths?: readonly string[];
+  maxBytesPerFile?: number;
+  maxTotalBytes?: number;
+}
+
+export interface SealedSourceSnapshot {
+  genId: string;
+  files: string[];
+  contents: Record<string, string>;
+  truncated: boolean;
+}
+
+const DEFAULT_SEALED_MAX_BYTES_PER_FILE = 256 * 1024;
+const DEFAULT_SEALED_MAX_TOTAL_BYTES = 1024 * 1024;
+
 export interface WriteSealedGenerationInput {
   genId: string;
   /** Raw shared-library bytes, or an existing path to copy. */
@@ -84,6 +100,41 @@ async function readJson<T>(filePath: string): Promise<T | undefined> {
   } catch {
     return undefined;
   }
+}
+
+function normalizeSealedSourceRelPath(raw: string): string {
+  const slashNormalized = raw.replace(/\\/g, '/').trim();
+  if (slashNormalized.length === 0) {
+    throw new Error('Sealed source path must be a non-empty relative path');
+  }
+  if (
+    slashNormalized.includes('\0') ||
+    slashNormalized.startsWith('/') ||
+    /^[A-Za-z]:/.test(slashNormalized)
+  ) {
+    throw new Error(`Invalid sealed source path "${raw}"`);
+  }
+  const segments: string[] = [];
+  for (const segment of slashNormalized.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') {
+      throw new Error(`Invalid sealed source path "${raw}": traversal is not allowed`);
+    }
+    segments.push(segment);
+  }
+  if (segments.length === 0) {
+    throw new Error(`Invalid sealed source path "${raw}"`);
+  }
+  return segments.join('/');
+}
+
+function normalizeByteLimit(value: number | undefined, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
+}
+
+function isPathInsideRoot(root: string, candidate: string): boolean {
+  return candidate === root || candidate.startsWith(`${root}${path.sep}`);
 }
 
 async function writeJson(filePath: string, value: unknown): Promise<void> {
@@ -242,6 +293,122 @@ export class SealedArtifactStore {
     return readJson<SealedGenerationManifest>(
       path.join(this.getGenerationDir(genId), MANIFEST_FILE),
     );
+  }
+
+  /**
+   * Read previously archived source snapshots from `sealed/<genId>/src/`.
+   * Relative paths are validated strictly, symlinks or files escaping the source
+   * directory are never exposed, and reads are bounded per-file and in total.
+   */
+  async readSealedSourceFiles(
+    genId: string,
+    options: ReadSealedSourceFilesOptions = {},
+  ): Promise<SealedSourceSnapshot> {
+    const safeId = safeGenId(genId);
+    const generationDir = this.getGenerationDir(safeId);
+    const srcDir = path.join(generationDir, 'src');
+    let generationReal: string;
+    let srcReal: string;
+    try {
+      generationReal = await fs.realpath(generationDir);
+      srcReal = await fs.realpath(srcDir);
+      if (!isPathInsideRoot(generationReal, srcReal)) {
+        throw new Error(`Sealed source directory for "${safeId}" escapes its generation directory`);
+      }
+      const stat = await fs.stat(srcReal);
+      if (!stat.isDirectory()) {
+        return { genId: safeId, files: [], contents: {}, truncated: false };
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { genId: safeId, files: [], contents: {}, truncated: false };
+      }
+      throw err;
+    }
+
+    const requestedPaths = options.paths
+      ? new Set(options.paths.map((entry) => normalizeSealedSourceRelPath(entry)))
+      : undefined;
+    const maxBytesPerFile = normalizeByteLimit(
+      options.maxBytesPerFile,
+      DEFAULT_SEALED_MAX_BYTES_PER_FILE,
+    );
+    const maxTotalBytes = normalizeByteLimit(
+      options.maxTotalBytes,
+      DEFAULT_SEALED_MAX_TOTAL_BYTES,
+    );
+
+    const discovered: string[] = [];
+    const walk = async (absDir: string, relPrefix: string): Promise<void> => {
+      let entries;
+      try {
+        entries = await fs.readdir(absDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        const abs = path.join(absDir, entry.name);
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) {
+          await walk(abs, rel);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        try {
+          const real = await fs.realpath(abs);
+          if (!isPathInsideRoot(srcReal, real)) continue;
+        } catch {
+          continue;
+        }
+        discovered.push(rel);
+      }
+    };
+    await walk(srcReal, '');
+
+    discovered.sort();
+    const files = requestedPaths
+      ? discovered.filter((rel) => requestedPaths.has(rel))
+      : discovered;
+    const contents: Record<string, string> = {};
+    let totalBytes = 0;
+    let truncated = false;
+    for (const rel of files) {
+      const remaining = maxTotalBytes - totalBytes;
+      if (remaining <= 0) {
+        truncated = true;
+        break;
+      }
+      const abs = path.join(srcReal, ...rel.split('/'));
+      try {
+        const real = await fs.realpath(abs);
+        if (!isPathInsideRoot(srcReal, real)) {
+          truncated = true;
+          continue;
+        }
+        const handle = await fs.open(real, 'r');
+        try {
+          const stat = await handle.stat();
+          if (!stat.isFile()) {
+            truncated = true;
+            continue;
+          }
+          const limit = Math.min(maxBytesPerFile, remaining, stat.size);
+          const buffer = Buffer.alloc(limit);
+          if (limit > 0) {
+            await handle.read(buffer, 0, limit, 0);
+          }
+          if (stat.size > limit) truncated = true;
+          contents[rel] = buffer.toString('utf8');
+          totalBytes += limit;
+        } finally {
+          await handle.close().catch(() => undefined);
+        }
+      } catch {
+        truncated = true;
+      }
+    }
+    return { genId: safeId, files, contents, truncated };
   }
 
   async listGenerations(): Promise<SealedRef[]> {

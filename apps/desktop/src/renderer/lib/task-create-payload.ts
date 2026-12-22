@@ -64,6 +64,8 @@ export function buildTaskCreateParams(input: TaskCreatePayloadInput): TaskCreate
   const kernelLanguage = input.kernelLanguage?.trim() || 'ascendc';
   const isMesh = executionMode === 'mesh';
   const isMeshBlackbox = isMesh && meshTemplate === 'forgekernel-blackbox';
+  const isMeshWhitebox = isMesh && meshTemplate === 'forgekernel-whitebox';
+  const isMeshForge = isMeshBlackbox || isMeshWhitebox;
   const roleKeys: TaskRoleKey[] = isMesh
     ? MESH_ROLE_KEYS.filter((role) => input.roleConfig[role] !== undefined)
     : (Object.keys(input.roleConfig) as TaskRoleKey[]);
@@ -87,10 +89,10 @@ export function buildTaskCreateParams(input: TaskCreatePayloadInput): TaskCreate
     Math.max(1, Math.round(input.parallelBranches || 1)),
   );
   const clampedWindowW = Math.max(1, Math.round(input.stagnationWindowW || 2));
-  // Mesh mode ignores the workflow strategy selector; ForgeKernel blackbox mesh runs on
+  // Mesh mode ignores the workflow strategy selector; both ForgeKernel mesh templates run on
   // the forge-ascend-loop strategy so the daemon accepts `referenceMode` in strict validation.
   const effectiveStrategyId = isMesh
-    ? isMeshBlackbox
+    ? isMeshForge
       ? 'forge-ascend-loop'
       : 'leader-subagent-dual-loop'
     : input.stage2StrategyId;
@@ -120,7 +122,11 @@ export function buildTaskCreateParams(input: TaskCreatePayloadInput): TaskCreate
     maxBranchesK: Math.max(1, Math.round(input.maxBranchesK || 4)),
     ...(isForgeAscend
       ? {
-          referenceMode: input.referenceMode,
+          referenceMode: isMeshWhitebox
+            ? 'source'
+            : isMeshBlackbox
+              ? 'blackbox'
+              : input.referenceMode,
           generationStartMode: input.generationStartMode,
           maxGenerations: Math.min(
             6,

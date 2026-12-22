@@ -381,6 +381,7 @@ const OPERATOR_TOOL_ACTIONS = new Set([
   'ascend_verify',
   'ascend_profile',
   'op_seal_baseline',
+  'op_sealed_source_read',
   'op_rag_query',
   'op_rag_record',
   'op_hw_kb_submit',
@@ -476,8 +477,8 @@ Actions:
   switch-model --agent-id <id> [--harness-preset <id>] [--model <m|null>]
         [--reasoning-effort <e|null>] [--reason <s>]
   op_spec_get | op_spec_freeze | op_init_workspace | ascend_build | ascend_verify |
-  ascend_profile | op_seal_baseline | op_rag_query | op_rag_record | op_hw_kb_submit |
-  op_leaderboard | op_experiment_annotate | op_candidate_diff | op_deliver |
+  ascend_profile | op_seal_baseline | op_sealed_source_read | op_rag_query | op_rag_record |
+  op_hw_kb_submit | op_leaderboard | op_experiment_annotate | op_candidate_diff | op_deliver |
   op_branch_promote
         Pass tool arguments as --<camel-case-option> <value> (JSON values accepted) or as a
         single JSON object positional, e.g. multiops team op_rag_query --query "tiling"

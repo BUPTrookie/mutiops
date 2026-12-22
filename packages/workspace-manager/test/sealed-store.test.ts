@@ -96,6 +96,87 @@ describe('SealedArtifactStore', () => {
       expectedSha256: sha1,
     });
   });
+
+  it('reads archived sealed source snapshots with strict path validation, symlink guards and byte truncation', async () => {
+    const taskDir = await tempDir('multiops-sealed-source-');
+    const store = new SealedArtifactStore(path.join(taskDir, 'stage2'));
+    await store.writeSealedGeneration({
+      genId: 'gen-src',
+      soBytes: Buffer.from('ELF64-src-gen', 'utf8'),
+      abiVersion: '2',
+      entryPoint: 'vector_add_kernel',
+      socVersion: 'Ascend950DT_9582',
+      npuArch: 'dav-3510',
+      cannVersion: 'CANN 9.3.0',
+      sourceFiles: {
+        'op_kernel/kernel.cpp': '0123456789',
+        'op_host/tiling.h': 'abcdefghij',
+      },
+      referenceLatencyUs: 12.5,
+    });
+
+    const all = await store.readSealedSourceFiles('gen-src');
+    expect(all).toEqual({
+      genId: 'gen-src',
+      files: ['op_host/tiling.h', 'op_kernel/kernel.cpp'],
+      contents: {
+        'op_host/tiling.h': 'abcdefghij',
+        'op_kernel/kernel.cpp': '0123456789',
+      },
+      truncated: false,
+    });
+    const single = await store.readSealedSourceFiles('gen-src', {
+      paths: ['op_kernel/kernel.cpp'],
+    });
+    expect(single.files).toEqual(['op_kernel/kernel.cpp']);
+    expect(single.contents).toEqual({ 'op_kernel/kernel.cpp': '0123456789' });
+
+    await expect(
+      store.readSealedSourceFiles('gen-src', { paths: ['../index.json'] }),
+    ).rejects.toThrow(/Invalid sealed source path/);
+    await expect(
+      store.readSealedSourceFiles('gen-src', { paths: ['/etc/passwd'] }),
+    ).rejects.toThrow(/Invalid sealed source path/);
+    await expect(
+      store.readSealedSourceFiles('gen-src', { paths: ['C:\\Windows\\win.ini'] }),
+    ).rejects.toThrow(/Invalid sealed source path/);
+    await expect(store.readSealedSourceFiles('../gen-src')).rejects.toThrow(
+      /Invalid sealed generation id/,
+    );
+
+    const truncated = await store.readSealedSourceFiles('gen-src', {
+      maxBytesPerFile: 5,
+      maxTotalBytes: 8,
+    });
+    expect(truncated.truncated).toBe(true);
+    expect(Object.values(truncated.contents).every((entry) => entry.length <= 5)).toBe(true);
+    expect(Object.values(truncated.contents).join('').length).toBeLessThanOrEqual(8);
+
+    const missing = await store.readSealedSourceFiles('gen-missing');
+    expect(missing).toEqual({
+      genId: 'gen-missing',
+      files: [],
+      contents: {},
+      truncated: false,
+    });
+
+    const outsideDir = await tempDir('multiops-sealed-outside-');
+    const outsideFile = path.join(outsideDir, 'secret.cpp');
+    await fs.writeFile(outsideFile, 'golden_reference\n', 'utf8');
+    try {
+      await fs.symlink(
+        outsideFile,
+        path.join(store.getGenerationDir('gen-src'), 'src', 'escape.cpp'),
+        'file',
+      );
+      const guarded = await store.readSealedSourceFiles('gen-src');
+      expect(guarded.files).not.toContain('escape.cpp');
+      expect(guarded.contents).not.toHaveProperty('escape.cpp');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EPERM' && code !== 'EACCES' && code !== 'ENOSYS') throw err;
+    }
+  });
 });
 
 describe('clean-slate branches and artifact-free candidate commits', () => {

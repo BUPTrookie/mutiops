@@ -726,6 +726,45 @@ describe('@multiops/desktop buildTaskCreateParams mesh/workflow modes', () => {
     expect(params.enableCompanionPackageExemption).toBe(false);
   });
 
+  it('maps forgekernel-whitebox mesh to forge-ascend-loop with source reference mode', () => {
+    const params = buildTaskCreateParams({
+      ...baseInput,
+      executionMode: 'mesh',
+      meshTemplate: 'forgekernel-whitebox',
+      kernelLanguage: 'ascendc',
+      referenceMode: 'blackbox',
+      maxGenerations: 99,
+      enableM0HardFreeze: true,
+      enableM0AuditOnGreen: true,
+      enableCompanionPackageExemption: true,
+    });
+    expect(params.executionMode).toBe('mesh');
+    expect(params.meshTemplate).toBe('forgekernel-whitebox');
+    expect(params.stage2StrategyId).toBe('forge-ascend-loop');
+    expect(params.strategyOptions).toMatchObject({
+      referenceMode: 'source',
+      generationStartMode: 'clean-slate',
+      maxGenerations: 6,
+      enableM0HardFreeze: true,
+      enableM0AuditOnGreen: true,
+      enableCompanionPackageExemption: true,
+      maxBranchesK: 4,
+    });
+    expect(params.enableM0AuditOnGreen).toBe(true);
+    expect(params.enableCompanionPackageExemption).toBe(true);
+  });
+
+  it('keeps forgekernel-blackbox mesh reference mode pinned to blackbox', () => {
+    const params = buildTaskCreateParams({
+      ...baseInput,
+      executionMode: 'mesh',
+      meshTemplate: 'forgekernel-blackbox',
+      referenceMode: 'source',
+    });
+    expect(params.stage2StrategyId).toBe('forge-ascend-loop');
+    expect(params.strategyOptions).toMatchObject({ referenceMode: 'blackbox' });
+  });
+
   it('keeps legacy workflow payloads backward compatible', () => {
     const params = buildTaskCreateParams(baseInput);
     expect(params.executionMode).toBe('workflow');

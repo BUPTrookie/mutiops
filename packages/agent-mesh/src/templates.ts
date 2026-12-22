@@ -52,6 +52,15 @@ const FORGEKERNEL_BRIEF_SECTION = [
   '- 黑盒策略闭环：`op_leaderboard` 读取停滞诊断，`op_experiment_annotate` 标注 lineage 与 dead_end（自动沉淀 anti_pattern），`op_candidate_diff` 仅返回指标与无源码反汇编画像，严禁向隔离成员暴露任何源码；`ragHints` 提供对症反模式/静态规范/重构经验。',
 ].join('\n');
 
+export const FORGEKERNEL_WHITEBOX_BRIEF_SECTION = [
+  '## ForgeKernel 明盒协作（M0 架构优先 + 跨代源码可读）',
+  '- 明盒团队保留 M0 架构优先与跨代封存基线：先做 M0 架构设计与切分（Cube/Vector/MTE 流水、tiling、同步），再用 `ascend_profile`（`compareSealed=true`）对齐上一代封存基线的 `ratioVsSealedRef` 与 `ARCH_REF` 反汇编画像。',
+  '- 上一代封存源码可读：用 `op_sealed_source_read` 列出/读取 `sealed/<genId>/src/` 源码（省略 genId 默认最新代际，`listOnly=true` 仅列文件）；用 `op_candidate_diff` 查看指标、反汇编画像与核心源码 diff 摘要；可用 `op_branch_promote(sourceGenId=...)` 将上一代封存源码拉入自己的独立 worktree 热启动演进。',
+  '- 仍须遵守黄金参考隔离与反作弊门禁：严禁读取或抄袭 `frozen/golden_reference.py`（deniedGlobs 已隔离），严禁源码转发标记，也严禁调用 `aclnn`/`torch_npu` 等外部算子；反作弊扫描命中将直接拒判并播报。',
+  '- 跨代封存：coordinator/verifier 用 `op_seal_baseline` 封存已验证候选（归档当前源码快照到 `sealed/<genId>/src/` 并输出指令画像），后续候选通过 `ascend_profile` 的 `compareSealed` 对比 `ratioVsSealedRef`；停滞时按 `op_leaderboard` 的停滞诊断执行外循环重构（`outer_loop_refactor`）。',
+  '- 最终交付前请确认候选属于最新冻结 Spec 版本、`fidelityTier=r2_full` 并通过权威验证，再由具备 canDeliver 的成员调用 `op_deliver`。',
+].join('\n');
+
 /**
  * Whether `agentId` is an implementation worker subject to template source isolation.
  * Coordinator/spec/verifier (and profiler) are trusted roles; every other member inherits
@@ -97,6 +106,17 @@ export function isIsolatedWorkerAgent(
 export function resolveMeshTemplate(input: MeshTemplateResolveInput = {}): ResolvedMeshTemplate {
   const id: MeshTemplateId = input.templateId ?? 'standard-operator';
   const referenceMode: ReferenceMode = input.referenceMode ?? 'source';
+  if (id === 'forgekernel-whitebox') {
+    return {
+      id,
+      referenceMode: 'source',
+      isolatedWorkerDeniedReadPaths: [],
+      isolatedWorkerDeniedGlobs: ['**/frozen/golden_reference.py'],
+      coordinatorDeniedReadPaths: [],
+      coordinatorDeniedGlobs: [],
+      briefSection: FORGEKERNEL_WHITEBOX_BRIEF_SECTION,
+    };
+  }
   if (id !== 'forgekernel-blackbox') {
     return {
       id,

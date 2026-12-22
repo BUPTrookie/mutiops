@@ -65,7 +65,9 @@ const REF_KIND_LABELS: Record<MeshMessageRefKind, string> = {
 };
 
 function templateShortLabel(templateId: MeshTemplateId): string {
-  return templateId === 'forgekernel-blackbox' ? 'ForgeKernel 黑盒' : '标准团队';
+  if (templateId === 'forgekernel-whitebox') return 'ForgeKernel 明盒';
+  if (templateId === 'forgekernel-blackbox') return 'ForgeKernel 黑盒';
+  return '标准团队';
 }
 
 function kernelLanguageLabel(kernelLanguage: string): string {
@@ -567,7 +569,15 @@ export function MeshWorkbench({
     <div className="mesh-workbench">
       <div className="mesh-gate-bar">
         <div className="mesh-gate-bar-left">
-          <span className={`mesh-template-badge ${templateId === 'forgekernel-blackbox' ? 'blackbox' : 'standard'}`}>
+          <span
+            className={`mesh-template-badge ${
+              templateId === 'forgekernel-whitebox'
+                ? 'whitebox'
+                : templateId === 'forgekernel-blackbox'
+                  ? 'blackbox'
+                  : 'standard'
+            }`}
+          >
             {templateShortLabel(templateId)}
           </span>
           <span className="mesh-top-badge mono">{kernelLanguageLabel(kernelLanguage)}</span>
@@ -845,9 +855,11 @@ export function MeshWorkbench({
                   : `暂无绿灯候选（${greenCandidateCount} 个通过反作弊）`}
               </span>
             </div>
-            {templateId === 'forgekernel-blackbox' && (
+            {(templateId === 'forgekernel-blackbox' || templateId === 'forgekernel-whitebox') && (
               <div className={`mesh-gate-summary ${sealedCandidate ? 'gate-spec active' : 'pending'}`}>
-                <span className="mesh-gate-summary-title">黑盒基线</span>
+                <span className="mesh-gate-summary-title">
+                  {templateId === 'forgekernel-whitebox' ? '明盒基线（源码可读）' : '黑盒基线'}
+                </span>
                 <span className="mesh-gate-summary-body">
                   {sealedCandidate?.sealedGenId
                     ? `已封存 ${sealedCandidate.sealedGenId}`

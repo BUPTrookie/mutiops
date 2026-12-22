@@ -45,9 +45,11 @@ export {
 
 export {
   SealedArtifactStore,
+  type ReadSealedSourceFilesOptions,
   type SealedGenerationIndex,
   type SealedGenerationIndexEntry,
   type SealedGenerationManifest,
+  type SealedSourceSnapshot,
   type WriteSealedGenerationInput,
 } from './sealed-store.js';
 

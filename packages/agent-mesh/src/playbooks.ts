@@ -84,6 +84,11 @@ function roleSpecificLines(context: StrategyPlaybookContext): string[] {
       '- 黑盒跨分支对比：`op_candidate_diff` 在 forgekernel-blackbox 下对隔离成员只返回 metrics + 无源码反汇编画像（disasmVerdict/bottleneck/延迟差/加速比），严禁任何源码片段或路径泄漏；不要尝试读取 frozen/golden、sealed 或 ref_bin。',
       '- 跨代封存规则：当 `stagnation.recommendedAction === "outer_loop_refactor"` 时切换架构/切分/流水线方案重新探索，而不是在局部参数上继续内卷；有实质进展的候选由 coordinator/verifier 用 `op_seal_baseline` 封存为新黑盒基线，并在 `ascend_profile` 中开启 `compareSealed` 用 ratioVsSealedRef 对比；当最优候选已封存或已交付时按 `seal_and_promote` 收敛推进交付。',
     );
+  } else if (templateId === 'forgekernel-whitebox') {
+    common.push(
+      '- 明盒跨代对照：先用 `op_sealed_source_read` 查看/读取上一代封存源码（`sealed/<genId>/src/`，省略 genId 默认最新代际，可先 `listOnly=true` 列目录），再用 `op_candidate_diff` 对比两候选指标、反汇编画像与核心源码 diff 摘要，并用 `ascend_profile(compareSealed=true)` 对照上一代封存基线与硬件瓶颈（ratioVsSealedRef / ARCH_REF）；仍严禁读取或抄袭 `frozen/golden_reference.py`，禁止调用 `aclnn`/`torch_npu` 等外部算子。',
+      '- 明盒跨代演进：需要复用上一代实现时调用 `op_branch_promote(sourceGenId="<genId>")` 将封存源码拉入自己的独立 worktree 热启动（会先通过反作弊扫描）；明确区分 M1 局部微调（仅调 tiling/参数/流水线细节，标记 `iterationLayer=m1_tune`）与 M0 推倒重构（当停滞诊断给出 `outer_loop_refactor` 时重新设计架构/切分/搬运并标记 `iterationLayer=m0_arch`）；有实质进展的候选由 coordinator/verifier 用 `op_seal_baseline` 封存并归档源码快照，之后在 `ascend_profile` 中开启 `compareSealed` 持续对齐 ratioVsSealedRef，最优候选已封存或已交付时按 `seal_and_promote` 收敛。',
+    );
   } else {
     common.push(
       '- 跨分支经验迁移：`op_candidate_diff` 在 standard-operator 下会返回两候选的指标差异 + 工作区核心源码文件 diff 摘要（含新增/删除行与截断摘录），可用于把表现好的分支改动迁移到当前分支，并用 `op_experiment_annotate` 记录来源 lineage。',

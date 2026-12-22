@@ -430,6 +430,7 @@ describe('mesh daemon: MCP toolset mounting', () => {
       'op_rag_query',
       'op_rag_record',
       'op_seal_baseline',
+      'op_sealed_source_read',
       'op_spec_freeze',
       'op_spec_get',
       'team_ask_human',
@@ -1258,6 +1259,60 @@ describe('mesh daemon: template inheritance and role model bindings', () => {
       unknown
     >;
     expect(coderGet).toMatchObject({ available: false });
+
+    expect(
+      mesh.getTeamToolset('coder-1').tools.map((tool) => tool.name),
+    ).toContain('op_sealed_source_read');
+    await expect(mesh.invokeTool('coder-1', 'op_sealed_source_read', {})).rejects.toThrow(
+      /FORBIDDEN: op_sealed_source_read rejected: isolated member "@coder-1" cannot read previous-generation sealed source/,
+    );
+  });
+
+  it('inherits forgekernel-whitebox template with read-only sealed-source access and source reference mode', async () => {
+    const fixture = await setupDaemon();
+    const { server, address, client } = fixture;
+    const created = await createTask(client, 'mesh-whitebox', undefined, {
+      stage2StrategyId: 'forge-ascend-loop',
+      meshTemplate: 'forgekernel-whitebox',
+      strategyOptions: { referenceMode: 'blackbox' },
+    });
+    expect(created.meta.config.meshTemplate).toBe('forgekernel-whitebox');
+    const layout = server.workspaceManager.getLayout('mesh-whitebox');
+    const snapshot = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
+      projectId: 'mesh-whitebox',
+    });
+    expect(snapshot.templateId).toBe('forgekernel-whitebox');
+    const members = new Map(snapshot.members.map((member) => [member.agentId, member]));
+    const frozenDir = path.resolve(layout.frozenDir);
+    const sealedDir = path.resolve(path.join(layout.stage2Dir, 'sealed'));
+    for (const agentId of ['coordinator', 'spec', 'coder-1', 'verifier']) {
+      const member = members.get(agentId)!;
+      expect(member.permissions.deniedReadPaths ?? []).not.toEqual(
+        expect.arrayContaining([frozenDir]),
+      );
+      expect(member.permissions.deniedReadPaths ?? []).not.toEqual(
+        expect.arrayContaining([sealedDir]),
+      );
+    }
+    const coder = members.get('coder-1')!;
+    expect(coder.permissions.deniedGlobs).toEqual(['**/frozen/golden_reference.py']);
+    expect(coder.permissions.deniedGlobs).not.toContain('**/sealed/**');
+    expect(members.get('coordinator')!.permissions.deniedGlobs ?? []).toEqual([]);
+
+    const mesh = await server.meshService.getMesh('mesh-whitebox');
+    expect(mesh.getTeamToolset('coder-1').tools.map((tool) => tool.name)).toContain(
+      'op_sealed_source_read',
+    );
+    await expect(mesh.invokeTool('coder-1', 'op_sealed_source_read', {})).rejects.toThrow(
+      /op_sealed_source_read rejected: no sealed generation is available yet/,
+    );
+    const coderToken = mesh.getMemberToken('coder-1');
+    const viaHttp = await callTeamApi(address, 'mesh-whitebox', {
+      token: coderToken,
+      body: { action: 'op_sealed_source_read', listOnly: true },
+    });
+    expect(viaHttp.status).toBe(400);
+    expect(String(viaHttp.json.error)).toContain('no sealed generation is available yet');
   });
 });
 

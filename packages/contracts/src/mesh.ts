@@ -12,7 +12,11 @@ export const ProjectExecutionModeSchema = z.enum(['mesh', 'workflow']);
 export type ProjectExecutionMode = z.infer<typeof ProjectExecutionModeSchema>;
 
 /** Built-in team templates selecting roster permissions, isolation and briefings. */
-export const MeshTemplateIdSchema = z.enum(['standard-operator', 'forgekernel-blackbox']);
+export const MeshTemplateIdSchema = z.enum([
+  'standard-operator',
+  'forgekernel-blackbox',
+  'forgekernel-whitebox',
+]);
 export type MeshTemplateId = z.infer<typeof MeshTemplateIdSchema>;
 
 export const MeshIterationLayerSchema = z.enum(['m0_arch', 'm1_tune', 'debug_fix']);

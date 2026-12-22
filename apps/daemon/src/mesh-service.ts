@@ -292,10 +292,12 @@ export class DaemonMeshService {
       };
       const defaultHarnessPresetId = presetFor('stage2_subagent') ?? 'claude-code';
       const worktreePath = meta.config.workspaceDir ?? layout.taskDir;
+      const templateId = meta.config.meshTemplate ?? 'standard-operator';
+      const configuredReferenceMode =
+        meta.config.strategyOptions?.referenceMode === 'blackbox' ? 'blackbox' : 'source';
       const template = resolveMeshTemplate({
-        templateId: meta.config.meshTemplate ?? 'standard-operator',
-        referenceMode:
-          meta.config.strategyOptions?.referenceMode === 'blackbox' ? 'blackbox' : 'source',
+        templateId,
+        referenceMode: templateId === 'forgekernel-whitebox' ? 'source' : configuredReferenceMode,
         frozenDir: layout.frozenDir,
         sealedDir: path.join(layout.stage2Dir, 'sealed'),
       });

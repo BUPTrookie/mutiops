@@ -4637,6 +4637,11 @@ button {
   color: #92400e;
 }
 
+.mesh-template-badge.whitebox {
+  background: #dcfce7;
+  color: #166534;
+}
+
 .mesh-top-badge {
   display: inline-flex;
   align-items: center;

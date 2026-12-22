@@ -945,6 +945,9 @@ describe('Agent Mesh Phase M3 workbench wiring', () => {
     expect(workbench).toContain('event.defaultPrevented');
     expect(workbench).toContain('mesh-ref-badge');
     expect(workbench).toContain('权威门禁');
+    expect(workbench).toContain("templateId === 'forgekernel-whitebox'");
+    expect(workbench).toContain('ForgeKernel 明盒');
+    expect(workbench).toContain('明盒基线（源码可读）');
     // Phase M4 self-iteration status, candidate lineage/fidelity and RAG experience list.
     expect(workbench).toContain('mesh-iteration-bar');
     expect(workbench).toContain('自迭代状态');
@@ -1055,9 +1058,12 @@ describe('Agent Mesh Phase M3 workbench wiring', () => {
     expect(modal).toContain('FALLBACK_KERNEL_LANGUAGES');
     expect(modal).toContain('团队模板');
     expect(modal).toContain('standard-operator');
+    expect(modal).toContain('forgekernel-whitebox');
     expect(modal).toContain('forgekernel-blackbox');
-    expect(modal).toContain('标准算子团队（@coordinator / @spec / @coder-1 / @verifier）');
-    expect(modal).toContain('ForgeKernel 黑盒自进化团队（coder 零源码泄漏 + 封存基线）');
+    expect(modal).toContain('标准团队（自由协作 + 权威门禁）');
+    expect(modal).toContain('ForgeKernel 明盒（允许读上一代源码 + 跨代基线对齐）');
+    expect(modal).toContain('ForgeKernel 黑盒（禁读上一代源码 + 二进制/反汇编对齐）');
+    expect(modal).toContain("meshTemplate === 'forgekernel-whitebox'");
     expect(modal).toContain('Teacher 参考模式');
     expect(modal).toContain('source · 允许参考源码');
     expect(modal).toContain('blackbox · 全员黑盒');
@@ -1194,6 +1200,7 @@ describe('Agent Mesh Phase M5 flexibility wiring', () => {
       '.mesh-spawn-perm-item',
       '.mesh-fuse-banner',
       '.mesh-member-config-strip',
+      '.mesh-template-badge.whitebox',
     ]) {
       expect(css).toContain(token);
     }
