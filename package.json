@@ -17,6 +17,7 @@
     "dev:daemon:demo": "node apps/daemon/dist/cli.js serve --demo --toolchain mock --port 4210",
     "dev:daemon:real": "node apps/daemon/dist/cli.js serve --toolchain mock --port 4210",
     "dev:daemon:a5": "node apps/daemon/dist/cli.js serve --toolchain ssh-cann --npu-devices 0",
+    "restart:daemon": "node scripts/restart-daemon.mjs",
     "dev:desktop": "npm -w @multiops/desktop run dev",
     "dev:electron": "npm -w @multiops/desktop run build:main && npm -w @multiops/desktop run electron:dev",
     "electron:install-binary": "node node_modules/electron/install.js",
