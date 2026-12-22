@@ -10,9 +10,12 @@ import {
   MeshEventSchema,
   MeshMessageSchema,
   MeshPostMessageInputSchema,
+  MeshRoleProfileSchema,
   MeshRouterConfigSchema,
   MeshSpecVersionSummarySchema,
+  MeshWorkspaceModeSchema,
   ProjectMemberInputSchema,
+  ProjectMemberPermissionsSchema,
   ProjectMemberSchema,
   ProjectMemberStateSchema,
   type MeshCandidateRecord,
@@ -23,11 +26,14 @@ import {
   type MeshMessage,
   type MeshPostMessageInput,
   type MeshRecentRagEvent,
+  type MeshRoleProfile,
   type MeshRouterConfig,
   type MeshSpecVersionSummary,
   type MeshStagnationSummary,
+  type MeshWorkspaceMode,
   type ProjectMember,
   type ProjectMemberInput,
+  type ProjectMemberPermissions,
   type ProjectMemberState,
 } from '@multiops/contracts';
 import type { TaskWorkspaceLayout } from './task-store.js';
@@ -274,6 +280,17 @@ export interface MeshMemberPatch {
   worktreePath?: string;
 }
 
+export interface MeshMemberConfigPatch {
+  harnessPresetId?: string;
+  /** `null` or an empty string clears the member override back to the default model. */
+  model?: string | null;
+  /** `null` or an empty string clears the member override back to the default effort. */
+  reasoningEffort?: string | null;
+  roleProfile?: MeshRoleProfile;
+  workspaceMode?: MeshWorkspaceMode;
+  permissions?: Partial<ProjectMemberPermissions>;
+}
+
 export interface RecordSpecVersionInput {
   version?: number;
   operatorName: string;
@@ -393,6 +410,8 @@ export class MeshStore {
         agent_id TEXT PRIMARY KEY,
         display_name TEXT NOT NULL,
         role_summary TEXT NOT NULL DEFAULT '',
+        role_profile TEXT,
+        workspace_mode TEXT,
         harness_preset_id TEXT NOT NULL,
         model TEXT,
         reasoning_effort TEXT,
@@ -506,6 +525,19 @@ export class MeshStore {
         this.db.exec(`ALTER TABLE mesh_candidates ADD COLUMN ${column} ${definition}`);
       }
     }
+    // Additive, idempotent migration for Phase M5 role profile / workspace mode columns.
+    const memberColumns = new Set(
+      this.allRows('PRAGMA table_info(mesh_members)').map((row) => rowStr(row, 'name')),
+    );
+    const memberAdditions: Array<[string, string]> = [
+      ['role_profile', 'TEXT'],
+      ['workspace_mode', 'TEXT'],
+    ];
+    for (const [column, definition] of memberAdditions) {
+      if (!memberColumns.has(column)) {
+        this.db.exec(`ALTER TABLE mesh_members ADD COLUMN ${column} ${definition}`);
+      }
+    }
   }
 
   private ensureOpen(): void {
@@ -594,6 +626,8 @@ export class MeshStore {
         agentId: rowStr(row, 'agent_id'),
         displayName: rowStr(row, 'display_name'),
         roleSummary: rowStr(row, 'role_summary'),
+        roleProfile: rowOptStr(row, 'role_profile'),
+        workspaceMode: rowOptStr(row, 'workspace_mode'),
         harnessPresetId: rowStr(row, 'harness_preset_id'),
         model: rowOptStr(row, 'model'),
         reasoningEffort: rowOptStr(row, 'reasoning_effort'),
@@ -1263,14 +1297,17 @@ export class MeshStore {
         );
         this.run(
           `INSERT INTO mesh_members (
-            agent_id, display_name, role_summary, harness_preset_id, model, reasoning_effort,
-            worktree_path, branch_id, state, status_line, provider_session_id, permissions_json,
-            parent_agent_id, unread_count, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            agent_id, display_name, role_summary, role_profile, workspace_mode, harness_preset_id,
+            model, reasoning_effort, worktree_path, branch_id, state, status_line,
+            provider_session_id, permissions_json, parent_agent_id, unread_count, created_at,
+            updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             member.agentId,
             member.displayName,
             member.roleSummary,
+            member.roleProfile ?? null,
+            member.workspaceMode ?? null,
             member.harnessPresetId,
             member.model ?? null,
             member.reasoningEffort ?? null,
@@ -1303,13 +1340,16 @@ export class MeshStore {
       );
       this.run(
         `UPDATE mesh_members SET
-          display_name = ?, role_summary = ?, harness_preset_id = ?, model = ?, reasoning_effort = ?,
-          worktree_path = ?, branch_id = ?, state = ?, status_line = ?, provider_session_id = ?,
-          permissions_json = ?, parent_agent_id = ?, unread_count = ?, updated_at = ?
+          display_name = ?, role_summary = ?, role_profile = ?, workspace_mode = ?,
+          harness_preset_id = ?, model = ?, reasoning_effort = ?, worktree_path = ?, branch_id = ?,
+          state = ?, status_line = ?, provider_session_id = ?, permissions_json = ?,
+          parent_agent_id = ?, unread_count = ?, updated_at = ?
         WHERE agent_id = ?`,
         [
           member.displayName,
           member.roleSummary,
+          member.roleProfile ?? null,
+          member.workspaceMode ?? null,
           member.harnessPresetId,
           member.model ?? null,
           member.reasoningEffort ?? null,
@@ -1363,6 +1403,83 @@ export class MeshStore {
           member.reasoningEffort ?? null,
           member.branchId ?? null,
           member.worktreePath,
+          member.updatedAt,
+          member.agentId,
+        ],
+      );
+      this.emitEvent({ kind: 'member.updated', member, previousState: existing.state });
+      return member;
+    });
+  }
+
+  /**
+   * Update mutable member configuration (harness/model/effort/profile/permissions).
+   * Switching `harnessPresetId` clears the old provider session; keeping it retains the
+   * session. `model` / `reasoningEffort` accept `null` or `''` to clear the override.
+   */
+  updateMemberConfig(agentId: string, patch: MeshMemberConfigPatch): ProjectMember {
+    return this.transaction(() => {
+      const existing = this.requireMember(agentId);
+      const next: Record<string, unknown> = { ...existing };
+      if (patch.harnessPresetId !== undefined) {
+        const trimmed = patch.harnessPresetId.trim();
+        if (trimmed.length === 0) {
+          throw new MeshValidationError('harnessPresetId must be a non-empty string');
+        }
+        next.harnessPresetId = trimmed;
+        if (trimmed !== existing.harnessPresetId) {
+          delete next.providerSessionId;
+        }
+      }
+      if (patch.model !== undefined) {
+        const trimmed = patch.model === null ? '' : patch.model.trim();
+        if (trimmed.length === 0) delete next.model;
+        else next.model = trimmed;
+      }
+      if (patch.reasoningEffort !== undefined) {
+        const trimmed = patch.reasoningEffort === null ? '' : patch.reasoningEffort.trim();
+        if (trimmed.length === 0) delete next.reasoningEffort;
+        else next.reasoningEffort = trimmed;
+      }
+      if (patch.roleProfile !== undefined) {
+        next.roleProfile = parseInput(
+          MeshRoleProfileSchema,
+          patch.roleProfile,
+          'member roleProfile',
+        );
+      }
+      if (patch.workspaceMode !== undefined) {
+        next.workspaceMode = parseInput(
+          MeshWorkspaceModeSchema,
+          patch.workspaceMode,
+          'member workspaceMode',
+        );
+      }
+      if (patch.permissions !== undefined) {
+        const cleaned = Object.fromEntries(
+          Object.entries(patch.permissions).filter(([, value]) => value !== undefined),
+        );
+        next.permissions = parseInput(
+          ProjectMemberPermissionsSchema,
+          { ...existing.permissions, ...cleaned },
+          'member permissions',
+        );
+      }
+      next.updatedAt = this.now();
+      const member = parseStored<ProjectMember>(ProjectMemberSchema, next, 'member');
+      this.run(
+        `UPDATE mesh_members SET
+          harness_preset_id = ?, model = ?, reasoning_effort = ?, role_profile = ?, workspace_mode = ?,
+          permissions_json = ?, provider_session_id = ?, updated_at = ?
+        WHERE agent_id = ?`,
+        [
+          member.harnessPresetId,
+          member.model ?? null,
+          member.reasoningEffort ?? null,
+          member.roleProfile ?? null,
+          member.workspaceMode ?? null,
+          toJson(member.permissions),
+          member.providerSessionId ?? null,
           member.updatedAt,
           member.agentId,
         ],

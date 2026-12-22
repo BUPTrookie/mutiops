@@ -2,10 +2,15 @@ import { z, type ZodTypeAny } from 'zod';
 import { MeshMessageRefSchema } from '@multiops/contracts';
 import type {
   MeshDelivery,
+  MeshIsolationLevel,
   MeshMessage,
   MeshMessageRef,
+  MeshRoleProfile,
+  MeshWorkspaceMode,
   ProjectMember,
+  ProjectMemberPermissions,
 } from '@multiops/contracts';
+import type { MeshMemberConfigPatch } from '@multiops/workspace-manager';
 import type {
   MeshToolDescriptor,
   SpawnMemberResult,
@@ -13,6 +18,7 @@ import type {
   TeamReadScope,
 } from './types.js';
 import type { OperatorToolProvider } from './operator-tools.js';
+import { resolveMemberCapabilities } from './defaults.js';
 
 function parseToolArgs<T>(schema: ZodTypeAny, args: unknown, label: string): T {
   const result = schema.safeParse(args ?? {});
@@ -127,7 +133,7 @@ const TEAM_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
       },
     },
   }),
-  tool('team_spawn', '动态招募新成员：分配独立 worktree 分支、加入花名册并发送任务简报唤醒。', {
+  tool('team_spawn', '动态招募新成员：按 roleProfile/workspaceMode 分配工作区（isolated 独立 worktree / inherit 共享根目录）、加入花名册并发送任务简报唤醒。', {
     type: 'object',
     additionalProperties: false,
     required: ['agentId', 'roleSummary', 'brief'],
@@ -135,11 +141,57 @@ const TEAM_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
       agentId: { type: 'string', minLength: 1 },
       displayName: { type: 'string', minLength: 1 },
       roleSummary: { type: 'string', minLength: 1 },
+      roleProfile: {
+        type: 'string',
+        enum: ['coordinator', 'spec', 'coder', 'verifier', 'profiler', 'custom'],
+        description: '角色画像（缺省按 agentId 前缀推断）。',
+      },
+      workspaceMode: {
+        type: 'string',
+        enum: ['inherit', 'isolated'],
+        description: '工作区模式：coder 默认 isolated 独立 worktree，其余默认 inherit 共享根目录。',
+      },
+      permissions: {
+        type: 'object',
+        additionalProperties: false,
+        description: '可选权限覆写（未提供的能力位按 roleProfile 默认值补齐）。',
+        properties: {
+          canSpawn: { type: 'boolean' },
+          canFreezeSpec: { type: 'boolean' },
+          canDeliver: { type: 'boolean' },
+          canInitWorkspace: { type: 'boolean' },
+          canBuildVerify: { type: 'boolean' },
+          canSealBaseline: { type: 'boolean' },
+          canRecordRag: { type: 'boolean' },
+          workspaceWrite: { type: 'boolean' },
+          isolationLevel: { type: 'string', enum: ['trusted', 'blackbox'] },
+          deniedReadPaths: { type: 'array', items: { type: 'string', minLength: 1 } },
+          deniedGlobs: { type: 'array', items: { type: 'string', minLength: 1 } },
+        },
+      },
       harnessPresetId: { type: 'string', minLength: 1 },
       model: { type: 'string', minLength: 1 },
       reasoningEffort: { type: 'string', minLength: 1 },
       branchId: { type: 'string', minLength: 1 },
       brief: { type: 'string', minLength: 1 },
+    },
+  }),
+  tool('team_switch_model', '在线切换成员（或自己）的 Harness 预设/模型/思考强度，无需重建工作区；切换 Harness 会清空旧 providerSessionId。', {
+    type: 'object',
+    additionalProperties: false,
+    required: ['agentId'],
+    properties: {
+      agentId: { type: 'string', minLength: 1, description: '目标成员 agentId。' },
+      harnessPresetId: { type: 'string', minLength: 1 },
+      model: {
+        anyOf: [{ type: 'string' }, { type: 'null' }],
+        description: '模型覆盖；传 null 或 "" 清空为默认模型。',
+      },
+      reasoningEffort: {
+        anyOf: [{ type: 'string' }, { type: 'null' }],
+        description: '思考强度；传 null 或 "" 清空为默认。',
+      },
+      reason: { type: 'string', minLength: 1 },
     },
   }),
   tool('team_stop', '停止一个已完成任务的成员（abort 进行中的会话并置为 stopped）。', {
@@ -185,15 +237,40 @@ const TeamAskHumanArgsSchema = z.object({
   options: z.array(z.string().min(1)).optional(),
 });
 
+const TeamPermissionPatchSchema = z.object({
+  canSpawn: z.boolean().optional(),
+  canFreezeSpec: z.boolean().optional(),
+  canDeliver: z.boolean().optional(),
+  canInitWorkspace: z.boolean().optional(),
+  canBuildVerify: z.boolean().optional(),
+  canSealBaseline: z.boolean().optional(),
+  canRecordRag: z.boolean().optional(),
+  workspaceWrite: z.boolean().optional(),
+  isolationLevel: z.enum(['trusted', 'blackbox']).optional(),
+  deniedReadPaths: z.array(z.string().min(1)).optional(),
+  deniedGlobs: z.array(z.string().min(1)).optional(),
+});
+
 const TeamSpawnArgsSchema = z.object({
   agentId: z.string().min(1),
   displayName: z.string().min(1).optional(),
   roleSummary: z.string().min(1),
+  roleProfile: z.enum(['coordinator', 'spec', 'coder', 'verifier', 'profiler', 'custom']).optional(),
+  workspaceMode: z.enum(['inherit', 'isolated']).optional(),
+  permissions: TeamPermissionPatchSchema.optional(),
   harnessPresetId: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
   reasoningEffort: z.string().min(1).optional(),
   branchId: z.string().min(1).optional(),
   brief: z.string().min(1),
+});
+
+const TeamSwitchModelArgsSchema = z.object({
+  agentId: z.string().min(1),
+  harnessPresetId: z.string().min(1).optional(),
+  model: z.union([z.string(), z.null()]).optional(),
+  reasoningEffort: z.union([z.string(), z.null()]).optional(),
+  reason: z.string().min(1).optional(),
 });
 
 const TeamStopArgsSchema = z.object({
@@ -205,6 +282,8 @@ export interface TeamRosterEntry {
   agentId: string;
   displayName: string;
   roleSummary: string;
+  roleProfile: MeshRoleProfile;
+  workspaceMode: MeshWorkspaceMode;
   harnessPresetId: string;
   model?: string;
   reasoningEffort?: string;
@@ -216,10 +295,13 @@ export interface TeamRosterEntry {
 }
 
 function rosterEntry(member: ProjectMember): TeamRosterEntry {
+  const capabilities = resolveMemberCapabilities(member);
   return {
     agentId: member.agentId,
     displayName: member.displayName,
     roleSummary: member.roleSummary,
+    roleProfile: capabilities.roleProfile,
+    workspaceMode: capabilities.workspaceMode,
     harnessPresetId: member.harnessPresetId,
     ...(member.model ? { model: member.model } : {}),
     ...(member.reasoningEffort ? { reasoningEffort: member.reasoningEffort } : {}),
@@ -276,6 +358,8 @@ export class TeamMcpToolset {
         return this.teamAskHuman(args);
       case 'team_spawn':
         return this.teamSpawn(args);
+      case 'team_switch_model':
+        return this.teamSwitchModel(args);
       case 'team_stop':
         return this.teamStop(args);
       default:
@@ -396,16 +480,55 @@ export class TeamMcpToolset {
       'team_spawn',
     );
     const caller = this.mesh.getMember(this.agentId);
-    if (!caller?.permissions.canSpawn) {
+    const callerCapabilities = caller ? resolveMemberCapabilities(caller) : undefined;
+    if (!callerCapabilities?.canSpawn) {
       throw new Error(
         `FORBIDDEN: member "@${this.agentId}" lacks canSpawn permission to recruit members`,
       );
     }
     return this.mesh.spawnMember({
       ...input,
+      ...(input.roleProfile ? { roleProfile: input.roleProfile as MeshRoleProfile } : {}),
+      ...(input.workspaceMode ? { workspaceMode: input.workspaceMode as MeshWorkspaceMode } : {}),
+      ...(input.permissions
+        ? {
+            permissions: input.permissions as Partial<ProjectMemberPermissions> & {
+              isolationLevel?: MeshIsolationLevel;
+            },
+          }
+        : {}),
       parentAgentId: this.agentId,
       actorAgentId: this.agentId,
     });
+  }
+
+  private teamSwitchModel(args: Record<string, unknown>): { member: ProjectMember } {
+    const input = parseToolArgs<z.infer<typeof TeamSwitchModelArgsSchema>>(
+      TeamSwitchModelArgsSchema,
+      args,
+      'team_switch_model',
+    );
+    const caller = this.mesh.getMember(this.agentId);
+    if (!caller) {
+      throw new Error(`Unknown mesh member "@${this.agentId}"`);
+    }
+    if (input.agentId !== this.agentId && !resolveMemberCapabilities(caller).canSpawn) {
+      throw new Error(
+        `FORBIDDEN: member "@${this.agentId}" lacks canSpawn permission to switch config for "@${input.agentId}"`,
+      );
+    }
+    if (!this.mesh.updateMemberConfig) {
+      throw new Error('Mesh runtime does not support updateMemberConfig');
+    }
+    const patch: MeshMemberConfigPatch = {
+      ...(input.harnessPresetId !== undefined ? { harnessPresetId: input.harnessPresetId } : {}),
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.reasoningEffort !== undefined
+        ? { reasoningEffort: input.reasoningEffort }
+        : {}),
+    };
+    const member = this.mesh.updateMemberConfig(input.agentId, patch, this.agentId);
+    return { member };
   }
 
   private async teamStop(args: Record<string, unknown>): Promise<{ member: ProjectMember }> {
@@ -418,7 +541,7 @@ export class TeamMcpToolset {
     if (!caller) {
       throw new Error(`Unknown mesh member "@${this.agentId}"`);
     }
-    if (input.agentId !== this.agentId && !caller.permissions.canSpawn) {
+    if (input.agentId !== this.agentId && !resolveMemberCapabilities(caller).canSpawn) {
       throw new Error(
         `FORBIDDEN: member "@${this.agentId}" lacks canSpawn permission to stop "@${input.agentId}"`,
       );

@@ -2,9 +2,12 @@ import type {
   MeshDelivery,
   MeshMessage,
   MeshPostMessageInput,
+  MeshRoleProfile,
+  MeshWorkspaceMode,
   ProjectMember,
   ProjectMemberPermissions,
 } from '@multiops/contracts';
+import type { MeshMemberConfigPatch } from '@multiops/workspace-manager';
 import type { ScopedMcpEndpoint } from '@multiops/stage2-spi';
 
 export type TeamReadScope = 'board' | 'inbox' | 'all';
@@ -13,6 +16,8 @@ export interface SpawnMemberInput {
   agentId: string;
   displayName?: string;
   roleSummary: string;
+  roleProfile?: MeshRoleProfile;
+  workspaceMode?: MeshWorkspaceMode;
   harnessPresetId?: string;
   model?: string;
   reasoningEffort?: string;
@@ -43,6 +48,11 @@ export interface TeamMeshApi {
   setWaiting(agentId: string, statusLine?: string): ProjectMember;
   spawnMember(input: SpawnMemberInput): Promise<SpawnMemberResult>;
   stopMember(agentId: string, reason?: string, actorAgentId?: string): Promise<ProjectMember>;
+  updateMemberConfig?(
+    agentId: string,
+    patch: MeshMemberConfigPatch,
+    actorAgentId?: string,
+  ): ProjectMember;
   getOutboundHop(agentId: string): number | undefined;
   /** Mark that the currently running wakeup turn produced an explicit team reply. */
   noteAgentReply?(agentId: string): void;

@@ -3600,6 +3600,8 @@ export class MultiOpsDaemonServer {
           agentId: p.agentId,
           ...(p.displayName !== undefined ? { displayName: p.displayName } : {}),
           roleSummary: p.roleSummary,
+          ...(p.roleProfile !== undefined ? { roleProfile: p.roleProfile } : {}),
+          ...(p.workspaceMode !== undefined ? { workspaceMode: p.workspaceMode } : {}),
           ...(p.harnessPresetId !== undefined ? { harnessPresetId: p.harnessPresetId } : {}),
           ...(p.model !== undefined ? { model: p.model } : {}),
           ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
@@ -3622,6 +3624,42 @@ export class MultiOpsDaemonServer {
         const mesh = await this.meshService.getMesh(p.projectId);
         const member = await mesh.stopMember(p.agentId, p.reason, p.actorAgentId ?? 'user');
         return { member };
+      }
+
+      case RPC_METHODS.MESH_MEMBER_UPDATE: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.MESH_MEMBER_UPDATE]['params']['parse']
+        >;
+        const mesh = await this.meshService.getMesh(p.projectId);
+        const member = mesh.updateMemberConfig(
+          p.agentId,
+          {
+            ...(p.harnessPresetId !== undefined ? { harnessPresetId: p.harnessPresetId } : {}),
+            ...(p.model !== undefined ? { model: p.model } : {}),
+            ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
+            ...(p.roleProfile !== undefined ? { roleProfile: p.roleProfile } : {}),
+            ...(p.workspaceMode !== undefined ? { workspaceMode: p.workspaceMode } : {}),
+            ...(p.permissions !== undefined ? { permissions: p.permissions } : {}),
+          },
+          p.actorAgentId ?? 'user',
+        );
+        return { member };
+      }
+
+      case RPC_METHODS.MESH_ROUTER_EXTEND: {
+        const p = params as ReturnType<
+          (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.MESH_ROUTER_EXTEND]['params']['parse']
+        >;
+        const mesh = await this.meshService.getMesh(p.projectId);
+        const result = mesh.extendHops({
+          ...(p.additionalHops !== undefined ? { additionalHops: p.additionalHops } : {}),
+          ...(p.reason !== undefined ? { reason: p.reason } : {}),
+        });
+        return {
+          projectId: p.projectId,
+          routerState: result.routerState,
+          awakenedAgentIds: result.awakenedAgentIds,
+        };
       }
 
       case RPC_METHODS.MESH_PAUSE: {

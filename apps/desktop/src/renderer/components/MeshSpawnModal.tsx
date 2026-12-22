@@ -3,6 +3,9 @@ import { useEffect, useRef, useState } from 'react';
 import type {
   DetectedHarnessInfo,
   DetectedModelInfo,
+  MeshRoleProfile,
+  MeshWorkspaceMode,
+  ProjectMemberPermissions,
   RuntimeProfile,
   SystemInfoResult,
 } from '../lib/rpc-client';
@@ -16,6 +19,9 @@ export interface MeshSpawnInput {
   model?: string;
   reasoningEffort?: string;
   branchId?: string;
+  roleProfile?: MeshRoleProfile;
+  workspaceMode?: MeshWorkspaceMode;
+  permissions?: ProjectMemberPermissions;
 }
 
 export interface MeshSpawnModalProps {
@@ -36,6 +42,139 @@ const FALLBACK_PRESETS: RuntimeProfile[] = [
 ];
 
 const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+interface RoleProfileOption {
+  id: MeshRoleProfile;
+  label: string;
+  workspaceMode: MeshWorkspaceMode;
+  permissions: ProjectMemberPermissions;
+}
+
+const ROLE_PROFILE_OPTIONS: RoleProfileOption[] = [
+  {
+    id: 'coder',
+    label: 'coder · 算子实现',
+    workspaceMode: 'isolated',
+    permissions: {
+      canSpawn: false,
+      canFreezeSpec: false,
+      canDeliver: false,
+      canInitWorkspace: true,
+      canBuildVerify: true,
+      canSealBaseline: false,
+      canRecordRag: true,
+      workspaceWrite: true,
+      isolationLevel: 'blackbox',
+    },
+  },
+  {
+    id: 'profiler',
+    label: 'profiler · 性能剖析',
+    workspaceMode: 'inherit',
+    permissions: {
+      canSpawn: false,
+      canFreezeSpec: false,
+      canDeliver: false,
+      canInitWorkspace: false,
+      canBuildVerify: true,
+      canSealBaseline: true,
+      canRecordRag: true,
+      workspaceWrite: false,
+      isolationLevel: 'trusted',
+    },
+  },
+  {
+    id: 'verifier',
+    label: 'verifier · 验收审计',
+    workspaceMode: 'inherit',
+    permissions: {
+      canSpawn: false,
+      canFreezeSpec: false,
+      canDeliver: true,
+      canInitWorkspace: false,
+      canBuildVerify: true,
+      canSealBaseline: true,
+      canRecordRag: true,
+      workspaceWrite: false,
+      isolationLevel: 'trusted',
+    },
+  },
+  {
+    id: 'spec',
+    label: 'spec · 规格设计',
+    workspaceMode: 'inherit',
+    permissions: {
+      canSpawn: false,
+      canFreezeSpec: true,
+      canDeliver: false,
+      canInitWorkspace: false,
+      canBuildVerify: false,
+      canSealBaseline: false,
+      canRecordRag: true,
+      workspaceWrite: true,
+      isolationLevel: 'trusted',
+    },
+  },
+  {
+    id: 'coordinator',
+    label: 'coordinator · 总控',
+    workspaceMode: 'inherit',
+    permissions: {
+      canSpawn: true,
+      canFreezeSpec: true,
+      canDeliver: true,
+      canInitWorkspace: true,
+      canBuildVerify: true,
+      canSealBaseline: true,
+      canRecordRag: true,
+      workspaceWrite: false,
+      isolationLevel: 'trusted',
+    },
+  },
+  {
+    id: 'custom',
+    label: 'custom · 自定义',
+    workspaceMode: 'inherit',
+    permissions: {
+      canSpawn: false,
+      canFreezeSpec: false,
+      canDeliver: false,
+      canInitWorkspace: false,
+      canBuildVerify: false,
+      canSealBaseline: false,
+      canRecordRag: true,
+      workspaceWrite: false,
+      isolationLevel: 'trusted',
+    },
+  },
+];
+
+const WORKSPACE_MODE_OPTIONS: Array<{ id: MeshWorkspaceMode; label: string }> = [
+  { id: 'isolated', label: 'isolated · 独立 worktree' },
+  { id: 'inherit', label: 'inherit · 共享根目录' },
+];
+
+const PERMISSION_CHECKBOXES: Array<{
+  key: keyof Omit<ProjectMemberPermissions, 'deniedReadPaths' | 'deniedGlobs' | 'isolationLevel'>;
+  label: string;
+}> = [
+  { key: 'canSpawn', label: '招募成员' },
+  { key: 'canFreezeSpec', label: '冻结规格' },
+  { key: 'canDeliver', label: '交付' },
+  { key: 'canInitWorkspace', label: '初始化工作区' },
+  { key: 'canBuildVerify', label: '构建验证' },
+  { key: 'canSealBaseline', label: '封存基线' },
+  { key: 'canRecordRag', label: 'RAG 沉淀' },
+  { key: 'workspaceWrite', label: '工作区写权限' },
+];
+
+function roleProfileDefaults(profile: MeshRoleProfile): {
+  workspaceMode: MeshWorkspaceMode;
+  permissions: ProjectMemberPermissions;
+} {
+  const option = ROLE_PROFILE_OPTIONS.find((item) => item.id === profile) ?? ROLE_PROFILE_OPTIONS[0]!;
+  return { workspaceMode: option.workspaceMode, permissions: { ...option.permissions } };
+}
 
 const EFFORT_LABELS: Readonly<Record<string, string>> = {
   low: 'low · 低',
@@ -79,6 +218,11 @@ export function MeshSpawnModal({
   const [roleSummary, setRoleSummary] = useState('');
   const [brief, setBrief] = useState('');
   const [branchId, setBranchId] = useState('');
+  const [roleProfile, setRoleProfile] = useState<MeshRoleProfile>('coder');
+  const [workspaceMode, setWorkspaceMode] = useState<MeshWorkspaceMode>('isolated');
+  const [permissions, setPermissions] = useState<ProjectMemberPermissions>(
+    () => roleProfileDefaults('coder').permissions,
+  );
   const [harness, setHarness] = useState<RoleFormValue>({
     presetId: 'claude-code',
     model: '',
@@ -103,6 +247,10 @@ export function MeshSpawnModal({
       setRoleSummary('');
       setBrief('');
       setBranchId('');
+      const defaults = roleProfileDefaults('coder');
+      setRoleProfile('coder');
+      setWorkspaceMode(defaults.workspaceMode);
+      setPermissions(defaults.permissions);
       setError(null);
       setSubmitting(false);
       setHarness(computeDefaultHarness(systemInfoRef.current));
@@ -195,6 +343,14 @@ export function MeshSpawnModal({
           ? { reasoningEffort: harness.reasoningEffort.trim() }
           : {}),
         ...(branchId.trim() ? { branchId: branchId.trim() } : {}),
+        roleProfile,
+        workspaceMode,
+        permissions: {
+          ...permissions,
+          ...(permissions.isolationLevel
+            ? { isolationLevel: permissions.isolationLevel }
+            : {}),
+        },
       });
       onClose();
     } catch (err) {
@@ -265,12 +421,89 @@ export function MeshSpawnModal({
               <label className="form-label">初始任务简报 (brief)</label>
               <textarea
                 className="input mesh-spawn-brief"
-                rows={4}
+                rows={3}
                 value={brief}
                 onChange={(e) => setBrief(e.target.value)}
                 placeholder="新成员加入后会收到这条私信简报并被自动唤醒，请写明目标、约束与交付要求。"
                 required
               />
+            </div>
+
+            <div className="modal-section">
+              <div className="modal-section-title">
+                <span>角色档案与工作区隔离</span>
+              </div>
+              <div className="mesh-spawn-role-row">
+                <div>
+                  <label className="form-label">角色档案 (roleProfile)</label>
+                  <select
+                    className="select mono"
+                    aria-label="角色档案 roleProfile"
+                    value={roleProfile}
+                    onChange={(e) => {
+                      const nextProfile = e.target.value as MeshRoleProfile;
+                      const defaults = roleProfileDefaults(nextProfile);
+                      setRoleProfile(nextProfile);
+                      setWorkspaceMode(defaults.workspaceMode);
+                      setPermissions(defaults.permissions);
+                    }}
+                  >
+                    {ROLE_PROFILE_OPTIONS.map((option) => (
+                      <option key={option.id} value={option.id}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="form-label">工作区模式 (workspaceMode)</label>
+                  <select
+                    className="select mono"
+                    aria-label="工作区模式 workspaceMode"
+                    value={workspaceMode}
+                    onChange={(e) => setWorkspaceMode(e.target.value as MeshWorkspaceMode)}
+                  >
+                    {WORKSPACE_MODE_OPTIONS.map((option) => (
+                      <option key={option.id} value={option.id}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="mesh-spawn-perm-row">
+                {PERMISSION_CHECKBOXES.map((item) => (
+                  <label key={item.key} className="mesh-spawn-perm-item">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(permissions[item.key])}
+                      onChange={(e) =>
+                        setPermissions((prev) => ({
+                          ...prev,
+                          [item.key]: e.target.checked,
+                        }))
+                      }
+                    />
+                    <span>{item.label}</span>
+                  </label>
+                ))}
+                <label className="mesh-spawn-perm-item">
+                  <input
+                    type="checkbox"
+                    checked={permissions.isolationLevel === 'blackbox'}
+                    onChange={(e) =>
+                      setPermissions((prev) => ({
+                        ...prev,
+                        isolationLevel: e.target.checked ? 'blackbox' : 'trusted',
+                      }))
+                    }
+                  />
+                  <span>黑盒隔离</span>
+                </label>
+              </div>
+              <div className="text-muted" style={{ fontSize: 11.5, marginTop: 6, lineHeight: 1.5 }}>
+                角色档案决定默认权限与隔离策略；isolated 会分配独立 worktree 与分支，inherit 共享项目根目录。ForgeKernel 黑盒模板下禁止读取 frozen / sealed 参考源码。
+              </div>
             </div>
 
             <div className="modal-section">

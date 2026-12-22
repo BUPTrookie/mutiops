@@ -13,6 +13,17 @@ import type {
   AgentTaskEnvelope,
   ScopedMcpEndpoint,
 } from '@multiops/stage2-spi';
+import { resolveMemberCapabilities } from './defaults.js';
+
+export interface ExtendHopsOptions {
+  additionalHops?: number;
+  reason?: string;
+}
+
+export interface ExtendHopsResult {
+  routerState: MeshRouterConfig;
+  awakenedAgentIds: string[];
+}
 
 export interface ReactiveAgentRouterOptions {
   store: MeshStore;
@@ -78,11 +89,100 @@ export function buildMeshStaticBrief(
   return lines.join('\n');
 }
 
+function truncateLiveStatusText(text: string, max: number): string {
+  const compact = text.replace(/\s+/g, ' ').trim();
+  return compact.length <= max ? compact : `${compact.slice(0, max)}…`;
+}
+
+/**
+ * Build the compact live project status block injected into each per-turn prompt.
+ * Reads the authoritative MeshStore snapshot directly (no extra tool call required).
+ */
+export function buildMeshLiveStatusSection(store: MeshStore): string[] {
+  const lines: string[] = ['## 当前项目实时状态'];
+  const latestSpec = store.getLatestSpecVersion();
+  lines.push(
+    latestSpec
+      ? `- 冻结规格：v${latestSpec.version} · ${latestSpec.operatorName}（${latestSpec.kernelLanguage}，${latestSpec.caseCount} 用例）`
+      : '- 冻结规格：尚未冻结',
+  );
+  const specVersion = latestSpec?.version;
+  const best = store.getBestCandidate(specVersion);
+  const formatCandidateLine = (candidate: ReturnType<MeshStore['getBestCandidate']>) => {
+    if (!candidate) return '无';
+    const latency =
+      candidate.medianLatencyUs !== undefined ? `${candidate.medianLatencyUs}us` : '-';
+    const speedup =
+      candidate.speedupVsBase !== undefined ? `${candidate.speedupVsBase.toFixed(2)}x` : '-';
+    const bottleneck = candidate.bottleneckType ?? '-';
+    const sealed = candidate.sealedGenId ?? '-';
+    return `${candidate.candidateId} / @${candidate.agentId} / 延迟 ${latency} / 加速比 ${speedup} / 瓶颈 ${bottleneck} / sealedGenId=${sealed}`;
+  };
+  lines.push(`- 最佳候选：${formatCandidateLine(best)}`);
+  const leaderboard = store
+    .listCandidates(specVersion !== undefined ? { specVersion } : {})
+    .slice()
+    .sort((a, b) => {
+      if (a.medianLatencyUs !== undefined && b.medianLatencyUs !== undefined) {
+        if (a.medianLatencyUs !== b.medianLatencyUs) return a.medianLatencyUs - b.medianLatencyUs;
+      } else if (a.medianLatencyUs !== undefined) {
+        return -1;
+      } else if (b.medianLatencyUs !== undefined) {
+        return 1;
+      }
+      return a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0;
+    })
+    .slice(0, 3);
+  if (leaderboard.length === 0) {
+    lines.push('- Top-3 榜单：暂无候选');
+  } else {
+    leaderboard.forEach((candidate, index) => {
+      lines.push(`- Top-${index + 1}：${formatCandidateLine(candidate)}`);
+    });
+  }
+  const stagnation = store.getStagnationSummary(
+    specVersion !== undefined ? { specVersion } : {},
+  );
+  lines.push(
+    `- 停滞诊断：roundsWithoutGain=${stagnation.roundsWithoutGain}/${stagnation.stagnationWindowW} recommendedAction=${stagnation.recommendedAction}${stagnation.stagnated ? ' ⚠️ 已停滞：请切换外层循环重构或封存收敛' : ''}`,
+  );
+  const deadEnds = store
+    .listCandidates()
+    .filter((candidate) => candidate.statusTag === 'dead_end')
+    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0))
+    .slice(0, 3);
+  if (deadEnds.length === 0) {
+    lines.push('- 已证伪 dead_end 方向：无');
+  } else {
+    lines.push('- 已证伪 dead_end 方向（最多 3 条）：');
+    for (const candidate of deadEnds) {
+      const hypothesis = truncateLiveStatusText(candidate.hypothesis ?? '(无假设)', 80);
+      const notes = candidate.notes
+        ? `；${truncateLiveStatusText(candidate.notes, 80)}`
+        : '';
+      lines.push(`  - ${candidate.candidateId} (@${candidate.agentId})：${hypothesis}${notes}`);
+    }
+  }
+  const ragEvents = store.listRecentRagEvents({ limit: 100 });
+  const latestRag = ragEvents[ragEvents.length - 1];
+  lines.push(
+    ragEvents.length > 0
+      ? `- 近期 RAG 沉淀：${ragEvents.length} 条（最近：《${latestRag!.title}》）`
+      : '- 近期 RAG 沉淀：0 条',
+  );
+  return lines;
+}
+
 export function buildMeshPerTurnPrompt(
   roster: readonly ProjectMember[],
   messages: readonly MeshMessage[],
+  store?: MeshStore,
 ): string {
   const lines: string[] = [];
+  if (store) {
+    lines.push(...buildMeshLiveStatusSection(store));
+    lines.push('');
+  }
   lines.push('## 最新成员花名册');
   for (const member of roster) {
     const branch = member.branchId ? ` branch=${member.branchId}` : '';
@@ -412,6 +512,7 @@ export class ReactiveAgentRouter {
         const env = this.getMemberEnv?.(agentId) ?? {};
         const roster = this.store.listMembers();
         const dispatchId = this.idFactory('mesh-turn');
+        const capabilities = resolveMemberCapabilities(member);
         const envelope: AgentTaskEnvelope = {
           dispatchId,
           role: 'stage2_subagent',
@@ -423,7 +524,7 @@ export class ReactiveAgentRouter {
           ...(member.permissions.deniedGlobs && member.permissions.deniedGlobs.length > 0
             ? { deniedGlobs: [...member.permissions.deniedGlobs] }
             : {}),
-          permissionMode: 'workspace_write',
+          permissionMode: capabilities.workspaceWrite ? 'workspace_write' : 'read_only',
           ...(member.model ? { modelOverride: member.model } : {}),
           ...(member.providerSessionId ? { resumeSessionId: member.providerSessionId } : {}),
           staticBriefMarkdown: buildMeshStaticBrief(
@@ -431,7 +532,7 @@ export class ReactiveAgentRouter {
             this.store.projectId,
             this.briefBuilder ? this.briefBuilder(member) : this.briefSection,
           ),
-          perTurnPrompt: buildMeshPerTurnPrompt(roster, unread),
+          perTurnPrompt: buildMeshPerTurnPrompt(roster, unread, this.store),
           mcpEndpoints: endpoint ? [endpoint] : [],
           envOverrides: env,
           abortSignal: run.abortController.signal,
@@ -621,6 +722,85 @@ export class ReactiveAgentRouter {
     }
     this.maybeResolveIdle();
     return this.store.getRouterState();
+  }
+
+  /**
+   * Lift the auto-wakeup hop fuse: optionally raise `maxAutoHops`, clear blocked fuse entries,
+   * force a global progress reset (bypassing the fuse for every target), unpause the router,
+   * post a concise recovery notice and immediately re-enqueue every active member with unread
+   * deliveries.
+   */
+  extendHops(options: ExtendHopsOptions = {}): ExtendHopsResult {
+    if (this.disposed) {
+      return { routerState: this.store.getRouterState(), awakenedAgentIds: [] };
+    }
+    const rawAdditional = options.additionalHops;
+    const additionalHops =
+      typeof rawAdditional === 'number' && Number.isFinite(rawAdditional)
+        ? Math.max(0, Math.trunc(rawAdditional))
+        : 0;
+    const normalizedReason =
+      options.reason && options.reason.trim().length > 0 ? options.reason.trim() : 'manual_extend';
+    if (additionalHops > 0) {
+      const current = this.store.getRouterState();
+      const nextMaxAutoHops = Math.min(current.maxAutoHops + additionalHops, 10_000);
+      this.store.updateRouterLimits({ maxAutoHops: nextMaxAutoHops });
+    }
+    this.fuseMessageIds.clear();
+    this.globalProgressReset = true;
+    for (const agentId of this.running.keys()) {
+      if (this.hopContext.has(agentId)) this.hopContext.set(agentId, 1);
+    }
+    const before = this.store.getRouterState();
+    if (before.paused) {
+      this.store.setRouterPaused(false);
+    }
+    for (const member of this.store.listMembers()) {
+      if (member.state === 'stopped') continue;
+      if (
+        member.state === 'paused' ||
+        (member.state === 'working' && !this.running.has(member.agentId))
+      ) {
+        this.store.updateMemberState(member.agentId, 'waiting');
+      }
+    }
+    try {
+      this.store.appendEvent({ kind: 'router.progress_reset', reason: normalizedReason });
+    } catch {
+      // Progress accounting is best-effort.
+    }
+    try {
+      this.store.postMessage({
+        fromAgentId: 'system',
+        channel: 'board',
+        subject: '自动唤醒已恢复',
+        body: `@user 已放行继续自动唤醒（原因：${normalizedReason}${additionalHops > 0 ? `，新增 ${additionalHops} 跳预算` : ''}），正在重新唤醒存在未读消息的成员。`,
+      });
+    } catch {
+      // Recovery notice is best-effort; scheduling still proceeds.
+    }
+    const awakenedAgentIds: string[] = [];
+    for (const member of this.store.listMembers()) {
+      if (member.state === 'stopped') continue;
+      let unread: MeshMessage[] = [];
+      try {
+        unread = this.store.listUnreadForMember(member.agentId);
+      } catch {
+        continue;
+      }
+      if (unread.length === 0) continue;
+      this.pendingProgressResetAgents.add(member.agentId);
+      if (this.running.has(member.agentId)) {
+        // Already running: reset its outbound hop budget and queue a follow-up if not pending.
+        if (this.hopContext.has(member.agentId)) this.hopContext.set(member.agentId, 1);
+        if (!this.pending.has(member.agentId)) this.enqueue(member.agentId, 'resume', false);
+      } else {
+        this.enqueue(member.agentId, 'resume', false);
+      }
+      awakenedAgentIds.push(member.agentId);
+    }
+    this.maybeResolveIdle();
+    return { routerState: this.store.getRouterState(), awakenedAgentIds };
   }
 
   isIdle(): boolean {

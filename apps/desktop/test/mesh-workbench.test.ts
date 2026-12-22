@@ -7,6 +7,7 @@ import {
   formatMemberState,
   getPendingHumanQuestions,
   groupMeshTranscriptsByAgent,
+  hasActiveHopFuseAlert,
   isMeshSession,
   transcriptAgentId,
 } from '../src/renderer/lib/mesh-workbench.js';
@@ -345,6 +346,77 @@ describe('@multiops/desktop mesh-workbench pure helpers', () => {
       'doc-anti-1',
       'doc-speedup-1',
     ]);
+  });
+});
+
+describe('@multiops/desktop mesh hop-fuse alert helper', () => {
+  const alert = (seq: number, overrides: Partial<MeshMessage> = {}) =>
+    makeMessage({
+      messageId: `fuse-${seq}`,
+      seq,
+      fromAgentId: 'system',
+      subject: '自动唤醒跳数熔断',
+      body: '@user 检测到 Agent 自动唤醒达到上限（16 跳，来自 spec → coder-1）。已停止自动唤醒，请人工介入后继续。',
+      requiresHumanReply: true,
+      ...overrides,
+    });
+
+  it('detects an active fuse alert and clears it on later user or recovery notices', () => {
+    expect(hasActiveHopFuseAlert([])).toBe(false);
+    expect(
+      hasActiveHopFuseAlert([
+        makeMessage({
+          messageId: 'agent-mimic',
+          seq: 1,
+          fromAgentId: 'coordinator',
+          subject: '自动唤醒跳数熔断',
+          body: '并非系统熔断提示',
+        }),
+      ]),
+    ).toBe(false);
+
+    const active = [makeMessage({ messageId: 'm0', seq: 0, fromAgentId: 'user', body: '开始' }), alert(1)];
+    expect(hasActiveHopFuseAlert(active)).toBe(true);
+    // Unrelated agent messages do not clear the alert.
+    expect(
+      hasActiveHopFuseAlert([
+        ...active,
+        makeMessage({ messageId: 'm2', seq: 2, fromAgentId: 'verifier', body: '仍需人工处理' }),
+      ]),
+    ).toBe(true);
+    // A later user message clears it.
+    expect(
+      hasActiveHopFuseAlert([
+        ...active,
+        makeMessage({ messageId: 'm3', seq: 3, fromAgentId: 'user', body: '继续' }),
+      ]),
+    ).toBe(false);
+    // A later system recovery notice clears it.
+    expect(
+      hasActiveHopFuseAlert([
+        ...active,
+        makeMessage({
+          messageId: 'm4',
+          seq: 4,
+          fromAgentId: 'system',
+          subject: '自动唤醒已恢复',
+          body: '@user 已放行继续自动唤醒',
+        }),
+      ]),
+    ).toBe(false);
+    // A recovery notice before a newer fuse alert does not clear the newer alert.
+    expect(
+      hasActiveHopFuseAlert([
+        makeMessage({
+          messageId: 'm1',
+          seq: 1,
+          fromAgentId: 'system',
+          subject: '自动唤醒已恢复',
+          body: '恢复',
+        }),
+        alert(2),
+      ]),
+    ).toBe(true);
   });
 });
 

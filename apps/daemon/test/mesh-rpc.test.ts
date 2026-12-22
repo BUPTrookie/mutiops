@@ -441,6 +441,7 @@ describe('mesh daemon: MCP toolset mounting', () => {
       'team_spawn',
       'team_status',
       'team_stop',
+      'team_switch_model',
     ]);
 
     const statusCall = await mcpRpc(endpoint.url, endpoint.bearerToken, 'tools/call', {
@@ -519,7 +520,28 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
     });
     expect(membersById.get('coder-1')).toMatchObject({
       harnessPresetId: 'qoder',
-      permissions: { canSpawn: false, canFreezeSpec: false, canDeliver: false },
+      roleProfile: 'coder',
+      workspaceMode: 'isolated',
+      branchId: 'mesh/mesh-default/coder-1',
+      worktreePath: path.join(layout.taskDir, '.multiops-mesh', 'worktrees', 'coder-1'),
+      permissions: {
+        canSpawn: false,
+        canFreezeSpec: false,
+        canDeliver: false,
+        canInitWorkspace: true,
+        canBuildVerify: true,
+        canRecordRag: true,
+        workspaceWrite: true,
+        isolationLevel: 'blackbox',
+      },
+    });
+    expect(membersById.get('coordinator')?.permissions).toMatchObject({
+      workspaceWrite: false,
+      isolationLevel: 'trusted',
+    });
+    expect(membersById.get('verifier')?.permissions).toMatchObject({
+      workspaceWrite: false,
+      isolationLevel: 'trusted',
     });
     expect(membersById.get('verifier')).toMatchObject({
       harnessPresetId: 'workbuddy',
@@ -1670,5 +1692,256 @@ describe('mesh daemon: multiops team CLI fallback', () => {
     expect(finalRosterCapture.text()).toContain('任务完成');
     expect(finalRosterCapture.text()).toContain('@coordinator（总控，waiting');
     expect(finalRosterCapture.text()).toContain('等待用户回复');
+  });
+});
+
+describe('mesh daemon: M5 flexibility and dynamic control', () => {
+  it('spawns explicit roleProfile/workspaceMode members and applies workspaceWrite permissionMode', async () => {
+    const fixture = await setupDaemon();
+    const { server, client, harness } = fixture;
+    await createTask(client, 'mesh-flex-spawn');
+    const mesh = await server.meshService.getMesh('mesh-flex-spawn');
+    const layout = server.workspaceManager.getLayout('mesh-flex-spawn');
+
+    const tiling = await client.call<{ member: ProjectMember }>(RPC_METHODS.MESH_MEMBER_SPAWN, {
+      projectId: 'mesh-flex-spawn',
+      agentId: 'tiling-guru',
+      roleProfile: 'custom',
+      workspaceMode: 'isolated',
+      roleSummary: '自定义分块专家',
+      brief: '探索隔离 worktree 中的 tiling 方案',
+      permissions: {
+        canInitWorkspace: true,
+        canBuildVerify: true,
+        canRecordRag: true,
+        workspaceWrite: true,
+        isolationLevel: 'blackbox',
+      },
+    });
+    expect(tiling.member).toMatchObject({
+      agentId: 'tiling-guru',
+      roleProfile: 'custom',
+      workspaceMode: 'isolated',
+      harnessPresetId: 'qoder',
+      branchId: 'mesh/mesh-flex-spawn/tiling-guru',
+      worktreePath: path.join(layout.taskDir, '.multiops-mesh', 'worktrees', 'tiling-guru'),
+      permissions: {
+        canSpawn: false,
+        canFreezeSpec: false,
+        canDeliver: false,
+        canInitWorkspace: true,
+        canBuildVerify: true,
+        canSealBaseline: false,
+        canRecordRag: true,
+        workspaceWrite: true,
+        isolationLevel: 'blackbox',
+      },
+    });
+    await mesh.waitForIdle(15_000);
+    await sleep(20);
+    const tilingCall = harness.callsByAgent.get('tiling-guru')?.[0];
+    expect(tilingCall?.permissionMode).toBe('workspace_write');
+    expect(tilingCall?.workingDirectory).toBe(tiling.member.worktreePath);
+
+    const profiler = await client.call<{ member: ProjectMember }>(RPC_METHODS.MESH_MEMBER_SPAWN, {
+      projectId: 'mesh-flex-spawn',
+      agentId: 'profiler-a',
+      roleProfile: 'profiler',
+      roleSummary: '性能剖析',
+      brief: '读取榜单并给出瓶颈建议',
+    });
+    expect(profiler.member).toMatchObject({
+      agentId: 'profiler-a',
+      roleProfile: 'profiler',
+      workspaceMode: 'inherit',
+      worktreePath: layout.taskDir,
+      permissions: {
+        canSpawn: false,
+        canFreezeSpec: false,
+        canDeliver: false,
+        canInitWorkspace: false,
+        canBuildVerify: true,
+        canSealBaseline: true,
+        canRecordRag: true,
+        workspaceWrite: false,
+        isolationLevel: 'trusted',
+      },
+    });
+    expect(profiler.member.branchId).toBeUndefined();
+    await mesh.waitForIdle(15_000);
+    await sleep(20);
+    const profilerCall = harness.callsByAgent.get('profiler-a')?.[0];
+    expect(profilerCall?.permissionMode).toBe('read_only');
+    expect(profilerCall?.workingDirectory).toBe(layout.taskDir);
+  });
+
+  it('updates member config over RPC/team-api/CLI and extends router budget', async () => {
+    const fixture = await setupDaemon();
+    const { server, address, client, harness } = fixture;
+    await createTask(client, 'mesh-flex-control');
+    const mesh = await server.meshService.getMesh('mesh-flex-control');
+
+    mesh.store.updateMemberState('coder-1', 'waiting', {
+      providerSessionId: 'sess-rpc',
+      model: 'old-model',
+    });
+    const updated = await client.call<{ member: ProjectMember }>(
+      RPC_METHODS.MESH_MEMBER_UPDATE,
+      {
+        projectId: 'mesh-flex-control',
+        agentId: 'coder-1',
+        model: 'qwen-max',
+        reasoningEffort: 'high',
+      },
+    );
+    expect(updated.member).toMatchObject({
+      agentId: 'coder-1',
+      harnessPresetId: 'qoder',
+      model: 'qwen-max',
+      reasoningEffort: 'high',
+      providerSessionId: 'sess-rpc',
+    });
+
+    const coordinatorToken = mesh.getMemberToken('coordinator');
+    const switched = await callTeamApi(address, 'mesh-flex-control', {
+      token: coordinatorToken,
+      body: {
+        action: 'switch_model',
+        agentId: 'coder-1',
+        harnessPresetId: 'qoder-next',
+        model: null,
+        reasoningEffort: null,
+        reason: '切换 Harness 验证',
+      },
+    });
+    expect(switched.status).toBe(200);
+    const switchedMember = (switched.json.result as { member: Record<string, unknown> }).member;
+    expect(switchedMember).toMatchObject({ harnessPresetId: 'qoder-next' });
+    expect(switchedMember.model).toBeUndefined();
+    expect(switchedMember.reasoningEffort).toBeUndefined();
+    expect(switchedMember.providerSessionId).toBeUndefined();
+
+    mesh.store.updateMemberState('coder-1', 'waiting', { providerSessionId: 'sess-cli' });
+    let cliOut = '';
+    const cliCaptureCtx = {
+      stdout: {
+        write(chunk: string): boolean {
+          cliOut += chunk;
+          return true;
+        },
+      },
+    };
+    const cliResult = await runTeamCommand(
+      ['switch-model', '--agent-id', 'coder-1', '--model', 'cli-model'],
+      {
+        env: {
+          MULTIOPS_DAEMON_URL: address.httpUrl,
+          MULTIOPS_PROJECT_ID: 'mesh-flex-control',
+          MULTIOPS_AGENT_ID: 'coordinator',
+          MULTIOPS_AGENT_TOKEN: coordinatorToken,
+        },
+        ...cliCaptureCtx,
+      },
+    );
+    expect(cliResult.status).toBe(200);
+    expect(cliOut).toContain('已切换 @coder-1');
+    expect(mesh.getMember('coder-1')).toMatchObject({
+      harnessPresetId: 'qoder-next',
+      model: 'cli-model',
+      providerSessionId: 'sess-cli',
+    });
+
+    mesh.store.updateMemberState('coder-1', 'working');
+    const conflict = await expectRpcError(
+      client.call(RPC_METHODS.MESH_MEMBER_UPDATE, {
+        projectId: 'mesh-flex-control',
+        agentId: 'coder-1',
+        model: 'blocked-model',
+      }),
+      {
+        code: JSON_RPC_ERROR_CODES.CONFLICT,
+        data: { kind: 'mesh', meshCode: 'CONFLICT' },
+      },
+    );
+    expect(conflict.message).toContain('is working');
+    mesh.store.updateMemberState('coder-1', 'waiting');
+
+    await client.call<{ member: ProjectMember }>(RPC_METHODS.MESH_MEMBER_SPAWN, {
+      projectId: 'mesh-flex-control',
+      agentId: 'profiler-a',
+      roleProfile: 'profiler',
+      roleSummary: '性能剖析',
+      brief: '等待后续分析',
+    });
+    await mesh.waitForIdle(15_000);
+    await sleep(20);
+    const selfForbidden = await expectRpcError(
+      client.call(RPC_METHODS.MESH_MEMBER_UPDATE, {
+        projectId: 'mesh-flex-control',
+        agentId: 'profiler-a',
+        roleProfile: 'coordinator',
+        actorAgentId: 'profiler-a',
+      }),
+      {
+        code: JSON_RPC_ERROR_CODES.FORBIDDEN,
+        data: { kind: 'mesh', meshCode: 'FORBIDDEN' },
+      },
+    );
+    expect(selfForbidden.message).toContain('cannot change its own');
+    const peerForbidden = await expectRpcError(
+      client.call(RPC_METHODS.MESH_MEMBER_UPDATE, {
+        projectId: 'mesh-flex-control',
+        agentId: 'spec',
+        model: 'nope',
+        actorAgentId: 'profiler-a',
+      }),
+      {
+        code: JSON_RPC_ERROR_CODES.FORBIDDEN,
+        data: { kind: 'mesh', meshCode: 'FORBIDDEN' },
+      },
+    );
+    expect(peerForbidden.message).toContain('lacks canSpawn permission');
+
+    await client.call(RPC_METHODS.MESH_PAUSE, {
+      projectId: 'mesh-flex-control',
+      reason: '人工暂停',
+    });
+    await client.call(RPC_METHODS.MESH_POST, {
+      projectId: 'mesh-flex-control',
+      body: '@spec 暂停后待处理的恢复消息',
+    });
+    await sleep(30);
+    expect(mesh.store.getRouterState().paused).toBe(true);
+    expect(mesh.getMember('spec')?.unreadCount).toBe(1);
+    expect(harness.callsByAgent.get('spec')).toBeUndefined();
+
+    const extended = await client.call<{
+      projectId: string;
+      routerState: MeshRouterConfig;
+      awakenedAgentIds: string[];
+    }>(RPC_METHODS.MESH_ROUTER_EXTEND, {
+      projectId: 'mesh-flex-control',
+      additionalHops: 8,
+      reason: '继续任务',
+    });
+    expect(extended.projectId).toBe('mesh-flex-control');
+    expect(extended.routerState).toEqual({
+      paused: false,
+      maxConcurrentAgents: 4,
+      maxAutoHops: 24,
+    });
+    expect(extended.awakenedAgentIds).toContain('spec');
+    await mesh.waitForIdle(15_000);
+    await sleep(20);
+    expect(harness.callsByAgent.get('spec')).toHaveLength(1);
+    expect(harness.callsByAgent.get('spec')?.[0]?.perTurnPrompt).toContain(
+      '暂停后待处理的恢复消息',
+    );
+    expect(mesh.getMember('spec')?.unreadCount).toBe(0);
+    await waitFor(() =>
+      meshEvents(client, 'mesh-flex-control').some(
+        (event) => event.kind === 'router.progress_reset' && event.reason === '继续任务',
+      ),
+    );
   });
 });

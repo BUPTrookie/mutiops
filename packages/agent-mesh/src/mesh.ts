@@ -9,11 +9,13 @@ import type {
   MeshMessage,
   MeshPostMessageInput,
   MeshRecentRagEvent,
+  MeshRoleProfile,
   MeshRouterConfig,
   MeshSpecVersionSummary,
   MeshStagnationSummary,
   MeshTemplateId,
   MeshWakeupOutcome,
+  MeshWorkspaceMode,
   ProjectMember,
   ProjectMemberInput,
   StandardAgentEvent,
@@ -23,17 +25,20 @@ import {
   MeshNotFoundError,
   MeshStoreError,
   MeshValidationError,
+  type MeshMemberConfigPatch,
   type MeshStore,
   type PostMessageResult,
 } from '@multiops/workspace-manager';
 import type { AgentHarnessInstance } from '@multiops/stage2-spi';
 import { ReactiveAgentRouter } from './router.js';
 import { TeamMcpToolset } from './tools.js';
+import { resolveMeshTemplate, type ResolvedMeshTemplate } from './templates.js';
 import {
-  applyTemplateToPermissions,
-  resolveMeshTemplate,
-  type ResolvedMeshTemplate,
-} from './templates.js';
+  buildMemberPermissions,
+  inferRoleProfileFromAgentId,
+  resolveMemberCapabilities,
+  resolveWorkspaceModeForProfile,
+} from './defaults.js';
 import { OperatorToolService, type OperatorRuntimeOptions } from './operator-tools.js';
 import { buildStrategyPlaybook } from './playbooks.js';
 import { toScopedEndpoint } from './types.js';
@@ -97,7 +102,7 @@ export interface SnapshotOptions {
 
 const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
-async function defaultAllocateWorktree(input: {
+export async function allocateDefaultMeshWorktree(input: {
   projectRoot: string;
   agentId: string;
   branchId: string;
@@ -253,6 +258,7 @@ export class ProjectAgentMesh implements TeamMeshApi {
         templateId: this.template.id,
         ...(kernelLanguage ? { kernelLanguage } : {}),
         agentId: member.agentId,
+        roleProfile: member.roleProfile ?? inferRoleProfileFromAgentId(member.agentId),
         roleSummary: member.roleSummary,
       }),
     );
@@ -330,7 +336,7 @@ export class ProjectAgentMesh implements TeamMeshApi {
       if (!actor) {
         throw new MeshNotFoundError(`Spawn actor "@${input.actorAgentId}" not found`);
       }
-      if (!actor.permissions.canSpawn) {
+      if (!resolveMemberCapabilities(actor).canSpawn) {
         throw new MeshStoreError(
           'FORBIDDEN',
           `FORBIDDEN: member "@${input.actorAgentId}" lacks canSpawn permission`,
@@ -340,17 +346,36 @@ export class ProjectAgentMesh implements TeamMeshApi {
     if (this.store.getMember(agentId)) {
       throw new MeshConflictError(`Mesh member "@${agentId}" already exists`);
     }
+    const roleProfile: MeshRoleProfile = input.roleProfile ?? inferRoleProfileFromAgentId(agentId);
+    const workspaceMode: MeshWorkspaceMode =
+      input.workspaceMode ?? resolveWorkspaceModeForProfile(roleProfile);
+    const { permissions } = buildMemberPermissions({
+      agentId,
+      roleProfile,
+      ...(input.permissions ? { permissions: input.permissions } : {}),
+      template: this.template,
+    });
     const parent = input.parentAgentId ? this.store.getMember(input.parentAgentId) : undefined;
     const projectRoot = this.options.defaultWorktreeRoot ?? parent?.worktreePath ?? process.cwd();
-    const branchId = input.branchId ?? `mesh/${this.projectId}/${agentId}`;
-    const allocated = this.options.allocateWorktree
-      ? await this.options.allocateWorktree({ projectId: this.projectId, agentId, branchId })
-      : await defaultAllocateWorktree({ projectRoot, agentId, branchId });
+    let worktreePath: string;
+    let branchId: string | undefined;
+    if (workspaceMode === 'isolated') {
+      const desiredBranch = input.branchId ?? `mesh/${this.projectId}/${agentId}`;
+      const allocated = this.options.allocateWorktree
+        ? await this.options.allocateWorktree({ projectId: this.projectId, agentId, branchId: desiredBranch })
+        : await allocateDefaultMeshWorktree({ projectRoot, agentId, branchId: desiredBranch });
+      worktreePath = allocated.worktreePath;
+      branchId = allocated.branchId ?? desiredBranch;
+    } else {
+      worktreePath = projectRoot;
+    }
 
     const memberInput: ProjectMemberInput = {
       agentId,
       displayName: input.displayName ?? agentId,
       roleSummary: input.roleSummary,
+      roleProfile,
+      workspaceMode,
       harnessPresetId:
         input.harnessPresetId ??
         this.options.defaultHarnessPresetId ??
@@ -358,21 +383,11 @@ export class ProjectAgentMesh implements TeamMeshApi {
         'claude-code',
       ...(input.model ? { model: input.model } : {}),
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
-      worktreePath: allocated.worktreePath,
-      branchId: allocated.branchId ?? branchId,
+      worktreePath,
+      ...(branchId ? { branchId } : {}),
       state: 'waiting',
       statusLine: '新加入，等待任务简报',
-      permissions: applyTemplateToPermissions(this.template, input.agentId, {
-        canSpawn: input.permissions?.canSpawn ?? false,
-        canFreezeSpec: input.permissions?.canFreezeSpec ?? false,
-        canDeliver: input.permissions?.canDeliver ?? false,
-        ...(input.permissions?.deniedReadPaths
-          ? { deniedReadPaths: [...input.permissions.deniedReadPaths] }
-          : {}),
-        ...(input.permissions?.deniedGlobs
-          ? { deniedGlobs: [...input.permissions.deniedGlobs] }
-          : {}),
-      }),
+      permissions,
       ...(input.parentAgentId ? { parentAgentId: input.parentAgentId } : {}),
     };
     const member = this.store.upsertMember(memberInput);
@@ -398,7 +413,7 @@ export class ProjectAgentMesh implements TeamMeshApi {
       if (!actor) {
         throw new MeshNotFoundError(`Stop actor "@${actorAgentId}" not found`);
       }
-      if (!actor.permissions.canSpawn) {
+      if (!resolveMemberCapabilities(actor).canSpawn) {
         throw new MeshStoreError(
           'FORBIDDEN',
           `FORBIDDEN: member "@${actorAgentId}" lacks canSpawn permission`,
@@ -422,6 +437,91 @@ export class ProjectAgentMesh implements TeamMeshApi {
     this.router.abortMember(agentId, 'removed');
     this.revokeAgentAccess(agentId);
     return this.store.removeMember(agentId);
+  }
+
+  updateMemberConfig(
+    agentId: string,
+    patch: MeshMemberConfigPatch,
+    actorAgentId = 'user',
+  ): ProjectMember {
+    const target = this.store.getMember(agentId);
+    if (!target) {
+      throw new MeshNotFoundError(`Mesh member "@${agentId}" not found`);
+    }
+    if (actorAgentId !== 'user') {
+      const actor = this.store.getMember(actorAgentId);
+      if (!actor) {
+        throw new MeshNotFoundError(`Config actor "@${actorAgentId}" not found`);
+      }
+      if (actor.agentId === agentId) {
+        if (
+          patch.roleProfile !== undefined ||
+          patch.workspaceMode !== undefined ||
+          patch.permissions !== undefined
+        ) {
+          throw new MeshStoreError(
+            'FORBIDDEN',
+            `FORBIDDEN: member "@${agentId}" cannot change its own roleProfile/workspaceMode/permissions`,
+          );
+        }
+      } else if (!resolveMemberCapabilities(actor).canSpawn) {
+        throw new MeshStoreError(
+          'FORBIDDEN',
+          `FORBIDDEN: member "@${actorAgentId}" lacks canSpawn permission to update "@${agentId}"`,
+        );
+      }
+    }
+    if (target.state === 'working') {
+      throw new MeshConflictError(
+        `Mesh member "@${agentId}" is working; wait for the current round to finish or stop it before changing configuration`,
+      );
+    }
+    const storePatch: MeshMemberConfigPatch = { ...patch };
+    if (patch.roleProfile !== undefined || patch.permissions !== undefined) {
+      const roleProfile =
+        patch.roleProfile ?? target.roleProfile ?? inferRoleProfileFromAgentId(agentId);
+      const mergedPermissions = {
+        ...target.permissions,
+        ...(patch.permissions ?? {}),
+      };
+      if (patch.roleProfile !== undefined && patch.permissions === undefined) {
+        // Switching role profile re-derives defaults while preserving explicit denied paths.
+        const derived = buildMemberPermissions({
+          agentId,
+          roleProfile,
+          ...(target.permissions.deniedReadPaths || target.permissions.deniedGlobs
+            ? {
+                permissions: {
+                  ...(target.permissions.deniedReadPaths
+                    ? { deniedReadPaths: [...target.permissions.deniedReadPaths] }
+                    : {}),
+                  ...(target.permissions.deniedGlobs
+                    ? { deniedGlobs: [...target.permissions.deniedGlobs] }
+                    : {}),
+                },
+              }
+            : {}),
+          template: this.template,
+        });
+        storePatch.permissions = derived.permissions;
+      } else {
+        const { permissions } = buildMemberPermissions({
+          agentId,
+          roleProfile,
+          permissions: mergedPermissions,
+          template: this.template,
+        });
+        storePatch.permissions = permissions;
+      }
+    }
+    return this.store.updateMemberConfig(agentId, storePatch);
+  }
+
+  extendHops(options: { additionalHops?: number; reason?: string } = {}): {
+    routerState: MeshRouterConfig;
+    awakenedAgentIds: string[];
+  } {
+    return this.router.extendHops(options);
   }
 
   // -------------------------------------------------------------------------

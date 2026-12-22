@@ -106,13 +106,37 @@ export const ProjectMemberPermissionsSchema = z.object({
   canDeliver: z.boolean().default(false),
   deniedReadPaths: z.array(z.string().min(1)).optional(),
   deniedGlobs: z.array(z.string().min(1)).optional(),
+  canInitWorkspace: z.boolean().optional(),
+  canBuildVerify: z.boolean().optional(),
+  canSealBaseline: z.boolean().optional(),
+  canRecordRag: z.boolean().optional(),
+  workspaceWrite: z.boolean().optional(),
+  isolationLevel: z.enum(['trusted', 'blackbox']).optional(),
 });
 export type ProjectMemberPermissions = z.infer<typeof ProjectMemberPermissionsSchema>;
+
+export const MeshRoleProfileSchema = z.enum([
+  'coordinator',
+  'spec',
+  'coder',
+  'verifier',
+  'profiler',
+  'custom',
+]);
+export type MeshRoleProfile = z.infer<typeof MeshRoleProfileSchema>;
+
+export const MeshWorkspaceModeSchema = z.enum(['inherit', 'isolated']);
+export type MeshWorkspaceMode = z.infer<typeof MeshWorkspaceModeSchema>;
+
+export const MeshIsolationLevelSchema = z.enum(['trusted', 'blackbox']);
+export type MeshIsolationLevel = z.infer<typeof MeshIsolationLevelSchema>;
 
 export const ProjectMemberSchema = z.object({
   agentId: z.string().min(1),
   displayName: z.string().min(1),
   roleSummary: z.string().default(''),
+  roleProfile: MeshRoleProfileSchema.optional(),
+  workspaceMode: MeshWorkspaceModeSchema.optional(),
   harnessPresetId: z.string().min(1),
   model: z.string().min(1).optional(),
   reasoningEffort: z.string().min(1).optional(),

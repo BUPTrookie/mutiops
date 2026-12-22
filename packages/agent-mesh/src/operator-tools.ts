@@ -71,6 +71,7 @@ import {
   templateSkeletonOnlyForAgent,
   type ResolvedMeshTemplate,
 } from './templates.js';
+import { resolveMemberCapabilities } from './defaults.js';
 
 const PLACEHOLDER_SHA256 = '0'.repeat(64);
 
@@ -193,20 +194,72 @@ function sanitizeTaskSlug(name: string): string {
   return cleaned.length > 0 ? cleaned.slice(0, 24) : 'op';
 }
 
-function isCoordinatorAgent(agentId: string): boolean {
-  return /^coordinator(?:$|[-_])/.test(agentId);
+function globPatternToRegExp(pattern: string): RegExp {
+  const normalized = pattern.replace(/\\/g, '/');
+  let out = '^';
+  let i = 0;
+  while (i < normalized.length) {
+    const ch = normalized[i]!;
+    if (ch === '*') {
+      if (normalized[i + 1] === '*') {
+        if (normalized[i + 2] === '/') {
+          out += '(?:.*/)?';
+          i += 3;
+          continue;
+        }
+        out += '.*';
+        i += 2;
+        continue;
+      }
+      out += '[^/]*';
+      i += 1;
+      continue;
+    }
+    if (ch === '?') {
+      out += '[^/]';
+      i += 1;
+      continue;
+    }
+    out += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    i += 1;
+  }
+  out += '$';
+  return new RegExp(out);
 }
 
-function isSpecAgent(agentId: string): boolean {
-  return /^spec(?:$|[-_])/.test(agentId);
+function normalizeRelativeSourcePath(raw: string): string | undefined {
+  const slashNormalized = raw.replace(/\\/g, '/').trim();
+  if (slashNormalized.length === 0) return undefined;
+  if (slashNormalized.startsWith('/') || /^[A-Za-z]:\//.test(slashNormalized)) {
+    return undefined;
+  }
+  const segments: string[] = [];
+  for (const segment of slashNormalized.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') return undefined;
+    segments.push(segment);
+  }
+  return segments.length > 0 ? segments.join('/') : undefined;
 }
 
-function isVerifierAgent(agentId: string): boolean {
-  return /^verifier(?:$|[-_])/.test(agentId);
+function isPromoteExcludedName(name: string): boolean {
+  return (
+    name === '.git' ||
+    name === 'node_modules' ||
+    name === 'build' ||
+    name === 'dist' ||
+    name === 'frozen' ||
+    name === 'sealed' ||
+    name === 'ref_bin' ||
+    name === 'delivery' ||
+    name === 'mesh' ||
+    name.startsWith('stage') ||
+    name.startsWith('.multiops-')
+  );
 }
 
-function isCoderAgent(agentId: string): boolean {
-  return /^coder(?:$|[-_])/.test(agentId);
+function isPromoteExcludedRelPath(relPath: string): boolean {
+  return relPath.split('/').some((segment) => isPromoteExcludedName(segment));
 }
 
 const SCAN_SKIP_DIRS = new Set([
@@ -667,6 +720,25 @@ const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
       properties: { candidateId: { type: 'string' } },
     },
   },
+  {
+    name: 'op_branch_promote',
+    description:
+      '将源成员/候选工作区中受控的算子源码文件迁移到调用者自己的 worktree（跳过 .git/node_modules/build/dist/frozen/sealed/ref_bin/stage*/delivery/mesh/.multiops-* 与符号链接/越界路径）；forgekernel-blackbox 隔离成员禁止迁移未通过反作弊的候选或请求命中隔离边界的路径。需要 canInitWorkspace 或 canBuildVerify 且 workspaceWrite !== false。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        sourceCandidateId: { type: 'string', description: '源候选 ID（优先按其归属成员定位源工作区）。' },
+        sourceAgentId: { type: 'string', description: '源成员 agentId（未提供 sourceCandidateId 时使用）。' },
+        files: {
+          type: 'array',
+          items: { type: 'string', minLength: 1 },
+          description: '可选：仅迁移这些相对路径（缺省迁移受控源码全集）。',
+        },
+        reason: { type: 'string' },
+      },
+    },
+  },
 ];
 
 const OPERATOR_TOOL_NAMES = new Set(OPERATOR_TOOL_DESCRIPTORS.map((descriptor) => descriptor.name));
@@ -750,6 +822,8 @@ export class OperatorToolService implements OperatorToolProvider {
         return this.hwKbSubmit(member, input);
       case 'op_deliver':
         return this.deliver(member, input);
+      case 'op_branch_promote':
+        return this.branchPromote(member, input);
       default:
         throw new MeshValidationError(`Unknown operator tool "${toolName}"`);
     }
@@ -760,8 +834,7 @@ export class OperatorToolService implements OperatorToolProvider {
   // -------------------------------------------------------------------------
 
   private allows(member: ProjectMember, toolName: string): boolean {
-    const agentId = member.agentId;
-    const perms = member.permissions;
+    const capabilities = resolveMemberCapabilities(member);
     switch (toolName) {
       case 'op_spec_get':
       case 'op_rag_query':
@@ -769,21 +842,26 @@ export class OperatorToolService implements OperatorToolProvider {
       case 'op_candidate_diff':
         return true;
       case 'op_spec_freeze':
-        return perms.canFreezeSpec;
+        return capabilities.canFreezeSpec;
       case 'op_deliver':
-        return perms.canDeliver;
+        return capabilities.canDeliver;
       case 'op_init_workspace':
-        return isCoderAgent(agentId) || isCoordinatorAgent(agentId);
+        return capabilities.canInitWorkspace;
       case 'ascend_build':
       case 'ascend_verify':
       case 'ascend_profile':
-        return isCoderAgent(agentId) || isVerifierAgent(agentId) || isCoordinatorAgent(agentId);
+        return capabilities.canBuildVerify;
       case 'op_seal_baseline':
-        return isCoordinatorAgent(agentId) || isVerifierAgent(agentId) || perms.canDeliver;
+        return capabilities.canSealBaseline || capabilities.canDeliver;
       case 'op_hw_kb_submit':
       case 'op_rag_record':
       case 'op_experiment_annotate':
-        return isCoordinatorAgent(agentId) || isVerifierAgent(agentId) || isCoderAgent(agentId);
+        return capabilities.canRecordRag;
+      case 'op_branch_promote':
+        return (
+          (capabilities.canInitWorkspace || capabilities.canBuildVerify) &&
+          capabilities.workspaceWrite !== false
+        );
       default:
         return false;
     }
@@ -1599,7 +1677,7 @@ export class OperatorToolService implements OperatorToolProvider {
     args: Record<string, unknown>,
   ): Promise<unknown> {
     const { contract } = await this.loadEffectiveContract();
-    const skeletonOnly = templateSkeletonOnlyForAgent(this.template, member.agentId);
+    const skeletonOnly = templateSkeletonOnlyForAgent(this.template, member);
     const result = await this.runtime.toolchain.initOperatorProject({
       workDir: member.worktreePath,
       contract,
@@ -3149,7 +3227,7 @@ export class OperatorToolService implements OperatorToolProvider {
       changed: candidateA.disasmVerdict !== candidateB.disasmVerdict,
     };
     const blackbox = this.template.id === 'forgekernel-blackbox';
-    const isolated = blackbox && isIsolatedWorkerAgent(_member.agentId);
+    const isolated = blackbox && isIsolatedWorkerAgent(_member);
     const includeLineage = !blackbox;
     const sourceDiff = await this.buildSourceDiff(candidateA, candidateB);
     const summaryA = this.summarizeCandidateForDiff(candidateA, includeLineage);
@@ -3182,6 +3260,265 @@ export class OperatorToolService implements OperatorToolProvider {
       diffScope: blackbox ? 'metrics_and_disasm_only' : 'metrics_disasm_source',
       ...(blackbox ? { isolated } : {}),
       sourceDiff,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // op_branch_promote
+  // -------------------------------------------------------------------------
+
+  private async branchPromote(
+    member: ProjectMember,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    const sourceCandidateId = nonEmptyString(args.sourceCandidateId);
+    const sourceAgentInput = nonEmptyString(args.sourceAgentId);
+    if (!sourceCandidateId && !sourceAgentInput) {
+      throw new MeshValidationError(
+        'op_branch_promote rejected: sourceCandidateId or sourceAgentId is required',
+      );
+    }
+    let sourceCandidate: MeshCandidateRecord | undefined;
+    if (sourceCandidateId) {
+      sourceCandidate = this.store.getCandidate(sourceCandidateId);
+      if (!sourceCandidate) {
+        throw new MeshValidationError(
+          `op_branch_promote rejected: candidate "${sourceCandidateId}" not found`,
+        );
+      }
+    }
+    const sourceAgentId = sourceCandidate?.agentId ?? sourceAgentInput!;
+    const sourceMember = this.store.getMember(sourceAgentId);
+    if (!sourceMember) {
+      throw new MeshNotFoundError(
+        `op_branch_promote rejected: source member "@${sourceAgentId}" not found`,
+      );
+    }
+    const blackbox = this.template.id === 'forgekernel-blackbox';
+    const callerCaps = resolveMemberCapabilities(member);
+    const callerIsolated =
+      blackbox && (isIsolatedWorkerAgent(member) || callerCaps.isolationLevel === 'blackbox');
+    if (blackbox && callerIsolated && sourceCandidate && sourceCandidate.antiCheatClean !== true) {
+      throw new MeshStoreError(
+        'FORBIDDEN',
+        `FORBIDDEN: op_branch_promote rejected: source candidate "${sourceCandidate.candidateId}" did not pass anti-cheat scan (antiCheatClean !== true)`,
+      );
+    }
+    let sourceRoot: string;
+    try {
+      sourceRoot = await fs.realpath(sourceMember.worktreePath);
+    } catch {
+      throw new MeshValidationError(
+        `op_branch_promote rejected: source workspace for "@${sourceAgentId}" is unavailable`,
+      );
+    }
+    await fs.mkdir(member.worktreePath, { recursive: true });
+    const targetRoot = await fs.realpath(member.worktreePath);
+
+    const deniedEntries = (member.permissions.deniedReadPaths ?? []).map((entry) =>
+      entry.replace(/\\/g, '/').replace(/\/+$/, ''),
+    );
+    const deniedGlobRegexes = (member.permissions.deniedGlobs ?? []).map((glob) =>
+      globPatternToRegExp(glob),
+    );
+    const hitsIsolationBoundary = (relPath: string, absPath: string): boolean => {
+      const segments = relPath.split('/');
+      if (
+        segments.some(
+          (segment) => segment === 'frozen' || segment === 'sealed' || segment === 'ref_bin',
+        )
+      ) {
+        return true;
+      }
+      if (deniedGlobRegexes.some((regex) => regex.test(relPath))) return true;
+      const absNormalized = absPath.replace(/\\/g, '/');
+      return deniedEntries.some((entry) => {
+        if (entry.length === 0) return false;
+        if (path.isAbsolute(entry) || /^[A-Za-z]:/.test(entry)) {
+          return absNormalized === entry || absNormalized.startsWith(`${entry}/`);
+        }
+        const clean = entry.replace(/^\.\//, '');
+        return (
+          relPath === clean ||
+          relPath.startsWith(`${clean}/`) ||
+          segments.includes(clean)
+        );
+      });
+    };
+    const throwOutOfBounds = (message: string): never => {
+      if (callerIsolated) {
+        throw new MeshStoreError(
+          'FORBIDDEN',
+          `FORBIDDEN: op_branch_promote rejected: ${message}`,
+        );
+      }
+      throw new MeshValidationError(`op_branch_promote rejected: ${message}`);
+    };
+
+    const candidateRels: string[] = [];
+    let skippedCount = 0;
+    const isInsideRoot = (root: string, candidate: string): boolean =>
+      candidate === root || candidate.startsWith(`${root}${path.sep}`);
+    const walkDirectory = async (absDir: string, relDir: string): Promise<void> => {
+      let entries;
+      try {
+        entries = await fs.readdir(absDir, { withFileTypes: true });
+      } catch {
+        skippedCount += 1;
+        return;
+      }
+      for (const entry of entries) {
+        const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+        const abs = path.join(absDir, entry.name);
+        if (entry.isSymbolicLink() || isPromoteExcludedName(entry.name)) {
+          skippedCount += 1;
+          continue;
+        }
+        if (entry.isDirectory()) {
+          await walkDirectory(abs, rel);
+          continue;
+        }
+        if (!entry.isFile()) {
+          skippedCount += 1;
+          continue;
+        }
+        try {
+          const real = await fs.realpath(abs);
+          if (!isInsideRoot(sourceRoot, real)) {
+            skippedCount += 1;
+            continue;
+          }
+        } catch {
+          skippedCount += 1;
+          continue;
+        }
+        candidateRels.push(rel);
+      }
+    };
+
+    if (args.files !== undefined) {
+      if (!Array.isArray(args.files)) {
+        throw new MeshValidationError(
+          'op_branch_promote rejected: files must be an array of relative paths',
+        );
+      }
+      for (const raw of args.files) {
+        if (typeof raw !== 'string' || raw.trim().length === 0) {
+          throw new MeshValidationError(
+            'op_branch_promote rejected: files must contain non-empty relative paths',
+          );
+        }
+        const rel = normalizeRelativeSourcePath(raw);
+        if (!rel) {
+          throwOutOfBounds(`path "${raw}" escapes or is outside the source workspace`);
+        }
+        const normalizedRel = rel!;
+        const absCandidate = path.resolve(sourceRoot, ...normalizedRel.split('/'));
+        if (!isInsideRoot(sourceRoot, absCandidate)) {
+          throwOutOfBounds(`path "${raw}" escapes the source workspace`);
+        }
+        if (callerIsolated && hitsIsolationBoundary(normalizedRel, absCandidate)) {
+          throw new MeshStoreError(
+            'FORBIDDEN',
+            `FORBIDDEN: op_branch_promote rejected: path "${normalizedRel}" hits an isolation boundary`,
+          );
+        }
+        if (isPromoteExcludedRelPath(normalizedRel)) {
+          skippedCount += 1;
+          continue;
+        }
+        let stat;
+        try {
+          stat = await fs.lstat(absCandidate);
+        } catch {
+          skippedCount += 1;
+          continue;
+        }
+        if (stat.isSymbolicLink()) {
+          if (callerIsolated) {
+            let realTarget = '';
+            try {
+              realTarget = await fs.realpath(absCandidate);
+            } catch {
+              realTarget = '';
+            }
+            if (!realTarget || !isInsideRoot(sourceRoot, realTarget)) {
+              throw new MeshStoreError(
+                'FORBIDDEN',
+                `FORBIDDEN: op_branch_promote rejected: path "${normalizedRel}" is an out-of-bounds symlink`,
+              );
+            }
+          }
+          skippedCount += 1;
+          continue;
+        }
+        if (stat.isDirectory()) {
+          await walkDirectory(absCandidate, normalizedRel);
+          continue;
+        }
+        if (!stat.isFile()) {
+          skippedCount += 1;
+          continue;
+        }
+        let realFile: string;
+        try {
+          realFile = await fs.realpath(absCandidate);
+        } catch {
+          skippedCount += 1;
+          continue;
+        }
+        if (!isInsideRoot(sourceRoot, realFile)) {
+          throwOutOfBounds(`path "${raw}" resolves outside the source workspace`);
+        }
+        if (callerIsolated && hitsIsolationBoundary(normalizedRel, realFile)) {
+          throw new MeshStoreError(
+            'FORBIDDEN',
+            `FORBIDDEN: op_branch_promote rejected: path "${normalizedRel}" hits an isolation boundary`,
+          );
+        }
+        candidateRels.push(normalizedRel);
+      }
+    } else {
+      await walkDirectory(sourceRoot, '');
+    }
+
+    const copiedFiles: string[] = [];
+    const uniqueRels = Array.from(new Set(candidateRels)).sort();
+    for (const rel of uniqueRels) {
+      if (isPromoteExcludedRelPath(rel)) {
+        skippedCount += 1;
+        continue;
+      }
+      const srcPath = path.join(sourceRoot, ...rel.split('/'));
+      const destPath = path.join(targetRoot, ...rel.split('/'));
+      if (!isInsideRoot(targetRoot, destPath) || !isInsideRoot(sourceRoot, srcPath)) {
+        skippedCount += 1;
+        continue;
+      }
+      try {
+        const content = await fs.readFile(srcPath);
+        if (path.resolve(srcPath) !== path.resolve(destPath)) {
+          await fs.mkdir(path.dirname(destPath), { recursive: true });
+          await fs.writeFile(destPath, content);
+        }
+        copiedFiles.push(rel);
+      } catch {
+        skippedCount += 1;
+      }
+    }
+
+    const reason = nonEmptyString(args.reason);
+    const summary = `【分支迁移】@${member.agentId} 从 @${sourceAgentId}${sourceCandidate ? `（候选 ${sourceCandidate.candidateId}）` : ''} 迁移 ${copiedFiles.length} 个文件到自己的 worktree（跳过 ${skippedCount} 项）${reason ? `：${reason}` : ''}`;
+    this.postSystemBoard(summary.slice(0, 500), '分支迁移完成');
+    this.noteProgress(`op_branch_promote:${member.agentId}`, member.agentId);
+    return {
+      ok: true,
+      sourceAgentId,
+      ...(sourceCandidate ? { sourceCandidateId: sourceCandidate.candidateId } : {}),
+      targetAgentId: member.agentId,
+      copiedFiles,
+      skippedCount,
+      ...(reason ? { reason } : {}),
     };
   }
 

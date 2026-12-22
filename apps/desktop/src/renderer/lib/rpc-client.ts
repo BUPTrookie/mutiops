@@ -37,10 +37,12 @@ import type {
   MeshMessageRef,
   MeshMessageRefKind,
   MeshRecentRagEvent,
+  MeshRoleProfile,
   MeshRouterConfig,
   MeshSpecVersionSummary,
   MeshStagnationSummary,
   MeshTemplateId,
+  MeshWorkspaceMode,
   PrimaryBottleneck,
   ProfilingBottleneckSummary,
   ProjectExecutionMode,
@@ -120,10 +122,12 @@ export type {
   MeshMessageRef,
   MeshMessageRefKind,
   MeshRecentRagEvent,
+  MeshRoleProfile,
   MeshRouterConfig,
   MeshSpecVersionSummary,
   MeshStagnationSummary,
   MeshTemplateId,
+  MeshWorkspaceMode,
   PendingAssistanceRequest,
   PrimaryBottleneck,
   ProjectExecutionMode,
@@ -302,6 +306,8 @@ export const RPC_METHODS = {
   MESH_POST: 'mesh.post',
   MESH_MEMBER_SPAWN: 'mesh.member.spawn',
   MESH_MEMBER_STOP: 'mesh.member.stop',
+  MESH_MEMBER_UPDATE: 'mesh.member.update',
+  MESH_ROUTER_EXTEND: 'mesh.router.extend',
   MESH_PAUSE: 'mesh.pause',
   MESH_RESUME: 'mesh.resume',
   SUBSCRIBE_TASK: 'subscribe.task',
@@ -377,10 +383,18 @@ export type MeshSnapshotResult = RpcMethodResult<'mesh.snapshot'>;
 export type MeshRosterResult = RpcMethodResult<'mesh.roster'>;
 export type MeshPostParams = RpcMethodParams<'mesh.post'>;
 export type MeshPostResult = RpcMethodResult<'mesh.post'>;
-export type MeshMemberSpawnParams = RpcMethodParams<'mesh.member.spawn'>;
+export type MeshMemberSpawnParams = RpcMethodParams<'mesh.member.spawn'> & {
+  roleProfile?: MeshRoleProfile;
+  workspaceMode?: MeshWorkspaceMode;
+  permissions?: ProjectMemberPermissions;
+};
 export type MeshMemberSpawnResult = RpcMethodResult<'mesh.member.spawn'>;
 export type MeshMemberStopParams = RpcMethodParams<'mesh.member.stop'>;
 export type MeshMemberStopResult = RpcMethodResult<'mesh.member.stop'>;
+export type MeshMemberUpdateParams = RpcMethodParams<'mesh.member.update'>;
+export type MeshMemberUpdateResult = RpcMethodResult<'mesh.member.update'>;
+export type MeshRouterExtendParams = RpcMethodParams<'mesh.router.extend'>;
+export type MeshRouterExtendResult = RpcMethodResult<'mesh.router.extend'>;
 export type MeshPauseParams = RpcMethodParams<'mesh.pause'>;
 export type MeshPauseResult = RpcMethodResult<'mesh.pause'>;
 export type MeshResumeParams = RpcMethodParams<'mesh.resume'>;
@@ -1431,6 +1445,14 @@ export class MultiOpsRpcClient {
 
   meshStopMember(params: MeshMemberStopParams): Promise<MeshMemberStopResult> {
     return this.call(RPC_METHODS.MESH_MEMBER_STOP, params);
+  }
+
+  meshUpdateMember(params: MeshMemberUpdateParams): Promise<MeshMemberUpdateResult> {
+    return this.call(RPC_METHODS.MESH_MEMBER_UPDATE, params);
+  }
+
+  meshExtendRouter(params: MeshRouterExtendParams): Promise<MeshRouterExtendResult> {
+    return this.call(RPC_METHODS.MESH_ROUTER_EXTEND, params);
   }
 
   meshPause(projectId: string, reason?: string): Promise<MeshPauseResult> {

@@ -1072,3 +1072,130 @@ describe('Agent Mesh Phase M3 workbench wiring', () => {
     expect(modal).toContain('ForgeKernel（M0 架构优先）');
   });
 });
+
+describe('Agent Mesh Phase M5 flexibility wiring', () => {
+  it('exposes roleProfile/workspaceMode/permissions, member config strip and hop-fuse recovery UI', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const root = path.dirname(fileURLToPath(import.meta.url));
+
+    const spawn = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/MeshSpawnModal.tsx'),
+      'utf8',
+    );
+    for (const token of [
+      '角色档案与工作区隔离',
+      '角色档案 (roleProfile)',
+      '工作区模式 (workspaceMode)',
+      'ROLE_PROFILE_OPTIONS',
+      'WORKSPACE_MODE_OPTIONS',
+      'PERMISSION_CHECKBOXES',
+      'canInitWorkspace',
+      'canBuildVerify',
+      'canSealBaseline',
+      'canRecordRag',
+      'workspaceWrite',
+      'isolationLevel',
+      '黑盒隔离',
+      "id: 'profiler'",
+      'profiler · 性能剖析',
+    ]) {
+      expect(spawn).toContain(token);
+    }
+
+    const workbench = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/MeshWorkbench.tsx'),
+      'utf8',
+    );
+    for (const token of [
+      'hasActiveHopFuseAlert',
+      'mesh-fuse-banner',
+      '继续 +8 跳',
+      '恢复中…',
+      'handleExtendRouter',
+      'handleSaveMemberConfig',
+      'onExtendRouter(8)',
+      'mesh-member-config-strip',
+      '保存切换',
+      '保存中…',
+      '切换 Harness',
+      '切换模型',
+      '切换思考强度',
+      '成员工作中，请等待当前轮次结束后再切换配置',
+      "member?.state === 'working'",
+      'roleProfile: {member.roleProfile',
+      'workspaceMode: {member.workspaceMode',
+      'branchId: {member.branchId}',
+    ]) {
+      expect(workbench).toContain(token);
+    }
+
+    const app = await fs.readFile(path.resolve(root, '../src/renderer/App.tsx'), 'utf8');
+    for (const token of [
+      'handleMeshUpdateMember',
+      'handleMeshExtendRouter',
+      'client.meshUpdateMember',
+      'client.meshExtendRouter',
+      'onUpdateMember={handleMeshUpdateMember}',
+      'onExtendRouter={handleMeshExtendRouter}',
+    ]) {
+      expect(app).toContain(token);
+    }
+
+    const sidebar = await fs.readFile(
+      path.resolve(root, '../src/renderer/components/TaskSidebar.tsx'),
+      'utf8',
+    );
+    expect(sidebar).toContain('member.roleProfile');
+    expect(sidebar).toContain('member.workspaceMode');
+
+    const helpers = await fs.readFile(
+      path.resolve(root, '../src/renderer/lib/mesh-workbench.ts'),
+      'utf8',
+    );
+    expect(helpers).toContain('export function hasActiveHopFuseAlert');
+    expect(helpers).toContain('自动唤醒已恢复');
+
+    const client = await fs.readFile(
+      path.resolve(root, '../src/renderer/lib/rpc-client.ts'),
+      'utf8',
+    );
+    for (const token of [
+      'MESH_MEMBER_UPDATE',
+      'MESH_ROUTER_EXTEND',
+      "'mesh.member.update'",
+      "'mesh.router.extend'",
+      'meshUpdateMember',
+      'meshExtendRouter',
+      'MeshMemberUpdateParams',
+      'MeshRouterExtendParams',
+    ]) {
+      expect(client).toContain(token);
+    }
+
+    const daemonProtocol = await fs.readFile(
+      path.resolve(root, '../../daemon/src/rpc-protocol.ts'),
+      'utf8',
+    );
+    for (const token of [
+      "MESH_MEMBER_UPDATE: 'mesh.member.update'",
+      "MESH_ROUTER_EXTEND: 'mesh.router.extend'",
+      'MeshMemberUpdateParamsSchema',
+      'MeshRouterExtendParamsSchema',
+      'MeshPermissionPatchSchema',
+    ]) {
+      expect(daemonProtocol).toContain(token);
+    }
+
+    const css = await fs.readFile(path.resolve(root, '../src/renderer/styles.css'), 'utf8');
+    for (const token of [
+      '.mesh-spawn-role-row',
+      '.mesh-spawn-perm-item',
+      '.mesh-fuse-banner',
+      '.mesh-member-config-strip',
+    ]) {
+      expect(css).toContain(token);
+    }
+  });
+});

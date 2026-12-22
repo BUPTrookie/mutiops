@@ -1,16 +1,18 @@
-import type { MeshTemplateId } from '@multiops/contracts';
+import type { MeshRoleProfile, MeshTemplateId } from '@multiops/contracts';
 
 export type StrategyPlaybookRole =
   | 'coordinator'
   | 'spec'
   | 'verifier'
   | 'coder'
+  | 'profiler'
   | 'member';
 
 export interface StrategyPlaybookInput {
   templateId: MeshTemplateId;
   kernelLanguage?: string;
   agentId: string;
+  roleProfile?: MeshRoleProfile;
   roleSummary?: string;
 }
 
@@ -21,10 +23,17 @@ export interface StrategyPlaybookContext {
   agentId: string;
 }
 
-export function classifyPlaybookRole(agentId: string): StrategyPlaybookRole {
+export function classifyPlaybookRole(
+  agentId: string,
+  roleProfile?: MeshRoleProfile,
+): StrategyPlaybookRole {
+  if (roleProfile) {
+    return roleProfile === 'custom' ? 'member' : roleProfile;
+  }
   if (/^coordinator(?:$|[-_])/.test(agentId)) return 'coordinator';
   if (/^spec(?:$|[-_])/.test(agentId)) return 'spec';
   if (/^verifier(?:$|[-_])/.test(agentId)) return 'verifier';
+  if (/^profiler(?:$|[-_])/.test(agentId)) return 'profiler';
   if (/^coder(?:$|[-_])/.test(agentId)) return 'coder';
   return 'member';
 }
@@ -36,7 +45,7 @@ export function resolveStrategyPlaybookContext(
   return {
     templateId: input.templateId,
     kernelLanguage: rawLanguage.length > 0 ? rawLanguage : 'ascendc',
-    role: classifyPlaybookRole(input.agentId),
+    role: classifyPlaybookRole(input.agentId, input.roleProfile),
     agentId: input.agentId,
   };
 }
@@ -46,6 +55,7 @@ const ROLE_LABELS: Record<StrategyPlaybookRole, string> = {
   spec: 'Spec（规格与契约）',
   verifier: 'Verifier（证据与交付门禁）',
   coder: 'Coder（实现与实验）',
+  profiler: 'Profiler（性能剖析）',
   member: 'Member（协作成员）',
 };
 
@@ -102,6 +112,11 @@ function roleSpecificLines(context: StrategyPlaybookContext): string[] {
     case 'coder':
       common.push(
         '- Coder 职责：每次实验先声明 `hypothesis`/`parentCandidateId`/`iterationLayer` 并通过 `ascend_verify` 落盘；优先用 `r0_smoke`/`r1_fast` 快速筛掉明显错误，确认可行后用 `r2_full` 升级；失败时先阅读 `ragHints` 再改，死路用 `op_experiment_annotate(statusTag="dead_end")` 留痕。',
+      );
+      break;
+    case 'profiler':
+      common.push(
+        '- Profiler 职责：聚焦性能剖析与证据解读——优先用 `ascend_profile`（`r1_fast` 快速定位、`r2_full` 出权威延迟与 Roofline）读出瓶颈类型（cube/vector/mte/bubble 等），结合 `op_leaderboard` 与 `op_candidate_diff` 对比候选延迟/加速比/反汇编画像；用 `op_experiment_annotate` 标注假设与 `dead_end`，用 `op_rag_record` 沉淀可复用重构经验或反模式；不改写实现工作区（workspaceWrite=false），把结构化剖析结论通过 `team_post` / `team_send` 交给 coder 与 coordinator。',
       );
       break;
     default:

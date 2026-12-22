@@ -1,7 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import {
+  allocateDefaultMeshWorktree,
   createDefaultMeshMembers,
+  DEFAULT_MESH_MEMBERS,
   isOperatorToolName,
   ProjectAgentMesh,
   resolveMeshTemplate,
@@ -167,11 +169,26 @@ function mapTeamAction(
           'agentId',
           'displayName',
           'roleSummary',
+          'roleProfile',
+          'workspaceMode',
+          'permissions',
           'harnessPresetId',
           'model',
           'reasoningEffort',
           'branchId',
           'brief',
+        ]),
+      };
+    case 'switch_model':
+    case 'switchModel':
+      return {
+        tool: 'team_switch_model',
+        args: pickDefined(record, [
+          'agentId',
+          'harnessPresetId',
+          'model',
+          'reasoningEffort',
+          'reason',
         ]),
       };
     case 'stop':
@@ -287,6 +304,19 @@ export class DaemonMeshService {
         store,
       });
       if (meta.config.executionMode === 'mesh' && store.listMembers().length === 0) {
+        const isolatedWorktreeByAgent: Record<
+          string,
+          { worktreePath: string; branchId?: string }
+        > = {};
+        for (const spec of DEFAULT_MESH_MEMBERS) {
+          if (spec.workspaceMode !== 'isolated') continue;
+          const branchId = `mesh/${projectId}/${spec.agentId}`;
+          isolatedWorktreeByAgent[spec.agentId] = await allocateDefaultMeshWorktree({
+            projectRoot: worktreePath,
+            agentId: spec.agentId,
+            branchId,
+          });
+        }
         const defaultMembers = createDefaultMeshMembers({
           worktreePath,
           harnessPresetId: defaultHarnessPresetId,
@@ -299,6 +329,7 @@ export class DaemonMeshService {
           modelByAgent: mapByAgent((binding) => binding?.model),
           reasoningEffortByAgent: mapByAgent((binding) => binding?.reasoningEffort),
           template,
+          isolatedWorktreeByAgent,
         });
         for (const member of defaultMembers) {
           store.upsertMember(member);

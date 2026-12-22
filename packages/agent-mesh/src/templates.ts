@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type {
+  MeshRoleProfile,
   MeshTemplateId,
   ProjectMemberPermissions,
   ReferenceMode,
@@ -53,11 +54,46 @@ const FORGEKERNEL_BRIEF_SECTION = [
 
 /**
  * Whether `agentId` is an implementation worker subject to template source isolation.
- * Coordinator/spec/verifier are trusted roles; every other member (coder-*, spawned helpers)
- * inherits the template's deniedReadPaths / deniedGlobs.
+ * Coordinator/spec/verifier (and profiler) are trusted roles; every other member inherits
+ * the template's deniedReadPaths / deniedGlobs.
  */
-export function isIsolatedWorkerAgent(agentId: string): boolean {
-  return !/^(coordinator|spec|verifier)(?:$|[-_])/.test(agentId);
+export function legacyIsolatedWorkerAgent(agentId: string): boolean {
+  return !/^(coordinator|spec|verifier|profiler)(?:$|[-_])/.test(agentId);
+}
+
+function profileIsBlackbox(profile: MeshRoleProfile): boolean {
+  return profile === 'coder';
+}
+
+export type IsolatedWorkerMemberLike = {
+  agentId: string;
+  roleProfile?: MeshRoleProfile;
+  permissions?: Partial<ProjectMemberPermissions>;
+};
+
+/**
+ * Prefer explicit `permissions.isolationLevel` and `roleProfile`; fall back to the legacy
+ * `agentId` prefix rule for historical records that lack the M5 fields.
+ */
+export function isIsolatedWorkerAgent(member: IsolatedWorkerMemberLike): boolean;
+export function isIsolatedWorkerAgent(agentId: string, roleProfile?: MeshRoleProfile): boolean;
+export function isIsolatedWorkerAgent(
+  agentIdOrMember: string | IsolatedWorkerMemberLike,
+  roleProfile?: MeshRoleProfile,
+): boolean {
+  if (typeof agentIdOrMember === 'string') {
+    if (roleProfile) return profileIsBlackbox(roleProfile);
+    return legacyIsolatedWorkerAgent(agentIdOrMember);
+  }
+  const explicit = agentIdOrMember.permissions?.isolationLevel;
+  if (explicit === 'blackbox') return true;
+  if (agentIdOrMember.roleProfile) {
+    if (profileIsBlackbox(agentIdOrMember.roleProfile)) return true;
+    if (explicit === 'trusted') return false;
+    return legacyIsolatedWorkerAgent(agentIdOrMember.agentId);
+  }
+  if (explicit) return false;
+  return legacyIsolatedWorkerAgent(agentIdOrMember.agentId);
 }
 
 export function resolveMeshTemplate(input: MeshTemplateResolveInput = {}): ResolvedMeshTemplate {
@@ -103,8 +139,13 @@ export function applyTemplateToPermissions(
   template: ResolvedMeshTemplate,
   agentId: string,
   base: ProjectMemberPermissions,
+  options: { roleProfile?: MeshRoleProfile } = {},
 ): ProjectMemberPermissions {
-  const worker = isIsolatedWorkerAgent(agentId);
+  const worker = isIsolatedWorkerAgent(
+    options.roleProfile
+      ? { agentId, roleProfile: options.roleProfile, permissions: base }
+      : { agentId, permissions: base },
+  );
   const paths = mergeUnique(
     base.deniedReadPaths,
     worker ? template.isolatedWorkerDeniedReadPaths : template.coordinatorDeniedReadPaths,
@@ -120,6 +161,13 @@ export function applyTemplateToPermissions(
   };
 }
 
-export function templateSkeletonOnlyForAgent(template: ResolvedMeshTemplate, agentId: string): boolean {
-  return template.id === 'forgekernel-blackbox' && isIsolatedWorkerAgent(agentId);
+export function templateSkeletonOnlyForAgent(
+  template: ResolvedMeshTemplate,
+  memberOrAgentId: string | IsolatedWorkerMemberLike,
+): boolean {
+  const isolated =
+    typeof memberOrAgentId === 'string'
+      ? isIsolatedWorkerAgent(memberOrAgentId)
+      : isIsolatedWorkerAgent(memberOrAgentId);
+  return template.id === 'forgekernel-blackbox' && isolated;
 }

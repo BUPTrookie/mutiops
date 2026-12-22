@@ -279,6 +279,29 @@ export function getPendingHumanQuestions(messages: readonly MeshMessage[]): Mesh
     .sort((a, b) => a.seq - b.seq);
 }
 
+/**
+ * Whether the latest board alert is an unresolved auto-wakeup hop-fuse notice.
+ * A later recovery system notice (`自动唤醒已恢复` / `已恢复`) or any user message clears it.
+ */
+export function hasActiveHopFuseAlert(messages: readonly MeshMessage[]): boolean {
+  let latestAlertSeq = -1;
+  for (const message of messages) {
+    if (message.fromAgentId !== 'system') continue;
+    const text = `${message.subject ?? ''}\n${message.body}`;
+    if (text.includes('自动唤醒跳数熔断')) {
+      if (message.seq > latestAlertSeq) latestAlertSeq = message.seq;
+    }
+  }
+  if (latestAlertSeq < 0) return false;
+  return !messages.some((message) => {
+    if (message.seq <= latestAlertSeq) return false;
+    if (message.fromAgentId === 'user') return true;
+    if (message.fromAgentId !== 'system') return false;
+    const text = `${message.subject ?? ''}\n${message.body}`;
+    return /自动唤醒已恢复|已恢复自动唤醒|已恢复运行/.test(text);
+  });
+}
+
 export interface AgentTranscriptChunk {
   dispatchId: string;
   entry: SessionTranscriptEntry;

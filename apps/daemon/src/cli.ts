@@ -411,6 +411,7 @@ const OPERATOR_TOOL_ACTIONS = new Set([
   'op_experiment_annotate',
   'op_candidate_diff',
   'op_deliver',
+  'op_branch_promote',
 ]);
 
 function toCamelCaseOptionKey(key: string): string {
@@ -472,7 +473,7 @@ function buildOperatorToolRequest(
   return { action, payload };
 }
 
-const TEAM_USAGE = `Usage: multiops team <roster|post|send|read|status|ask-human|spawn|stop|op_*> [options]
+const TEAM_USAGE = `Usage: multiops team <roster|post|send|read|status|ask-human|spawn|stop|switch-model|op_*> [options]
 
 Environment:
   MULTIOPS_DAEMON_URL     Daemon base URL (default: http://127.0.0.1:4210)
@@ -492,11 +493,15 @@ Actions:
   status <statusLine>
   ask-human [--option <text>]... [--options <a|b|c>] <question>
   spawn --agent-id <id> --role-summary <s> [--brief <s>] [--display-name <s>]
+        [--role-profile <profile>] [--workspace-mode inherit|isolated]
         [--harness-preset <id>] [--model <m>] [--reasoning-effort <e>] [--branch-id <b>]
   stop --agent-id <id> [--reason <s>]
+  switch-model --agent-id <id> [--harness-preset <id>] [--model <m|null>]
+        [--reasoning-effort <e|null>] [--reason <s>]
   op_spec_get | op_spec_freeze | op_init_workspace | ascend_build | ascend_verify |
   ascend_profile | op_seal_baseline | op_rag_query | op_rag_record | op_hw_kb_submit |
-  op_leaderboard | op_experiment_annotate | op_candidate_diff | op_deliver
+  op_leaderboard | op_experiment_annotate | op_candidate_diff | op_deliver |
+  op_branch_promote
         Pass tool arguments as --<camel-case-option> <value> (JSON values accepted) or as a
         single JSON object positional, e.g. multiops team op_rag_query --query "tiling"
 `;
@@ -710,6 +715,8 @@ function buildTeamRequest(
       const brief = (teamOptionValue(parsed, 'brief') ?? parsed.positionals.join(' ')).trim();
       if (!brief) throw new Error('team spawn requires --brief <text>');
       const displayName = teamOptionValue(parsed, 'display-name', 'displayName');
+      const roleProfile = teamOptionValue(parsed, 'role-profile', 'roleProfile');
+      const workspaceMode = teamOptionValue(parsed, 'workspace-mode', 'workspaceMode');
       const harnessPresetId = teamOptionValue(
         parsed,
         'harness-preset',
@@ -726,10 +733,44 @@ function buildTeamRequest(
           roleSummary,
           brief,
           ...(displayName ? { displayName } : {}),
+          ...(roleProfile ? { roleProfile } : {}),
+          ...(workspaceMode ? { workspaceMode } : {}),
           ...(harnessPresetId ? { harnessPresetId } : {}),
           ...(model ? { model } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(branchId ? { branchId } : {}),
+        },
+      };
+    }
+    case 'switch-model':
+    case 'switch_model':
+    case 'switchModel': {
+      const agentId = teamOptionValue(parsed, 'agent-id', 'agentId') ?? parsed.positionals[0];
+      if (!agentId) throw new Error('team switch-model requires --agent-id <id>');
+      const harnessPresetId = teamOptionValue(
+        parsed,
+        'harness-preset',
+        'harness-preset-id',
+        'harnessPresetId',
+      );
+      const rawModel = teamOptionValue(parsed, 'model');
+      const rawEffort = teamOptionValue(parsed, 'reasoning-effort', 'reasoningEffort');
+      const reason = teamOptionValue(parsed, 'reason');
+      const normalizeClearable = (raw: string | undefined): string | null | undefined => {
+        if (raw === undefined) return undefined;
+        if (raw === '' || raw === 'null') return null;
+        return raw;
+      };
+      const model = normalizeClearable(rawModel);
+      const reasoningEffort = normalizeClearable(rawEffort);
+      return {
+        action: 'switch-model',
+        payload: {
+          agentId,
+          ...(harnessPresetId ? { harnessPresetId } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          ...(reason ? { reason } : {}),
         },
       };
     }
@@ -741,7 +782,7 @@ function buildTeamRequest(
     }
     default:
       throw new Error(
-        `Unknown team action "${action}". Expected roster|post|send|read|status|ask-human|spawn|stop.`,
+        `Unknown team action "${action}". Expected roster|post|send|read|status|ask-human|spawn|stop|switch-model.`,
       );
   }
 }
@@ -788,6 +829,9 @@ function renderTeamResponse(action: string, result: unknown): string {
     }
     if (action === 'stop' && record.member) {
       return `已停止 ${formatTeamMemberLine(record.member)}`;
+    }
+    if ((action === 'switch-model' || action === 'switch_model') && record.member) {
+      return `已切换 ${formatTeamMemberLine(record.member)}`;
     }
   }
   return JSON.stringify(result, null, 2);

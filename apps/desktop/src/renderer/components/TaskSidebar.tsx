@@ -66,6 +66,12 @@ function MemberRow({
       </div>
       <div className="mesh-member-badges">
         <span className="mesh-member-badge mono">{member.harnessPresetId}</span>
+        {member.roleProfile && (
+          <span className="mesh-member-badge mono">{member.roleProfile}</span>
+        )}
+        {member.workspaceMode && (
+          <span className="mesh-member-badge mono">{member.workspaceMode}</span>
+        )}
         {member.model && <span className="mesh-member-badge mono">{member.model}</span>}
         {member.reasoningEffort && (
           <span className="mesh-member-badge mono">{member.reasoningEffort}</span>

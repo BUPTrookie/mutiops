@@ -113,6 +113,7 @@ export {
   type MeshCandidatePatch,
   type MeshListInboxOptions,
   type MeshListMessagesOptions,
+  type MeshMemberConfigPatch,
   type MeshMemberPatch,
   type MeshStoreErrorCode,
   type MeshStoreOptions,

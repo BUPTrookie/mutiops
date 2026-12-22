@@ -13,6 +13,7 @@ import {
   formatMemberState,
   getPendingHumanQuestions,
   groupMeshTranscriptsByAgent,
+  hasActiveHopFuseAlert,
   type MeshComposerPayload,
   type MeshWorkbenchView,
 } from '../lib/mesh-workbench';
@@ -22,10 +23,18 @@ import type {
   MeshMessageRefKind,
   MeshSpecVersionSummary,
   MeshTemplateId,
+  RuntimeProfile,
   SessionTranscriptEntry,
+  SystemInfoResult,
   TaskGetResult,
 } from '../lib/rpc-client';
 import type { MeshSnapshotResult } from '../lib/rpc-client';
+
+export interface MeshMemberConfigUpdate {
+  harnessPresetId?: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
+}
 
 export interface MeshWorkbenchProps {
   task: TaskGetResult;
@@ -38,6 +47,9 @@ export interface MeshWorkbenchProps {
   onPause: () => Promise<void>;
   onResume: () => Promise<void>;
   onRefresh: () => void;
+  systemInfo?: SystemInfoResult;
+  onUpdateMember?: (agentId: string, update: MeshMemberConfigUpdate) => Promise<void>;
+  onExtendRouter?: (additionalHops?: number) => Promise<void>;
   busy?: boolean;
 }
 
@@ -209,6 +221,9 @@ export function MeshWorkbench({
   onPause,
   onResume,
   onRefresh,
+  systemInfo,
+  onUpdateMember,
+  onExtendRouter,
   busy = false,
 }: MeshWorkbenchProps) {
   const [composerText, setComposerText] = useState('');
@@ -217,6 +232,11 @@ export function MeshWorkbench({
   const [answeringQuestion, setAnsweringQuestion] = useState(false);
   const [memberTab, setMemberTab] = useState<'messages' | 'stream'>('messages');
   const [replyToQuestionId, setReplyToQuestionId] = useState<string | undefined>();
+  const [configHarnessPresetId, setConfigHarnessPresetId] = useState('');
+  const [configModel, setConfigModel] = useState('');
+  const [configEffort, setConfigEffort] = useState('');
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [extendingRouter, setExtendingRouter] = useState(false);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -274,6 +294,44 @@ export function MeshWorkbench({
     ? members.find((item) => item.agentId === viewAgentId)
     : undefined;
   const memberStateMeta = member ? formatMemberState(member.state) : undefined;
+  const hopFuseAlert = useMemo(() => hasActiveHopFuseAlert(messages), [messages]);
+  const detectedHarnesses = systemInfo?.detectedHarnesses ?? [];
+  const harnessPresets = systemInfo?.harnessPresets ?? [];
+  const detectedByProfile = new Map(
+    detectedHarnesses.map((detected) => [detected.profileId, detected]),
+  );
+
+  useEffect(() => {
+    setConfigHarnessPresetId(member?.harnessPresetId ?? '');
+    setConfigModel(member?.model ?? '');
+    setConfigEffort(member?.reasoningEffort ?? '');
+  }, [viewAgentId, member?.harnessPresetId, member?.model, member?.reasoningEffort]);
+
+  const activeDetected = detectedByProfile.get(configHarnessPresetId);
+  const configModelOptions = activeDetected?.models ?? [];
+  const configEffectiveModel = configModel || activeDetected?.defaultModel || '';
+  const configSelectedModel = configModelOptions.find(
+    (model) => model.id === configEffectiveModel,
+  );
+  const configEffortOptions =
+    configSelectedModel?.supportedReasoningEfforts ??
+    activeDetected?.supportedReasoningEfforts ??
+    [];
+  const configHarnessOptions: RuntimeProfile[] = [...harnessPresets];
+  if (
+    configHarnessPresetId &&
+    !configHarnessOptions.some((preset) => preset.profileId === configHarnessPresetId)
+  ) {
+    const detectedExtra = detectedByProfile.get(configHarnessPresetId);
+    configHarnessOptions.push({
+      profileId: configHarnessPresetId,
+      displayName: detectedExtra?.displayName ?? configHarnessPresetId,
+      protocolDriver: detectedExtra?.protocolDriver ?? 'acp',
+      fixedArgs: [],
+      blockedArgs: [],
+    });
+  }
+  const memberConfigLocked = member?.state === 'working';
 
   const groupedTranscripts = useMemo(
     () => groupMeshTranscriptsByAgent(transcriptsByDispatch),
@@ -375,6 +433,34 @@ export function MeshWorkbench({
       // Error surfaced by the parent banner.
     } finally {
       setStopping(false);
+    }
+  };
+
+  const handleSaveMemberConfig = async () => {
+    if (!member || !onUpdateMember || memberConfigLocked) return;
+    setSavingConfig(true);
+    try {
+      await onUpdateMember(member.agentId, {
+        ...(configHarnessPresetId ? { harnessPresetId: configHarnessPresetId } : {}),
+        model: configModel.trim() ? configModel.trim() : null,
+        reasoningEffort: configEffort.trim() ? configEffort.trim() : null,
+      });
+    } catch {
+      // Error surfaced by the parent banner.
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleExtendRouter = async () => {
+    if (!onExtendRouter || extendingRouter) return;
+    setExtendingRouter(true);
+    try {
+      await onExtendRouter(8);
+    } catch {
+      // Error surfaced by the parent banner.
+    } finally {
+      setExtendingRouter(false);
     }
   };
 
@@ -523,6 +609,27 @@ export function MeshWorkbench({
           </button>
         </div>
       </div>
+
+      {hopFuseAlert && (
+        <div className="mesh-fuse-banner" role="alert">
+          <div className="mesh-fuse-banner-main">
+            <span className="mesh-fuse-tag">自动唤醒熔断</span>
+            <span className="mesh-fuse-text">
+              自动唤醒跳数已达上限，协作已暂停；点击右侧按钮可追加预算并立即唤醒未读成员。
+            </span>
+          </div>
+          {onExtendRouter && (
+            <button
+              type="button"
+              className="btn btn-sm mesh-fuse-btn"
+              onClick={() => void handleExtendRouter()}
+              disabled={extendingRouter || busy}
+            >
+              {extendingRouter ? '恢复中…' : '继续 +8 跳'}
+            </button>
+          )}
+        </div>
+      )}
 
       {stagnation && (
         <div
@@ -792,15 +899,116 @@ export function MeshWorkbench({
               <div className="mesh-member-info">
                 <div className="mesh-member-role">{member.roleSummary || member.displayName}</div>
                 <div className="mesh-member-badges">
+                  <span className="mesh-badge mono" title="角色档案 roleProfile">
+                    roleProfile: {member.roleProfile ?? '未声明'}
+                  </span>
+                  <span className="mesh-badge mono" title="工作区模式 workspaceMode">
+                    workspaceMode: {member.workspaceMode ?? 'inherit'}
+                  </span>
                   <span className="mesh-badge mono">Harness: {member.harnessPresetId}</span>
                   <span className="mesh-badge mono">Model: {member.model || 'CLI 默认'}</span>
                   <span className="mesh-badge mono">
                     Effort: {member.reasoningEffort || '默认'}
                   </span>
                   {member.branchId && (
-                    <span className="mesh-badge mono">分支: {member.branchId}</span>
+                    <span className="mesh-badge mono">branchId: {member.branchId}</span>
                   )}
                 </div>
+                {onUpdateMember && (
+                  <div className="mesh-member-config-strip">
+                    <span className="mesh-member-config-label">切换配置</span>
+                    <select
+                      className="select mono mesh-member-config-select"
+                      aria-label="切换 Harness"
+                      value={configHarnessPresetId}
+                      disabled={memberConfigLocked || savingConfig || busy}
+                      onChange={(e) => {
+                        setConfigHarnessPresetId(e.target.value);
+                        setConfigModel('');
+                        setConfigEffort('');
+                      }}
+                    >
+                      {configHarnessOptions.map((preset) => (
+                        <option key={preset.profileId} value={preset.profileId}>
+                          {preset.profileId} · {preset.displayName ?? preset.profileId}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      className="select mono mesh-member-config-select"
+                      aria-label="切换模型"
+                      value={configModel}
+                      disabled={memberConfigLocked || savingConfig || busy}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        setConfigModel(value);
+                        const nextModelId = value || activeDetected?.defaultModel || '';
+                        const nextModel = configModelOptions.find((m) => m.id === nextModelId);
+                        const allowed =
+                          nextModel?.supportedReasoningEfforts ??
+                          activeDetected?.supportedReasoningEfforts ??
+                          [];
+                        setConfigEffort((prev) =>
+                          prev && allowed.includes(prev) ? prev : '',
+                        );
+                      }}
+                    >
+                      <option value="">
+                        跟随 CLI 默认（{activeDetected?.defaultModel ?? '不覆盖'}）
+                      </option>
+                      {configModelOptions.map((model) => (
+                        <option key={model.id} value={model.id}>
+                          {model.id}
+                          {model.isDefault ? ' (默认)' : ''}
+                        </option>
+                      ))}
+                      {configModel && !configModelOptions.some((model) => model.id === configModel) && (
+                        <option value={configModel}>{configModel}</option>
+                      )}
+                    </select>
+                    <select
+                      className="select mono mesh-member-config-select"
+                      aria-label="切换思考强度"
+                      value={configEffort}
+                      disabled={memberConfigLocked || savingConfig || busy}
+                      onChange={(e) => setConfigEffort(e.target.value)}
+                    >
+                      <option value="">
+                        默认（
+                        {configSelectedModel?.reasoningEffort ??
+                          activeDetected?.defaultReasoningEffort ??
+                          '不覆盖'}
+                        ）
+                      </option>
+                      {configEffortOptions.map((effort) => (
+                        <option key={effort} value={effort}>
+                          {effort}
+                        </option>
+                      ))}
+                      {configEffort && !configEffortOptions.includes(configEffort) && (
+                        <option value={configEffort}>{configEffort}</option>
+                      )}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn btn-sm mesh-member-config-save"
+                      onClick={() => void handleSaveMemberConfig()}
+                      disabled={memberConfigLocked || savingConfig || busy}
+                      title={
+                        memberConfigLocked
+                          ? '成员工作中，请等待当前轮次结束或先停止成员'
+                          : '保存 Harness / 模型 / 思考强度切换'
+                      }
+                    >
+                      {savingConfig ? '保存中…' : '保存切换'}
+                    </button>
+                    {memberConfigLocked && (
+                      <span className="mesh-member-config-hint">
+                        成员工作中，请等待当前轮次结束后再切换配置
+                      </span>
+                    )}
+                  </div>
+                )}
                 <div className="mesh-member-statusline">
                   {member.statusLine || '暂无状态行'}
                 </div>

@@ -370,7 +370,7 @@ describe('agent mesh: reactive orchestration end to end', () => {
     expect(coordinatorFirst.perTurnPrompt).toContain('请启动 RmsNorm 算子任务');
     expect(coordinatorFirst.resumeSessionId).toBeUndefined();
     expect(coordinatorFirst.workingDirectory).toBeTruthy();
-    expect(coordinatorFirst.permissionMode).toBe('workspace_write');
+    expect(coordinatorFirst.permissionMode).toBe('read_only');
     expect(coordinatorFirst.envOverrides).toMatchObject({
       MULTIOPS_PROJECT_ID: 'mesh-e2e',
       MULTIOPS_AGENT_ID: 'coordinator',

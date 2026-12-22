@@ -13,6 +13,7 @@ import { CoordinatorPanel, type WorkbenchTab } from './components/CoordinatorPan
 import { CreateTaskModal } from './components/CreateTaskModal';
 import { MeshSpawnModal, type MeshSpawnInput } from './components/MeshSpawnModal';
 import { MeshWorkbench } from './components/MeshWorkbench';
+import type { MeshMemberConfigUpdate } from './components/MeshWorkbench';
 import { mergeStageSkillRefresh } from './lib/task-form-defaults';
 import {
   applyMeshEvent,
@@ -860,6 +861,9 @@ export function App() {
         ...(input.model ? { model: input.model } : {}),
         ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
         ...(input.branchId ? { branchId: input.branchId } : {}),
+        ...(input.roleProfile ? { roleProfile: input.roleProfile } : {}),
+        ...(input.workspaceMode ? { workspaceMode: input.workspaceMode } : {}),
+        ...(input.permissions ? { permissions: input.permissions } : {}),
       }),
     );
     await refreshMeshSnapshot(projectId).catch(() => undefined);
@@ -874,6 +878,41 @@ export function App() {
     const client = clientRef.current!;
     await withBusy('mesh:stop', () =>
       client.meshStopMember({ projectId, agentId, reason: '由用户停止' }),
+    );
+    await refreshMeshSnapshot(projectId).catch(() => undefined);
+  };
+
+  const handleMeshUpdateMember = async (
+    agentId: string,
+    update: MeshMemberConfigUpdate,
+  ): Promise<void> => {
+    if (!selectedTaskId) return;
+    const projectId = selectedTaskId;
+    const client = clientRef.current!;
+    await withBusy('mesh:updateMember', () =>
+      client.meshUpdateMember({
+        projectId,
+        agentId,
+        ...(update.harnessPresetId ? { harnessPresetId: update.harnessPresetId } : {}),
+        ...(update.model !== undefined ? { model: update.model } : {}),
+        ...(update.reasoningEffort !== undefined
+          ? { reasoningEffort: update.reasoningEffort }
+          : {}),
+      }),
+    );
+    await refreshMeshSnapshot(projectId).catch(() => undefined);
+  };
+
+  const handleMeshExtendRouter = async (additionalHops = 8): Promise<void> => {
+    if (!selectedTaskId) return;
+    const projectId = selectedTaskId;
+    const client = clientRef.current!;
+    await withBusy('mesh:extendRouter', () =>
+      client.meshExtendRouter({
+        projectId,
+        additionalHops,
+        reason: '用户点击继续 +8 跳',
+      }),
     );
     await refreshMeshSnapshot(projectId).catch(() => undefined);
   };
@@ -1880,6 +1919,9 @@ export function App() {
                     onPause={handleMeshPause}
                     onResume={handleMeshResume}
                     onRefresh={handleMeshRefresh}
+                    systemInfo={systemInfo}
+                    onUpdateMember={handleMeshUpdateMember}
+                    onExtendRouter={handleMeshExtendRouter}
                     busy={busyAction?.startsWith('mesh:') ?? false}
                   />
                 ) : (

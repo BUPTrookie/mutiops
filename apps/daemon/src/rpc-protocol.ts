@@ -58,6 +58,8 @@ import {
   MeshSpecVersionSummarySchema,
   MeshStagnationSummarySchema,
   MeshTemplateIdSchema,
+  MeshRoleProfileSchema,
+  MeshWorkspaceModeSchema,
   ProjectExecutionModeSchema,
   ProjectMemberSchema,
 } from '@multiops/contracts';
@@ -174,6 +176,8 @@ export const RPC_METHODS = {
   MESH_POST: 'mesh.post',
   MESH_MEMBER_SPAWN: 'mesh.member.spawn',
   MESH_MEMBER_STOP: 'mesh.member.stop',
+  MESH_MEMBER_UPDATE: 'mesh.member.update',
+  MESH_ROUTER_EXTEND: 'mesh.router.extend',
   MESH_PAUSE: 'mesh.pause',
   MESH_RESUME: 'mesh.resume',
 
@@ -1604,10 +1608,26 @@ export const MeshPostResultSchema = z.object({
   deliveries: z.array(MeshDeliverySchema),
 });
 
+const MeshPermissionPatchSchema = z.object({
+  canSpawn: z.boolean().optional(),
+  canFreezeSpec: z.boolean().optional(),
+  canDeliver: z.boolean().optional(),
+  canInitWorkspace: z.boolean().optional(),
+  canBuildVerify: z.boolean().optional(),
+  canSealBaseline: z.boolean().optional(),
+  canRecordRag: z.boolean().optional(),
+  workspaceWrite: z.boolean().optional(),
+  isolationLevel: z.enum(['trusted', 'blackbox']).optional(),
+  deniedReadPaths: z.array(z.string().min(1)).optional(),
+  deniedGlobs: z.array(z.string().min(1)).optional(),
+});
+
 export const MeshMemberSpawnParamsSchema = MeshProjectParamsSchema.extend({
   agentId: z.string().min(1),
   displayName: z.string().min(1).optional(),
   roleSummary: z.string().min(1),
+  roleProfile: MeshRoleProfileSchema.optional(),
+  workspaceMode: MeshWorkspaceModeSchema.optional(),
   harnessPresetId: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
   reasoningEffort: z.string().min(1).optional(),
@@ -1616,13 +1636,7 @@ export const MeshMemberSpawnParamsSchema = MeshProjectParamsSchema.extend({
   parentAgentId: z.string().min(1).optional(),
   /** Member or `'user'` performing the spawn; non-user actors must have `canSpawn`. */
   actorAgentId: z.string().min(1).optional(),
-  permissions: z
-    .object({
-      canSpawn: z.boolean().optional(),
-      canFreezeSpec: z.boolean().optional(),
-      canDeliver: z.boolean().optional(),
-    })
-    .optional(),
+  permissions: MeshPermissionPatchSchema.optional(),
 });
 export const MeshMemberSpawnResultSchema = z.object({
   member: ProjectMemberSchema,
@@ -1636,6 +1650,30 @@ export const MeshMemberStopParamsSchema = MeshProjectParamsSchema.extend({
 });
 export const MeshMemberStopResultSchema = z.object({
   member: ProjectMemberSchema,
+});
+
+export const MeshMemberUpdateParamsSchema = MeshProjectParamsSchema.extend({
+  agentId: z.string().min(1),
+  harnessPresetId: z.string().min(1).optional(),
+  model: z.string().nullable().optional(),
+  reasoningEffort: z.string().nullable().optional(),
+  roleProfile: MeshRoleProfileSchema.optional(),
+  workspaceMode: MeshWorkspaceModeSchema.optional(),
+  permissions: MeshPermissionPatchSchema.optional(),
+  actorAgentId: z.string().min(1).optional(),
+});
+export const MeshMemberUpdateResultSchema = z.object({
+  member: ProjectMemberSchema,
+});
+
+export const MeshRouterExtendParamsSchema = MeshProjectParamsSchema.extend({
+  additionalHops: z.number().int().nonnegative().optional(),
+  reason: z.string().min(1).optional(),
+});
+export const MeshRouterExtendResultSchema = z.object({
+  projectId: z.string().min(1),
+  routerState: MeshRouterConfigSchema,
+  awakenedAgentIds: z.array(z.string().min(1)),
 });
 
 export const MeshPauseParamsSchema = MeshProjectParamsSchema.extend({
@@ -1913,6 +1951,14 @@ export interface RpcMethodSchemaMap {
     params: typeof MeshMemberStopParamsSchema;
     result: typeof MeshMemberStopResultSchema;
   };
+  'mesh.member.update': {
+    params: typeof MeshMemberUpdateParamsSchema;
+    result: typeof MeshMemberUpdateResultSchema;
+  };
+  'mesh.router.extend': {
+    params: typeof MeshRouterExtendParamsSchema;
+    result: typeof MeshRouterExtendResultSchema;
+  };
   'mesh.pause': {
     params: typeof MeshPauseParamsSchema;
     result: typeof MeshPauseResultSchema;
@@ -2163,6 +2209,14 @@ export const RPC_METHOD_SCHEMAS: RpcMethodSchemaMap = {
   [RPC_METHODS.MESH_MEMBER_STOP]: {
     params: MeshMemberStopParamsSchema,
     result: MeshMemberStopResultSchema,
+  },
+  [RPC_METHODS.MESH_MEMBER_UPDATE]: {
+    params: MeshMemberUpdateParamsSchema,
+    result: MeshMemberUpdateResultSchema,
+  },
+  [RPC_METHODS.MESH_ROUTER_EXTEND]: {
+    params: MeshRouterExtendParamsSchema,
+    result: MeshRouterExtendResultSchema,
   },
   [RPC_METHODS.MESH_PAUSE]: {
     params: MeshPauseParamsSchema,
