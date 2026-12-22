@@ -1,0 +1,119 @@
+import type { MeshTemplateId } from '@multiops/contracts';
+
+export type StrategyPlaybookRole =
+  | 'coordinator'
+  | 'spec'
+  | 'verifier'
+  | 'coder'
+  | 'member';
+
+export interface StrategyPlaybookInput {
+  templateId: MeshTemplateId;
+  kernelLanguage?: string;
+  agentId: string;
+  roleSummary?: string;
+}
+
+export interface StrategyPlaybookContext {
+  templateId: MeshTemplateId;
+  kernelLanguage: 'ascendc' | 'tilelang' | string;
+  role: StrategyPlaybookRole;
+  agentId: string;
+}
+
+export function classifyPlaybookRole(agentId: string): StrategyPlaybookRole {
+  if (/^coordinator(?:$|[-_])/.test(agentId)) return 'coordinator';
+  if (/^spec(?:$|[-_])/.test(agentId)) return 'spec';
+  if (/^verifier(?:$|[-_])/.test(agentId)) return 'verifier';
+  if (/^coder(?:$|[-_])/.test(agentId)) return 'coder';
+  return 'member';
+}
+
+export function resolveStrategyPlaybookContext(
+  input: StrategyPlaybookInput,
+): StrategyPlaybookContext {
+  const rawLanguage = (input.kernelLanguage ?? 'ascendc').trim().toLowerCase();
+  return {
+    templateId: input.templateId,
+    kernelLanguage: rawLanguage.length > 0 ? rawLanguage : 'ascendc',
+    role: classifyPlaybookRole(input.agentId),
+    agentId: input.agentId,
+  };
+}
+
+const ROLE_LABELS: Record<StrategyPlaybookRole, string> = {
+  coordinator: 'Coordinator（策略统筹）',
+  spec: 'Spec（规格与契约）',
+  verifier: 'Verifier（证据与交付门禁）',
+  coder: 'Coder（实现与实验）',
+  member: 'Member（协作成员）',
+};
+
+const LANGUAGE_TIPS: Record<string, string[]> = {
+  ascendc: [
+    '- Ascend C 关键约束：显式管理全局内存→UB→L1/L0 搬运，UB 容量与 32B 对齐需满足，流水线使用双缓冲/事件同步避免 pipeline_bubble，归约累加使用 FP32。',
+    '- 诊断与改写重点：先看 msprof 的 cube/vector/mte/bubble 占比（ragHints.bottleneck），再决定调整 tiling、搬运重叠还是同步收敛，避免盲目改参数。',
+  ],
+  tilelang: [
+    '- TileLang（Ascend 后端）关键约束：用 `T.Kernel` 组织 block，`T.alloc_shared` 声明 UB 共享缓冲（控制容量与 32B 对齐），`T.alloc_fragment` 声明寄存器/累积分片，`T.copy` 搬运需对齐 stride，`T.gemm` 是 Cube 主计算入口，`T.Pipelined` 组织多阶段流水线。',
+    '- TileLang 高频坑：尾块未做 mask 导致越界、FP16/BF16 归约溢出（需 FP32 fragment 累加）、未使用 `T.Pipelined` 造成串行、`T.gemm` 前未处理 layout/清零；严禁回退调用 `torch_npu`/`aclnn` 等外部算子。',
+  ],
+};
+
+function roleSpecificLines(context: StrategyPlaybookContext): string[] {
+  const { templateId, role, kernelLanguage } = context;
+  const common = [
+    '## 自迭代策略 Playbook',
+    `- 当前模板：\`${templateId}\`；内核语言：\`${kernelLanguage}\`；你的角色：${ROLE_LABELS[role]}。`,
+    '- 实验台账（全员）：用 `op_leaderboard` 查看延迟排行、lineage 与实时 stagnation 诊断；用 `op_experiment_annotate` 为候选补齐 `parentCandidateId` / `hypothesis` / `iterationLayer`（m0_arch/m1_tune/debug_fix）/ `statusTag` / `notes`；标记 `dead_end` 且附带 notes 或 hypothesis 会自动沉淀 anti_pattern，防止重复踩坑。',
+    '- 多保真分层：`ascend_verify` / `ascend_profile` 支持 `fidelityTier=r0_smoke|r1_fast|r2_full`（默认 r2_full），并透传 `hypothesis` / `parentCandidateId` / `iterationLayer` 到候选记录；`op_deliver` 强制要求 `r2_full`，r0_smoke/r1_fast 必须重新 `ascend_verify(fidelityTier="r2_full")` 升级后才能交付。',
+    '- RAG 诊断与沉淀：失败返回中的 `ragHints` 给出对症 antiPatterns/staticSpecs 或 refactorCases/hwMechanisms，先读再改；验证失败会自动幂等沉淀 anti_pattern，显著提速（speedupVsBase>=1.1 或刷新最佳延迟>=10%）与交付成功会自动沉淀 refactor_experience；也可用 `op_rag_record` 显式沉淀（自动补 taskId/kernelLanguage/targetSoc/cannVersion，operationId 幂等）。每次沉淀产生 `gate.rag_recorded` 事件。',
+  ];
+  if (templateId === 'forgekernel-blackbox') {
+    common.push(
+      '- 黑盒跨分支对比：`op_candidate_diff` 在 forgekernel-blackbox 下对隔离成员只返回 metrics + 无源码反汇编画像（disasmVerdict/bottleneck/延迟差/加速比），严禁任何源码片段或路径泄漏；不要尝试读取 frozen/golden、sealed 或 ref_bin。',
+      '- 跨代封存规则：当 `stagnation.recommendedAction === "outer_loop_refactor"` 时切换架构/切分/流水线方案重新探索，而不是在局部参数上继续内卷；有实质进展的候选由 coordinator/verifier 用 `op_seal_baseline` 封存为新黑盒基线，并在 `ascend_profile` 中开启 `compareSealed` 用 ratioVsSealedRef 对比；当最优候选已封存或已交付时按 `seal_and_promote` 收敛推进交付。',
+    );
+  } else {
+    common.push(
+      '- 跨分支经验迁移：`op_candidate_diff` 在 standard-operator 下会返回两候选的指标差异 + 工作区核心源码文件 diff 摘要（含新增/删除行与截断摘录），可用于把表现好的分支改动迁移到当前分支，并用 `op_experiment_annotate` 记录来源 lineage。',
+      '- 停滞时外循环重构：当 `op_leaderboard` / snapshot 显示 `stagnation.stagnated=true` 且 `recommendedAction="outer_loop_refactor"` 时，停止微调参数，改为重构核心架构（tiling/流水线/搬运/累加策略）提出新假设并打上 `iterationLayer=m0_arch`；若最优候选已封存/交付则按 `seal_and_promote` 收敛。',
+    );
+  }
+  const languageTips = LANGUAGE_TIPS[kernelLanguage] ?? LANGUAGE_TIPS.ascendc!;
+  common.push(...languageTips);
+
+  switch (role) {
+    case 'coordinator':
+      common.push(
+        '- Coordinator 职责：维护探索节奏与分工，优先读取 `op_leaderboard` 的 stagnation 诊断决定继续调优/外循环重构/封存收敛；为每条新分支指定清晰 `hypothesis` 与 `parentCandidateId`，协调 verifier 执行 `op_seal_baseline` 与 `op_deliver`，汇总 `gate.rag_recorded` 经验沉淀。',
+      );
+      break;
+    case 'verifier':
+      common.push(
+        '- Verifier 职责：坚持权威证据门禁（verifyOk + antiCheatClean + 证据链 + CorrectnessMonitor），交付前确认候选命中最新 Spec 且 `fidelityTier=r2_full`；维护黑盒基线封存节奏，核对 `op_candidate_diff` 与 `op_leaderboard` 的停滞信号，必要时用 `op_rag_record` 补齐经验。',
+      );
+      break;
+    case 'spec':
+      common.push(
+        '- Spec 职责：冻结/升级规格前确认 `kernelLanguage`、用例与精度策略完整；规格冻结会自动重置自动唤醒跳数预算，为后续验证/调优提供新的协作窗口。',
+      );
+      break;
+    case 'coder':
+      common.push(
+        '- Coder 职责：每次实验先声明 `hypothesis`/`parentCandidateId`/`iterationLayer` 并通过 `ascend_verify` 落盘；优先用 `r0_smoke`/`r1_fast` 快速筛掉明显错误，确认可行后用 `r2_full` 升级；失败时先阅读 `ragHints` 再改，死路用 `op_experiment_annotate(statusTag="dead_end")` 留痕。',
+      );
+      break;
+    default:
+      common.push(
+        '- Member 职责：围绕当前 stagnation 诊断与 RAG 提示协作，不重复已证伪 dead_end 方向；通过 `op_candidate_diff`（遵守模板隔离）交流有效改动并沉淀经验。',
+      );
+      break;
+  }
+  return common;
+}
+
+export function buildStrategyPlaybook(input: StrategyPlaybookInput): string {
+  const context = resolveStrategyPlaybookContext(input);
+  return roleSpecificLines(context).join('\n');
+}

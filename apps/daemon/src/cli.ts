@@ -405,7 +405,11 @@ const OPERATOR_TOOL_ACTIONS = new Set([
   'ascend_profile',
   'op_seal_baseline',
   'op_rag_query',
+  'op_rag_record',
   'op_hw_kb_submit',
+  'op_leaderboard',
+  'op_experiment_annotate',
+  'op_candidate_diff',
   'op_deliver',
 ]);
 
@@ -491,7 +495,8 @@ Actions:
         [--harness-preset <id>] [--model <m>] [--reasoning-effort <e>] [--branch-id <b>]
   stop --agent-id <id> [--reason <s>]
   op_spec_get | op_spec_freeze | op_init_workspace | ascend_build | ascend_verify |
-  ascend_profile | op_seal_baseline | op_rag_query | op_hw_kb_submit | op_deliver
+  ascend_profile | op_seal_baseline | op_rag_query | op_rag_record | op_hw_kb_submit |
+  op_leaderboard | op_experiment_annotate | op_candidate_diff | op_deliver
         Pass tool arguments as --<camel-case-option> <value> (JSON values accepted) or as a
         single JSON object positional, e.g. multiops team op_rag_query --query "tiling"
 `;

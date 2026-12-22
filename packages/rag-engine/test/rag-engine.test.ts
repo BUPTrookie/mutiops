@@ -12,6 +12,8 @@ import {
   LocalHybridRagEngine,
   OllamaEmbeddingProvider,
   OpenAICompatibleEmbeddingProvider,
+  TILELANG_SEED_ANTI_PATTERNS,
+  TILELANG_STATIC_SPECS,
   cosineSimilarity,
   createEmbeddingProviderFromEnv,
   tokenizeAscendText,
@@ -243,24 +245,26 @@ describe('Bm25Index & Embeddings & VectorIndex', () => {
 });
 
 describe('LocalHybridRagEngine', () => {
-  it('seeds 42 static specs (12 + 30) and 14 anti-patterns idempotently and retrieves Top-1 / Top-3 matches', async () => {
+  it('seeds 50 static specs (12 + 30 + 8 TileLang) and 20 anti-patterns idempotently and retrieves Top-1 / Top-3 matches', async () => {
     const storeDir = await createTempStoreDir();
     const engine = new LocalHybridRagEngine({ storeDir });
     await engine.initialize({ seedDefaultSpecs: true });
 
     expect(CANN_8_5_STATIC_SPECS).toHaveLength(12);
     expect(ASCEND_EXTENDED_STATIC_SPECS).toHaveLength(30);
+    expect(TILELANG_STATIC_SPECS).toHaveLength(8);
     expect(ASCEND_SEED_ANTI_PATTERNS).toHaveLength(14);
+    expect(TILELANG_SEED_ANTI_PATTERNS).toHaveLength(6);
 
     const stats = engine.getStats();
-    expect(stats.collections.cann_static_specs).toBe(42);
-    expect(stats.collections.anti_patterns).toBe(14);
-    expect(stats.vectorCount).toBe(56);
+    expect(stats.collections.cann_static_specs).toBe(50);
+    expect(stats.collections.anti_patterns).toBe(20);
+    expect(stats.vectorCount).toBe(70);
 
     // Re-initializing idempotently preserves exact counts without duplicating
     await engine.initialize({ seedDefaultSpecs: true });
-    expect(engine.getStats().collections.cann_static_specs).toBe(42);
-    expect(engine.getStats().collections.anti_patterns).toBe(14);
+    expect(engine.getStats().collections.cann_static_specs).toBe(50);
+    expect(engine.getStats().collections.anti_patterns).toBe(20);
 
     const ubHits = await engine.queryStaticSpecs({
       queryText: 'UB 32B 对齐 DataCopy DataCopyPad',
@@ -387,9 +391,9 @@ describe('LocalHybridRagEngine', () => {
     await engine2.initialize({ seedDefaultSpecs: true });
 
     const reloadedStats = engine2.getStats();
-    expect(reloadedStats.collections.cann_static_specs).toBe(42);
+    expect(reloadedStats.collections.cann_static_specs).toBe(50);
     expect(reloadedStats.collections.refactor_experiences).toBe(2);
-    expect(reloadedStats.collections.anti_patterns).toBe(15);
+    expect(reloadedStats.collections.anti_patterns).toBe(21);
 
     // Query refactor cases filtered by bottleneckType with includeAntiPatterns: true
     const cases = await engine2.queryRefactorCases({

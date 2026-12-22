@@ -53,8 +53,10 @@ import {
   MeshEventSchema,
   MeshMessageRefSchema,
   MeshMessageSchema,
+  MeshRecentRagEventSchema,
   MeshRouterConfigSchema,
   MeshSpecVersionSummarySchema,
+  MeshStagnationSummarySchema,
   MeshTemplateIdSchema,
   ProjectExecutionModeSchema,
   ProjectMemberSchema,
@@ -1417,6 +1419,7 @@ export const RagQueryParamsSchema = z.object({
   includeAntiPatterns: z.boolean().default(true),
   targetSoc: z.string().min(1).optional(),
   cannVersion: z.string().min(1).optional(),
+  kernelLanguage: z.string().min(1).optional(),
 });
 export const RagQueryResultSchema = z.object({
   kind: z.enum(['static_specs', 'refactor_cases', 'anti_patterns']),
@@ -1575,6 +1578,8 @@ export const MeshSnapshotResultSchema = z.object({
   latestSpecVersion: MeshSpecVersionSummarySchema.optional(),
   candidates: z.array(MeshCandidateRecordSchema),
   bestCandidate: MeshCandidateRecordSchema.optional(),
+  stagnation: MeshStagnationSummarySchema.optional(),
+  recentRagEvents: z.array(MeshRecentRagEventSchema).optional(),
 });
 
 export const MeshRosterParamsSchema = MeshProjectParamsSchema;

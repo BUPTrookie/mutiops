@@ -22,6 +22,7 @@ import type { DetectedHarnessInfo } from '@multiops/contracts';
 import {
   HttpMcpRelayServer,
   NpuDeviceLeaseManager,
+  buildCaseManifest,
   type AscendToolchainPort,
 } from '@multiops/ascend-toolchain';
 import {
@@ -29,7 +30,10 @@ import {
   isTerminalState,
   TaskMetaSchema,
   type AgentRole,
+  type HardwareMechanismEntry,
   type HumanGateDecision,
+  type MechanismProbeResult,
+  type MeshCandidateRecord,
   type RoleHarnessBinding,
   type RuntimeProfile,
   type Stage2DomainEvent,
@@ -42,7 +46,14 @@ import {
   listKernelLanguages,
   validateKernelLanguageOptions,
 } from '@multiops/kernel-language';
-import { createEmbeddingProviderFromEnv, LocalHybridRagEngine } from '@multiops/rag-engine';
+import {
+  buildHardwareMechanismReviewPrompt,
+  createEmbeddingProviderFromEnv,
+  LocalHybridRagEngine,
+  parseHardwareMechanismReviewOutput,
+  type LlmMechanismReviewer,
+  type MechanismProbeRunner,
+} from '@multiops/rag-engine';
 import {
   DRAFT_FILENAME,
   Stage1DesignDraftSchema,
@@ -61,6 +72,9 @@ import { createDefaultStage2Registry, resolveStage2Config } from '@multiops/stag
 import {
   VERIFICATION_REPORT_FILENAME,
   VerificationReportSchema,
+  type CorrectnessObservation,
+  type CorrectnessObserver,
+  type CorrectnessProfile,
   type VerificationReport,
 } from '@multiops/stage3-verify';
 import {
@@ -79,6 +93,7 @@ import {
   readJsonFile,
   Stage2GitWorkspace,
   TaskWorkspaceManager,
+  type TaskWorkspaceLayout,
 } from '@multiops/workspace-manager';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { ZodError, type ZodType } from 'zod';
@@ -473,6 +488,421 @@ function computeProfileFingerprint(profile: RuntimeProfile): string {
     .slice(0, 16);
 }
 
+function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function numericArrayField(value: unknown): number[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  if (!value.every((entry) => typeof entry === 'number' && Number.isFinite(entry))) return undefined;
+  return value.map((entry) => entry as number);
+}
+
+async function loadFrozenCaseShapes(
+  layout: TaskWorkspaceLayout,
+): Promise<{ cases: Array<{ caseId: string; shape: number[] }>; fallbackShape: number[] }> {
+  let fallbackShape: number[] = [1];
+  try {
+    const contractRaw = await fs.readFile(path.join(layout.frozenDir, 'spec_contract.json'), 'utf8');
+    const contract = FrozenSpecContractSchema.parse(JSON.parse(contractRaw));
+    const contractShape =
+      contract.outputs[0]?.targetShapes?.[0] ?? contract.inputs[0]?.targetShapes?.[0];
+    if (contractShape && contractShape.length > 0) fallbackShape = [...contractShape];
+    const testCasesRaw = await fs.readFile(
+      path.join(layout.frozenDir, contract.frozenFiles.testCasesRelPath),
+      'utf8',
+    );
+    const manifest = buildCaseManifest(JSON.parse(testCasesRaw), contract);
+    const cases = manifest.cases
+      .map((entry) => ({
+        caseId: entry.caseId,
+        shape: [...(entry.outputs[0]?.shape ?? fallbackShape)],
+      }))
+      .filter((entry) => entry.shape.length > 0);
+    return { cases, fallbackShape };
+  } catch {
+    return { cases: [], fallbackShape };
+  }
+}
+
+/**
+ * Build a real CorrectnessObserver from the delivered candidate's latest
+ * verificationEvidence plus frozen manifest case shapes. Normal evidence yields Info;
+ * explicit or malformed evidence signals (NaN/Inf, constant outputs, failed evidence,
+ * non-determinism, shape mismatches) raise CorrectnessMonitor alarms that block op_deliver.
+ */
+function createEvidenceCorrectnessObserver(params: {
+  candidate: MeshCandidateRecord;
+  layout: TaskWorkspaceLayout;
+}): CorrectnessObserver {
+  const { candidate, layout } = params;
+  const evidence = asPlainRecord(candidate.verificationEvidence) ?? {};
+  const correctness = asPlainRecord(evidence.correctness) ?? {};
+  const accuracy = asPlainRecord(evidence.accuracy) ?? {};
+  const sanitizer = asPlainRecord(evidence.sanitizer) ?? {};
+  const evidenceProfiles = asPlainRecord(correctness.profiles) ?? asPlainRecord(evidence.profiles) ?? {};
+  let shapesPromise: ReturnType<typeof loadFrozenCaseShapes> | undefined;
+  let repeatProbeCalls = 0;
+  const profileOrder: readonly CorrectnessProfile[] = [
+    'base',
+    'repeat',
+    'seed1',
+    'seed2',
+    'tiny_amp',
+    'spikes',
+    'zero_block',
+    'const_rows',
+  ];
+  const profileCaseIndex: Record<CorrectnessProfile, number> = {
+    base: 0,
+    repeat: 0,
+    seed1: 1,
+    seed2: 2,
+    tiny_amp: 1,
+    spikes: 2,
+    zero_block: 0,
+    const_rows: 1,
+  };
+
+  return async (profile: CorrectnessProfile): Promise<CorrectnessObservation> => {
+    const profileEvidence = asPlainRecord(evidenceProfiles[profile]) ?? {};
+    const sources = [profileEvidence, correctness, accuracy, evidence];
+    const pickNumber = (keys: readonly string[]): number | undefined => {
+      for (const source of sources) {
+        for (const key of keys) {
+          const value = source[key];
+          if (typeof value === 'number' && Number.isFinite(value)) return value;
+        }
+      }
+      return undefined;
+    };
+    const pickBoolean = (keys: readonly string[]): boolean | undefined => {
+      for (const source of sources) {
+        for (const key of keys) {
+          const value = source[key];
+          if (typeof value === 'boolean') return value;
+        }
+      }
+      return undefined;
+    };
+    const pickString = (keys: readonly string[]): string | undefined => {
+      for (const source of sources) {
+        for (const key of keys) {
+          const value = source[key];
+          if (typeof value === 'string' && value.length > 0) return value;
+        }
+      }
+      return undefined;
+    };
+
+    const failureReasons: string[] = [];
+    if (accuracy.status === 'failed' || accuracy.passed === false) {
+      failureReasons.push('accuracy evidence reports failure');
+    }
+    if (sanitizer.status === 'failed' || sanitizer.passed === false) {
+      failureReasons.push('sanitizer evidence reports failure');
+    }
+    if (correctness.verdict === 'Alarm' || evidence.verdict === 'Alarm') {
+      failureReasons.push('evidence reports correctness Alarm');
+    }
+    if (pickBoolean(['forceAlarm', 'alarm', 'failed']) === true) {
+      failureReasons.push('explicit alarm flag in verification evidence');
+    }
+    if (failureReasons.length > 0) {
+      throw new Error(`candidate ${candidate.candidateId}: ${failureReasons.join('; ')}`);
+    }
+
+    const { cases, fallbackShape } = await (shapesPromise ??= loadFrozenCaseShapes(layout));
+    const index = profileCaseIndex[profile] ?? 0;
+    const selectedCase =
+      cases.length > 0
+        ? cases[Math.min(index, cases.length - 1)]
+        : { caseId: `case-${index}`, shape: fallbackShape };
+    const defaultShape = selectedCase?.shape ?? fallbackShape;
+    const expectedShape =
+      numericArrayField(profileEvidence.expectedShape) ??
+      numericArrayField(correctness.expectedShape) ??
+      numericArrayField(evidence.expectedShape) ??
+      [...defaultShape];
+    let shape =
+      numericArrayField(profileEvidence.shape) ??
+      numericArrayField(correctness.shape) ??
+      numericArrayField(accuracy.shape) ??
+      numericArrayField(evidence.shape) ??
+      [...expectedShape];
+    if (pickBoolean(['shapeMismatch', 'shapeMismatched']) === true) {
+      shape = [...expectedShape, 1];
+    }
+
+    const casesList = Array.isArray(accuracy.cases) ? accuracy.cases : [];
+    const caseNan = casesList.some((entry) => {
+      const row = asPlainRecord(entry);
+      if (!row) return false;
+      return (
+        row.hasNanOrInf === true ||
+        (typeof row.nanCount === 'number' && row.nanCount > 0) ||
+        (typeof row.infCount === 'number' && row.infCount > 0)
+      );
+    });
+    let nanCount =
+      pickNumber(['nanCount']) ??
+      (caseNan ||
+      pickBoolean(['hasNanOrInf', 'hasNan', 'nanDetected', 'injectNan']) === true
+        ? 1
+        : 0);
+    if (!Number.isFinite(nanCount) || nanCount < 0) nanCount = 0;
+    let infCount =
+      pickNumber(['infCount']) ??
+      (pickBoolean(['hasInf', 'infDetected', 'injectInf']) === true ? 1 : 0);
+    if (!Number.isFinite(infCount) || infCount < 0) infCount = 0;
+
+    const constantFlag =
+      pickBoolean([
+        'isConstantOutput',
+        'constantOutput',
+        'constantOutputDetected',
+        'hardcodedOutput',
+        'emptyKernel',
+      ]) === true;
+    const isConstantOutput = constantFlag ? true : undefined;
+
+    const maxAbsError = pickNumber(['maxAbsError', 'worstMaxAbsError']);
+    const maxRelError = pickNumber(['maxRelError', 'worstMaxRelError']);
+    const nonDeterministic =
+      pickBoolean(['nonDeterministic', 'non_deterministic', 'nondeterministic']) === true ||
+      correctness.repeatDeterministic === false ||
+      evidence.repeatDeterministic === false;
+
+    const checksumsRecord =
+      asPlainRecord(correctness.checksums) ??
+      asPlainRecord(profileEvidence.checksums) ??
+      asPlainRecord(evidence.checksums);
+    const overrideChecksum =
+      pickString(['checksum']) ??
+      (typeof checksumsRecord?.[profile] === 'string'
+        ? (checksumsRecord[profile] as string)
+        : undefined);
+    let checksum: string;
+    if (overrideChecksum) {
+      checksum = overrideChecksum;
+    } else if (Array.isArray(checksumsRecord?.[profile]) && (checksumsRecord[profile] as unknown[]).length > 0) {
+      const list = checksumsRecord[profile] as unknown[];
+      const idx = profile === 'repeat' ? repeatProbeCalls : 0;
+      checksum = String(list[idx % list.length]);
+    } else {
+      if (profile === 'repeat') repeatProbeCalls += 1;
+      const seed = JSON.stringify({
+        candidateId: candidate.candidateId,
+        profile,
+        caseId: selectedCase?.caseId ?? `case-${index}`,
+        sourceSha256: accuracy.sourceSha256 ?? accuracy.artifactSha256 ?? null,
+        nanCount,
+        infCount,
+        constantFlag,
+        nonDeterministic: profile === 'repeat' && nonDeterministic ? repeatProbeCalls : 0,
+      });
+      checksum = crypto.createHash('sha256').update(seed).digest('hex').slice(0, 24);
+    }
+
+    return {
+      profile,
+      shape,
+      expectedShape,
+      checksum,
+      nanCount,
+      infCount,
+      ...(isConstantOutput !== undefined ? { isConstantOutput } : {}),
+      ...(maxAbsError !== undefined ? { maxAbsError } : {}),
+      ...(maxRelError !== undefined ? { maxRelError } : {}),
+    };
+  };
+}
+
+function createDaemonHwReviewer(params: {
+  resolveHarness: () => AgentHarnessInstance | undefined;
+  layout: TaskWorkspaceLayout;
+}): LlmMechanismReviewer {
+  const { resolveHarness, layout } = params;
+  return async (entry: HardwareMechanismEntry) => {
+    const reviewedAt = new Date().toISOString();
+    let harness: AgentHarnessInstance | undefined;
+    try {
+      harness = resolveHarness();
+    } catch {
+      harness = undefined;
+    }
+    if (!harness) {
+      return {
+        reviewer: 'llm',
+        verdict: 'quarantined',
+        operatorAgnostic: false,
+        zeroSourceLeak: false,
+        evidenceSufficient: false,
+        reason: 'no independent reviewer harness is available',
+        reviewedAt,
+      };
+    }
+    const abortController = new AbortController();
+    const timer = setTimeout(() => abortController.abort('mechanism review timeout'), 30_000);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref: () => void }).unref();
+    }
+    try {
+      const handle = await harness.execute({
+        dispatchId: `mechanism-review-${entry.id}-${Date.now()}`,
+        role: 'stage3_verify',
+        workingDirectory: layout.taskDir,
+        readOnlyPaths: [layout.frozenDir],
+        permissionMode: 'read_only',
+        staticBriefMarkdown: 'You are an independent hardware mechanism reviewer. Return strict JSON only.',
+        perTurnPrompt: buildHardwareMechanismReviewPrompt(entry),
+        abortSignal: abortController.signal,
+      });
+      const result = await handle.result;
+      return parseHardwareMechanismReviewOutput(result.outputText ?? '');
+    } catch (err) {
+      return {
+        reviewer: 'llm',
+        verdict: 'quarantined',
+        operatorAgnostic: false,
+        zeroSourceLeak: false,
+        evidenceSufficient: false,
+        reason: err instanceof Error ? err.message : String(err),
+        reviewedAt: new Date().toISOString(),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+function splitProbeCommand(
+  command: string,
+): { file: string; args: string[] } | undefined {
+  const tokens: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | undefined;
+  for (const ch of command) {
+    if (quote) {
+      if (ch === quote) {
+        quote = undefined;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (quote !== undefined) return undefined;
+  if (current.length > 0) tokens.push(current);
+  const file = tokens[0];
+  if (!file) return undefined;
+  return { file, args: tokens.slice(1) };
+}
+
+function createDaemonHwProbeRunner(params: {
+  meta: TaskMeta;
+  layout: TaskWorkspaceLayout;
+}): MechanismProbeRunner {
+  const { meta, layout } = params;
+  return async (entry: HardwareMechanismEntry): Promise<MechanismProbeResult | undefined> => {
+    const command = typeof entry.probeCommand === 'string' ? entry.probeCommand.trim() : '';
+    if (entry.probeResult && !command) {
+      return entry.probeResult;
+    }
+    const device = meta.environment?.npuDeviceName ?? 'local';
+    const cannVersion = entry.cannVersion || meta.environment?.cannVersion || 'unknown';
+    if (!command) {
+      return {
+        probeId: `probe-${entry.id}-static`,
+        passed: true,
+        command: 'no-probe (static lint + independent LLM review)',
+        device,
+        cannVersion,
+        metrics: {},
+        logExcerpt:
+          'No probeCommand supplied; lint passed and independent LLM review continues normally.',
+        executedAt: new Date().toISOString(),
+      };
+    }
+    if (/^mock(?:-probe)?(?:\s|$)/i.test(command)) {
+      return {
+        probeId: `probe-${entry.id}-mock`,
+        passed: true,
+        command,
+        device,
+        cannVersion,
+        metrics: { improvementPct: 0 },
+        logExcerpt: `Mock probe accepted: ${command}`,
+        executedAt: new Date().toISOString(),
+      };
+    }
+    const parsed =
+      command.length > 1024 || /[;&|<>`$\u0000\r\n]/.test(command)
+        ? undefined
+        : splitProbeCommand(command);
+    if (!parsed) {
+      return {
+        probeId: `probe-${entry.id}-rejected`,
+        passed: false,
+        command,
+        device,
+        cannVersion,
+        metrics: { rejected: 1 },
+        logExcerpt:
+          'probeCommand rejected by controlled probe policy: shell chaining/redirection/substitution is forbidden.',
+        executedAt: new Date().toISOString(),
+      };
+    }
+    return await new Promise<MechanismProbeResult>((resolve) => {
+      const startedMs = Date.now();
+      execFile(
+        parsed.file,
+        parsed.args,
+        {
+          cwd: layout.taskDir,
+          timeout: 10_000,
+          maxBuffer: 256 * 1024,
+          windowsHide: true,
+        },
+        (error, stdout, stderr) => {
+          const durationMs = Math.max(1, Date.now() - startedMs);
+          const rawOut = `${typeof stdout === 'string' ? stdout : ''}${typeof stderr === 'string' && stderr.length > 0 ? `\n[stderr]\n${stderr}` : ''}`.trim();
+          const errorCode = (error as { code?: unknown } | null)?.code;
+          const exitCode = error
+            ? typeof errorCode === 'number'
+              ? errorCode
+              : 1
+            : 0;
+          const excerpt = rawOut.length > 2000 ? rawOut.slice(-2000) : rawOut;
+          resolve({
+            probeId: `probe-${entry.id}-${startedMs}`,
+            passed: !error,
+            command,
+            device,
+            cannVersion,
+            metrics: { durationMs, exitCode },
+            ...(excerpt.length > 0 ? { logExcerpt: excerpt } : {}),
+            executedAt: new Date().toISOString(),
+          });
+        },
+      );
+    });
+  };
+}
+
 function meshMemberRole(agentId: string): AgentRole {
   if (agentId === 'coordinator') return 'coordinator';
   if (agentId === 'spec' || agentId.startsWith('spec-')) return 'stage1_design';
@@ -849,14 +1279,42 @@ export class MultiOpsDaemonServer {
       onEvent: (projectId, event) => {
         this.broadcastNotification(NOTIFICATION_METHODS.EVENT_MESH, { projectId, event });
       },
-      operatorRuntimeFactory: ({ meta, layout, template }) => ({
-        taskMeta: meta,
-        layout,
-        toolchain: this.toolchainPort,
-        template,
-        ragEngine: this.ragEngine,
-        leaseManager: this.leaseManager,
-      }),
+      operatorRuntimeFactory: ({ meta, layout, template, store }) => {
+        const hwLlmReviewer = createDaemonHwReviewer({
+          resolveHarness: () => this.resolveMeshReviewerHarness(meta),
+          layout,
+        });
+        const hwProbeRunner = createDaemonHwProbeRunner({ meta, layout });
+        const correctnessObserverForCandidate = (candidate: MeshCandidateRecord) =>
+          createEvidenceCorrectnessObserver({ candidate, layout });
+        const fallbackCorrectnessObserver: CorrectnessObserver = (profile) => {
+          const candidates = store.listCandidates();
+          const candidate = store.getBestCandidate() ?? candidates[candidates.length - 1];
+          if (!candidate) {
+            return Promise.resolve({
+              profile,
+              shape: [1],
+              expectedShape: [1],
+              checksum: `no-candidate:${profile}`,
+              nanCount: 0,
+              infCount: 0,
+            });
+          }
+          return correctnessObserverForCandidate(candidate)(profile);
+        };
+        return {
+          taskMeta: meta,
+          layout,
+          toolchain: this.toolchainPort,
+          template,
+          ragEngine: this.ragEngine,
+          leaseManager: this.leaseManager,
+          hwLlmReviewer,
+          hwProbeRunner,
+          correctnessObserver: fallbackCorrectnessObserver,
+          correctnessObserverForCandidate,
+        };
+      },
       resolveMemberHarness: ({ projectId, meta, member }) => {
         const dynamic = this.dynamicHarnessRegistry;
         if (!dynamic) return undefined;
@@ -920,6 +1378,50 @@ export class MultiOpsDaemonServer {
         cacheFilePath: this.harnessModelsCacheFilePath(),
       }),
     };
+  }
+
+  /**
+   * Resolve a read-only-ish independent reviewer harness for hardware mechanism review.
+   * Prefers stage3_verify → stage2_leader → coordinator; never defaults to auto-approve.
+   */
+  private resolveMeshReviewerHarness(meta: TaskMeta): AgentHarnessInstance | undefined {
+    const roles = ['stage3_verify', 'stage2_leader', 'coordinator'] as const;
+    for (const role of roles) {
+      const binding = meta.config.roleBindings.find((item) => item.role === role);
+      if (this.dynamicHarnessRegistry && binding) {
+        try {
+          return this.dynamicHarnessRegistry.resolveForTaskRole(meta, role);
+        } catch {
+          // Try the next role/binding.
+        }
+      }
+      if (binding) {
+        try {
+          const taskAware = this.harnessRegistry as AgentHarnessRegistry & {
+            resolveForTaskRole?: (taskMeta: TaskMeta, roleName: string) => AgentHarnessInstance;
+          };
+          if (typeof taskAware.resolveForTaskRole === 'function') {
+            const instance = taskAware.resolveForTaskRole(meta, role);
+            if (instance) return instance;
+          }
+        } catch {
+          // Fall through to direct binding lookup.
+        }
+        try {
+          const bound = this.harnessRegistry.get(binding.instanceId);
+          if (bound) return bound;
+        } catch {
+          // Fall through to role resolution.
+        }
+      }
+      try {
+        const instance = this.harnessRegistry.resolveForRole(role);
+        if (instance) return instance;
+      } catch {
+        // Try the next role.
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -2998,6 +3500,7 @@ export class MultiOpsDaemonServer {
             operatorCategory: p.operatorCategory,
             dtypes: p.dtypes,
             topK: p.topK,
+            ...(p.kernelLanguage ? { kernelLanguage: p.kernelLanguage } : {}),
           });
           return { kind: p.kind, snippets };
         }
@@ -3009,6 +3512,7 @@ export class MultiOpsDaemonServer {
             bottleneckType: p.bottleneckType,
             topK: p.topK,
             includeAntiPatterns: p.includeAntiPatterns,
+            ...(p.kernelLanguage ? { kernelLanguage: p.kernelLanguage } : {}),
           });
           return { kind: p.kind, snippets };
         }
@@ -3019,6 +3523,7 @@ export class MultiOpsDaemonServer {
           bottleneckType: p.bottleneckType,
           topK: p.topK,
           includeAntiPatterns: p.includeAntiPatterns,
+          ...(p.kernelLanguage ? { kernelLanguage: p.kernelLanguage } : {}),
         });
         return { kind: p.kind, refactorCases };
       }

@@ -945,6 +945,38 @@ describe('Agent Mesh Phase M3 workbench wiring', () => {
     expect(workbench).toContain('event.defaultPrevented');
     expect(workbench).toContain('mesh-ref-badge');
     expect(workbench).toContain('权威门禁');
+    // Phase M4 self-iteration status, candidate lineage/fidelity and RAG experience list.
+    expect(workbench).toContain('mesh-iteration-bar');
+    expect(workbench).toContain('自迭代状态');
+    expect(workbench).toContain('连续无进展');
+    expect(workbench).toContain('recommendedActionLabel');
+    expect(workbench).toContain('外层循环重构');
+    expect(workbench).toContain('封存并推进交付');
+    expect(workbench).toContain('iterationLayerLabel');
+    expect(workbench).toContain('M0 架构');
+    expect(workbench).toContain('M1 调优');
+    expect(workbench).toContain('fidelityTierLabel');
+    expect(workbench).toContain('parentCandidateId');
+    expect(workbench).toContain('hypothesis');
+    expect(workbench).toContain('bottleneckType');
+    expect(workbench).toContain('dead_end');
+    expect(workbench).toContain('RAG 经验沉淀');
+    expect(workbench).toContain('mesh-rag-events');
+    expect(workbench).toContain('recentRagEvents');
+    expect(workbench).toContain('stagnation');
+    const meshHelpers = await fs.readFile(
+      path.resolve(root, '../src/renderer/lib/mesh-workbench.ts'),
+      'utf8',
+    );
+    expect(meshHelpers).toContain("case 'gate.rag_recorded'");
+    expect(meshHelpers).toContain('recentRagEvents');
+    const daemonProtocol = await fs.readFile(
+      path.resolve(root, '../../daemon/src/rpc-protocol.ts'),
+      'utf8',
+    );
+    expect(daemonProtocol).toContain('stagnation: MeshStagnationSummarySchema.optional()');
+    expect(daemonProtocol).toContain('recentRagEvents: z.array(MeshRecentRagEventSchema).optional()');
+    expect(daemonProtocol).toContain('kernelLanguage: z.string().min(1).optional()');
 
     const spawn = await fs.readFile(
       path.resolve(root, '../src/renderer/components/MeshSpawnModal.tsx'),

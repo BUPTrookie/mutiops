@@ -3,12 +3,18 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   FrozenSpecContractSchema,
+  MeshCandidateStatusTagSchema,
+  MeshFidelityTierSchema,
+  MeshIterationLayerSchema,
+  PrimaryBottleneckSchema,
   type BinaryInspectionResult,
+  type FailureClass,
   type FrozenSpecContract,
   type HardwareMechanismDraft,
   type MeshCandidateRecord,
   type MeshSpecVersionSummary,
   type PairedBenchmarkResult,
+  type PrimaryBottleneck,
   type ProjectMember,
   type TaskMeta,
   type VerificationEvidence,
@@ -24,6 +30,7 @@ import {
   freezeSpecDirectory,
   loadFrozenSpec,
   makeWritableRecursive,
+  type MeshCandidatePatch,
   type MeshStore,
   type TaskWorkspaceLayout,
 } from '@multiops/workspace-manager';
@@ -54,10 +61,16 @@ import type {
   LocalHybridRagEngine,
   LlmMechanismReviewer,
   MechanismProbeRunner,
+  RagRefactorCaseHit,
+  RagSnippetHit,
 } from '@multiops/rag-engine';
 import { ZodError } from 'zod';
 import type { MeshToolDescriptor } from './types.js';
-import { templateSkeletonOnlyForAgent, type ResolvedMeshTemplate } from './templates.js';
+import {
+  isIsolatedWorkerAgent,
+  templateSkeletonOnlyForAgent,
+  type ResolvedMeshTemplate,
+} from './templates.js';
 
 const PLACEHOLDER_SHA256 = '0'.repeat(64);
 
@@ -68,6 +81,8 @@ export interface OperatorRagEngine {
   queryAntiPatterns?: LocalHybridRagEngine['queryAntiPatterns'];
   queryMechanisms?: LocalHybridRagEngine['queryMechanisms'];
   submitHardwareMechanism?: LocalHybridRagEngine['submitHardwareMechanism'];
+  recordRefactorExperience?: LocalHybridRagEngine['recordRefactorExperience'];
+  recordAntiPattern?: LocalHybridRagEngine['recordAntiPattern'];
 }
 
 export interface OperatorRuntimeOptions {
@@ -78,9 +93,13 @@ export interface OperatorRuntimeOptions {
   ragEngine?: OperatorRagEngine;
   leaseManager?: Pick<NpuDeviceLeaseManager, 'withLease'>;
   correctnessObserver?: CorrectnessObserver;
+  /** Candidate-aware observer factory; preferred over correctnessObserver during op_deliver. */
+  correctnessObserverForCandidate?: (candidate: MeshCandidateRecord) => CorrectnessObserver;
   correctnessProfiles?: readonly CorrectnessProfile[];
   hwProbeRunner?: MechanismProbeRunner;
   hwLlmReviewer?: LlmMechanismReviewer;
+  /** Called when a gate observes substantive progress; routers use it to reset auto-hop budgets. */
+  onProgress?: (reason: string, agentId?: string) => void;
   now?: () => string;
 }
 
@@ -94,6 +113,33 @@ export interface OperatorToolProvider {
     args: Record<string, unknown>,
   ): Promise<unknown>;
 }
+
+export interface VerifyRagHints {
+  querySummary: string;
+  failureClass: FailureClass;
+  antiPatterns: RagSnippetHit[];
+  staticSpecs: RagSnippetHit[];
+}
+
+export interface ProfileRagHints {
+  querySummary: string;
+  bottleneck: PrimaryBottleneck;
+  refactorCases: RagRefactorCaseHit[];
+  hwMechanisms: unknown[];
+}
+
+export interface RecordedRagInfo {
+  collection: 'refactor_experiences' | 'anti_patterns';
+  docId: string;
+  title: string;
+  operationId: string;
+  eventEmitted: boolean;
+}
+
+type CandidateLineage = Pick<
+  MeshCandidateRecord,
+  'parentCandidateId' | 'hypothesis' | 'iterationLayer'
+>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -349,6 +395,77 @@ async function copyCandidateSourceToDelivery(
   });
 }
 
+const SOURCE_DIFF_EXTENSIONS = new Set([
+  '.cpp',
+  '.cc',
+  '.cxx',
+  '.c',
+  '.h',
+  '.hpp',
+  '.hxx',
+  '.py',
+  '.cce',
+  '.cl',
+  '.tile',
+  '.tl',
+]);
+
+function mergeTagList(raw: unknown, additions: readonly string[]): string[] {
+  const base = Array.isArray(raw)
+    ? raw.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+    : [];
+  return Array.from(new Set([...base.map((entry) => entry.trim()), ...additions.filter(Boolean)]));
+}
+
+function summarizeSourceDiff(
+  pathLabel: string,
+  oldText: string | undefined,
+  newText: string | undefined,
+): {
+  path: string;
+  change: 'added' | 'removed' | 'modified';
+  linesAdded: number;
+  linesRemoved: number;
+  excerpt: string;
+} {
+  const oldLines = oldText !== undefined ? oldText.split(/\r?\n/) : [];
+  const newLines = newText !== undefined ? newText.split(/\r?\n/) : [];
+  const remainingOld = new Map<string, number>();
+  for (const line of oldLines) {
+    remainingOld.set(line, (remainingOld.get(line) ?? 0) + 1);
+  }
+  const addedLines: string[] = [];
+  for (const line of newLines) {
+    const count = remainingOld.get(line) ?? 0;
+    if (count > 0) {
+      remainingOld.set(line, count - 1);
+    } else {
+      addedLines.push(line);
+    }
+  }
+  const removedLines: string[] = [];
+  for (const [line, count] of remainingOld) {
+    for (let i = 0; i < count; i += 1) removedLines.push(line);
+  }
+  const change =
+    oldText === undefined ? 'added' : newText === undefined ? 'removed' : 'modified';
+  const excerptLines = [
+    ...removedLines.slice(0, 24).map((line) => `- ${line}`),
+    ...addedLines.slice(0, 24).map((line) => `+ ${line}`),
+  ];
+  const excerpt = truncateText(
+    excerptLines.length > 0 ? excerptLines.join('\n') : '(仅空白/换行差异)',
+    1600,
+  );
+  return {
+    path: pathLabel,
+    change,
+    linesAdded: addedLines.length,
+    linesRemoved: removedLines.length,
+    excerpt,
+  };
+}
+
 const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
   {
     name: 'op_spec_get',
@@ -402,6 +519,14 @@ const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
       properties: {
         candidateId: { type: 'string' },
         timeoutMs: { type: 'number' },
+        fidelityTier: {
+          type: 'string',
+          enum: ['r0_smoke', 'r1_fast', 'r2_full'],
+          description: '多保真层级，默认 r2_full；r0_smoke/r1_fast 不能直接交付。',
+        },
+        hypothesis: { type: 'string' },
+        parentCandidateId: { type: 'string' },
+        iterationLayer: { type: 'string', enum: ['m0_arch', 'm1_tune', 'debug_fix'] },
       },
     },
   },
@@ -418,6 +543,13 @@ const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
         warmupRuns: { type: 'number' },
         repeatRuns: { type: 'number' },
         timeoutMs: { type: 'number' },
+        fidelityTier: {
+          type: 'string',
+          enum: ['r0_smoke', 'r1_fast', 'r2_full'],
+        },
+        hypothesis: { type: 'string' },
+        parentCandidateId: { type: 'string' },
+        iterationLayer: { type: 'string', enum: ['m0_arch', 'm1_tune', 'debug_fix'] },
       },
     },
   },
@@ -446,6 +578,72 @@ const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
         kind: { type: 'string' },
         query: { type: 'string' },
         topK: { type: 'number' },
+        kernelLanguage: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'op_rag_record',
+    description:
+      '显式沉淀 RAG 经验：kind=refactor_experience 写入重构经验，kind=anti_pattern 写入反模式；自动补齐 taskId/kernelLanguage/targetSoc/cannVersion，并按 operationId 幂等去重。coordinator/verifier/coder 可用。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        kind: { type: 'string', enum: ['refactor_experience', 'anti_pattern'] },
+        draft: { type: 'object' },
+        operationId: { type: 'string' },
+        reason: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'op_leaderboard',
+    description:
+      '查看当前 Spec 版本候选延迟排行榜（含 lineage 字段）、已证伪 dead_end 列表与实时停滞诊断（roundsWithoutGain/stagnated/recommendedAction）。全员只读。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        specVersion: { type: 'number' },
+        stagnationWindowW: { type: 'number' },
+        windowW: { type: 'number' },
+        minGainThreshold: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'op_experiment_annotate',
+    description:
+      '标注候选实验谱系：parentCandidateId / hypothesis / iterationLayer / statusTag / notes；标记 dead_end 且带有 notes 或 hypothesis 时自动写入 anti_pattern 防止重复踩坑。coordinator/verifier/coder 可用。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        candidateId: { type: 'string' },
+        parentCandidateId: { type: 'string' },
+        hypothesis: { type: 'string' },
+        iterationLayer: { type: 'string', enum: ['m0_arch', 'm1_tune', 'debug_fix'] },
+        statusTag: {
+          type: 'string',
+          enum: ['active', 'promising', 'dead_end', 'delivered'],
+        },
+        notes: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'op_candidate_diff',
+    description:
+      '对比两个候选的延迟差、加速比、瓶颈与反汇编画像；standard-operator 追加工作区核心源码 diff 摘要，forgekernel-blackbox 隔离成员严格仅返回指标与无源码汇编画像。全员可用。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        candidateA: { type: 'string' },
+        candidateIdA: { type: 'string' },
+        candidateB: { type: 'string' },
+        candidateIdB: { type: 'string' },
       },
     },
   },
@@ -540,6 +738,14 @@ export class OperatorToolService implements OperatorToolProvider {
         return this.sealBaseline(member, input);
       case 'op_rag_query':
         return this.ragQuery(member, input);
+      case 'op_rag_record':
+        return this.ragRecord(member, input);
+      case 'op_leaderboard':
+        return this.leaderboard(member, input);
+      case 'op_experiment_annotate':
+        return this.experimentAnnotate(member, input);
+      case 'op_candidate_diff':
+        return this.candidateDiff(member, input);
       case 'op_hw_kb_submit':
         return this.hwKbSubmit(member, input);
       case 'op_deliver':
@@ -559,6 +765,8 @@ export class OperatorToolService implements OperatorToolProvider {
     switch (toolName) {
       case 'op_spec_get':
       case 'op_rag_query':
+      case 'op_leaderboard':
+      case 'op_candidate_diff':
         return true;
       case 'op_spec_freeze':
         return perms.canFreezeSpec;
@@ -573,6 +781,8 @@ export class OperatorToolService implements OperatorToolProvider {
       case 'op_seal_baseline':
         return isCoordinatorAgent(agentId) || isVerifierAgent(agentId) || perms.canDeliver;
       case 'op_hw_kb_submit':
+      case 'op_rag_record':
+      case 'op_experiment_annotate':
         return isCoordinatorAgent(agentId) || isVerifierAgent(agentId) || isCoderAgent(agentId);
       default:
         return false;
@@ -630,6 +840,412 @@ export class OperatorToolService implements OperatorToolProvider {
     return this.runtime.taskMeta.config.kernelLanguageOptions;
   }
 
+  private kernelLanguageOf(contract?: FrozenSpecContract): string {
+    return (
+      contract?.executionPlan?.language.id ??
+      this.runtime.taskMeta.config.kernelLanguage ??
+      'ascendc'
+    );
+  }
+
+  private targetSoc(): string | undefined {
+    return nonEmptyString(this.runtime.taskMeta.environment.npuDeviceName);
+  }
+
+  private cannVersion(): string | undefined {
+    return nonEmptyString(this.runtime.taskMeta.environment.cannVersion);
+  }
+
+  private noteProgress(reason: string, agentId?: string): void {
+    try {
+      this.runtime.onProgress?.(reason, agentId);
+    } catch {
+      // Progress signaling is best-effort and never affects gate outcomes.
+    }
+  }
+
+  private parseFidelityTier(
+    raw: unknown,
+    toolName: string,
+    fallback: MeshCandidateRecord['fidelityTier'],
+  ): MeshCandidateRecord['fidelityTier'] {
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    const parsed = MeshFidelityTierSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new MeshValidationError(
+        `Invalid arguments for ${toolName}: fidelityTier must be one of r0_smoke|r1_fast|r2_full`,
+      );
+    }
+    return parsed.data;
+  }
+
+  private parseIterationLayerValue(
+    raw: unknown,
+    toolName: string,
+  ): MeshCandidateRecord['iterationLayer'] {
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    const parsed = MeshIterationLayerSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new MeshValidationError(
+        `Invalid arguments for ${toolName}: iterationLayer must be one of m0_arch|m1_tune|debug_fix`,
+      );
+    }
+    return parsed.data;
+  }
+
+  private resolveCandidateLineage(
+    args: Record<string, unknown>,
+    existing: MeshCandidateRecord | undefined,
+    toolName: string,
+  ): CandidateLineage {
+    const parentCandidateId =
+      args.parentCandidateId === undefined
+        ? existing?.parentCandidateId
+        : nonEmptyString(args.parentCandidateId);
+    const hypothesis =
+      args.hypothesis === undefined ? existing?.hypothesis : nonEmptyString(args.hypothesis);
+    const iterationLayer =
+      args.iterationLayer === undefined
+        ? existing?.iterationLayer
+        : this.parseIterationLayerValue(args.iterationLayer, toolName);
+    return {
+      ...(parentCandidateId ? { parentCandidateId } : {}),
+      ...(hypothesis ? { hypothesis } : {}),
+      ...(iterationLayer ? { iterationLayer } : {}),
+    };
+  }
+
+  private ragAvailable(): boolean {
+    const engine = this.runtime.ragEngine;
+    if (!engine) return false;
+    if (engine.enabled === false) return false;
+    if (this.runtime.taskMeta.config.enableRag === false) return false;
+    return true;
+  }
+
+  private recordRagEvent(input: {
+    collection: 'refactor_experiences' | 'anti_patterns';
+    docId: string;
+    title: string;
+    reason: string;
+    agentId: string;
+    candidateId?: string;
+  }): boolean {
+    try {
+      const recent = this.store.listRecentRagEvents({ limit: 100 });
+      const duplicate = recent.some(
+        (entry) =>
+          entry.collection === input.collection &&
+          entry.docId === input.docId &&
+          (entry.candidateId ?? '') === (input.candidateId ?? ''),
+      );
+      if (duplicate) return false;
+      this.store.appendEvent({
+        kind: 'gate.rag_recorded',
+        collection: input.collection,
+        docId: input.docId,
+        title: input.title,
+        reason: input.reason,
+        agentId: input.agentId,
+        ...(input.candidateId ? { candidateId: input.candidateId } : {}),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async buildVerifyRagHints(input: {
+    failureClass: FailureClass;
+    queryText: string;
+    kernelLanguage: string;
+    operatorCategory?: string;
+  }): Promise<VerifyRagHints | undefined> {
+    const engine = this.runtime.ragEngine;
+    if (!engine || !this.ragAvailable()) return undefined;
+    const targetSoc = this.targetSoc();
+    const cannVersion = this.cannVersion();
+    const querySummary =
+      `failureClass=${input.failureClass}; kernelLanguage=${input.kernelLanguage}; ` +
+      `targetSoc=${targetSoc ?? 'unknown'}; cannVersion=${cannVersion ?? 'unknown'}; topK=3`;
+    const baseQuery = {
+      queryText: input.queryText,
+      operatorName: this.runtime.taskMeta.operatorName,
+      ...(input.operatorCategory ? { operatorCategory: input.operatorCategory } : {}),
+      ...(targetSoc ? { targetSoc } : {}),
+      ...(cannVersion ? { cannVersion } : {}),
+      kernelLanguage: input.kernelLanguage,
+      topK: 3,
+    };
+    let antiPatterns: RagSnippetHit[] = [];
+    let staticSpecs: RagSnippetHit[] = [];
+    if (engine.enabled !== false && typeof engine.queryAntiPatterns === 'function') {
+      try {
+        antiPatterns = (
+          await engine.queryAntiPatterns({
+            ...baseQuery,
+            failureClass: input.failureClass,
+            includeAntiPatterns: true,
+          })
+        ).slice(0, 3);
+      } catch {
+        antiPatterns = [];
+      }
+    }
+    if (engine.enabled !== false && typeof engine.queryStaticSpecs === 'function') {
+      try {
+        staticSpecs = (
+          await engine.queryStaticSpecs({
+            queryText: input.queryText,
+            ...(input.operatorCategory ? { operatorCategory: input.operatorCategory } : {}),
+            ...(targetSoc ? { targetSoc } : {}),
+            ...(cannVersion ? { cannVersion } : {}),
+            kernelLanguage: input.kernelLanguage,
+            topK: 3,
+          })
+        ).slice(0, 3);
+      } catch {
+        staticSpecs = [];
+      }
+    }
+    return {
+      querySummary,
+      failureClass: input.failureClass,
+      antiPatterns,
+      staticSpecs,
+    };
+  }
+
+  private async recordVerifyFailureAntiPattern(input: {
+    candidateId: string;
+    branchId: string;
+    failureClass: FailureClass;
+    kernelLanguage: string;
+    operatorCategory?: string;
+    agentId: string;
+    symptom: string;
+    attemptedChange: string;
+    rootCause: string;
+    remediation: string;
+  }): Promise<RecordedRagInfo | undefined> {
+    const engine = this.runtime.ragEngine;
+    if (!this.ragAvailable() || !engine?.recordAntiPattern) return undefined;
+    const operationId = `mesh|anti|${this.store.projectId}|${input.candidateId}|${input.failureClass}`;
+    const targetSoc = this.targetSoc();
+    const cannVersion = this.cannVersion();
+    try {
+      const doc = await engine.recordAntiPattern({
+        taskId: this.runtime.taskMeta.taskId,
+        branchId: input.branchId,
+        ...(input.operatorCategory ? { operatorCategory: input.operatorCategory } : {}),
+        ...(targetSoc ? { targetSoc } : {}),
+        ...(cannVersion ? { cannVersion } : {}),
+        kernelLanguage: input.kernelLanguage,
+        failureClass: input.failureClass,
+        symptom: truncateText(input.symptom, 600),
+        attemptedChange: truncateText(input.attemptedChange, 600),
+        rootCause: truncateText(input.rootCause, 600),
+        remediation: truncateText(input.remediation, 600),
+        tags: [
+          'mesh',
+          'auto',
+          'verify_failure',
+          input.failureClass,
+          input.kernelLanguage,
+        ],
+        operatorName: this.runtime.taskMeta.operatorName,
+        operationId,
+        originStage: 'stage2',
+        candidateRef: input.candidateId,
+      });
+      const eventEmitted = this.recordRagEvent({
+        collection: 'anti_patterns',
+        docId: doc.id,
+        title: doc.title,
+        reason: `verify_failure:${input.failureClass}`,
+        agentId: input.agentId,
+        candidateId: input.candidateId,
+      });
+      return {
+        collection: 'anti_patterns',
+        docId: doc.id,
+        title: doc.title,
+        operationId,
+        eventEmitted,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private describeInputShapes(contract: FrozenSpecContract): string {
+    const shapes = contract.inputs
+      .map((input) => {
+        const shape = input.targetShapes[0];
+        return `${input.name}:${input.dtype}[${shape ? shape.join(',') : '?'}]`;
+      })
+      .join(' ');
+    return truncateText(shapes.length > 0 ? shapes : this.runtime.taskMeta.operatorName, 240);
+  }
+
+  private async recordRefactorForCandidate(input: {
+    candidate: MeshCandidateRecord;
+    contract: FrozenSpecContract;
+    kernelLanguage: string;
+    trigger: string;
+    reason: string;
+    agentId: string;
+    bottleneck: PrimaryBottleneck;
+    speedupVsBase?: number;
+    gainOpt?: number;
+    etaHw?: number;
+    summary?: string;
+  }): Promise<RecordedRagInfo | undefined> {
+    const engine = this.runtime.ragEngine;
+    if (!this.ragAvailable() || !engine?.recordRefactorExperience) return undefined;
+    const operationId = `mesh|refactor|${this.store.projectId}|${input.candidate.candidateId}|${input.trigger}`;
+    const targetSoc = this.targetSoc();
+    const cannVersion = this.cannVersion();
+    const candidate = input.candidate;
+    const refactorAction =
+      candidate.hypothesis ??
+      `针对 ${input.bottleneck} 优化（${candidate.iterationLayer ?? 'm1_tune'}，候选 ${candidate.candidateId}）`;
+    const architectureSummary =
+      input.summary ??
+      [
+        `Agent Mesh 自动沉淀候选 ${candidate.candidateId}（成员 ${candidate.agentId}，层 ${candidate.iterationLayer ?? 'm1_tune'}）`,
+        candidate.medianLatencyUs !== undefined ? `medianLatencyUs=${candidate.medianLatencyUs}` : undefined,
+        input.speedupVsBase !== undefined ? `speedupVsBase=${input.speedupVsBase}` : undefined,
+        candidate.parentCandidateId ? `parent=${candidate.parentCandidateId}` : undefined,
+      ]
+        .filter((part): part is string => typeof part === 'string' && part.length > 0)
+        .join('；');
+    const speedupVsBase = positiveNumber(input.speedupVsBase);
+    const gainOpt = positiveNumber(input.gainOpt);
+    const etaHwAfter =
+      input.etaHw !== undefined && Number.isFinite(input.etaHw) && input.etaHw >= 0
+        ? input.etaHw
+        : undefined;
+    try {
+      const doc = await engine.recordRefactorExperience({
+        taskId: this.runtime.taskMeta.taskId,
+        operatorName: input.contract.operatorName,
+        operatorCategory: input.contract.operatorCategory ?? 'general',
+        inputShapeSummary: this.describeInputShapes(input.contract),
+        initialBottleneck: input.bottleneck,
+        refactorAction: truncateText(refactorAction, 600),
+        architectureSummary: truncateText(
+          architectureSummary.length > 0 ? architectureSummary : 'Agent Mesh 权威验证候选经验',
+          800,
+        ),
+        ...(speedupVsBase !== undefined ? { speedupVsBase } : {}),
+        ...(gainOpt !== undefined ? { gainOpt } : {}),
+        ...(etaHwAfter !== undefined ? { etaHwAfter } : {}),
+        ...(targetSoc ? { targetSoc } : {}),
+        ...(cannVersion ? { cannVersion } : {}),
+        kernelLanguage: input.kernelLanguage,
+        tags: [
+          'mesh',
+          'auto',
+          input.kernelLanguage,
+          input.bottleneck,
+          input.trigger,
+        ],
+        operationId,
+        originStage: 'stage2',
+        candidateRef: candidate.candidateId,
+      });
+      const eventEmitted = this.recordRagEvent({
+        collection: 'refactor_experiences',
+        docId: doc.id,
+        title: doc.title,
+        reason: input.reason,
+        agentId: input.agentId,
+        candidateId: candidate.candidateId,
+      });
+      return {
+        collection: 'refactor_experiences',
+        docId: doc.id,
+        title: doc.title,
+        operationId,
+        eventEmitted,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async buildProfileRagHints(input: {
+    bottleneck: PrimaryBottleneck;
+    kernelLanguage: string;
+    contract: FrozenSpecContract;
+  }): Promise<ProfileRagHints | undefined> {
+    const engine = this.runtime.ragEngine;
+    if (!engine || !this.ragAvailable()) return undefined;
+    const targetSoc = this.targetSoc();
+    const cannVersion = this.cannVersion();
+    const operatorCategory = input.contract.operatorCategory;
+    const querySummary =
+      `bottleneck=${input.bottleneck}; kernelLanguage=${input.kernelLanguage}; ` +
+      `operator=${input.contract.operatorName}; targetSoc=${targetSoc ?? 'unknown'}; topK=3`;
+    let refactorCases: RagRefactorCaseHit[] = [];
+    let hwMechanisms: unknown[] = [];
+    if (engine.enabled !== false && typeof engine.queryRefactorCases === 'function') {
+      try {
+        refactorCases = (
+          await engine.queryRefactorCases({
+            queryText: `${input.contract.operatorName} ${input.bottleneck}`,
+            ...(operatorCategory ? { operatorCategory } : {}),
+            dominantUnit: input.contract.theoreticalCost.dominantUnit,
+            bottleneckType: input.bottleneck,
+            includeAntiPatterns: false,
+            ...(targetSoc ? { targetSoc } : {}),
+            ...(cannVersion ? { cannVersion } : {}),
+            kernelLanguage: input.kernelLanguage,
+            topK: 3,
+          })
+        ).slice(0, 3);
+      } catch {
+        refactorCases = [];
+      }
+    }
+    if (engine.enabled !== false && typeof engine.queryMechanisms === 'function') {
+      const symptom = `${input.bottleneck} ${input.contract.operatorName}`;
+      const mechanismQueries: Array<{
+        soc?: string;
+        cannVersion?: string;
+        symptom?: string;
+        topK: number;
+      }> = [
+        {
+          ...(targetSoc ? { soc: targetSoc } : {}),
+          ...(cannVersion ? { cannVersion } : {}),
+          symptom,
+          topK: 3,
+        },
+        { symptom, topK: 3 },
+        { topK: 3 },
+      ];
+      for (const query of mechanismQueries) {
+        try {
+          const hits = await engine.queryMechanisms(query);
+          if (hits.length > 0) {
+            hwMechanisms = hits.slice(0, 3);
+            break;
+          }
+        } catch {
+          // Try the next, less restrictive hardware mechanism query.
+        }
+      }
+    }
+    return {
+      querySummary,
+      bottleneck: input.bottleneck,
+      refactorCases,
+      hwMechanisms,
+    };
+  }
+
   private async loadEffectiveContract(): Promise<{
     contract: FrozenSpecContract;
     manifestSha256: string;
@@ -682,6 +1298,34 @@ export class OperatorToolService implements OperatorToolProvider {
     const leaseManager = this.runtime.leaseManager;
     if (!leaseManager) return fn();
     return leaseManager.withLease(ownerTag, (lease) => fn(lease.env));
+  }
+
+  private classifyVerifyFailure(input: {
+    buildOk: boolean;
+    result: VerifyResult;
+    gateFailureReason?: string;
+  }): FailureClass {
+    const { buildOk, result } = input;
+    const evidenceText = [
+      result.toolFailure?.reason ?? '',
+      input.gateFailureReason ?? '',
+      result.rawLog.slice(0, 4000),
+    ].join(' ');
+    if (/timeout|timed out|超时/i.test(evidenceText)) return 'timeout';
+    if (
+      !buildOk ||
+      result.failurePhase === 'compile' ||
+      result.failurePhase === 'build' ||
+      (result.compileDiagnostics?.length ?? 0) > 0
+    ) {
+      return 'compile_error';
+    }
+    if (!result.sanitizer.passed) return 'memory_violation';
+    if (!result.accuracy.passed) {
+      const passedCases = result.accuracy.cases.filter((entry) => entry.passed).length;
+      return passedCases === 0 ? 'systematic_accuracy' : 'near_miss_accuracy';
+    }
+    return 'near_miss_accuracy';
   }
 
   // -------------------------------------------------------------------------
@@ -928,6 +1572,7 @@ export class OperatorToolService implements OperatorToolProvider {
       `规格已冻结 v${version}：operator=${parsed.operatorName}，language=${languageId}，cases=${caseCount}，冻结成员=${member.agentId}，manifestSha256=${freezeResult.manifestSha256}。`,
       `规格冻结 v${version}`,
     );
+    this.noteProgress(`spec_freeze:v${version}`, member.agentId);
     return {
       ok: true,
       version,
@@ -1014,6 +1659,19 @@ export class OperatorToolService implements OperatorToolProvider {
       contract.executionPlan?.language.id ?? this.runtime.taskMeta.config.kernelLanguage ?? 'ascendc';
     const candidateId = this.candidateIdFor(member.agentId, specVersion, args.candidateId);
     const branchId = member.branchId ?? `mesh/${this.store.projectId}/${member.agentId}`;
+    const existingCandidate = this.store.getCandidate(candidateId);
+    const lineage = this.resolveCandidateLineage(args, existingCandidate, 'ascend_verify');
+    const fidelityTier = this.parseFidelityTier(args.fidelityTier, 'ascend_verify', 'r2_full');
+    const operatorCategory = contract.operatorCategory;
+    const inheritedCandidateFields: Partial<MeshCandidateRecord> = existingCandidate
+      ? {
+          ...(existingCandidate.bottleneckType
+            ? { bottleneckType: existingCandidate.bottleneckType }
+            : {}),
+          ...(existingCandidate.statusTag ? { statusTag: existingCandidate.statusTag } : {}),
+          ...(existingCandidate.notes ? { notes: existingCandidate.notes } : {}),
+        }
+      : {};
 
     const antiCheat = await scanWorktreeAntiCheat(member.worktreePath);
     if (!antiCheat.clean) {
@@ -1026,12 +1684,37 @@ export class OperatorToolService implements OperatorToolProvider {
         buildOk: false,
         verifyOk: false,
         antiCheatClean: false,
+        fidelityTier,
+        ...lineage,
+        ...inheritedCandidateFields,
         createdAt: this.nowIso(),
       });
       this.postSystemBoard(
         `【反作弊拦截】候选 ${candidateId}（成员 ${member.agentId}）源码命中隔离标记：${antiCheat.violations.slice(0, 4).join('；')}`,
         '反作弊拦截',
       );
+      const failureClass: FailureClass = 'audit_rejected';
+      const symptom = `反作弊拦截：${antiCheat.violations.slice(0, 4).join('；')}`;
+      const [ragHints, ragRecorded] = await Promise.all([
+        this.buildVerifyRagHints({
+          failureClass,
+          queryText: `${failureClass} ${symptom} ${kernelLanguage} ${member.agentId}`,
+          kernelLanguage,
+          ...(operatorCategory ? { operatorCategory } : {}),
+        }),
+        this.recordVerifyFailureAntiPattern({
+          candidateId,
+          branchId,
+          failureClass,
+          kernelLanguage,
+          ...(operatorCategory ? { operatorCategory } : {}),
+          agentId: member.agentId,
+          symptom,
+          attemptedChange: `提交候选 ${candidateId} 至 ascend_verify 权威验证`,
+          rootCause: '源码命中禁用转发/作弊隔离标记',
+          remediation: `移除禁用调用或引用标记，改用真实 ${kernelLanguage} 内核实现`,
+        }),
+      ]);
       return {
         ok: false,
         verifyOk: false,
@@ -1042,6 +1725,9 @@ export class OperatorToolService implements OperatorToolProvider {
         violations: antiCheat.violations,
         specVersion,
         kernelLanguage,
+        failureClass,
+        ...(ragHints ? { ragHints } : {}),
+        ...(ragRecorded ? { ragRecorded } : {}),
       };
     }
 
@@ -1076,8 +1762,37 @@ export class OperatorToolService implements OperatorToolProvider {
         buildOk: this.lastBuilds.get(member.agentId)?.ok ?? false,
         verifyOk: false,
         antiCheatClean: true,
+        fidelityTier,
+        ...lineage,
+        ...inheritedCandidateFields,
         createdAt: this.nowIso(),
       });
+      const failureClass: FailureClass = /timeout|timed out|超时/i.test(reason)
+        ? 'timeout'
+        : 'compile_error';
+      const [ragHints, ragRecorded] = await Promise.all([
+        this.buildVerifyRagHints({
+          failureClass,
+          queryText: `${failureClass} ${reason} ${kernelLanguage} ${this.runtime.taskMeta.operatorName}`,
+          kernelLanguage,
+          ...(operatorCategory ? { operatorCategory } : {}),
+        }),
+        this.recordVerifyFailureAntiPattern({
+          candidateId,
+          branchId,
+          failureClass,
+          kernelLanguage,
+          ...(operatorCategory ? { operatorCategory } : {}),
+          agentId: member.agentId,
+          symptom: `权威验证异常：${truncateText(reason, 400)}`,
+          attemptedChange: `提交候选 ${candidateId} 至 ascend_verify 权威验证`,
+          rootCause: truncateText(reason, 500),
+          remediation:
+            failureClass === 'timeout'
+              ? `优化同步/等待逻辑或降低运行开销后重试 ${kernelLanguage} 验证`
+              : `检查 ${kernelLanguage} 构建环境与编译错误，参考 ragHints.staticSpecs 修正后重试`,
+        }),
+      ]);
       return {
         ok: false,
         verifyOk: false,
@@ -1087,6 +1802,9 @@ export class OperatorToolService implements OperatorToolProvider {
         error: reason,
         specVersion,
         kernelLanguage,
+        failureClass,
+        ...(ragHints ? { ragHints } : {}),
+        ...(ragRecorded ? { ragRecorded } : {}),
       };
     }
 
@@ -1125,6 +1843,9 @@ export class OperatorToolService implements OperatorToolProvider {
       !result.toolFailure &&
       gateOutcome.additionalGates.length === 0 &&
       gateOutcome.toolFailureReason === undefined;
+    const hadVerifiedBefore = this.store
+      .listCandidates({ specVersion })
+      .some((entry) => entry.verifyOk && entry.antiCheatClean);
     const candidate = this.store.recordCandidate({
       candidateId,
       agentId: member.agentId,
@@ -1134,6 +1855,9 @@ export class OperatorToolService implements OperatorToolProvider {
       buildOk,
       verifyOk,
       antiCheatClean: true,
+      fidelityTier,
+      ...lineage,
+      ...inheritedCandidateFields,
       ...(result.verificationEvidence
         ? { verificationEvidence: result.verificationEvidence as unknown as Record<string, unknown> }
         : {}),
@@ -1145,11 +1869,77 @@ export class OperatorToolService implements OperatorToolProvider {
         `权威验证绿灯：候选 ${candidateId}（成员 ${member.agentId}，规格 v${specVersion}，${kernelLanguage}，用例 ${passedCases}/${result.accuracy.cases.length} 通过，反作弊清洁）。`,
         '权威验证通过',
       );
+      if (!hadVerifiedBefore) {
+        this.noteProgress(`verify_first_valid:${candidateId}`, member.agentId);
+      }
     } else {
       this.postSystemBoard(
         `权威验证未通过：候选 ${candidateId}（成员 ${member.agentId}，规格 v${specVersion}，${kernelLanguage}，${buildOk ? '构建通过' : '构建失败'}）。`,
         '权威验证未通过',
       );
+    }
+
+    let failureClass: FailureClass | undefined;
+    let ragHints: VerifyRagHints | undefined;
+    let ragRecorded: RecordedRagInfo | undefined;
+    if (!verifyOk) {
+      failureClass = this.classifyVerifyFailure({
+        buildOk,
+        result,
+        gateFailureReason: gateOutcome.toolFailureReason,
+      });
+      const diagnosticText =
+        result.compileDiagnostics
+          ?.slice(0, 3)
+          .map((entry) => entry.message)
+          .join('；') ??
+        gateOutcome.toolFailureReason ??
+        result.toolFailure?.reason ??
+        '';
+      const sanitizerIssues = result.sanitizer.issues.slice(0, 4).join('；');
+      const failedIds = result.accuracy.failedCaseIds.join(', ');
+      const symptom =
+        failureClass === 'compile_error'
+          ? `编译/构建失败：${truncateText(diagnosticText || truncateText(result.rawLog, 260), 400)}`
+          : failureClass === 'memory_violation'
+            ? `msSanitizer 报告 ${result.sanitizer.issueCount} 个问题：${truncateText(sanitizerIssues || '内存/同步错误', 400)}`
+            : failureClass === 'timeout'
+              ? `权威验证超时：${truncateText(diagnosticText || truncateText(result.rawLog, 260), 400)}`
+              : `精度验证未通过（通过 ${passedCases}/${result.accuracy.cases.length}）：失败用例 ${failedIds || '未知'}，worstMaxRelError=${result.accuracy.worstMaxRelError}`;
+      const remediationByClass: Record<FailureClass, string> = {
+        compile_error: `检查 ${kernelLanguage} 语法、类型、UB 容量（32B 对齐）与头文件，参考 ragHints.staticSpecs 修正`,
+        near_miss_accuracy: `核对容差边界、尾块掩码与归约顺序，参考 ragHints.staticSpecs/antiPatterns 修正精度`,
+        systematic_accuracy: `检查 FP32 累加、数据搬运/布局清零与掩码逻辑，参考 ragHints.antiPatterns 修正`,
+        memory_violation: `修复 UB 越界、未同步/竞态或非法搬运，确保 msSanitizer 零错误`,
+        perf_regression: `回退导致回归的改动并重新设计流水线/搬运策略`,
+        timeout: `检查死循环、异常同步等待或过重计算，优化后重试权威验证`,
+        audit_rejected: `移除禁用转发调用或引用标记，改用真实 ${kernelLanguage} 内核实现`,
+      };
+      [ragHints, ragRecorded] = await Promise.all([
+        this.buildVerifyRagHints({
+          failureClass,
+          queryText: `${failureClass} ${symptom} ${kernelLanguage} ${this.runtime.taskMeta.operatorName}`,
+          kernelLanguage,
+          ...(operatorCategory ? { operatorCategory } : {}),
+        }),
+        this.recordVerifyFailureAntiPattern({
+          candidateId,
+          branchId,
+          failureClass,
+          kernelLanguage,
+          ...(operatorCategory ? { operatorCategory } : {}),
+          agentId: member.agentId,
+          symptom,
+          attemptedChange: `候选 ${candidateId}（成员 ${member.agentId}，${kernelLanguage}）尝试：${
+            candidate.hypothesis ?? '未提供假设'
+          }`,
+          rootCause: truncateText(
+            `${symptom}${diagnosticText ? `；诊断：${diagnosticText}` : ''}`,
+            700,
+          ),
+          remediation: remediationByClass[failureClass],
+        }),
+      ]);
     }
     return {
       ok: verifyOk,
@@ -1160,6 +1950,9 @@ export class OperatorToolService implements OperatorToolProvider {
       specVersion,
       kernelLanguage,
       buildOk,
+      ...(failureClass ? { failureClass } : {}),
+      ...(ragHints ? { ragHints } : {}),
+      ...(ragRecorded ? { ragRecorded } : {}),
       accuracy: {
         passed: result.accuracy.passed,
         cases: result.accuracy.cases,
@@ -1199,6 +1992,7 @@ export class OperatorToolService implements OperatorToolProvider {
     const layout = this.runtime.layout;
     const { contract, summary } = await this.loadEffectiveContract();
     const specVersion = this.specVersionOf(summary);
+    const kernelLanguage = this.kernelLanguageOf(contract);
     const explicitCandidateId = nonEmptyString(args.candidateId);
     let candidate: MeshCandidateRecord | undefined;
     if (explicitCandidateId) {
@@ -1229,6 +2023,25 @@ export class OperatorToolService implements OperatorToolProvider {
         `ascend_profile rejected: candidate "${candidate.candidateId}" has not passed ascend_verify (verifyOk=false)`,
       );
     }
+    const lineage = this.resolveCandidateLineage(args, candidate, 'ascend_profile');
+    const fidelityTier = this.parseFidelityTier(
+      args.fidelityTier,
+      'ascend_profile',
+      candidate.fidelityTier ?? 'r2_full',
+    );
+    const bestLatencyBefore = this.store
+      .listCandidates({ specVersion })
+      .filter(
+        (entry) =>
+          entry.verifyOk && entry.antiCheatClean && entry.medianLatencyUs !== undefined,
+      )
+      .reduce<number | undefined>(
+        (best, entry) =>
+          best === undefined || entry.medianLatencyUs! < best
+            ? entry.medianLatencyUs!
+            : best,
+        undefined,
+      );
 
     const ownerMember = this.store.getMember(candidate.agentId);
     const workDir = ownerMember?.worktreePath ?? member.worktreePath;
@@ -1297,22 +2110,69 @@ export class OperatorToolService implements OperatorToolProvider {
     const medianLatencyUs = profileResult.profiling.medianLatencyUs;
     const speedupVsBase = profileResult.roofline.speedup;
     const ratioVsSealedRef = profileResult.paired?.ratio;
+    const primaryBottleneck = profileResult.profiling.primaryBottleneck;
     const updated = this.store.recordCandidate(
       {
         ...candidate,
+        ...lineage,
+        fidelityTier,
+        bottleneckType: primaryBottleneck,
         medianLatencyUs,
         speedupVsBase,
         ...(ratioVsSealedRef !== undefined ? { ratioVsSealedRef } : {}),
       },
       { emitEvent: false },
     );
+
+    const gainOverBestBefore =
+      bestLatencyBefore !== undefined && bestLatencyBefore > 0
+        ? (bestLatencyBefore - medianLatencyUs) / bestLatencyBefore
+        : undefined;
+    if (
+      bestLatencyBefore === undefined ||
+      (medianLatencyUs < bestLatencyBefore &&
+        gainOverBestBefore !== undefined &&
+        gainOverBestBefore + 1e-12 >= 0.03)
+    ) {
+      this.noteProgress(`profile_new_best:${updated.candidateId}`, member.agentId);
+    }
+
+    const significantSpeedup =
+      speedupVsBase >= 1.1 ||
+      (gainOverBestBefore !== undefined && gainOverBestBefore + 1e-12 >= 0.1);
+    let ragHints: ProfileRagHints | undefined;
+    let ragRecorded: RecordedRagInfo | undefined;
+    if (this.ragAvailable()) {
+      const [hints, recorded] = await Promise.all([
+        this.buildProfileRagHints({ bottleneck: primaryBottleneck, kernelLanguage, contract }),
+        significantSpeedup
+          ? this.recordRefactorForCandidate({
+              candidate: updated,
+              contract,
+              kernelLanguage,
+              trigger: 'profile_speedup',
+              reason: 'profile_speedup',
+              agentId: member.agentId,
+              bottleneck: primaryBottleneck,
+              speedupVsBase,
+              gainOpt: profileResult.roofline.gainOpt,
+              etaHw: profileResult.roofline.etaHw,
+            })
+          : Promise.resolve(undefined),
+      ]);
+      ragHints = hints;
+      ragRecorded = recorded;
+    }
     return {
       ok: true,
       candidateId: updated.candidateId,
       candidate: updated,
       medianLatencyUs,
       speedupVsBase,
+      bottleneckType: primaryBottleneck,
       ...(ratioVsSealedRef !== undefined ? { ratioVsSealedRef } : {}),
+      ...(ragHints ? { ragHints } : {}),
+      ...(ragRecorded ? { ragRecorded } : {}),
       ...(profileResult.paired ? { paired: profileResult.paired } : {}),
       ...(latestSealed ? { sealedRefGenId: latestSealed.genId } : {}),
       profiling: profileResult.profiling,
@@ -1463,6 +2323,7 @@ export class OperatorToolService implements OperatorToolProvider {
       `mte=${isa?.mte ?? 0}，scalar=${isa?.scalar ?? 0}，sync=${isa?.sync ?? 0}，` +
       `sourceLeakFree=${inspection?.sourceLeakFree ?? true}）。`;
     this.postSystemBoard(summaryText, '黑盒基线已封存');
+    this.noteProgress(`seal_baseline:${sealedRef.genId}`, member.agentId);
     return {
       ok: true,
       genId: sealedRef.genId,
@@ -1543,6 +2404,7 @@ export class OperatorToolService implements OperatorToolProvider {
     const dominantUnit =
       args.dominantUnit === 'cube' || args.dominantUnit === 'vector' ? args.dominantUnit : undefined;
     const bottleneckType = nonEmptyString(args.bottleneckType);
+    const kernelLanguage = nonEmptyString(args.kernelLanguage);
     const needsQueryText = kinds.some((kind) => kind !== 'hw_mechanisms');
     if (needsQueryText && queryText.trim().length === 0) {
       throw new MeshValidationError(
@@ -1566,6 +2428,7 @@ export class OperatorToolService implements OperatorToolProvider {
         ...(topK !== undefined ? { topK } : {}),
         ...(targetSoc ? { targetSoc } : {}),
         ...(cannVersion ? { cannVersion } : {}),
+        ...(kernelLanguage ? { kernelLanguage } : {}),
       });
     }
     if (requested.has('refactor_cases')) {
@@ -1583,6 +2446,7 @@ export class OperatorToolService implements OperatorToolProvider {
           : {}),
         ...(targetSoc ? { targetSoc } : {}),
         ...(cannVersion ? { cannVersion } : {}),
+        ...(kernelLanguage ? { kernelLanguage } : {}),
       });
     }
     if (requested.has('anti_patterns')) {
@@ -1601,6 +2465,7 @@ export class OperatorToolService implements OperatorToolProvider {
         ...(topK !== undefined ? { topK } : {}),
         ...(targetSoc ? { targetSoc } : {}),
         ...(cannVersion ? { cannVersion } : {}),
+        ...(kernelLanguage ? { kernelLanguage } : {}),
       });
     }
     if (requested.has('hw_mechanisms')) {
@@ -1642,6 +2507,685 @@ export class OperatorToolService implements OperatorToolProvider {
   }
 
   // -------------------------------------------------------------------------
+  // op_rag_record
+  // -------------------------------------------------------------------------
+
+  private normalizeRagRecordKind(
+    kind: unknown,
+    draft: Record<string, unknown>,
+  ): 'refactor_experience' | 'anti_pattern' {
+    const raw = nonEmptyString(kind)?.toLowerCase().replace(/-/g, '_');
+    if (!raw) {
+      if ('symptom' in draft || 'attemptedChange' in draft || 'rootCause' in draft) {
+        return 'anti_pattern';
+      }
+      return 'refactor_experience';
+    }
+    if (
+      ['refactor_experience', 'refactor_experiences', 'refactor', 'experience', 'refactor_case'].includes(
+        raw,
+      )
+    ) {
+      return 'refactor_experience';
+    }
+    if (['anti_pattern', 'anti_patterns', 'antipattern', 'antipatterns', 'anti'].includes(raw)) {
+      return 'anti_pattern';
+    }
+    throw new MeshValidationError(
+      `Invalid arguments for op_rag_record: unknown kind "${String(kind)}" (expected refactor_experience|anti_pattern)`,
+    );
+  }
+
+  private async ragRecord(
+    member: ProjectMember,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    const engine = this.runtime.ragEngine;
+    if (!engine) {
+      throw new MeshUnavailableError('RAG engine is not configured in the mesh operator runtime');
+    }
+    const rawDraft = isRecord(args.draft)
+      ? args.draft
+      : isRecord(args.experience)
+        ? args.experience
+        : isRecord(args.antiPattern)
+          ? args.antiPattern
+          : args;
+    const kind = this.normalizeRagRecordKind(args.kind, rawDraft);
+    const meta = this.runtime.taskMeta;
+    let contract: FrozenSpecContract | undefined;
+    try {
+      contract = (await this.loadEffectiveContract()).contract;
+    } catch {
+      contract = undefined;
+    }
+    const kernelLanguage =
+      nonEmptyString(rawDraft.kernelLanguage) ??
+      nonEmptyString(args.kernelLanguage) ??
+      this.kernelLanguageOf(contract);
+    const targetSoc =
+      nonEmptyString(rawDraft.targetSoc) ??
+      nonEmptyString(args.targetSoc) ??
+      this.targetSoc();
+    const cannVersion =
+      nonEmptyString(rawDraft.cannVersion) ??
+      nonEmptyString(args.cannVersion) ??
+      this.cannVersion();
+    const candidateId =
+      nonEmptyString(rawDraft.candidateId) ??
+      nonEmptyString(rawDraft.candidateRef) ??
+      nonEmptyString(args.candidateId) ??
+      nonEmptyString(args.candidateRef);
+    const candidate = candidateId ? this.store.getCandidate(candidateId) : undefined;
+    const taskId = nonEmptyString(rawDraft.taskId) ?? meta.taskId;
+    const operatorName =
+      nonEmptyString(rawDraft.operatorName) ?? nonEmptyString(args.operatorName) ?? meta.operatorName;
+    const operatorCategory =
+      nonEmptyString(rawDraft.operatorCategory) ??
+      nonEmptyString(args.operatorCategory) ??
+      contract?.operatorCategory;
+    const operationIdOverride =
+      nonEmptyString(args.operationId) ?? nonEmptyString(rawDraft.operationId);
+    const reason = nonEmptyString(args.reason) ?? 'manual_record';
+    const base: Record<string, unknown> = { ...rawDraft };
+    delete base.kind;
+    delete base.draft;
+    delete base.reason;
+    delete base.candidateId;
+    delete base.candidateRef;
+
+    if (kind === 'refactor_experience') {
+      const refactorAction =
+        nonEmptyString(base.refactorAction) ??
+        nonEmptyString(base.hypothesis) ??
+        nonEmptyString(base.notes) ??
+        nonEmptyString(base.title) ??
+        `优化 ${operatorName} 的 ${nonEmptyString(base.initialBottleneck) ?? candidate?.bottleneckType ?? 'balanced'} 瓶颈`;
+      const architectureSummary =
+        nonEmptyString(base.architectureSummary) ??
+        nonEmptyString(base.notes) ??
+        refactorAction;
+      const operationId =
+        operationIdOverride ??
+        (() => {
+          const core = [
+            taskId,
+            operatorName,
+            refactorAction,
+            nonEmptyString(base.inputShapeSummary) ?? '',
+            architectureSummary,
+            nonEmptyString(base.initialBottleneck) ?? '',
+            candidateId ?? '',
+          ].join('|');
+          return `mesh|manual|${this.store.projectId}|${kind}|${sha256Hex(core).slice(0, 16)}`;
+        })();
+      const payload: Record<string, unknown> = {
+        ...base,
+        taskId,
+        operatorName,
+        operatorCategory: operatorCategory ?? 'general',
+        inputShapeSummary:
+          nonEmptyString(base.inputShapeSummary) ??
+          (contract ? this.describeInputShapes(contract) : `${operatorName} input`),
+        initialBottleneck:
+          nonEmptyString(base.initialBottleneck) ?? candidate?.bottleneckType ?? 'balanced',
+        refactorAction,
+        architectureSummary,
+        kernelLanguage,
+        tags: mergeTagList(base.tags, ['manual', kernelLanguage]),
+        operationId,
+        ...(targetSoc ? { targetSoc } : {}),
+        ...(cannVersion ? { cannVersion } : {}),
+        ...(candidateId ? { candidateRef: candidateId } : {}),
+      };
+      if (engine.enabled === false || meta.config.enableRag === false) {
+        return {
+          ok: false,
+          recorded: false,
+          disabled: true,
+          kind,
+          collection: 'refactor_experiences',
+          operationId,
+          reason: 'rag_disabled',
+        };
+      }
+      if (!engine.recordRefactorExperience) {
+        throw new MeshUnavailableError('RAG engine does not support recordRefactorExperience');
+      }
+      const doc = await engine.recordRefactorExperience(payload as never);
+      const eventEmitted = this.recordRagEvent({
+        collection: 'refactor_experiences',
+        docId: doc.id,
+        title: doc.title,
+        reason,
+        agentId: member.agentId,
+        ...(candidateId ? { candidateId } : {}),
+      });
+      return {
+        ok: true,
+        recorded: true,
+        kind,
+        collection: 'refactor_experiences',
+        doc,
+        document: doc,
+        docId: doc.id,
+        title: doc.title,
+        operationId,
+        eventEmitted,
+        ...(candidateId ? { candidateId } : {}),
+      };
+    }
+
+    const symptom =
+      nonEmptyString(base.symptom) ??
+      nonEmptyString(base.title) ??
+      nonEmptyString(base.notes) ??
+      `实验失败/负优化（${operatorName}）`;
+    const attemptedChange =
+      nonEmptyString(base.attemptedChange) ??
+      nonEmptyString(base.hypothesis) ??
+      nonEmptyString(base.attempt) ??
+      symptom;
+    const rootCause =
+      nonEmptyString(base.rootCause) ??
+      nonEmptyString(base.notes) ??
+      nonEmptyString(base.hypothesis) ??
+      `未明确的失败根因：${symptom}`;
+    const branchId =
+      nonEmptyString(base.branchId) ??
+      candidate?.branchId ??
+      `mesh/${this.store.projectId}/${member.agentId}`;
+    const operationId =
+      operationIdOverride ??
+      (() => {
+        const core = [taskId, branchId, symptom, attemptedChange, rootCause, candidateId ?? ''].join('|');
+        return `mesh|manual|${this.store.projectId}|${kind}|${sha256Hex(core).slice(0, 16)}`;
+      })();
+    const payload: Record<string, unknown> = {
+      ...base,
+      taskId,
+      branchId,
+      symptom,
+      attemptedChange,
+      rootCause,
+      operatorName,
+      kernelLanguage,
+      tags: mergeTagList(base.tags, ['manual', kernelLanguage]),
+      operationId,
+      ...(operatorCategory ? { operatorCategory } : {}),
+      ...(nonEmptyString(base.bottleneckType) || candidate?.bottleneckType
+        ? { bottleneckType: nonEmptyString(base.bottleneckType) ?? candidate?.bottleneckType }
+        : {}),
+      ...(targetSoc ? { targetSoc } : {}),
+      ...(cannVersion ? { cannVersion } : {}),
+      ...(candidateId ? { candidateRef: candidateId } : {}),
+    };
+    if (engine.enabled === false || meta.config.enableRag === false) {
+      return {
+        ok: false,
+        recorded: false,
+        disabled: true,
+        kind,
+        collection: 'anti_patterns',
+        operationId,
+        reason: 'rag_disabled',
+      };
+    }
+    if (!engine.recordAntiPattern) {
+      throw new MeshUnavailableError('RAG engine does not support recordAntiPattern');
+    }
+    const doc = await engine.recordAntiPattern(payload as never);
+    const eventEmitted = this.recordRagEvent({
+      collection: 'anti_patterns',
+      docId: doc.id,
+      title: doc.title,
+      reason,
+      agentId: member.agentId,
+      ...(candidateId ? { candidateId } : {}),
+    });
+    return {
+      ok: true,
+      recorded: true,
+      kind,
+      collection: 'anti_patterns',
+      doc,
+      document: doc,
+      docId: doc.id,
+      title: doc.title,
+      operationId,
+      eventEmitted,
+      ...(candidateId ? { candidateId } : {}),
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // op_leaderboard
+  // -------------------------------------------------------------------------
+
+  private async leaderboard(
+    _member: ProjectMember,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    const requestedSpec = positiveInt(args.specVersion);
+    const latestSpec = this.store.getLatestSpecVersion();
+    const specVersion = requestedSpec ?? latestSpec?.version;
+    const list = this.store.listCandidates(
+      specVersion !== undefined ? { specVersion } : {},
+    );
+    const sorted = [...list].sort((a, b) => {
+      if (a.medianLatencyUs !== undefined && b.medianLatencyUs !== undefined) {
+        if (a.medianLatencyUs !== b.medianLatencyUs) {
+          return a.medianLatencyUs - b.medianLatencyUs;
+        }
+        return a.candidateId.localeCompare(b.candidateId);
+      }
+      if (a.medianLatencyUs !== undefined) return -1;
+      if (b.medianLatencyUs !== undefined) return 1;
+      return a.createdAt.localeCompare(b.createdAt) || a.candidateId.localeCompare(b.candidateId);
+    });
+    const withLineage = (candidate: MeshCandidateRecord) => ({
+      ...candidate,
+      lineage: {
+        ...(candidate.parentCandidateId ? { parentCandidateId: candidate.parentCandidateId } : {}),
+        ...(candidate.hypothesis ? { hypothesis: candidate.hypothesis } : {}),
+        ...(candidate.iterationLayer ? { iterationLayer: candidate.iterationLayer } : {}),
+      },
+    });
+    const leaderboard = sorted.map((candidate, index) => ({
+      rank: index + 1,
+      isBest: index === 0 && candidate.medianLatencyUs !== undefined,
+      ...withLineage(candidate),
+    }));
+    const deadEnds = list.filter((candidate) => candidate.statusTag === 'dead_end').map(withLineage);
+    const windowW =
+      positiveInt(args.stagnationWindowW) ??
+      positiveInt(args.windowW) ??
+      positiveInt(this.runtime.taskMeta.config.stagnationWindowW) ??
+      3;
+    const rawThreshold = args.minGainThreshold;
+    const minGainThreshold =
+      typeof rawThreshold === 'number' && Number.isFinite(rawThreshold) && rawThreshold >= 0
+        ? rawThreshold
+        : 0.03;
+    const stagnation = this.store.getStagnationSummary({
+      ...(specVersion !== undefined ? { specVersion } : {}),
+      windowW,
+      minGainThreshold,
+    });
+    const verifiedCount = list.filter(
+      (candidate) => candidate.verifyOk && candidate.antiCheatClean,
+    ).length;
+    return {
+      ok: true,
+      ...(specVersion !== undefined ? { specVersion } : {}),
+      leaderboard,
+      candidates: leaderboard,
+      falsified: deadEnds,
+      deadEnds,
+      stagnation,
+      counts: {
+        total: list.length,
+        verified: verifiedCount,
+        falsified: deadEnds.length,
+        deadEnd: deadEnds.length,
+      },
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // op_experiment_annotate
+  // -------------------------------------------------------------------------
+
+  private async experimentAnnotate(
+    member: ProjectMember,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    const candidateId =
+      nonEmptyString(args.candidateId) ?? nonEmptyString(args.candidate);
+    if (!candidateId) {
+      throw new MeshValidationError(
+        'Invalid arguments for op_experiment_annotate: non-empty candidateId is required',
+      );
+    }
+    const existing = this.store.getCandidate(candidateId);
+    if (!existing) {
+      throw new MeshValidationError(
+        `op_experiment_annotate rejected: candidate "${candidateId}" not found`,
+      );
+    }
+    const patch: MeshCandidatePatch = {};
+    if ('parentCandidateId' in args) {
+      const raw = args.parentCandidateId;
+      patch.parentCandidateId =
+        raw === null || raw === '' ? undefined : nonEmptyString(raw);
+    }
+    if ('hypothesis' in args) {
+      const raw = args.hypothesis;
+      patch.hypothesis = raw === null || raw === '' ? undefined : nonEmptyString(raw);
+    }
+    if ('iterationLayer' in args) {
+      const raw = args.iterationLayer;
+      patch.iterationLayer =
+        raw === null || raw === undefined || raw === ''
+          ? undefined
+          : this.parseIterationLayerValue(raw, 'op_experiment_annotate');
+    }
+    if ('statusTag' in args) {
+      const raw = args.statusTag;
+      if (raw === null || raw === undefined || raw === '') {
+        patch.statusTag = undefined;
+      } else {
+        const parsed = MeshCandidateStatusTagSchema.safeParse(raw);
+        if (!parsed.success) {
+          throw new MeshValidationError(
+            'Invalid arguments for op_experiment_annotate: statusTag must be one of active|promising|dead_end|delivered',
+          );
+        }
+        patch.statusTag = parsed.data;
+      }
+    }
+    if ('notes' in args) {
+      const raw = args.notes;
+      patch.notes = raw === null || raw === '' ? undefined : nonEmptyString(raw);
+    }
+    if (Object.keys(patch).length === 0) {
+      throw new MeshValidationError(
+        'Invalid arguments for op_experiment_annotate: provide at least one of parentCandidateId|hypothesis|iterationLayer|statusTag|notes',
+      );
+    }
+    const updated = this.store.updateCandidate(candidateId, patch);
+    let ragRecorded: RecordedRagInfo | undefined;
+    let ragDocument: unknown;
+    const deadEndReason = nonEmptyString(updated.notes) ?? nonEmptyString(updated.hypothesis);
+    if (
+      updated.statusTag === 'dead_end' &&
+      deadEndReason !== undefined &&
+      this.ragAvailable() &&
+      this.runtime.ragEngine?.recordAntiPattern
+    ) {
+      const operationId = `mesh|anti-deadend|${this.store.projectId}|${candidateId}`;
+      const targetSoc = this.targetSoc();
+      const cannVersion = this.cannVersion();
+      const hypothesisText = nonEmptyString(updated.hypothesis) ?? deadEndReason;
+      try {
+        const doc = await this.runtime.ragEngine.recordAntiPattern({
+          taskId: this.runtime.taskMeta.taskId,
+          branchId: updated.branchId,
+          ...(this.runtime.taskMeta.config.kernelLanguage
+            ? { kernelLanguage: updated.kernelLanguage }
+            : {}),
+          failureClass: 'perf_regression',
+          symptom: truncateText(`死路候选 ${candidateId}：${hypothesisText}`, 500),
+          attemptedChange: truncateText(hypothesisText, 600),
+          rootCause: truncateText(deadEndReason, 600),
+          remediation: truncateText(`避免重复死路方向：${deadEndReason}`, 500),
+          tags: mergeTagList(['mesh', 'auto', 'dead_end', 'experiment_annotate'], [
+            updated.kernelLanguage,
+          ]),
+          operatorName: this.runtime.taskMeta.operatorName,
+          operatorCategory: undefined,
+          ...(updated.bottleneckType ? { bottleneckType: updated.bottleneckType } : {}),
+          ...(targetSoc ? { targetSoc } : {}),
+          ...(cannVersion ? { cannVersion } : {}),
+          operationId,
+          originStage: 'stage2',
+          candidateRef: candidateId,
+        } as never);
+        ragDocument = doc;
+        const eventEmitted = this.recordRagEvent({
+          collection: 'anti_patterns',
+          docId: doc.id,
+          title: doc.title,
+          reason: 'dead_end',
+          agentId: member.agentId,
+          candidateId,
+        });
+        ragRecorded = {
+          collection: 'anti_patterns',
+          docId: doc.id,
+          title: doc.title,
+          operationId,
+          eventEmitted,
+        };
+      } catch {
+        ragRecorded = undefined;
+      }
+    }
+    return {
+      ok: true,
+      candidate: updated,
+      ...(ragRecorded ? { ragRecorded } : {}),
+      ...(ragDocument ? { ragDocument } : {}),
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // op_candidate_diff
+  // -------------------------------------------------------------------------
+
+  private summarizeCandidateForDiff(candidate: MeshCandidateRecord, includeLineage: boolean) {
+    return {
+      candidateId: candidate.candidateId,
+      agentId: candidate.agentId,
+      specVersion: candidate.specVersion,
+      kernelLanguage: candidate.kernelLanguage,
+      buildOk: candidate.buildOk,
+      verifyOk: candidate.verifyOk,
+      antiCheatClean: candidate.antiCheatClean,
+      ...(candidate.medianLatencyUs !== undefined
+        ? { medianLatencyUs: candidate.medianLatencyUs }
+        : {}),
+      ...(candidate.speedupVsBase !== undefined ? { speedupVsBase: candidate.speedupVsBase } : {}),
+      ...(candidate.ratioVsSealedRef !== undefined
+        ? { ratioVsSealedRef: candidate.ratioVsSealedRef }
+        : {}),
+      ...(candidate.bottleneckType ? { bottleneckType: candidate.bottleneckType } : {}),
+      ...(candidate.disasmVerdict ? { disasmVerdict: candidate.disasmVerdict } : {}),
+      ...(candidate.sealedGenId ? { sealedGenId: candidate.sealedGenId } : {}),
+      ...(includeLineage
+        ? {
+            fidelityTier: candidate.fidelityTier,
+            iterationLayer: candidate.iterationLayer,
+            statusTag: candidate.statusTag,
+            parentCandidateId: candidate.parentCandidateId,
+            hypothesis: candidate.hypothesis,
+          }
+        : {}),
+    };
+  }
+
+  private async buildSourceDiff(
+    candidateA: MeshCandidateRecord,
+    candidateB: MeshCandidateRecord,
+  ): Promise<{
+    included: boolean;
+    templateId: string;
+    files: Array<{
+      path: string;
+      change: 'added' | 'removed' | 'modified';
+      linesAdded: number;
+      linesRemoved: number;
+      excerpt: string;
+    }>;
+    summary: string;
+    truncated?: boolean;
+    reason?: string;
+  }> {
+    if (this.template.id === 'forgekernel-blackbox') {
+      return {
+        included: false,
+        templateId: this.template.id,
+        files: [],
+        summary: 'forgekernel-blackbox 隔离：仅返回指标与无源码反汇编画像对比，不返回源码 diff。',
+        reason: 'isolated_member_blackbox',
+      };
+    }
+    const memberA = this.store.getMember(candidateA.agentId);
+    const memberB = this.store.getMember(candidateB.agentId);
+    const worktreeA = memberA?.worktreePath;
+    const worktreeB = memberB?.worktreePath;
+    if (!worktreeA || !worktreeB) {
+      return {
+        included: true,
+        templateId: this.template.id,
+        files: [],
+        summary: '候选工作区路径不可用，未能生成源码 diff 摘要。',
+      };
+    }
+    const allA = await collectWorktreeTextFiles(worktreeA);
+    const allB = await collectWorktreeTextFiles(worktreeB);
+    const isCoreSource = (rel: string): boolean => {
+      const base = path.posix.basename(rel);
+      if (base === 'golden_reference.py' || base === 'test_cases.json') return false;
+      return SOURCE_DIFF_EXTENSIONS.has(path.posix.extname(rel).toLowerCase());
+    };
+    const paths = Array.from(new Set([...Object.keys(allA), ...Object.keys(allB)]))
+      .filter(isCoreSource)
+      .sort();
+    const files = [];
+    let truncated = false;
+    for (const rel of paths) {
+      const a = allA[rel];
+      const b = allB[rel];
+      if (a === b) continue;
+      if (files.length >= 12) {
+        truncated = true;
+        break;
+      }
+      files.push(summarizeSourceDiff(rel, a, b));
+    }
+    const added = files.filter((entry) => entry.change === 'added').length;
+    const removed = files.filter((entry) => entry.change === 'removed').length;
+    const modified = files.filter((entry) => entry.change === 'modified').length;
+    const summary =
+      files.length === 0
+        ? '两候选核心源码文件无差异。'
+        : `${files.length} 个核心源码文件有差异（新增 ${added} / 删除 ${removed} / 修改 ${modified}）${truncated ? '，已截断' : ''}。`;
+    return {
+      included: true,
+      templateId: this.template.id,
+      files,
+      summary,
+      ...(truncated ? { truncated: true } : {}),
+    };
+  }
+
+  private async candidateDiff(
+    _member: ProjectMember,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    const idA =
+      nonEmptyString(args.candidateA) ??
+      nonEmptyString(args.candidateIdA) ??
+      nonEmptyString(args.a) ??
+      nonEmptyString(args.baseCandidateId);
+    if (!idA) {
+      throw new MeshValidationError(
+        'Invalid arguments for op_candidate_diff: non-empty candidateA is required',
+      );
+    }
+    const candidateA = this.store.getCandidate(idA);
+    if (!candidateA) {
+      throw new MeshValidationError(
+        `op_candidate_diff rejected: candidate "${idA}" not found`,
+      );
+    }
+    const idB =
+      nonEmptyString(args.candidateB) ??
+      nonEmptyString(args.candidateIdB) ??
+      nonEmptyString(args.b) ??
+      nonEmptyString(args.targetCandidateId);
+    let candidateB: MeshCandidateRecord | undefined;
+    if (idB) {
+      candidateB = this.store.getCandidate(idB);
+      if (!candidateB) {
+        throw new MeshValidationError(
+          `op_candidate_diff rejected: candidate "${idB}" not found`,
+        );
+      }
+    } else {
+      const sameSpec = this.store
+        .listCandidates({ specVersion: candidateA.specVersion })
+        .filter((entry) => entry.candidateId !== candidateA.candidateId);
+      const best = this.store.getBestCandidate(candidateA.specVersion);
+      candidateB =
+        best && best.candidateId !== candidateA.candidateId
+          ? best
+          : [...sameSpec]
+              .filter((entry) => entry.medianLatencyUs !== undefined)
+              .sort(
+                (x, y) =>
+                  (x.medianLatencyUs ?? Number.POSITIVE_INFINITY) -
+                  (y.medianLatencyUs ?? Number.POSITIVE_INFINITY),
+              )[0] ?? sameSpec.at(-1);
+    }
+    if (!candidateB) {
+      throw new MeshValidationError(
+        'op_candidate_diff rejected: candidateB omitted but no other candidate is available as current best',
+      );
+    }
+    const latencyDeltaUs =
+      candidateA.medianLatencyUs !== undefined && candidateB.medianLatencyUs !== undefined
+        ? candidateB.medianLatencyUs - candidateA.medianLatencyUs
+        : undefined;
+    const speedupRatio =
+      candidateA.medianLatencyUs !== undefined &&
+      candidateB.medianLatencyUs !== undefined &&
+      candidateB.medianLatencyUs > 0
+        ? candidateA.medianLatencyUs / candidateB.medianLatencyUs
+        : undefined;
+    const bottleneck = {
+      a: candidateA.bottleneckType,
+      b: candidateB.bottleneckType,
+      candidateA: candidateA.bottleneckType,
+      candidateB: candidateB.bottleneckType,
+      changed: candidateA.bottleneckType !== candidateB.bottleneckType,
+    };
+    const disasmVerdict = {
+      a: candidateA.disasmVerdict,
+      b: candidateB.disasmVerdict,
+      candidateA: candidateA.disasmVerdict,
+      candidateB: candidateB.disasmVerdict,
+      changed: candidateA.disasmVerdict !== candidateB.disasmVerdict,
+    };
+    const blackbox = this.template.id === 'forgekernel-blackbox';
+    const isolated = blackbox && isIsolatedWorkerAgent(_member.agentId);
+    const includeLineage = !blackbox;
+    const sourceDiff = await this.buildSourceDiff(candidateA, candidateB);
+    const summaryA = this.summarizeCandidateForDiff(candidateA, includeLineage);
+    const summaryB = this.summarizeCandidateForDiff(candidateB, includeLineage);
+    const metrics = {
+      latencyDeltaUs,
+      speedupRatio,
+      bottleneck,
+      disasmVerdict,
+      medianLatencyUs: {
+        a: candidateA.medianLatencyUs,
+        b: candidateB.medianLatencyUs,
+      },
+      speedupVsBase: {
+        a: candidateA.speedupVsBase,
+        b: candidateB.speedupVsBase,
+      },
+    };
+    return {
+      ok: true,
+      candidateA: summaryA,
+      candidateB: summaryB,
+      a: summaryA,
+      b: summaryB,
+      latencyDeltaUs,
+      speedupRatio,
+      bottleneck,
+      disasmVerdict,
+      metrics,
+      diffScope: blackbox ? 'metrics_and_disasm_only' : 'metrics_disasm_source',
+      ...(blackbox ? { isolated } : {}),
+      sourceDiff,
+    };
+  }
+
+  // -------------------------------------------------------------------------
   // op_hw_kb_submit
   // -------------------------------------------------------------------------
 
@@ -1661,6 +3205,9 @@ export class OperatorToolService implements OperatorToolProvider {
         ? args.entry
         : args;
     const draft: Record<string, unknown> = { ...rawDraft };
+    if (draft.probeCommand === undefined && nonEmptyString(args.probeCommand)) {
+      draft.probeCommand = nonEmptyString(args.probeCommand);
+    }
     if (!isRecord(draft.provenance)) {
       draft.provenance = {
         derivedFrom: 'stage2',
@@ -1724,6 +3271,11 @@ export class OperatorToolService implements OperatorToolProvider {
         `op_deliver rejected: candidate "${candidate.candidateId}" has not passed authoritative verification (verifyOk=false)`,
       );
     }
+    if ((candidate.fidelityTier ?? 'r2_full') !== 'r2_full') {
+      throw new MeshValidationError(
+        `op_deliver rejected: candidate "${candidate.candidateId}" has fidelityTier=${candidate.fidelityTier} and is not deliverable; run ascend_verify with fidelityTier="r2_full" for full verification first`,
+      );
+    }
     if (!candidate.verificationEvidence) {
       throw new MeshValidationError(
         `op_deliver rejected: candidate "${candidate.candidateId}" is missing verificationEvidence`,
@@ -1773,10 +3325,13 @@ export class OperatorToolService implements OperatorToolProvider {
     }
 
     let correctnessStatus: CorrectnessMonitorStatus | undefined;
-    if (this.runtime.correctnessObserver) {
+    const correctnessObserver =
+      this.runtime.correctnessObserverForCandidate?.(candidate) ??
+      this.runtime.correctnessObserver;
+    if (correctnessObserver) {
       const monitor = new CorrectnessMonitor({
         taskDir: layout.taskDir,
-        observer: this.runtime.correctnessObserver,
+        observer: correctnessObserver,
       });
       correctnessStatus = await monitor.run(this.runtime.correctnessProfiles);
       if (correctnessStatus.verdict === 'Alarm') {
@@ -1790,6 +3345,18 @@ export class OperatorToolService implements OperatorToolProvider {
       }
     }
 
+    let finalCandidate: MeshCandidateRecord = candidate;
+    if (candidate.statusTag !== 'delivered') {
+      try {
+        finalCandidate = this.store.updateCandidate(
+          candidate.candidateId,
+          { statusTag: 'delivered' },
+          { emitEvent: false },
+        );
+      } catch {
+        finalCandidate = candidate;
+      }
+    }
     const kernelLanguage =
       contract.executionPlan?.language.id ?? meta.config.kernelLanguage ?? 'ascendc';
     const deliveredAt = this.nowIso();
@@ -1813,7 +3380,7 @@ export class OperatorToolService implements OperatorToolProvider {
       specVersionSummary: latestVersion,
       manifestSha256,
       candidateId: candidate.candidateId,
-      candidate,
+      candidate: finalCandidate,
       deliveredByAgentId: member.agentId,
       deliveredAt,
       evidenceGates: gateOutcome.additionalGates,
@@ -1857,6 +3424,21 @@ export class OperatorToolService implements OperatorToolProvider {
       `@user 交付完成：${contract.operatorName} 候选 ${candidate.candidateId}（规格 v${latestVersion.version}，${kernelLanguage}${latencyText}${speedupText}${ratioText}）已通过权威门禁并写入 delivery/。`,
       '权威交付完成',
     );
+    let ragRecorded: RecordedRagInfo | undefined;
+    if (this.ragAvailable()) {
+      ragRecorded = await this.recordRefactorForCandidate({
+        candidate: finalCandidate,
+        contract,
+        kernelLanguage,
+        trigger: 'deliver',
+        reason: 'delivery',
+        agentId: member.agentId,
+        bottleneck: finalCandidate.bottleneckType ?? 'balanced',
+        ...(finalCandidate.speedupVsBase !== undefined
+          ? { speedupVsBase: finalCandidate.speedupVsBase }
+          : {}),
+      });
+    }
     return {
       ok: true,
       delivered: true,
@@ -1868,8 +3450,9 @@ export class OperatorToolService implements OperatorToolProvider {
       deliveryDir: layout.deliveryDir,
       ...(exportedDir ? { exportedDir } : {}),
       files: deliveredFiles,
-      candidate,
+      candidate: finalCandidate,
       ...(correctnessStatus ? { correctness: correctnessStatus } : {}),
+      ...(ragRecorded ? { ragRecorded } : {}),
     };
   }
 }

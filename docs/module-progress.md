@@ -1,9 +1,9 @@
 # 实施进度（按模块）— 可扩展内核语言（TileLang 优先）+ 竞品基线
 
-> 最后更新：2026-12-22 10:26（每完成一个模块改动就追加「更新日志」并改状态，避免上下文丢失）
+> 最后更新：2026-12-22 11:42（每完成一个模块改动就追加「更新日志」并改状态，避免上下文丢失）
 > 协作约定见 `agents.md` 第四节：**每次跑完测试必须更新本文档**。
 > 方案来源：本仓库既有设计与阶段性评审记录（不复写本机绝对路径）
-> 工作范围：Phase M1 / M2 / M3 已全部完成并提交到 `main`（分支 `main`）
+> 工作范围：Phase M1 / M2 / M3 / M4 已全部完成并提交到 `main`（分支 `main`）
 
 ## 状态图例
 
@@ -35,6 +35,7 @@
 | 18 | MultiOps Agent Mesh Phase M2（权威算子门禁工具 + 双团队模板 + M1 复核收口） | ✅ | `packages/contracts/src/{mesh.ts,task.ts}`、`packages/workspace-manager/src/{mesh-store.ts,sealed-store.ts}`、`packages/agent-mesh/src/{operator-tools.ts,templates.ts,router.ts,mesh.ts,tools.ts,defaults.ts,types.ts,index.ts}`、`apps/daemon/src/{mesh-service.ts,rpc-protocol.ts,server.ts,cli.ts}`、`packages/stage3-verify/src/verify-runner.ts` | 把 Ascend C（`ascendc`）与 TileLang（`tilelang`）及 ForgeKernel 的权威工程门禁下沉为按角色授权的原生 MCP 工具（`op_spec_get/op_spec_freeze/op_init_workspace/ascend_build/ascend_verify/ascend_profile/op_seal_baseline/op_rag_query/op_hw_kb_submit/op_deliver`），新增 `standard-operator` 与 `forgekernel-blackbox` 双模板（黑盒隔离 + 动态招募继承 + 反作弊/交付扫描跳过宿主目录）；M1 复核 3 项收口（默认成员继承 `roleBindings` 的 `presetId/model/reasoningEffort`、`DynamicTaskHarnessRegistry.instantiateBinding` 实测动态 harness、`onAgentStreamEvent` 转发与静默回合 `@user` 代发兜底）；新增 `operator-gates.test.ts` 6 例、`mesh-rpc.test.ts` 扩至 8 例，全量 build/typecheck/test 全绿 |
 | 19 | MultiOps Agent Mesh Phase M3（Orca 式三栏工作台 UI + 新建弹窗接入 Mesh/语言/模板） | ✅ | `apps/daemon/src/{rpc-protocol.ts,server.ts}`、`apps/desktop/src/renderer/{App.tsx,styles.css}`、`apps/desktop/src/renderer/lib/{rpc-client.ts,mesh-workbench.ts,task-create-payload.ts}`、`apps/desktop/src/renderer/components/{CreateTaskModal.tsx,TaskSidebar.tsx,MeshWorkbench.tsx,MeshSpawnModal.tsx}`、`apps/desktop/test/{mesh-workbench.test.ts,tier2-ui.test.ts}` | `TaskSummarySchema` 补齐 `executionMode/meshTemplate/kernelLanguage`；`CreateTaskModal` 默认 `executionMode:'mesh'`，支持 `standard-operator`/`forgekernel-blackbox` 模板、`ascendc`/`tilelang` 内核语言与 4 成员角色绑定（同时保留 `workflow` 切换）；左侧栏集成项目列表 + `# 公共留言板` + 成员花名册 + `+ 添加成员` + 全局暂停/恢复；中间栏支持公共留言板（`@mention` 高亮、快捷 `@` 按钮、`@user` 待回复置顶卡、权威门禁消息徽章）与单成员详情（消息流/实时执行流切换 + 停止成员）；右侧栏展示项目概况、冻结规格版本、权威候选榜单与最快延迟；新增 `mesh-workbench.test.ts` 18 例、`tier2-ui.test.ts` 扩至 29 例，全量 70 files / 700 tests 全绿；缺口：真实浏览器手工联调与真实 harness/A5 端到端冒烟 |
 | 20 | 本地 Daemon 自动重启脚本（`npm run restart:daemon`） | ✅ | `scripts/restart-daemon.mjs`、`package.json`、`apps/daemon/test/restart-daemon.test.ts`、`AGENTS.md` | 探测占用目标端口（默认 4210）的进程并继承 MultiOps daemon 原始 `serve` 参数；非 MultiOps 进程报错拒绝误杀；Windows `taskkill /T /F` 兜底 `process.kill`、POSIX SIGTERM→SIGKILL 并等待端口释放（≤10s）；仓库根目录 detached 启动新构建、日志写入系统临时目录（不落工作区）；原生 `http.get` 直连校验 `/health` `ready` 与 `/` 的 `assets/index-*.js`，stdout 输出 JSON 摘要；`AGENTS.md` 新增第五节强制规范；新增 11 例单测；4210 已由旧 PID 8888 重启为新 PID 46996 并验证 Agent Mesh M1–M3 生效 |
+| 21 | MultiOps Agent Mesh Phase M4（策略 + RAG 自迭代闭环 + Desktop 可视化） | ✅ | `packages/contracts/src/{mesh.ts,rag.ts,task.ts}`、`packages/workspace-manager/src/mesh-store.ts`、`packages/rag-engine/src/{rag-engine.ts,hw-kb.ts,seeds/tilelang-specs.ts}`、`packages/agent-mesh/src/{operator-tools.ts,playbooks.ts,templates.ts,router.ts,tools.ts,mesh.ts,index.ts}`、`apps/daemon/src/{server.ts,mesh-service.ts,rpc-protocol.ts,cli.ts}`、`apps/desktop/src/renderer/{components/MeshWorkbench.tsx,lib/mesh-workbench.ts,lib/rpc-client.ts,styles.css}` | daemon `operatorRuntimeFactory` 真实接线独立只读硬件评审 harness（`stage3_verify→stage2_leader→coordinator`，无 reviewer 一律隔离）、受控 shell-free 探针执行器（static/mock/本地受限 `execFile`）与基于候选 `verificationEvidence` + 冻结用例的 `CorrectnessMonitor` 交付门禁（Alarm 阻断交付且不写报告）；RAG TileLang 知识补齐（8 static specs + 6 anti-patterns，总计 50/20）与 `kernelLanguage` 过滤/权重；verify 失败、profile 瓶颈主动诊断 `ragHints` 与自动/手动沉淀（`op_rag_record` / 自动 anti_pattern 与 refactor_experience，幂等 `operationId`，`gate.rag_recorded`，尊重 `enableRag` 与 `engine.enabled`）；结构化策略工具箱（`op_leaderboard` / `op_experiment_annotate` / `op_candidate_diff` / `op_rag_record`，总计 22 个 MCP 工具）、多保真 `r0_smoke|r1_fast|r2_full` 交付门禁、可插拔 `playbooks.ts` 与 `noteProgress` 按进展重置跳数；snapshot/Desktop 右栏自迭代状态条、候选 lineage/保真/死路标签与 RAG 经验沉淀列表；新增 `self-iteration-m4.test.ts` 12 例与 `tilelang-rag.test.ts` 3 例，全量 73 files / 727 tests 全绿 |
 
 ### Stage 2 Leader ↔ Student 直接通信与结构化产物（2026-12-18）
 
@@ -255,6 +256,53 @@
 - 真实 harness（claude-code / qoder / workbuddy）下 Mesh 完整闭环冒烟未跑（`operator-gates.test.ts` 使用 Mock toolchain 与 Mock harness）。
 - 旧 `workflow` 编排模式仍保留兼容；生命周期结束后 worktree 保留/回收策略待定。
 
+## MultiOps Agent Mesh（Phase M4，2026-12-22）
+
+### 目标与范围
+
+- 在 M1–M3（核心 Mesh / 权威门禁 / 三栏工作台）之上打通「策略 + RAG 自迭代闭环」：daemon 真实接线独立硬件评审、受控探针与交付前独立正确性监控；RAG 补齐 TileLang 知识并形成「失败诊断/瓶颈诊断 → 执行 → 自动沉淀 → 后续检索」双向飞轮；Mesh 增加策略工具箱、候选谱系/停滞诊断、多保真交付门禁、策略 Playbook 与按进展重置跳数；Desktop 右栏可视化自迭代状态、候选语义与 RAG 沉淀。
+
+### 4.1 daemon 真实接线补齐（`apps/daemon/src/server.ts`）
+
+- **独立只读 `hwLlmReviewer`**：`operatorRuntimeFactory` 注入 `createDaemonHwReviewer`；`resolveMeshReviewerHarness` 按 `stage3_verify → stage2_leader → coordinator` 解析，构造只读独立评审信封（`role:'stage3_verify'`、`permissionMode:'read_only'`、`readOnlyPaths:[layout.frozenDir]`、`workingDirectory: layout.taskDir`、静态简报 `You are an independent hardware mechanism reviewer. Return strict JSON only.`、30s `AbortController`），用 `buildHardwareMechanismReviewPrompt(entry)` 生成提示并以 `parseHardwareMechanismReviewOutput(result.outputText)` 严格 JSON 解析；无可用 reviewer harness 时返回 `{verdict:'quarantined', operatorAgnostic:false, zeroSourceLeak:false, evidenceSufficient:false, reason:'no independent reviewer harness is available'}`，绝不默认放行。
+- **受控 `hwProbeRunner`**：`createDaemonHwProbeRunner` 在无 `probeCommand` 时返回通过的静态探针（仍继续 lint + 独立 LLM 评审）；`mock`/`mock-probe` 命令走 mock 探针；真实命令超过 1024 字符、含 shell 元字符（`;&|<>` 等）或引号非法时直接 `passed:false`（`metrics.rejected:1`，不启动进程）；合法命令由 `splitProbeCommand` 做无 shell 引号分词后经 `execFile` 在 `layout.taskDir` 下执行（10s 超时、256KB 输出上限、`windowsHide`），返回 `{probeId, passed, command, metrics:{durationMs, exitCode}, logExcerpt, executedAt}`。
+- **真实 `CorrectnessMonitor` 交付门禁**：`createEvidenceCorrectnessObserver` 读取候选最新原始 `verificationEvidence`（含嵌套 `correctness/accuracy/sanitizer/profiles`）与冻结用例形状（`loadFrozenCaseShapes`），正常证据生成确定性 checksum（`Info`），发现 accuracy/sanitizer 失败、显式 `forceAlarm|alarm|failed:true`、NaN/Inf、常量输出、非确定性或形状失配则抛出 observer 错误，由 `CorrectnessMonitor` 形成 `Alarm`；`op_deliver` 在写 `verification_report.json`/交付目录之前执行监控，`verdict==='Alarm'` 时抛 `MeshValidationError` 拒绝交付（日志落 `stage2/correctness_monitor.jsonl`，不产生交付报告）。
+
+### 4.2 RAG 双向自迭代飞轮 + TileLang 知识补齐
+
+- **TileLang 内建种子**（`packages/rag-engine/src/seeds/tilelang-specs.ts`）：新增 8 条 TileLang 静态规范（`T.Kernel`、`T.alloc_shared`、`T.alloc_fragment`、`T.copy`、`T.gemm`、`T.Pipelined`、UB 预算/32B 对齐、尾块 mask、FP32 累加、禁止 `torch_npu`/`aclnn` 等）与 6 条 TileLang 反模式，统一 `tags:['tilelang', ...]` 与 `metadata.kernelLanguage:'tilelang'`；`initialize({seedDefaultSpecs:true})` 同时播种，静态规范总计 50、反模式总计 20，既有 Ascend C 种子不变。
+- **`kernelLanguage` 过滤/权重**（`packages/contracts/src/rag.ts`、`rag-engine.ts`）：`queryStaticSpecs` / `queryRefactorCases` / `queryAntiPatterns` 支持可选 `kernelLanguage`，按元数据过滤并加权，未传时保持原有无过滤行为；写回（`recordRefactorExperience` / `recordAntiPattern`）补齐 `kernelLanguage` 标签与元数据，按 `operationId` 幂等 upsert。
+- **主动诊断 `ragHints`**（`packages/agent-mesh/src/operator-tools.ts`）：`ascend_verify` 失败先归类 `failureClass`，按 `kernelLanguage/targetSoc/cannVersion` 查询 Top-3 `antiPatterns` 与 `staticSpecs`，返回 `{querySummary, failureClass, antiPatterns, staticSpecs}`；`ascend_profile` 按瓶颈查询 Top-3 `refactorCases` 与 `hwMechanisms`，返回 `{querySummary, bottleneck, refactorCases, hwMechanisms}`；查询异常 best-effort 不影响主流程，`ragEngine.enabled===false` 或 `enableRag===false` 时不返回 hints/不写回。
+- **自动/手动写回**：新增 `op_rag_record`（`kind:'refactor_experience'|'anti_pattern'`，自动填充 `taskId/kernelLanguage/targetSoc/cannVersion`，手写 operationId `mesh|manual|<projectId>|<collection>|<sha256(core)[:16]>`）；verify 失败自动写 anti-pattern（operationId `mesh|anti|<projectId>|<candidateId>|<failureClass>`，reason `verify_failure:<failureClass>`）；profile 显著提速（`speedupVsBase >= 1.1` 或相对既有最佳提升 ≥10%）自动写 refactor experience（`mesh|refactor|<projectId>|<candidateId>|profile_speedup`）；权威 `op_deliver` 成功自动写 refactor experience（`...|deliver`）；`op_experiment_annotate` 将 `dead_end` 且带 notes/hypothesis 的候选自动写 anti-pattern（`mesh|anti-deadend|<projectId>|<candidateId>`，failureClass `perf_regression`）；每次新写回发 `gate.rag_recorded` 事件（`{collection,docId,title,reason,agentId,candidateId?}`），写回前经 `ragAvailable()` 统一校验 `enableRag !== false && engine.enabled !== false`。
+- **降级兜底决策**：内置 `ASCEND_A5_HARDWARE_MECHANISMS` 的 `soc/cannVersion` 为 `Ascend950DT/9.3.0`，且 `mechanismMatchesQuery` 严格执行精确匹配；为让 `ascend_profile` 在测试/其他环境（如 `Ascend950DT_9582/8.5.0`）仍能返回硬件机理提示，`buildProfileRagHints` 采用逐级放宽查询（严格 soc+cann+symptom → 仅 symptom → 仅 topK），命中即停止，结果仍截断 Top-3。
+
+### 4.3 Mesh 结构化策略工具箱 + Playbook + 按进展重置跳数
+
+- **契约与存储**（`packages/contracts/src/mesh.ts`、`task.ts`、`packages/workspace-manager/src/mesh-store.ts`）：`MeshCandidateRecordSchema` 增加 `parentCandidateId?/hypothesis?/iterationLayer?/fidelityTier?/bottleneckType?/statusTag?/notes?`；新增 `MeshStagnationSummarySchema`、`MeshRecentRagEventSchema`；`MeshEventSchema` 增加 `gate.rag_recorded` 与 `router.progress_reset`；`MeshStore` 迁移新列并提供 `updateCandidate` / `getStagnationSummary` / `listRecentRagEvents` 等；`TaskConfigSchema` 增加 `enableRag`（默认 true）与 `stagnationWindowW`（默认 3）。
+- **新增策略工具**：`op_leaderboard`（全员只读：按延迟升序排行榜含 `rank/isBest/lineage`、`falsified/deadEnds`、实时 `stagnation` 与 counts）；`op_experiment_annotate`（更新谱系/状态/notes，空补丁与非法状态拒绝，`dead_end` 自动沉淀反模式）；`op_candidate_diff`（A/B 指标差值与标准算子核心源码 diff；`forgekernel-blackbox` 隔离成员 `diffScope:'metrics_and_disasm_only'`、`sourceDiff.included:false`、摘要省略 lineage 且不泄露源码/路径/假设）；`op_rag_record` 见 4.2。Mesh 工具总计 22 个（8 `team_*` + 14 算子工具）。
+- **多保真交付门禁**：`ascend_verify`/`ascend_profile` 接收可选 `fidelityTier`（默认 `r2_full`）并持久化谱系/假设/迭代层；非法值报 `fidelityTier must be one of r0_smoke|r1_fast|r2_full`；`op_deliver` 硬拒绝 `r0_smoke`/`r1_fast`，仅接受 `r2_full`；以既有候选重新 `r2_full` 验证时保留未覆写的谱系字段。
+- **停滞诊断算法**：`getStagnationSummary` 按创建顺序遍历已验证候选：未超过当前最佳 ≥3% 则 `roundsWithoutGain+1`，延迟 ≤ 当前最佳则刷新最佳；`stagnated = roundsWithoutGain >= windowW`；`recommendedAction` 依次为 `explore_initial`（无候选）→ `continue_tune`（未停滞）→ `seal_and_promote`（已停滞且最佳已封存/交付）→ `outer_loop_refactor`（其余停滞）。
+- **策略 Playbook**（`packages/agent-mesh/src/playbooks.ts`）：`buildStrategyPlaybook` 按模板（standard/blackbox）、角色（Coordinator/Verifier/Spec/Coder/Member）与内核语言（Ascend C/TileLang）生成 `## 自迭代策略 Playbook`，`ProjectAgentMesh` 追加到成员静态简报（模板简报之后），覆盖工具用法、多保真、跨分支迁移/黑盒对比、TileLang 约束等。
+- **按进展重置跳数**（`packages/agent-mesh/src/router.ts`）：`ReactiveAgentRouter.noteProgress(reason, agentId?)` 支持全局（下一次唤醒一次性消费）或按成员的重置，下一次唤醒 `outboundHop` 从 1 重新计数并发出 `router.progress_reset`；自动触发点包括 `op_spec_freeze`（`spec_freeze:v<version>`）、`ascend_verify` 首个有效候选（`verify_first_valid:<candidateId>`）、`ascend_profile` 刷新当前最佳延迟（提升 ≥3% 或首个最佳，`profile_new_best:<candidateId>`）、`op_seal_baseline`（`seal_baseline:<genId>`）；无进展闲聊仍受 `maxAutoHops` 熔断（`router.hop_limit_reached` + `@user` 系统告警）。
+
+### 4.4 Daemon Snapshot 投影与 Desktop Mesh 工作台可视化
+
+- `MeshSnapshotResultSchema` / `ProjectAgentMesh.snapshot()` 增加可选 `stagnation` 与 `recentRagEvents`；daemon `mesh.snapshot` 投影同步透出。
+- Desktop `lib/mesh-workbench.ts` 的 `applyMeshEvent` 新增 `gate.rag_recorded` 增量追加（按 `eventSeq` 去重排序，不整包替换 snapshot，保留既有 `gate.verified`/`gate.sealed` 等字段）。
+- `MeshWorkbench.tsx` 右栏新增自迭代状态条（连续无进展轮数/停滞状态/推荐动作中文标签 `探索初始候选|继续调优|外层循环重构|封存并推进交付`）；候选卡片展示 `iterationLayer`、`fidelityTier`、父候选谱系、`hypothesis`、`bottleneckType`、`dead_end`/`promising`/`delivered` 标签；新增紧凑「RAG 经验沉淀」列表（反模式/重构经验、来源成员、候选与原因）。
+
+### 测试与决策
+
+- 新增 `packages/agent-mesh/test/self-iteration-m4.test.ts` 12 例（含真 SQLite、真 seeded RAG、Mock toolchain/harness 与真 daemon 接线）：verify failure RAG hints + 两类失败的自动 anti-pattern 幂等与 `recentRagEvents`；profile hints（含 hwMechanisms 3 条）+ `OPT: DOUBLE_BUFFER` 显著提速自动 refactor + replay 幂等 + deliver 自动 refactor 与事件去重；手动 `op_rag_record` 元数据自动填充/幂等 + `enableRag:false` 与 `engine.enabled:false` 禁用；排行榜/停滞窗口 `continue_tune→outer_loop_refactor→seal_and_promote`、`dead_end` 自动反模式与封存；standard 源码 diff 与 blackbox 无源码隔离（无秘密 token/路径/假设泄漏）；multi-fidelity r0/r1 拒绝交付、非法 tier 校验、r2_full 升级保留谱系；router 自动 progress_reset（freeze/verify-first/profile-best/seal）、maxAutoHops 闲聊熔断、agent-specific 与 global one-shot 重置；TileLang Playbook 追加到静态简报；daemon 独立只读 reviewer 信封/无探针/ mock 探针/ shell 注入拒绝/无 reviewer 隔离；CorrectnessMonitor Info 交付报告/日志与 Alarm 阻断交付且无报告。
+- 新增 `packages/rag-engine/test/tilelang-rag.test.ts` 3 例：TileLang 种子与 metadata 校验、`kernelLanguage` 过滤/未传不过滤、refactor/anti 写回幂等与跨语言过滤；更新 `rag-engine.test.ts`（17 例，种子总数断言）、`mesh-rpc.test.ts`（8 例，22 工具与新增动作）、`mesh-workbench.test.ts`（19 例，新增 `gate.rag_recorded` 投影/RAG 展示）、`tier2-ui.test.ts`（29 例，右栏自迭代展示断言）。
+- 决策记录：① 探针执行严格 shell-free，`execFile` + 引号分词 + 超时/输出上限 + 元字符拒绝，不调用 shell；② 无 reviewer harness 一律 `quarantined`，不能降级为同进程默认通过；③ 正确性监控以候选原始 `verificationEvidence` 为唯一证据源，observer 错误映射为 Alarm 并阻断交付；④ `fidelityTier` 默认 `r2_full` 避免破坏既有调用，重验证未传谱系字段时保留旧值；⑤ RAG hints/写回统一走 `ragAvailable()`，关闭引擎或任务 `enableRag:false` 均无副作用；⑥ hardware mechanisms 采用逐级放宽查询以兼容精确匹配语义；⑦ Desktop 事件增量按 `eventSeq` 去重追加，避免依赖完整 snapshot 覆盖。
+
+### 已知缺口 / 下一步（M4 后）
+
+- 真实 harness（claude-code/qoder/workbuddy）与昇腾 A5 真机端到端冒烟仍未跑（本轮以 Mock toolchain/harness + 真 SQLite / 真 seeded RAG 覆盖）。
+- 真实浏览器手工联调右侧自迭代状态条、RAG 经验沉淀列表与新策略工具交互尚未做（由纯逻辑/组件源码断言 + 构建覆盖）。
+- 旧 `workflow` 编排模式继续保留兼容；生命周期结束后的 worktree 回收策略仍待定。
+
 ## 本轮（2026-12-16）已完成的具体改动
 
 1. `mock-runner.ts`
@@ -362,6 +410,13 @@
 
 ## 验证记录
 
+- 2026-12-22 11:42 — **MultiOps Agent Mesh Phase M4 全量验证通过**：
+  - 定向：`npx vitest run packages/agent-mesh/test/self-iteration-m4.test.ts` ✅ **12/12**（全量中 15.39s：verify failure ragHints/anti_pattern 幂等、profile hints/refactor 写回与 deliver 幂等、手动 `op_rag_record` 与禁用开关、leaderboard/annotate/stagnation/seal、standard/blackbox candidate diff、multi-fidelity、router progress reset/fuse、playbook、daemon hw reviewer/probe、CorrectnessMonitor Info/Alarm）；`packages/rag-engine/test/tilelang-rag.test.ts` ✅ **3/3**（全量中 0.39s）。
+  - `npm run typecheck` ✅（`tsc -b` + desktop main/renderer 零报错）；`npm run build` ✅（`tsc -b` + desktop main + vite renderer，`assets/index-BPjOE9-K.js` 486.54 kB、`assets/index-fkKI_8HZ.css` 75.72 kB）。
+  - `npm test` 首次 4 worker 并行：73 files / 727 tests 中 725 通过、2 例 `apps/daemon/test/daemon.test.ts` 20s WS 通知超时（anomaly_alert 与 `task.fs/stage2.fileDiff`，同文件相邻用例耗时亦逼近 20s）；单跑 `npx vitest run apps/daemon/test/daemon.test.ts` ✅ **17/17**（84.20s）；随后 `npm test -- --maxWorkers=3` ✅ **73 files / 727 tests 全部通过**（288.13s，零失败/零超时；较 M3 70 files / 700 tests +3 files / +27 tests，含重启脚本 11 例、M4 新增 15 例、desktop mesh-workbench +1 例）。
+  - `npm run restart:daemon` ✅：`oldPid: 46996 → newPid: 3144`，继承 args `["apps/daemon/dist/cli.js","serve","--port","4210"]`；`GET /health` ✅ `ok:true, status:"ready", toolchainMode:"ssh-cann"`；`GET /` 返回 `assets/index-BPjOE9-K.js` 与 `assets/index-fkKI_8HZ.css`，新 JS 资源 HTTP 200（与最新构建一致）；日志写入系统临时目录 `multiops-daemon-4210.log`（不落工作区）。
+  - `git diff --check` ✅（仅既有 LF/CRLF 提示，无空白错误）；敏感信息扫描（diff、新增文件与本文档）✅ 零命中（无工号、内网 IP、本机绝对路径）。
+
 - 2026-12-22 10:26 — **本地 Daemon 自动重启脚本落地 + 4210 实测重启成功**：
   - 定向：`npx vitest run apps/daemon/test/restart-daemon.test.ts apps/daemon/test/mesh-rpc.test.ts` ✅ **2 files / 19 tests**（新增 `restart-daemon.test.ts` 11 例：Windows/POSIX 命令行识别与引号/空格路径、demo/ssh-cann 参数原样继承、vite/其他 node 进程拒绝、`--port` 补齐/保留/改写、根页面 `assets/index-*.js` 提取；`mesh-rpc.test.ts` 8/8 回归通过）。
   - `npm run build` ✅（`index-_9D38fgM.js` 482.68 kB、`index-aFv3xlvx.css` 73.03 kB）；`npm run typecheck` ✅。
@@ -459,6 +514,7 @@
 
 ## 下一步（建议顺序）
 
+- **MultiOps Agent Mesh Phase M4 已完成并全量验证**（策略 + RAG 自迭代闭环 + Desktop 可视化）：真实 harness / 昇腾 A5 端到端冒烟与真实浏览器手工联调右侧自迭代/RAG 面板仍待安排；后续可在真机上复核硬件机理逐级放宽查询与受控本地探针策略。
 0. **Stage 2 协作 v2 阶段 3 执行链 + 控制面（RPC/事件/Desktop Inbox 写入口）均已完成**：执行链在 2026-12-18 16:51 切到 v2（plan-before-execute、durable 汇报、幂等 ack、重启重放、提交失败显式 `unknown` 栅栏），2026-12-18 20:51 接上 question / 人工闸门 / 持久 steer，2026-12-21 15:47 补齐 daemon 四个控制面 RPC、`event.collaboration` 的 `gate`/`dispatch` 投影、实时 `pendingAssistance` 协助桥接与 Desktop Inbox 待办操作入口。剩余待办：① 真实 Electron/daemon（Node/Electron >= 22.13）`node:sqlite` capability 冒烟（旧运行时继续走 v1 邮箱）；② 为 live `assistanceResolved:true` 补一条端到端用例（真实策略等待 `requestHumanAssistance` 时 RPC 决议唤醒）；③ v1 历史 artifact 元数据投影到 `collab_artifacts`；④ 真实浏览器手工点击 Inbox 待办（问题回答/闸门决议/steering）。`messageToSubagent` 不广播已作为决策记录（保持精确分支寻址）。
 1. **真机 TileLang 冒烟（需授权）**：按上面命令模板起 daemon（device 4）→ `task.create` 带
    `kernelLanguage: 'tilelang'` → Stage1 冻结应写 1.1 计划 → Stage2 生成 `.py` → Stage3 计划感知证据门。
@@ -470,6 +526,7 @@
 
 ## 更新日志
 
+- 2026-12-22 11:42 — **完成 MultiOps Agent Mesh Phase M4（策略 + RAG 自迭代闭环 + Desktop 可视化）并全量验证通过（提交 `main`，不 push）**：新增 `packages/agent-mesh/src/playbooks.ts`、`packages/rag-engine/src/seeds/tilelang-specs.ts`、`packages/agent-mesh/test/self-iteration-m4.test.ts`（12 例）与 `packages/rag-engine/test/tilelang-rag.test.ts`（3 例），扩展 contracts（候选谱系/停滞摘要/RAG 最近事件/新事件）、workspace-manager（store 迁移/updateCandidate/getStagnationSummary/listRecentRagEvents）、rag-engine（8 TileLang static specs + 6 anti-patterns、`kernelLanguage` 过滤/权重、幂等写回）、agent-mesh（`op_leaderboard`/`op_experiment_annotate`/`op_candidate_diff`/`op_rag_record`、verify/profile 主动 `ragHints` 与自动写回、多保真 `fidelityTier` 交付门禁、`noteProgress` 按进展重置跳数与 `router.progress_reset`、Playbook 追加成员简报）、daemon（`createDaemonHwReviewer` 独立只读评审、`createDaemonHwProbeRunner` shell-free 受控探针、`createEvidenceCorrectnessObserver` + `CorrectnessMonitor` 交付门禁）与 desktop（snapshot `stagnation/recentRagEvents`、`gate.rag_recorded` 增量投影、右栏自迭代状态条/候选谱系标签/RAG 经验沉淀列表）。关键决策：探针严格 `execFile` 无 shell 并拒绝元字符/超长命令；无 reviewer 一律 `quarantined`；observer 错误/Alarm 阻断 `op_deliver` 且不写报告；`ragAvailable()` 统一尊重 `enableRag` 与 `engine.enabled`；hardware mechanisms hints 采用逐级放宽查询兜底。验证：`npm run typecheck` ✅、`npm run build` ✅（`index-BPjOE9-K.js` / `index-fkKI_8HZ.css`）、`npm test -- --maxWorkers=3` ✅ **73 files / 727 tests 全部通过**（首次 4 worker 并行 2 例 daemon E2E 20s 超时，单跑 `daemon.test.ts` 17/17 通过后 3-worker 全量零失败）、`npm run restart:daemon` ✅（PID 46996→3144，4210 `/health` ready，`/` 返回最新 `index-BPjOE9-K.js` HTTP 200）、`git diff --check` ✅、敏感信息扫描 ✅ 零命中。下一步：真实 harness/A5 端到端冒烟、真实浏览器手工联调自迭代/RAG 面板。
 - 2026-12-22 10:26 — **新增本地 Daemon 自动重启脚本并完成 4210 在线重启**：新增 `scripts/restart-daemon.mjs`（ESM，可导出纯函数、仅主模块触发重启）与 `package.json` 的 `restart:daemon` 脚本：探测占用目标端口的进程，仅当命令行是 MultiOps daemon（`apps/daemon/dist/cli.js`，兼容 `/`、`\` 与引号/空格路径）时继承 `serve` 起的原始参数（如 `serve --port 4210`、`serve --demo --toolchain mock --port 4210`、`serve --toolchain ssh-cann --npu-devices 4 --port 4210`），否则报明确错误拒绝误杀；Windows 用 `taskkill /PID <pid> /T /F` 兜底 `process.kill`、POSIX 用 SIGTERM 超时再 SIGKILL，轮询等待端口释放（上限 10s）；在仓库根目录 detached 启动新构建（日志写入 `os.tmpdir()/multiops-daemon-<port>.log`，不写入工作区）；用原生 `http.get` 直连校验 `/health`（`ok && ready`，天然绕过代理环境变量）与 `/` 的 `assets/index-*.js`，stdout 输出 `{oldPid,newPid,port,args,health,indexAsset,logFile}` JSON 摘要。新增 `apps/daemon/test/restart-daemon.test.ts` 11 例；`AGENTS.md` 在 Qoder CLI 职责中补充强制重启义务并新增「五、本地服务自动重启（强制）」：涉及 `apps/daemon`、`apps/desktop` 或 `packages/*` 且执行 `npm run build` 后必须主动 `npm run restart:daemon` 并确认 `/health` `ready` 与 `/` 已服务最新产物后再回报 `worker_done`，不得要求用户手动重启（纯文档修改可跳过）。决策：脚本零敏感信息硬编码；占用端口的非 MultiOps 进程一律报错退出而非强杀；显式 `-- <args...>` 优先生效。实测 `npm run build` ✅、`npm run typecheck` ✅、定向 vitest ✅ 2 files / 19 tests，`npm run restart:daemon` 将 4210 旧 PID 8888 无缝重启为新 PID 46996（保留 `serve --port 4210` 与 `toolchainMode:"ssh-cann"`），新进程已服务 `index-_9D38fgM.js`，`system.info` 返回 `ascendc/tilelang`、`collaboration` v2 能力与 `task.list.executionMode`，`mesh.*` RPC 已注册。下一步：后续每次构建后按新规范自动重启；真实浏览器 Mesh 工作台手工联调仍在待办。
 - 2026-12-21 19:14 — **Phase M3 完成并提交 `main`（Agent Mesh M1+M2+M3 全部就绪）**：Qoder CLI 完成全部 13 个前后端改动文件与单测后触发订阅额度上限，主窗口接手完成全量验收、进度文档刷新、提交与推送。改动涵盖：`TaskSummarySchema` 与 `server.ts` 补齐 `executionMode/meshTemplate/kernelLanguage`；`rpc-client.ts` 接入 7 个 `mesh.*` RPC 与 `event.mesh` 通知；`CreateTaskModal.tsx` 与 `task-create-payload.ts` 默认创建 `executionMode:'mesh'` 项目，新增团队模板（标准团队 / ForgeKernel 黑盒）、内核语言（Ascend C / TileLang，读 `system.info.kernelLanguages`）及 4 成员角色配置（同时保留旧 `workflow` 模式切换）；新增 `lib/mesh-workbench.ts`、`components/MeshWorkbench.tsx`、`components/MeshSpawnModal.tsx` 并改造 `TaskSidebar.tsx` / `App.tsx` / `styles.css`，落地 Orca 式三栏工作台（左侧项目列表 + `# 公共留言板` + 实时成员花名册 + `+ 添加成员` + 全局暂停/恢复；中间公共留言板/单成员消息流与实时执行流、`@mention` 高亮、`@user` 待回复置顶卡片、权威门禁徽章；右侧项目状态、冻结规格版本、权威候选榜单与最快延迟）。验证：`npm run typecheck` ✅、`npm run build` ✅、定向 63/63 ✅、全量 `npm test` ✅ **70 files / 700 tests 全部通过**、`git diff --check` ✅、敏感信息零命中。下一步：重启本机 daemon 在浏览器实测新建 Mesh 项目，并推进真实 harness / 昇腾 A5 端到端冒烟。
 

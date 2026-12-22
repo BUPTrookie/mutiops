@@ -38,6 +38,7 @@ export interface DaemonMeshServiceOptions {
     meta: TaskMeta;
     layout: TaskWorkspaceLayout;
     template: ResolvedMeshTemplate;
+    store: MeshStore;
   }) => OperatorRuntimeOptions | undefined;
   resolveMemberHarness?: (input: {
     projectId: string;
@@ -283,6 +284,7 @@ export class DaemonMeshService {
         meta,
         layout,
         template,
+        store,
       });
       if (meta.config.executionMode === 'mesh' && store.listMembers().length === 0) {
         const defaultMembers = createDefaultMeshMembers({

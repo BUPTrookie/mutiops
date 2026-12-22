@@ -36,7 +36,9 @@ const STANDARD_BRIEF_SECTION = [
   '- 契约：`op_spec_get` 查看最新冻结契约摘要（全员可用）；具备 canFreezeSpec 的成员用 `op_spec_freeze` 冻结/升级规格（v1 → v2 自动归档旧版）。',
   '- 实现：`op_init_workspace` 初始化算子脚手架（coder/coordinator），`ascend_build` 构建，`ascend_verify` 跑反作弊扫描 + 双精度黄金验证 + msSanitizer（按计划豁免）并记录候选，`ascend_profile` 跑计时/Roofline/可选封存基线对比。',
   '- 交付：具备 canDeliver 的成员调用 `op_deliver` 执行最终门禁（必须命中最新冻结 Spec 版本、verifyOk 与 antiCheatClean 均为 true 且验证证据链通过）。',
-  '- 参考与沉淀：`op_rag_query` 查询静态规范/重构案例/反模式/硬件机理；coordinator/verifier/coder 可用 `op_hw_kb_submit` 提交硬件机理 draft。',
+  '- 参考与沉淀：`op_rag_query` 查询静态规范/重构案例/反模式/硬件机理；`op_rag_record` 显式沉淀重构经验或反模式（也可由验证失败/显著提速/交付自动沉淀）；coordinator/verifier/coder 可用 `op_hw_kb_submit` 提交硬件机理 draft。',
+  '- 策略闭环：`op_leaderboard` 查看延迟排行/lineage/dead_end/停滞诊断，`op_experiment_annotate` 标注假设与死路，`op_candidate_diff` 对比候选指标与（standard 模板下）核心源码 diff；验证失败/瓶颈分析返回的 `ragHints` 给出对症 RAG 提示。',
+  '- 多保真：`ascend_verify` / `ascend_profile` 支持 `fidelityTier=r0_smoke|r1_fast|r2_full`（默认 r2_full）；`op_deliver` 仅接受 `r2_full` 候选。',
 ].join('\n');
 
 const FORGEKERNEL_BRIEF_SECTION = [
@@ -45,7 +47,8 @@ const FORGEKERNEL_BRIEF_SECTION = [
   '- 先做 M0 架构设计与切分（Cube/Vector/MTE 流水、tiling、同步），再编码并依次用 `ascend_build` / `ascend_verify` / `ascend_profile` 获取权威证据。',
   '- 禁止任何形式的源码转发或引用标记（golden_reference、sealed、ref_bin、closed_ref 等），反作弊扫描命中将直接拒判并播报。',
   '- 跨代基线：coordinator/verifier 用 `op_seal_baseline` 封存已验证候选（输出黑盒 SealedRef 与去源码指令画像），后续候选通过 `ascend_profile` 的 `compareSealed` 对比 ratioVsSealedRef。',
-  '- 最终交付前请确认候选属于最新冻结 Spec 版本并通过权威验证，再由具备 canDeliver 的成员调用 `op_deliver`。',
+  '- 最终交付前请确认候选属于最新冻结 Spec 版本、`fidelityTier=r2_full` 并通过权威验证，再由具备 canDeliver 的成员调用 `op_deliver`。',
+  '- 黑盒策略闭环：`op_leaderboard` 读取停滞诊断，`op_experiment_annotate` 标注 lineage 与 dead_end（自动沉淀 anti_pattern），`op_candidate_diff` 仅返回指标与无源码反汇编画像，严禁向隔离成员暴露任何源码；`ragHints` 提供对症反模式/静态规范/重构经验。',
 ].join('\n');
 
 /**

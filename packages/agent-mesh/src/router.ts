@@ -29,6 +29,8 @@ export interface ReactiveAgentRouterOptions {
   ) => void;
   /** Extra static brief section (e.g. team template guidance). */
   briefSection?: string;
+  /** Dynamic brief builder (preferred over briefSection when provided). */
+  briefBuilder?: (member: ProjectMember) => string;
 }
 
 interface RunningWakeup {
@@ -131,12 +133,15 @@ export class ReactiveAgentRouter {
   private readonly idFactory: (prefix: string) => string;
   private readonly onAgentStreamEvent?: ReactiveAgentRouterOptions['onAgentStreamEvent'];
   private readonly briefSection?: string;
+  private readonly briefBuilder?: (member: ProjectMember) => string;
 
   private readonly running = new Map<string, RunningWakeup>();
   private readonly pending = new Map<string, PendingEntry>();
   private readonly order: string[] = [];
   private readonly hopContext = new Map<string, number>();
   private readonly fuseMessageIds = new Set<string>();
+  private readonly pendingProgressResetAgents = new Set<string>();
+  private globalProgressReset = false;
   private readonly idleWaiters: Array<() => void> = [];
   private disposed = false;
 
@@ -148,6 +153,37 @@ export class ReactiveAgentRouter {
     this.idFactory = options.idFactory ?? ((prefix) => `${prefix}-${crypto.randomUUID()}`);
     this.onAgentStreamEvent = options.onAgentStreamEvent;
     this.briefSection = options.briefSection;
+    this.briefBuilder = options.briefBuilder;
+  }
+
+  /**
+   * Record substantive progress (verified candidate, profile gain, spec freeze, sealing, ...).
+   * The next hop for the agent (or globally when agentId is omitted) restarts from 1 and the
+   * one-shot reset also bypasses the hop fuse; idle chatter without progress still fuses.
+   */
+  noteProgress(reason: string, agentId?: string): void {
+    if (this.disposed) return;
+    const normalizedReason = reason.trim().length > 0 ? reason.trim() : 'progress';
+    if (agentId) {
+      this.pendingProgressResetAgents.add(agentId);
+      if (this.hopContext.has(agentId)) {
+        this.hopContext.set(agentId, 1);
+      }
+    } else {
+      this.globalProgressReset = true;
+      for (const id of this.running.keys()) {
+        if (this.hopContext.has(id)) this.hopContext.set(id, 1);
+      }
+    }
+    try {
+      this.store.appendEvent({
+        kind: 'router.progress_reset',
+        reason: normalizedReason,
+        ...(agentId ? { agentId } : {}),
+      });
+    } catch {
+      // Progress accounting is best-effort; never fail the calling tool.
+    }
   }
 
   /** Mark the currently running turn as having produced an explicit team reply. */
@@ -183,7 +219,9 @@ export class ReactiveAgentRouter {
       return;
     }
     const isAgentOrigin = message.fromAgentId !== 'user' && message.fromAgentId !== 'system';
-    if (isAgentOrigin && message.hopCount >= config.maxAutoHops) {
+    const progressBypass =
+      this.globalProgressReset || this.pendingProgressResetAgents.has(message.fromAgentId);
+    if (isAgentOrigin && message.hopCount >= config.maxAutoHops && !progressBypass) {
       this.triggerHopLimit(message.messageId, message.fromAgentId, targets, message.hopCount);
       this.maybeResolveIdle();
       return;
@@ -305,7 +343,19 @@ export class ReactiveAgentRouter {
       (max, message) => Math.max(max, message.hopCount),
       0,
     );
-    if (!hasHumanMessage && agentMessages.length > 0 && maxIncomingHop >= config.maxAutoHops) {
+    const member = this.store.getMember(agentId);
+    if (!member || member.state === 'paused' || member.state === 'stopped') return;
+
+    const agentProgressReset = this.pendingProgressResetAgents.delete(agentId);
+    const progressReset = agentProgressReset || this.globalProgressReset;
+    if (progressReset) this.globalProgressReset = false;
+
+    if (
+      !progressReset &&
+      !hasHumanMessage &&
+      agentMessages.length > 0 &&
+      maxIncomingHop >= config.maxAutoHops
+    ) {
       const trigger = [...agentMessages]
         .filter((message) => message.hopCount === maxIncomingHop)
         .sort((a, b) => b.seq - a.seq)[0];
@@ -315,11 +365,8 @@ export class ReactiveAgentRouter {
       return;
     }
 
-    const member = this.store.getMember(agentId);
-    if (!member || member.state === 'paused' || member.state === 'stopped') return;
-
     const messageIds = unread.map((message) => message.messageId);
-    const outboundHop = (hasHumanMessage ? 0 : maxIncomingHop) + 1;
+    const outboundHop = progressReset ? 1 : (hasHumanMessage ? 0 : maxIncomingHop) + 1;
     this.hopContext.set(agentId, outboundHop);
     this.store.markDeliveriesDelivered(agentId, messageIds);
     this.store.updateMemberState(agentId, 'working');
@@ -379,7 +426,11 @@ export class ReactiveAgentRouter {
           permissionMode: 'workspace_write',
           ...(member.model ? { modelOverride: member.model } : {}),
           ...(member.providerSessionId ? { resumeSessionId: member.providerSessionId } : {}),
-          staticBriefMarkdown: buildMeshStaticBrief(member, this.store.projectId, this.briefSection),
+          staticBriefMarkdown: buildMeshStaticBrief(
+            member,
+            this.store.projectId,
+            this.briefBuilder ? this.briefBuilder(member) : this.briefSection,
+          ),
           perTurnPrompt: buildMeshPerTurnPrompt(roster, unread),
           mcpEndpoints: endpoint ? [endpoint] : [],
           envOverrides: env,

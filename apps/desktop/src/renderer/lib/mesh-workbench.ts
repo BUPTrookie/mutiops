@@ -156,6 +156,24 @@ export function applyMeshEvent(
         bestCandidate: pickBestCandidate(nextCandidates, snapshot.latestSpecVersion?.version),
       };
     }
+    case 'gate.rag_recorded': {
+      const existing = snapshot.recentRagEvents ?? [];
+      if (existing.some((entry) => entry.eventSeq === event.eventSeq)) return snapshot;
+      const nextEntry = {
+        eventSeq: event.eventSeq,
+        collection: event.collection,
+        docId: event.docId,
+        title: event.title,
+        reason: event.reason,
+        agentId: event.agentId,
+        ...(event.candidateId ? { candidateId: event.candidateId } : {}),
+        createdAt: event.createdAt,
+      };
+      return {
+        ...snapshot,
+        recentRagEvents: [...existing, nextEntry].sort((a, b) => a.eventSeq - b.eventSeq),
+      };
+    }
     default:
       return snapshot;
   }

@@ -62,6 +62,47 @@ function kernelLanguageLabel(kernelLanguage: string): string {
   return kernelLanguage;
 }
 
+function iterationLayerLabel(layer: string): string {
+  switch (layer) {
+    case 'm0_arch':
+      return 'M0 架构';
+    case 'm1_tune':
+      return 'M1 调优';
+    case 'debug_fix':
+      return '修错';
+    default:
+      return layer;
+  }
+}
+
+function fidelityTierLabel(tier: string): string {
+  switch (tier) {
+    case 'r0_smoke':
+      return 'R0 Smoke';
+    case 'r1_fast':
+      return 'R1 Fast';
+    case 'r2_full':
+      return 'R2 Full';
+    default:
+      return tier;
+  }
+}
+
+function recommendedActionLabel(action: string): string {
+  switch (action) {
+    case 'explore_initial':
+      return '探索初始候选';
+    case 'continue_tune':
+      return '继续调优';
+    case 'outer_loop_refactor':
+      return '外层循环重构';
+    case 'seal_and_promote':
+      return '封存并推进交付';
+    default:
+      return action;
+  }
+}
+
 function parseQuestionBody(body: string): { question: string; options: string[] } {
   const marker = '请选择：';
   const markerIdx = body.indexOf(marker);
@@ -217,6 +258,11 @@ export function MeshWorkbench({
   const kernelLanguage =
     latestSpec?.kernelLanguage ?? task.meta.config.kernelLanguage ?? 'ascendc';
   const bestCandidate = snapshot?.bestCandidate;
+  const stagnation = snapshot?.stagnation;
+  const recentRagEvents = useMemo(
+    () => snapshot?.recentRagEvents ?? [],
+    [snapshot?.recentRagEvents],
+  );
   const greenCandidateCount = candidates.filter(
     (candidate) => candidate.verifyOk && candidate.antiCheatClean,
   ).length;
@@ -478,6 +524,30 @@ export function MeshWorkbench({
         </div>
       </div>
 
+      {stagnation && (
+        <div
+          className={`mesh-iteration-bar${stagnation.stagnated ? ' stagnated' : ''}`}
+          title={`recommendedAction: ${stagnation.recommendedAction}`}
+        >
+          <span className="mesh-iteration-title">自迭代状态</span>
+          <span className="mesh-iteration-item">
+            连续无进展 {stagnation.roundsWithoutGain}/{stagnation.stagnationWindowW} 轮
+          </span>
+          <span className={`mesh-iteration-item state ${stagnation.stagnated ? 'stagnated' : 'healthy'}`}>
+            {stagnation.stagnated ? '已停滞' : '推进中'}
+          </span>
+          <span className="mesh-iteration-item action">
+            建议：{recommendedActionLabel(stagnation.recommendedAction)}
+          </span>
+          {stagnation.bestLatencyUs !== undefined && (
+            <span className="mono text-muted">最佳 {formatLatencyUs(stagnation.bestLatencyUs)}</span>
+          )}
+          {stagnation.totalVerified > 0 && (
+            <span className="text-muted">已验证 {stagnation.totalVerified}</span>
+          )}
+        </div>
+      )}
+
       {candidates.length > 0 && (
         <details className="mesh-candidates" open>
           <summary>
@@ -492,7 +562,7 @@ export function MeshWorkbench({
             {candidates.map((candidate) => (
               <div
                 key={candidate.candidateId}
-                className={`mesh-candidate-row${candidate.candidateId === bestCandidate?.candidateId ? ' best' : ''}`}
+                className={`mesh-candidate-row${candidate.candidateId === bestCandidate?.candidateId ? ' best' : ''}${candidate.statusTag === 'dead_end' ? ' dead-end' : ''}`}
               >
                 <span className="mono mesh-candidate-id" title={candidate.candidateId}>
                   {candidate.candidateId}
@@ -523,11 +593,90 @@ export function MeshWorkbench({
                 {candidate.disasmVerdict && (
                   <span className="mesh-candidate-tag">反汇编 {candidate.disasmVerdict}</span>
                 )}
+                {candidate.iterationLayer && (
+                  <span
+                    className="mesh-candidate-tag layer"
+                    title={`iterationLayer: ${candidate.iterationLayer}`}
+                  >
+                    {iterationLayerLabel(candidate.iterationLayer)}
+                  </span>
+                )}
+                {candidate.fidelityTier && (
+                  <span
+                    className="mesh-candidate-tag fidelity"
+                    title={`fidelityTier: ${candidate.fidelityTier}`}
+                  >
+                    {fidelityTierLabel(candidate.fidelityTier)}
+                  </span>
+                )}
+                {candidate.parentCandidateId && (
+                  <span
+                    className="mesh-candidate-tag lineage"
+                    title={`派生自 ${candidate.parentCandidateId}`}
+                  >
+                    父候选 {candidate.parentCandidateId}
+                  </span>
+                )}
+                {candidate.statusTag === 'dead_end' && (
+                  <span className="mesh-candidate-tag dead-end">死路 dead_end</span>
+                )}
+                {candidate.statusTag === 'promising' && (
+                  <span className="mesh-candidate-tag promising">有潜力</span>
+                )}
+                {candidate.statusTag === 'delivered' && (
+                  <span className="mesh-candidate-tag delivered">已交付</span>
+                )}
+                {candidate.bottleneckType && (
+                  <span
+                    className="mesh-candidate-tag bottleneck"
+                    title={`bottleneckType: ${candidate.bottleneckType}`}
+                  >
+                    瓶颈 {candidate.bottleneckType}
+                  </span>
+                )}
+                {candidate.hypothesis && (
+                  <span className="mesh-candidate-hypothesis" title={candidate.hypothesis}>
+                    假设：{candidate.hypothesis}
+                  </span>
+                )}
               </div>
             ))}
           </div>
         </details>
       )}
+
+      <div className="mesh-rag-events">
+        <div className="mesh-rag-events-head">
+          <span className="mesh-rag-events-title">RAG 经验沉淀</span>
+          <span className="mono text-muted">{recentRagEvents.length}</span>
+        </div>
+        {recentRagEvents.length === 0 ? (
+          <div className="mesh-rag-events-empty text-muted">暂无 RAG 沉淀</div>
+        ) : (
+          <div className="mesh-rag-events-list">
+            {recentRagEvents
+              .slice(-6)
+              .reverse()
+              .map((entry) => (
+                <div
+                  key={`${entry.eventSeq}-${entry.docId}`}
+                  className={`mesh-rag-event ${entry.collection === 'anti_patterns' ? 'anti' : 'refactor'}`}
+                  title={entry.title}
+                >
+                  <span className="mesh-rag-event-kind">
+                    {entry.collection === 'anti_patterns' ? '反模式' : '重构经验'}
+                  </span>
+                  <span className="mesh-rag-event-title">{entry.title}</span>
+                  <span className="mesh-rag-event-source mono">
+                    @{entry.agentId}
+                    {entry.candidateId ? ` · ${entry.candidateId}` : ''}
+                  </span>
+                  <span className="mesh-rag-event-reason text-muted">{entry.reason}</span>
+                </div>
+              ))}
+          </div>
+        )}
+      </div>
 
       {pendingQuestion && pendingParsed && (
         <div className="mesh-question-banner" role="alert">

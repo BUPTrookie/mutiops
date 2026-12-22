@@ -300,6 +300,51 @@ describe('@multiops/desktop mesh-workbench pure helpers', () => {
       deliveryDir: '/tmp/delivery',
     });
     expect(applyMeshEvent(snapshot, delivered)).toBe(snapshot);
+    const progressReset = eventOf('router.progress_reset', 3, {
+      reason: 'ascend_verify',
+      agentId: 'coder-1',
+    });
+    expect(applyMeshEvent(snapshot, progressReset)).toBe(snapshot);
+  });
+
+  it('incrementally appends gate.rag_recorded experiences and dedupes duplicate event seqs', () => {
+    const initial = makeSnapshot();
+    const first = eventOf('gate.rag_recorded', 5, {
+      collection: 'refactor_experiences',
+      docId: 'doc-speedup-1',
+      title: '双缓冲流水线重构',
+      reason: 'profile_speedup',
+      agentId: 'verifier',
+      candidateId: 'cand-green',
+    });
+    const next = applyMeshEvent(initial, first);
+    expect(next?.recentRagEvents).toEqual([
+      {
+        eventSeq: 5,
+        collection: 'refactor_experiences',
+        docId: 'doc-speedup-1',
+        title: '双缓冲流水线重构',
+        reason: 'profile_speedup',
+        agentId: 'verifier',
+        candidateId: 'cand-green',
+        createdAt: CREATED_AT,
+      },
+    ]);
+    expect(applyMeshEvent(next, first)).toBe(next);
+
+    const second = eventOf('gate.rag_recorded', 3, {
+      collection: 'anti_patterns',
+      docId: 'doc-anti-1',
+      title: '尾块越界反模式',
+      reason: 'verify_failure',
+      agentId: 'coder-1',
+    });
+    const merged = applyMeshEvent(next, second);
+    expect(merged?.recentRagEvents?.map((entry) => entry.eventSeq)).toEqual([3, 5]);
+    expect(merged?.recentRagEvents?.map((entry) => entry.docId)).toEqual([
+      'doc-anti-1',
+      'doc-speedup-1',
+    ]);
   });
 });
 

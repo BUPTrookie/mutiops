@@ -193,6 +193,7 @@ export const RagSpecQuerySchema = z.object({
   topK: z.number().int().positive().default(5),
   targetSoc: z.string().optional(),
   cannVersion: z.string().optional(),
+  kernelLanguage: z.string().min(1).optional(),
 });
 
 export type RagSpecQuery = z.infer<typeof RagSpecQuerySchema>;
@@ -209,6 +210,7 @@ export const RagBottleneckQuerySchema = z.object({
   includeAntiPatterns: z.boolean().default(true),
   targetSoc: z.string().optional(),
   cannVersion: z.string().optional(),
+  kernelLanguage: z.string().min(1).optional(),
 });
 
 export type RagBottleneckQuery = z.infer<typeof RagBottleneckQuerySchema>;
@@ -255,6 +257,7 @@ export const RefactorExperienceDraftSchema = z.object({
   speedupVsBase: z.number().positive().optional(),
   targetSoc: z.string().optional(),
   cannVersion: z.string().optional(),
+  kernelLanguage: z.string().min(1).optional(),
   tags: z.array(z.string()).default([]),
   ...RagLineageFields,
 });
@@ -279,6 +282,7 @@ export const AntiPatternDraftSchema = z.object({
   failureClass: FailureClassSchema.optional(),
   targetSoc: z.string().optional(),
   cannVersion: z.string().optional(),
+  kernelLanguage: z.string().min(1).optional(),
   remediation: z.string().optional(),
   symptom: z.string().min(1),
   attemptedChange: z.string().min(1),
@@ -341,6 +345,7 @@ export const HardwareMechanismEntrySchema = z.object({
       command: z.string().optional(),
     })
     .optional(),
+  probeCommand: z.string().min(1).optional(),
   probeResult: MechanismProbeResultSchema.optional(),
   status: z.enum(['candidate', 'certified', 'quarantined']),
   lintWarnings: z.array(z.string()).default([]),

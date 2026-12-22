@@ -37,6 +37,10 @@ import {
 import { CANN_8_5_STATIC_SPECS } from './seeds/cann-8.5-specs.js';
 import { ASCEND_A5_HARDWARE_MECHANISMS } from './seeds/ascend-a5-mechanisms.js';
 import {
+  TILELANG_SEED_ANTI_PATTERNS,
+  TILELANG_STATIC_SPECS,
+} from './seeds/tilelang-specs.js';
+import {
   buildHardwareMechanismReviewPrompt,
   isCertifyingReview,
   lintHardwareMechanism,
@@ -65,6 +69,7 @@ export interface RagAntiPatternQueryInput {
   failureClass?: FailureClass;
   targetSoc?: string;
   cannVersion?: string;
+  kernelLanguage?: string;
   topK?: number;
   includeAntiPatterns?: boolean;
   /** Internal task-scoped recall filter: exclude this task's own Stage 3 rejections. */
@@ -137,6 +142,7 @@ interface FilterCriteria {
   dominantUnit?: 'cube' | 'vector';
   bottleneckType?: PrimaryBottleneck;
   failureClass?: FailureClass;
+  kernelLanguage?: string;
 }
 
 const FAILURE_CLASS_EXPANSIONS: Record<FailureClass, string> = {
@@ -171,6 +177,29 @@ function getDocFailureClass(doc: RagDocument): FailureClass | undefined {
   }
   const meta = doc.metadata?.['failureClass'];
   return typeof meta === 'string' ? (meta as FailureClass) : undefined;
+}
+
+function normalizeKernelLanguage(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function getDocKernelLanguage(doc: RagDocument): string | undefined {
+  const meta = doc.metadata?.['kernelLanguage'];
+  if (typeof meta === 'string' && meta.trim().length > 0) {
+    return normalizeKernelLanguage(meta);
+  }
+  for (const tag of doc.tags) {
+    const normalized = normalizeKernelLanguage(tag);
+    if (normalized === 'tilelang' || normalized === 'ascendc') {
+      return normalized;
+    }
+  }
+  return undefined;
+}
+
+function resolveDocKernelLanguage(doc: RagDocument): string {
+  // Legacy seeded CANN/Ascend C documents predate explicit kernelLanguage metadata.
+  return getDocKernelLanguage(doc) ?? 'ascendc';
 }
 
 function extractSocFamilies(raw: string): Set<string> {
@@ -494,6 +523,13 @@ function matchesMetadataFilter(doc: RagDocument, criteria: FilterCriteria): bool
     }
   }
 
+  if (criteria.kernelLanguage !== undefined) {
+    const wanted = normalizeKernelLanguage(criteria.kernelLanguage);
+    if (resolveDocKernelLanguage(doc) !== wanted) {
+      return false;
+    }
+  }
+
   return true;
 }
 
@@ -513,6 +549,9 @@ function buildFilterReasons(criteria: FilterCriteria): string[] {
   }
   if (criteria.dominantUnit !== undefined) {
     reasons.push(`filter:dominantUnit=${criteria.dominantUnit}`);
+  }
+  if (criteria.kernelLanguage !== undefined) {
+    reasons.push(`filter:kernelLanguage=${criteria.kernelLanguage}`);
   }
   return reasons;
 }
@@ -618,7 +657,11 @@ export class LocalHybridRagEngine {
         const staticBm25 = this.bm25Indexes.get('cann_static_specs')!;
         let seededAny = false;
 
-        for (const seed of [...CANN_8_5_STATIC_SPECS, ...ASCEND_EXTENDED_STATIC_SPECS]) {
+        for (const seed of [
+          ...CANN_8_5_STATIC_SPECS,
+          ...ASCEND_EXTENDED_STATIC_SPECS,
+          ...TILELANG_STATIC_SPECS,
+        ]) {
           if (!staticMap.has(seed.id)) {
             const parsed = RagDocumentSchema.parse(seed);
             staticMap.set(parsed.id, parsed);
@@ -635,7 +678,7 @@ export class LocalHybridRagEngine {
         const antiBm25 = this.bm25Indexes.get('anti_patterns')!;
         let antiSeededAny = false;
 
-        for (const seed of ASCEND_SEED_ANTI_PATTERNS) {
+        for (const seed of [...ASCEND_SEED_ANTI_PATTERNS, ...TILELANG_SEED_ANTI_PATTERNS]) {
           if (!antiMap.has(seed.id)) {
             const parsed = RagDocumentSchema.parse(seed);
             antiMap.set(parsed.id, parsed);
@@ -1003,6 +1046,9 @@ export class LocalHybridRagEngine {
     const criteria: FilterCriteria = {
       operatorCategory: parsed.operatorCategory,
       dtypes: parsed.dtypes,
+      ...(parsed.kernelLanguage !== undefined
+        ? { kernelLanguage: parsed.kernelLanguage }
+        : {}),
     };
 
     const hits = await this.hybridSearch(
@@ -1036,6 +1082,9 @@ export class LocalHybridRagEngine {
       operatorCategory: parsed.operatorCategory,
       dominantUnit: parsed.dominantUnit,
       bottleneckType: parsed.bottleneckType,
+      ...(parsed.kernelLanguage !== undefined
+        ? { kernelLanguage: parsed.kernelLanguage }
+        : {}),
     };
 
     const overFetchK = Math.max(parsed.topK * 3, 20);
@@ -1092,6 +1141,9 @@ export class LocalHybridRagEngine {
           bottleneckType: parsed.bottleneckType,
           targetSoc: parsed.targetSoc,
           cannVersion: parsed.cannVersion,
+          ...(parsed.kernelLanguage !== undefined
+            ? { kernelLanguage: parsed.kernelLanguage }
+            : {}),
           topK: parsed.topK,
           includeAntiPatterns: true,
         })
@@ -1197,6 +1249,7 @@ export class LocalHybridRagEngine {
       failureClass ? `${failureClass} ${FAILURE_CLASS_EXPANSIONS[failureClass]}` : undefined,
       raw.targetSoc?.trim(),
       raw.cannVersion?.trim(),
+      raw.kernelLanguage?.trim(),
     ].filter((part): part is string => typeof part === 'string' && part.length > 0);
 
     const parsed = RagBottleneckQuerySchema.parse({
@@ -1208,6 +1261,7 @@ export class LocalHybridRagEngine {
       includeAntiPatterns: true,
       targetSoc: raw.targetSoc,
       cannVersion: raw.cannVersion,
+      kernelLanguage: raw.kernelLanguage,
     });
 
     const criteria: FilterCriteria = {
@@ -1215,6 +1269,9 @@ export class LocalHybridRagEngine {
       dominantUnit: parsed.dominantUnit,
       bottleneckType: parsed.bottleneckType,
       failureClass,
+      ...(parsed.kernelLanguage !== undefined
+        ? { kernelLanguage: parsed.kernelLanguage }
+        : {}),
     };
 
     const overFetchK = Math.max(parsed.topK * 3, 20);
@@ -1353,6 +1410,7 @@ export class LocalHybridRagEngine {
           draft.operatorName,
           draft.operatorCategory,
           draft.initialBottleneck,
+          ...(draft.kernelLanguage !== undefined ? [draft.kernelLanguage] : []),
         ]),
       ),
       source: `stage3_delivery:${draft.taskId}`,
@@ -1382,6 +1440,9 @@ export class LocalHybridRagEngine {
         architectureSummary: draft.architectureSummary,
         ...(draft.targetSoc !== undefined ? { targetSoc: draft.targetSoc } : {}),
         ...(draft.cannVersion !== undefined ? { cannVersion: draft.cannVersion } : {}),
+        ...(draft.kernelLanguage !== undefined
+          ? { kernelLanguage: draft.kernelLanguage }
+          : {}),
         ...(draft.etaHwBefore !== undefined ? { etaHwBefore: draft.etaHwBefore } : {}),
         ...(draft.etaHwAfter !== undefined ? { etaHwAfter: draft.etaHwAfter } : {}),
         ...(draft.gainOpt !== undefined ? { gainOpt: draft.gainOpt } : {}),
@@ -1442,6 +1503,7 @@ export class LocalHybridRagEngine {
           ...(draft.operatorCategory ? [draft.operatorCategory] : []),
           ...(draft.bottleneckType ? [draft.bottleneckType] : []),
           ...(draft.failureClass ? [draft.failureClass] : []),
+          ...(draft.kernelLanguage !== undefined ? [draft.kernelLanguage] : []),
         ]),
       ),
       source: `${draft.originStage ?? 'stage2'}_anti_pattern:${draft.taskId}:${draft.branchId}`,
@@ -1468,6 +1530,9 @@ export class LocalHybridRagEngine {
         ...(draft.failureClass !== undefined ? { failureClass: draft.failureClass } : {}),
         ...(draft.targetSoc !== undefined ? { targetSoc: draft.targetSoc } : {}),
         ...(draft.cannVersion !== undefined ? { cannVersion: draft.cannVersion } : {}),
+        ...(draft.kernelLanguage !== undefined
+          ? { kernelLanguage: draft.kernelLanguage }
+          : {}),
         ...(draft.remediation !== undefined ? { remediation: draft.remediation } : {}),
       },
     });

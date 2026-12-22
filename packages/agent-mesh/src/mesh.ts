@@ -8,8 +8,10 @@ import type {
   MeshDelivery,
   MeshMessage,
   MeshPostMessageInput,
+  MeshRecentRagEvent,
   MeshRouterConfig,
   MeshSpecVersionSummary,
+  MeshStagnationSummary,
   MeshTemplateId,
   MeshWakeupOutcome,
   ProjectMember,
@@ -33,6 +35,7 @@ import {
   type ResolvedMeshTemplate,
 } from './templates.js';
 import { OperatorToolService, type OperatorRuntimeOptions } from './operator-tools.js';
+import { buildStrategyPlaybook } from './playbooks.js';
 import { toScopedEndpoint } from './types.js';
 import type {
   MeshMcpRelayLike,
@@ -83,6 +86,8 @@ export interface MeshSnapshot {
   latestSpecVersion?: MeshSpecVersionSummary;
   candidates: MeshCandidateRecord[];
   bestCandidate?: MeshCandidateRecord;
+  stagnation?: MeshStagnationSummary;
+  recentRagEvents?: MeshRecentRagEvent[];
 }
 
 export interface SnapshotOptions {
@@ -161,9 +166,17 @@ export class ProjectAgentMesh implements TeamMeshApi {
     this.projectId = options.store.projectId;
     this.template = options.template ?? options.operator?.template ?? resolveMeshTemplate({});
     if (options.operator) {
+      const externalOnProgress = options.operator.onProgress;
       this.operatorToolService = new OperatorToolService({
         store: options.store,
-        runtime: { ...options.operator, template: this.template },
+        runtime: {
+          ...options.operator,
+          template: this.template,
+          onProgress: (reason, agentId) => {
+            this.router.noteProgress(reason, agentId);
+            externalOnProgress?.(reason, agentId);
+          },
+        },
         template: this.template,
       });
     }
@@ -175,7 +188,7 @@ export class ProjectAgentMesh implements TeamMeshApi {
         return endpoint ? toScopedEndpoint(endpoint) : undefined;
       },
       getMemberEnv: (agentId) => this.getMemberEnv(agentId),
-      briefSection: this.template.briefSection,
+      briefBuilder: (member) => this.buildMemberBrief(member),
       ...(options.idFactory ? { idFactory: options.idFactory } : {}),
       ...(options.onAgentStreamEvent
         ? { onAgentStreamEvent: options.onAgentStreamEvent }
@@ -206,6 +219,12 @@ export class ProjectAgentMesh implements TeamMeshApi {
     const bestCandidate = this.store.getBestCandidate(
       latestSpecVersion ? latestSpecVersion.version : undefined,
     );
+    const meshConfig = this.options.operator?.taskMeta.config;
+    const stagnation = this.store.getStagnationSummary({
+      ...(latestSpecVersion ? { specVersion: latestSpecVersion.version } : {}),
+      ...(meshConfig?.stagnationWindowW ? { windowW: meshConfig.stagnationWindowW } : {}),
+    });
+    const recentRagEvents = this.store.listRecentRagEvents({ limit: 12 });
     return {
       projectId: this.projectId,
       routerState: this.store.getRouterState(),
@@ -219,7 +238,25 @@ export class ProjectAgentMesh implements TeamMeshApi {
       ...(latestSpecVersion ? { latestSpecVersion } : {}),
       candidates,
       ...(bestCandidate ? { bestCandidate } : {}),
+      stagnation,
+      recentRagEvents,
     };
+  }
+
+  private buildMemberBrief(member: ProjectMember): string {
+    const sections: string[] = [];
+    const templateBrief = this.template.briefSection.trim();
+    if (templateBrief.length > 0) sections.push(templateBrief);
+    const kernelLanguage = this.options.operator?.taskMeta.config.kernelLanguage;
+    sections.push(
+      buildStrategyPlaybook({
+        templateId: this.template.id,
+        ...(kernelLanguage ? { kernelLanguage } : {}),
+        agentId: member.agentId,
+        roleSummary: member.roleSummary,
+      }),
+    );
+    return sections.join('\n\n');
   }
 
   // -------------------------------------------------------------------------
@@ -397,6 +434,10 @@ export class ProjectAgentMesh implements TeamMeshApi {
 
   noteAgentReply(agentId: string): void {
     this.router.noteAgentReply(agentId);
+  }
+
+  noteProgress(reason: string, agentId?: string): void {
+    this.router.noteProgress(reason, agentId);
   }
 
   pauseAll(reason?: string): Promise<MeshRouterConfig> {

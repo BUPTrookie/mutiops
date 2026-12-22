@@ -22,8 +22,10 @@ import {
   type MeshEventDraft,
   type MeshMessage,
   type MeshPostMessageInput,
+  type MeshRecentRagEvent,
   type MeshRouterConfig,
   type MeshSpecVersionSummary,
+  type MeshStagnationSummary,
   type ProjectMember,
   type ProjectMemberInput,
   type ProjectMemberState,
@@ -292,6 +294,42 @@ export interface RecordCandidateOptions {
   emitEvent?: boolean;
 }
 
+export type MeshCandidatePatch = Partial<
+  Pick<
+    MeshCandidateRecord,
+    | 'parentCandidateId'
+    | 'hypothesis'
+    | 'iterationLayer'
+    | 'fidelityTier'
+    | 'bottleneckType'
+    | 'statusTag'
+    | 'notes'
+    | 'buildOk'
+    | 'verifyOk'
+    | 'antiCheatClean'
+    | 'medianLatencyUs'
+    | 'speedupVsBase'
+    | 'ratioVsSealedRef'
+    | 'sealedGenId'
+    | 'disasmVerdict'
+    | 'verificationEvidence'
+  >
+>;
+
+export interface UpdateCandidateOptions {
+  emitEvent?: boolean;
+}
+
+export interface StagnationSummaryOptions {
+  specVersion?: number;
+  windowW?: number;
+  minGainThreshold?: number;
+}
+
+export interface ListRecentRagEventsOptions {
+  limit?: number;
+}
+
 // ---------------------------------------------------------------------------
 // MeshStore
 // ---------------------------------------------------------------------------
@@ -450,6 +488,24 @@ export class MeshStore {
       CREATE INDEX IF NOT EXISTS idx_mesh_candidates_agent_spec
         ON mesh_candidates(agent_id, spec_version);
     `);
+    // Additive, idempotent migration for Phase M4 self-iteration columns.
+    const candidateColumns = new Set(
+      this.allRows('PRAGMA table_info(mesh_candidates)').map((row) => rowStr(row, 'name')),
+    );
+    const additions: Array<[string, string]> = [
+      ['parent_candidate_id', 'TEXT'],
+      ['hypothesis', 'TEXT'],
+      ['iteration_layer', 'TEXT'],
+      ['fidelity_tier', 'TEXT'],
+      ['bottleneck_type', 'TEXT'],
+      ['status_tag', 'TEXT'],
+      ['notes', 'TEXT'],
+    ];
+    for (const [column, definition] of additions) {
+      if (!candidateColumns.has(column)) {
+        this.db.exec(`ALTER TABLE mesh_candidates ADD COLUMN ${column} ${definition}`);
+      }
+    }
   }
 
   private ensureOpen(): void {
@@ -659,6 +715,25 @@ export class MeshStore {
           ? { disasmVerdict: rowOptStr(row, 'disasm_verdict') }
           : {}),
         ...(verificationEvidence !== undefined ? { verificationEvidence } : {}),
+        ...(rowOptStr(row, 'parent_candidate_id') !== undefined
+          ? { parentCandidateId: rowOptStr(row, 'parent_candidate_id') }
+          : {}),
+        ...(rowOptStr(row, 'hypothesis') !== undefined
+          ? { hypothesis: rowOptStr(row, 'hypothesis') }
+          : {}),
+        ...(rowOptStr(row, 'iteration_layer') !== undefined
+          ? { iterationLayer: rowOptStr(row, 'iteration_layer') }
+          : {}),
+        ...(rowOptStr(row, 'fidelity_tier') !== undefined
+          ? { fidelityTier: rowOptStr(row, 'fidelity_tier') }
+          : {}),
+        ...(rowOptStr(row, 'bottleneck_type') !== undefined
+          ? { bottleneckType: rowOptStr(row, 'bottleneck_type') }
+          : {}),
+        ...(rowOptStr(row, 'status_tag') !== undefined
+          ? { statusTag: rowOptStr(row, 'status_tag') }
+          : {}),
+        ...(rowOptStr(row, 'notes') !== undefined ? { notes: rowOptStr(row, 'notes') } : {}),
         createdAt: rowStr(row, 'created_at'),
       },
       'candidate',
@@ -803,8 +878,10 @@ export class MeshStore {
         `INSERT INTO mesh_candidates (
           candidate_id, agent_id, branch_id, spec_version, kernel_language, build_ok,
           verify_ok, anti_cheat_clean, median_latency_us, speedup_vs_base, ratio_vs_sealed_ref,
-          sealed_gen_id, disasm_verdict, verification_evidence_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          sealed_gen_id, disasm_verdict, verification_evidence_json, parent_candidate_id,
+          hypothesis, iteration_layer, fidelity_tier, bottleneck_type, status_tag, notes,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(candidate_id) DO UPDATE SET
           agent_id = excluded.agent_id,
           branch_id = excluded.branch_id,
@@ -819,6 +896,13 @@ export class MeshStore {
           sealed_gen_id = excluded.sealed_gen_id,
           disasm_verdict = excluded.disasm_verdict,
           verification_evidence_json = excluded.verification_evidence_json,
+          parent_candidate_id = excluded.parent_candidate_id,
+          hypothesis = excluded.hypothesis,
+          iteration_layer = excluded.iteration_layer,
+          fidelity_tier = excluded.fidelity_tier,
+          bottleneck_type = excluded.bottleneck_type,
+          status_tag = excluded.status_tag,
+          notes = excluded.notes,
           updated_at = excluded.updated_at`,
         [
           candidate.candidateId,
@@ -835,6 +919,13 @@ export class MeshStore {
           candidate.sealedGenId ?? null,
           candidate.disasmVerdict ?? null,
           evidenceJson,
+          candidate.parentCandidateId ?? null,
+          candidate.hypothesis ?? null,
+          candidate.iterationLayer ?? null,
+          candidate.fidelityTier ?? null,
+          candidate.bottleneckType ?? null,
+          candidate.statusTag ?? null,
+          candidate.notes ?? null,
           candidate.createdAt,
           now,
         ],
@@ -926,6 +1017,215 @@ export class MeshStore {
       });
       return next;
     });
+  }
+
+  /** Partially update a candidate record (lineage, tags, notes, metrics) and emit `gate.verified`. */
+  updateCandidate(
+    candidateId: string,
+    patch: MeshCandidatePatch,
+    options: UpdateCandidateOptions = {},
+  ): MeshCandidateRecord {
+    return this.transaction(() => {
+      const existing = this.getCandidate(candidateId);
+      if (!existing) {
+        throw new MeshNotFoundError(`Mesh candidate "${candidateId}" not found`);
+      }
+      const merged: Record<string, unknown> = { ...existing };
+      const patchKeys: Array<keyof MeshCandidatePatch> = [
+        'parentCandidateId',
+        'hypothesis',
+        'iterationLayer',
+        'fidelityTier',
+        'bottleneckType',
+        'statusTag',
+        'notes',
+        'buildOk',
+        'verifyOk',
+        'antiCheatClean',
+        'medianLatencyUs',
+        'speedupVsBase',
+        'ratioVsSealedRef',
+        'sealedGenId',
+        'disasmVerdict',
+        'verificationEvidence',
+      ];
+      for (const key of patchKeys) {
+        if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
+        const value = patch[key];
+        if (value === undefined) {
+          delete merged[key];
+        } else {
+          merged[key] = value;
+        }
+      }
+      const next = parseInput<MeshCandidateRecord>(
+        MeshCandidateRecordSchema,
+        merged,
+        'candidate',
+      );
+      const evidenceJson =
+        next.verificationEvidence !== undefined
+          ? toJson(next.verificationEvidence)
+          : null;
+      this.run(
+        `UPDATE mesh_candidates SET
+          build_ok = ?, verify_ok = ?, anti_cheat_clean = ?, median_latency_us = ?,
+          speedup_vs_base = ?, ratio_vs_sealed_ref = ?, sealed_gen_id = ?, disasm_verdict = ?,
+          verification_evidence_json = ?, parent_candidate_id = ?, hypothesis = ?,
+          iteration_layer = ?, fidelity_tier = ?, bottleneck_type = ?, status_tag = ?, notes = ?,
+          updated_at = ?
+        WHERE candidate_id = ?`,
+        [
+          next.buildOk ? 1 : 0,
+          next.verifyOk ? 1 : 0,
+          next.antiCheatClean ? 1 : 0,
+          next.medianLatencyUs ?? null,
+          next.speedupVsBase ?? null,
+          next.ratioVsSealedRef ?? null,
+          next.sealedGenId ?? null,
+          next.disasmVerdict ?? null,
+          evidenceJson,
+          next.parentCandidateId ?? null,
+          next.hypothesis ?? null,
+          next.iterationLayer ?? null,
+          next.fidelityTier ?? null,
+          next.bottleneckType ?? null,
+          next.statusTag ?? null,
+          next.notes ?? null,
+          this.now(),
+          next.candidateId,
+        ],
+      );
+      if (options.emitEvent !== false) {
+        this.emitEvent({ kind: 'gate.verified', candidate: next });
+      }
+      return next;
+    });
+  }
+
+  /**
+   * Live stagnation diagnosis for verified candidates of a spec version.
+   * `roundsWithoutGain` counts verified attempts since the last substantive latency gain
+   * (>= minGainThreshold relative to the previous best); reaching `windowW` marks stagnation.
+   */
+  getStagnationSummary(options: StagnationSummaryOptions = {}): MeshStagnationSummary {
+    this.ensureOpen();
+    const windowW = options.windowW ?? 3;
+    if (!Number.isInteger(windowW) || windowW < 1) {
+      throw new MeshValidationError(
+        `stagnationWindowW must be a positive integer, got ${String(options.windowW)}`,
+      );
+    }
+    const minGainThreshold = options.minGainThreshold ?? 0.03;
+    if (!Number.isFinite(minGainThreshold) || minGainThreshold < 0) {
+      throw new MeshValidationError(
+        `minGainThreshold must be a non-negative finite number, got ${String(options.minGainThreshold)}`,
+      );
+    }
+    const latest = this.getLatestSpecVersion();
+    const specVersion = options.specVersion ?? latest?.version;
+    const verified = this.listCandidates(specVersion !== undefined ? { specVersion } : {}).filter(
+      (candidate) => candidate.verifyOk && candidate.antiCheatClean,
+    );
+    if (verified.length === 0) {
+      return {
+        ...(specVersion !== undefined ? { specVersion } : {}),
+        totalVerified: 0,
+        roundsWithoutGain: 0,
+        stagnationWindowW: windowW,
+        minGainThreshold,
+        stagnated: false,
+        recommendedAction: 'explore_initial',
+      };
+    }
+
+    let best = verified[0]!;
+    let roundsWithoutGain = 0;
+    for (let i = 1; i < verified.length; i += 1) {
+      const candidate = verified[i]!;
+      const prevLatency = best.medianLatencyUs;
+      const latency = candidate.medianLatencyUs;
+      let gained = false;
+      if (latency !== undefined) {
+        if (prevLatency === undefined) {
+          best = candidate;
+          roundsWithoutGain = 0;
+          continue;
+        }
+        const ratio = (prevLatency - latency) / prevLatency;
+        if (latency < prevLatency && ratio + 1e-12 >= minGainThreshold) {
+          roundsWithoutGain = 0;
+          gained = true;
+        }
+        if (latency <= prevLatency) {
+          best = candidate;
+        }
+      }
+      if (!gained) roundsWithoutGain += 1;
+    }
+
+    const stagnated = roundsWithoutGain >= windowW;
+    const bestSealedOrDelivered =
+      best.sealedGenId !== undefined || best.statusTag === 'delivered';
+    const recommendedAction: MeshStagnationSummary['recommendedAction'] = !stagnated
+      ? 'continue_tune'
+      : bestSealedOrDelivered
+        ? 'seal_and_promote'
+        : 'outer_loop_refactor';
+
+    return {
+      ...(specVersion !== undefined ? { specVersion } : {}),
+      totalVerified: verified.length,
+      bestCandidateId: best.candidateId,
+      ...(best.medianLatencyUs !== undefined ? { bestLatencyUs: best.medianLatencyUs } : {}),
+      roundsWithoutGain,
+      stagnationWindowW: windowW,
+      minGainThreshold,
+      stagnated,
+      recommendedAction,
+    };
+  }
+
+  /** Project recent `gate.rag_recorded` events in chronological (eventSeq ascending) order. */
+  listRecentRagEvents(options: ListRecentRagEventsOptions = {}): MeshRecentRagEvent[] {
+    this.ensureOpen();
+    const limit = normalizeLimit(options.limit, 20);
+    const rows = this.allRows(
+      `SELECT * FROM mesh_events WHERE kind = 'gate.rag_recorded'
+       ORDER BY event_seq DESC LIMIT ?`,
+      [limit],
+    );
+    return rows
+      .reverse()
+      .map((row) => {
+        const payload = rowJson(row, 'payload_json');
+        if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+          throw new MeshStoreError('CORRUPTED', 'Stored event payload is not an object');
+        }
+        const event = parseStored<MeshEvent>(
+          MeshEventSchema,
+          {
+            ...(payload as Record<string, unknown>),
+            projectId: rowStr(row, 'project_id'),
+            eventSeq: rowNum(row, 'event_seq'),
+            createdAt: rowStr(row, 'created_at'),
+          },
+          'event',
+        );
+        if (event.kind !== 'gate.rag_recorded') {
+          throw new MeshStoreError('CORRUPTED', 'Expected a gate.rag_recorded event payload');
+        }
+        return {
+          eventSeq: event.eventSeq,
+          collection: event.collection,
+          docId: event.docId,
+          title: event.title,
+          reason: event.reason,
+          agentId: event.agentId,
+          ...(event.candidateId ? { candidateId: event.candidateId } : {}),
+          createdAt: event.createdAt,
+        };
+      });
   }
 
   // -------------------------------------------------------------------------

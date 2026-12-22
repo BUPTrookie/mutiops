@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { AsmDisasmStatusSchema } from './forgekernel.js';
+import { PrimaryBottleneckSchema } from './metrics.js';
 
 /**
  * Execution mode for a MultiOps project.
@@ -13,6 +14,20 @@ export type ProjectExecutionMode = z.infer<typeof ProjectExecutionModeSchema>;
 /** Built-in team templates selecting roster permissions, isolation and briefings. */
 export const MeshTemplateIdSchema = z.enum(['standard-operator', 'forgekernel-blackbox']);
 export type MeshTemplateId = z.infer<typeof MeshTemplateIdSchema>;
+
+export const MeshIterationLayerSchema = z.enum(['m0_arch', 'm1_tune', 'debug_fix']);
+export type MeshIterationLayer = z.infer<typeof MeshIterationLayerSchema>;
+
+export const MeshFidelityTierSchema = z.enum(['r0_smoke', 'r1_fast', 'r2_full']);
+export type MeshFidelityTier = z.infer<typeof MeshFidelityTierSchema>;
+
+export const MeshCandidateStatusTagSchema = z.enum([
+  'active',
+  'promising',
+  'dead_end',
+  'delivered',
+]);
+export type MeshCandidateStatusTag = z.infer<typeof MeshCandidateStatusTagSchema>;
 
 /** Authoritative per-candidate record produced by mesh operator gate tools. */
 export const MeshCandidateRecordSchema = z.object({
@@ -30,9 +45,39 @@ export const MeshCandidateRecordSchema = z.object({
   sealedGenId: z.string().min(1).optional(),
   disasmVerdict: AsmDisasmStatusSchema.optional(),
   verificationEvidence: z.record(z.unknown()).optional(),
+  parentCandidateId: z.string().min(1).optional(),
+  hypothesis: z.string().min(1).optional(),
+  iterationLayer: MeshIterationLayerSchema.optional(),
+  fidelityTier: MeshFidelityTierSchema.optional(),
+  bottleneckType: PrimaryBottleneckSchema.optional(),
+  statusTag: MeshCandidateStatusTagSchema.optional(),
+  notes: z.string().min(1).optional(),
   createdAt: z.string().min(1),
 });
 export type MeshCandidateRecord = z.infer<typeof MeshCandidateRecordSchema>;
+
+export const MeshStagnationRecommendedActionSchema = z.enum([
+  'explore_initial',
+  'continue_tune',
+  'outer_loop_refactor',
+  'seal_and_promote',
+]);
+export type MeshStagnationRecommendedAction = z.infer<
+  typeof MeshStagnationRecommendedActionSchema
+>;
+
+export const MeshStagnationSummarySchema = z.object({
+  specVersion: z.number().int().positive().optional(),
+  totalVerified: z.number().int().nonnegative(),
+  bestCandidateId: z.string().min(1).optional(),
+  bestLatencyUs: z.number().positive().optional(),
+  roundsWithoutGain: z.number().int().nonnegative(),
+  stagnationWindowW: z.number().int().positive(),
+  minGainThreshold: z.number().nonnegative(),
+  stagnated: z.boolean(),
+  recommendedAction: MeshStagnationRecommendedActionSchema,
+});
+export type MeshStagnationSummary = z.infer<typeof MeshStagnationSummarySchema>;
 
 /** Summary row for a frozen specification version archived in the mesh store. */
 export const MeshSpecVersionSummarySchema = z.object({
@@ -181,6 +226,25 @@ export const MeshWakeupOutcomeSchema = z.enum([
 ]);
 export type MeshWakeupOutcome = z.infer<typeof MeshWakeupOutcomeSchema>;
 
+export const MeshRecentRagCollectionSchema = z.enum([
+  'refactor_experiences',
+  'anti_patterns',
+]);
+export type MeshRecentRagCollection = z.infer<typeof MeshRecentRagCollectionSchema>;
+
+/** Projection of a `gate.rag_recorded` event used by the snapshot and workbench. */
+export const MeshRecentRagEventSchema = z.object({
+  eventSeq: z.number().int().positive(),
+  collection: MeshRecentRagCollectionSchema,
+  docId: z.string().min(1),
+  title: z.string().min(1),
+  reason: z.string().min(1),
+  agentId: z.string().min(1),
+  candidateId: z.string().min(1).optional(),
+  createdAt: z.string().min(1),
+});
+export type MeshRecentRagEvent = z.infer<typeof MeshRecentRagEventSchema>;
+
 export const MeshEventSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('member.added'),
@@ -233,6 +297,12 @@ export const MeshEventSchema = z.discriminatedUnion('kind', [
     hopCount: z.number().int().nonnegative(),
   }),
   z.object({
+    kind: z.literal('router.progress_reset'),
+    ...meshEventBaseShape,
+    reason: z.string().min(1),
+    agentId: z.string().min(1).optional(),
+  }),
+  z.object({
     kind: z.literal('router.paused'),
     ...meshEventBaseShape,
     reason: z.string().min(1).optional(),
@@ -266,6 +336,16 @@ export const MeshEventSchema = z.discriminatedUnion('kind', [
     specVersion: z.number().int().positive(),
     deliveryDir: z.string().min(1),
     exportedDir: z.string().min(1).optional(),
+  }),
+  z.object({
+    kind: z.literal('gate.rag_recorded'),
+    ...meshEventBaseShape,
+    collection: MeshRecentRagCollectionSchema,
+    docId: z.string().min(1),
+    title: z.string().min(1),
+    reason: z.string().min(1),
+    agentId: z.string().min(1),
+    candidateId: z.string().min(1).optional(),
   }),
 ]);
 export type MeshEvent = z.infer<typeof MeshEventSchema>;
