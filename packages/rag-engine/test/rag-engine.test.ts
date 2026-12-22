@@ -7,6 +7,9 @@ import {
   ASCEND_SEED_ANTI_PATTERNS,
   Bm25Index,
   CANN_8_5_STATIC_SPECS,
+  CURATED_CANN_TILELANG_STATIC_SPECS,
+  CURATED_REFACTOR_EXPERIENCES,
+  CURATED_SEED_ANTI_PATTERNS,
   InMemoryVectorIndex,
   LocalHashEmbeddingProvider,
   LocalHybridRagEngine,
@@ -245,7 +248,7 @@ describe('Bm25Index & Embeddings & VectorIndex', () => {
 });
 
 describe('LocalHybridRagEngine', () => {
-  it('seeds 50 static specs (12 + 30 + 8 TileLang) and 20 anti-patterns idempotently and retrieves Top-1 / Top-3 matches', async () => {
+  it('seeds static specs, anti-patterns and curated refactor experiences idempotently and retrieves Top-1 / Top-3 matches', async () => {
     const storeDir = await createTempStoreDir();
     const engine = new LocalHybridRagEngine({ storeDir });
     await engine.initialize({ seedDefaultSpecs: true });
@@ -253,18 +256,29 @@ describe('LocalHybridRagEngine', () => {
     expect(CANN_8_5_STATIC_SPECS).toHaveLength(12);
     expect(ASCEND_EXTENDED_STATIC_SPECS).toHaveLength(30);
     expect(TILELANG_STATIC_SPECS).toHaveLength(8);
+    expect(CURATED_CANN_TILELANG_STATIC_SPECS).toHaveLength(32);
     expect(ASCEND_SEED_ANTI_PATTERNS).toHaveLength(14);
     expect(TILELANG_SEED_ANTI_PATTERNS).toHaveLength(6);
+    expect(CURATED_SEED_ANTI_PATTERNS).toHaveLength(20);
+    expect(CURATED_REFACTOR_EXPERIENCES).toHaveLength(15);
+
+    const expectedStaticSpecs = 82;
+    const expectedAntiPatterns = 40;
+    const expectedRefactorExperiences = 15;
 
     const stats = engine.getStats();
-    expect(stats.collections.cann_static_specs).toBe(50);
-    expect(stats.collections.anti_patterns).toBe(20);
-    expect(stats.vectorCount).toBe(70);
+    expect(stats.collections.cann_static_specs).toBe(expectedStaticSpecs);
+    expect(stats.collections.anti_patterns).toBe(expectedAntiPatterns);
+    expect(stats.collections.refactor_experiences).toBe(expectedRefactorExperiences);
+    expect(stats.vectorCount).toBe(
+      expectedStaticSpecs + expectedAntiPatterns + expectedRefactorExperiences,
+    );
 
     // Re-initializing idempotently preserves exact counts without duplicating
     await engine.initialize({ seedDefaultSpecs: true });
-    expect(engine.getStats().collections.cann_static_specs).toBe(50);
-    expect(engine.getStats().collections.anti_patterns).toBe(20);
+    expect(engine.getStats().collections.cann_static_specs).toBe(expectedStaticSpecs);
+    expect(engine.getStats().collections.anti_patterns).toBe(expectedAntiPatterns);
+    expect(engine.getStats().collections.refactor_experiences).toBe(expectedRefactorExperiences);
 
     const ubHits = await engine.queryStaticSpecs({
       queryText: 'UB 32B 对齐 DataCopy DataCopyPad',
@@ -391,33 +405,33 @@ describe('LocalHybridRagEngine', () => {
     await engine2.initialize({ seedDefaultSpecs: true });
 
     const reloadedStats = engine2.getStats();
-    expect(reloadedStats.collections.cann_static_specs).toBe(50);
-    expect(reloadedStats.collections.refactor_experiences).toBe(2);
-    expect(reloadedStats.collections.anti_patterns).toBe(21);
+    expect(reloadedStats.collections.cann_static_specs).toBe(82);
+    expect(reloadedStats.collections.refactor_experiences).toBe(15 + 2);
+    expect(reloadedStats.collections.anti_patterns).toBe(40 + 1);
 
     // Query refactor cases filtered by bottleneckType with includeAntiPatterns: true
     const cases = await engine2.queryRefactorCases({
       queryText: 'UB 驻留 双缓冲 GM-UB 搬运瓶颈',
       bottleneckType: 'memory_gm_ub',
       includeAntiPatterns: true,
-      topK: 5,
+      topK: 20,
     });
-    expect(cases).toHaveLength(1);
-    expect(cases[0]?.id).toBe(expDoc.id);
-    expect(cases[0]?.gainOpt).toBeCloseTo(2.35, 3);
-    expect(cases[0]?.etaHwBefore).toBeCloseTo(0.24, 3);
-    expect(cases[0]?.etaHwAfter).toBeCloseTo(0.68, 3);
-    expect(cases[0]?.antiPatterns?.length).toBeGreaterThan(0);
-    expect(cases[0]?.antiPatterns?.map((a) => a.id)).toContain(apDoc.id);
+    const recordedCase = cases.find((hit) => hit.id === expDoc.id);
+    expect(recordedCase).toBeDefined();
+    expect(recordedCase?.gainOpt).toBeCloseTo(2.35, 3);
+    expect(recordedCase?.etaHwBefore).toBeCloseTo(0.24, 3);
+    expect(recordedCase?.etaHwAfter).toBeCloseTo(0.68, 3);
+    expect(recordedCase?.antiPatterns?.length).toBeGreaterThan(0);
+    expect(recordedCase?.antiPatterns?.map((a) => a.id)).toContain(apDoc.id);
 
     // Query refactor cases with includeAntiPatterns: false suppresses attached anti-patterns
     const casesNoAp = await engine2.queryRefactorCases({
       queryText: 'UB 驻留 双缓冲 GM-UB 搬运瓶颈',
       bottleneckType: 'memory_gm_ub',
       includeAntiPatterns: false,
-      topK: 5,
+      topK: 20,
     });
-    expect(casesNoAp[0]?.antiPatterns).toBeUndefined();
+    expect(casesNoAp.every((hit) => hit.antiPatterns === undefined)).toBe(true);
 
     // Query anti-patterns
     const antiPatterns = await engine2.queryAntiPatterns({
@@ -443,14 +457,14 @@ describe('LocalHybridRagEngine', () => {
     const engine = new LocalHybridRagEngine({ storeDir });
     await engine.initialize({ seedDefaultSpecs: true });
 
-    // 1. No refactor experiences yet, but anti-patterns exist -> queryRefactorCases still surfaces antiPatterns
+    // 1. No refactor experiences match this bottleneck class -> queryRefactorCases still surfaces antiPatterns
     const coldCases = await engine.queryRefactorCases({
-      queryText: 'DataCopyPad MTE2 带宽 32B 对齐',
-      bottleneckType: 'memory_gm_ub',
+      queryText: 'Cube 分形 矩阵乘 Fixpipe L0C',
+      bottleneckType: 'compute_cube',
       includeAntiPatterns: true,
       topK: 3,
     });
-    expect(coldCases.length).toBe(1);
+    expect(coldCases).toHaveLength(1);
     expect(coldCases[0]?.antiPatterns?.length).toBeGreaterThan(0);
 
     // 2. Record two refactor experiences on different SoC/CANN generations and test hardwareValidity down-weighting
@@ -593,9 +607,12 @@ describe('LocalHybridRagEngine', () => {
     expect(
       (await engine.queryStaticSpecs({ queryText: 'UB 32B 对齐', topK: 3 })).length,
     ).toBeGreaterThan(0);
-    expect(
-      (await engine.queryRefactorCases({ queryText: '双缓冲 SwiGLU', topK: 3 })).length,
-    ).toBe(1);
+    const enabledRefactorHits = await engine.queryRefactorCases({
+      queryText: '双缓冲 SwiGLU',
+      topK: 3,
+    });
+    expect(enabledRefactorHits.length).toBeGreaterThanOrEqual(1);
+    expect(enabledRefactorHits.some((hit) => hit.title.includes('SwiGLU'))).toBe(true);
     expect(
       (await engine.queryAntiPatterns({ queryText: 'PipeBarrier', topK: 3 })).length,
     ).toBeGreaterThanOrEqual(1);

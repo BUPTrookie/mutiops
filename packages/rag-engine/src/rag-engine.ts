@@ -36,6 +36,12 @@ import {
 } from './seeds/ascend-a5-extended-specs.js';
 import { CANN_8_5_STATIC_SPECS } from './seeds/cann-8.5-specs.js';
 import { ASCEND_A5_HARDWARE_MECHANISMS } from './seeds/ascend-a5-mechanisms.js';
+import { ASCEND_EXTENDED_HARDWARE_MECHANISMS } from './seeds/ascend-hw-mechanisms-extended.js';
+import { CURATED_CANN_TILELANG_STATIC_SPECS } from './seeds/curated-cann-tilelang-specs.js';
+import {
+  CURATED_REFACTOR_EXPERIENCES,
+  CURATED_SEED_ANTI_PATTERNS,
+} from './seeds/curated-experiences-antipatterns.js';
 import {
   TILELANG_SEED_ANTI_PATTERNS,
   TILELANG_STATIC_SPECS,
@@ -661,6 +667,7 @@ export class LocalHybridRagEngine {
           ...CANN_8_5_STATIC_SPECS,
           ...ASCEND_EXTENDED_STATIC_SPECS,
           ...TILELANG_STATIC_SPECS,
+          ...CURATED_CANN_TILELANG_STATIC_SPECS,
         ]) {
           if (!staticMap.has(seed.id)) {
             const parsed = RagDocumentSchema.parse(seed);
@@ -678,7 +685,11 @@ export class LocalHybridRagEngine {
         const antiBm25 = this.bm25Indexes.get('anti_patterns')!;
         let antiSeededAny = false;
 
-        for (const seed of [...ASCEND_SEED_ANTI_PATTERNS, ...TILELANG_SEED_ANTI_PATTERNS]) {
+        for (const seed of [
+          ...ASCEND_SEED_ANTI_PATTERNS,
+          ...TILELANG_SEED_ANTI_PATTERNS,
+          ...CURATED_SEED_ANTI_PATTERNS,
+        ]) {
           if (!antiMap.has(seed.id)) {
             const parsed = RagDocumentSchema.parse(seed);
             antiMap.set(parsed.id, parsed);
@@ -689,6 +700,23 @@ export class LocalHybridRagEngine {
 
         if (antiSeededAny) {
           await this.persistCollectionJsonl('anti_patterns');
+        }
+
+        const expMap = this.collections.get('refactor_experiences')!;
+        const expBm25 = this.bm25Indexes.get('refactor_experiences')!;
+        let expSeededAny = false;
+
+        for (const seed of CURATED_REFACTOR_EXPERIENCES) {
+          if (!expMap.has(seed.id)) {
+            const parsed = RagDocumentSchema.parse(seed);
+            expMap.set(parsed.id, parsed);
+            expBm25.addDocument(parsed.id, buildDocumentIndexText(parsed));
+            expSeededAny = true;
+          }
+        }
+
+        if (expSeededAny) {
+          await this.persistCollectionJsonl('refactor_experiences');
         }
       }
 
@@ -727,7 +755,10 @@ export class LocalHybridRagEngine {
     }
     let seeded = false;
     if (seed) {
-      for (const entry of ASCEND_A5_HARDWARE_MECHANISMS) {
+      for (const entry of [
+        ...ASCEND_A5_HARDWARE_MECHANISMS,
+        ...ASCEND_EXTENDED_HARDWARE_MECHANISMS,
+      ]) {
         if (!this.hardwareMechanisms.has(entry.id)) {
           this.hardwareMechanisms.set(entry.id, HardwareMechanismEntrySchema.parse(entry));
           seeded = true;

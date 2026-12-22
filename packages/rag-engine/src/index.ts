@@ -31,6 +31,12 @@ export {
   TILELANG_STATIC_SPECS,
 } from './seeds/tilelang-specs.js';
 export { ASCEND_A5_HARDWARE_MECHANISMS } from './seeds/ascend-a5-mechanisms.js';
+export { ASCEND_EXTENDED_HARDWARE_MECHANISMS } from './seeds/ascend-hw-mechanisms-extended.js';
+export { CURATED_CANN_TILELANG_STATIC_SPECS } from './seeds/curated-cann-tilelang-specs.js';
+export {
+  CURATED_REFACTOR_EXPERIENCES,
+  CURATED_SEED_ANTI_PATTERNS,
+} from './seeds/curated-experiences-antipatterns.js';
 export {
   buildHardwareMechanismReviewPrompt,
   isCertifyingReview,

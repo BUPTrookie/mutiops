@@ -841,6 +841,8 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
       configOverrides: { enableRag: false },
     });
     await freezeSpec(disabledByConfig.mesh, disabledByConfig.projectId);
+    const refactorCountBeforeDisabledWrite =
+      disabledByConfigRag.engine.getCollectionDocuments('refactor_experiences').length;
     const disabledConfigResult = await meshInvoke(
       disabledByConfig,
       'verifier',
@@ -856,7 +858,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     });
     expect(
       disabledByConfigRag.engine.getCollectionDocuments('refactor_experiences'),
-    ).toHaveLength(0);
+    ).toHaveLength(refactorCountBeforeDisabledWrite);
 
     const disabledEngine: OperatorRagEngine = { enabled: false };
     const disabledByEngine = await createFixture({

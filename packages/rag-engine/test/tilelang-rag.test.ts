@@ -3,10 +3,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  CURATED_CANN_TILELANG_STATIC_SPECS,
+  CURATED_SEED_ANTI_PATTERNS,
   LocalHybridRagEngine,
   TILELANG_SEED_ANTI_PATTERNS,
   TILELANG_STATIC_SPECS,
 } from '../src/index.js';
+
+const curatedTilelangSpecs = CURATED_CANN_TILELANG_STATIC_SPECS.filter(
+  (doc) => doc.metadata?.['kernelLanguage'] === 'tilelang',
+);
+const curatedTilelangAntiPatterns = CURATED_SEED_ANTI_PATTERNS.filter(
+  (doc) => doc.metadata?.['kernelLanguage'] === 'tilelang',
+);
 
 const tempDirs: string[] = [];
 
@@ -34,8 +43,8 @@ describe('TileLang built-in RAG seeds and kernel-language filtering', () => {
 
     const staticDocs = engine.getCollectionDocuments('cann_static_specs');
     const tilelangDocs = staticDocs.filter((doc) => doc.metadata?.['kernelLanguage'] === 'tilelang');
-    expect(tilelangDocs).toHaveLength(TILELANG_STATIC_SPECS.length);
-    for (const doc of TILELANG_STATIC_SPECS) {
+    expect(tilelangDocs).toHaveLength(TILELANG_STATIC_SPECS.length + curatedTilelangSpecs.length);
+    for (const doc of [...TILELANG_STATIC_SPECS, ...curatedTilelangSpecs]) {
       expect(doc.tags).toContain('tilelang');
       expect(doc.metadata?.['kernelLanguage']).toBe('tilelang');
       expect(staticDocs.some((stored) => stored.id === doc.id)).toBe(true);
@@ -59,16 +68,18 @@ describe('TileLang built-in RAG seeds and kernel-language filtering', () => {
 
     const antiDocs = engine.getCollectionDocuments('anti_patterns');
     const tilelangAnti = antiDocs.filter((doc) => doc.metadata?.['kernelLanguage'] === 'tilelang');
-    expect(tilelangAnti).toHaveLength(TILELANG_SEED_ANTI_PATTERNS.length);
-    for (const doc of TILELANG_SEED_ANTI_PATTERNS) {
+    expect(tilelangAnti).toHaveLength(
+      TILELANG_SEED_ANTI_PATTERNS.length + curatedTilelangAntiPatterns.length,
+    );
+    for (const doc of [...TILELANG_SEED_ANTI_PATTERNS, ...curatedTilelangAntiPatterns]) {
       expect(doc.tags).toContain('tilelang');
       expect(doc.metadata?.['kernelLanguage']).toBe('tilelang');
       expect(antiDocs.some((stored) => stored.id === doc.id)).toBe(true);
     }
     // Existing Ascend C seeds remain available.
     expect(antiDocs.some((doc) => !doc.metadata?.['kernelLanguage'])).toBe(true);
-    expect(engine.getStats().collections.cann_static_specs).toBe(50);
-    expect(engine.getStats().collections.anti_patterns).toBe(20);
+    expect(engine.getStats().collections.cann_static_specs).toBe(82);
+    expect(engine.getStats().collections.anti_patterns).toBe(40);
   });
 
   it('filters static specs and anti-patterns by kernelLanguage and leaves omitted queries unfiltered', async () => {
@@ -82,7 +93,11 @@ describe('TileLang built-in RAG seeds and kernel-language filtering', () => {
       topK: 5,
     });
     expect(tilelangSpecs.length).toBeGreaterThan(0);
-    expect(tilelangSpecs.every((hit) => hit.id.startsWith('tilelang-'))).toBe(true);
+    expect(
+      tilelangSpecs.every(
+        (hit) => hit.id.startsWith('tilelang-') || hit.id.startsWith('curated-tilelang-'),
+      ),
+    ).toBe(true);
     expect(tilelangSpecs.map((hit) => hit.id)).toContain('tilelang-alloc-shared-ub-budget');
     expect(tilelangSpecs.every((hit) => hit.matchReasons.includes('filter:kernelLanguage=tilelang'))).toBe(
       true,
@@ -111,7 +126,11 @@ describe('TileLang built-in RAG seeds and kernel-language filtering', () => {
       topK: 5,
     });
     expect(tilelangAnti.length).toBeGreaterThan(0);
-    expect(tilelangAnti.every((hit) => hit.id.startsWith('tilelang-ap-'))).toBe(true);
+    expect(
+      tilelangAnti.every(
+        (hit) => hit.id.startsWith('tilelang-ap-') || hit.id.startsWith('curated-ap-tilelang-'),
+      ),
+    ).toBe(true);
     expect(tilelangAnti.map((hit) => hit.id)).toContain('tilelang-ap-tail-oob');
 
     const ascAnti = await engine.queryAntiPatterns({
@@ -120,7 +139,7 @@ describe('TileLang built-in RAG seeds and kernel-language filtering', () => {
       kernelLanguage: 'ascendc',
       topK: 5,
     });
-    expect(ascAnti.every((hit) => !hit.id.startsWith('tilelang-ap-'))).toBe(true);
+    expect(ascAnti.every((hit) => !hit.id.startsWith('tilelang-ap-') && !hit.id.startsWith('curated-ap-tilelang-'))).toBe(true);
 
     const unfilteredAnti = await engine.queryAntiPatterns({
       queryText: '尾块越界 msSanitizer illegal_write 精度 溢出',
