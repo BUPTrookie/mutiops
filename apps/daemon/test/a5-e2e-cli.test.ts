@@ -5,8 +5,11 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_ROLE_BINDINGS } from '../src/config.js';
+import { createScriptedTestHarnessRegistry } from './helpers/scripted-harness-stub.js';
 
 const execFileAsync = promisify(execFile);
+const viteNodePath = path.resolve('node_modules/vite-node/vite-node.mjs');
+const a5RunnerPath = path.resolve('apps/daemon/test/helpers/a5-e2e-runner.ts');
 const dirs: string[] = [];
 afterEach(async () => {
   for (const dir of dirs.splice(0)) {
@@ -122,7 +125,7 @@ describe('A5 e2e script dry-run', () => {
         outPath: path.join(root, 'real.json'),
         homeDir: path.join(root, 'home'),
         toolchainMode: 'mock',
-        demoMode: true,
+        harnessRegistry: createScriptedTestHarnessRegistry(),
         enableRag: false,
       }),
     ).rejects.toBeTruthy();
@@ -153,7 +156,10 @@ describe('A5 e2e script dry-run', () => {
       await execFileAsync(
         process.execPath,
         [
-          path.resolve('scripts/run-a5-real-e2e.mjs'),
+          viteNodePath,
+          '--config',
+          path.resolve('vitest.config.ts'),
+          a5RunnerPath,
           '--suite',
           suitePath,
           '--out',
@@ -211,7 +217,10 @@ describe('A5 e2e script dry-run', () => {
       await execFileAsync(
         process.execPath,
         [
-          path.resolve('scripts/run-a5-real-e2e.mjs'),
+          viteNodePath,
+          '--config',
+          path.resolve('vitest.config.ts'),
+          a5RunnerPath,
           '--suite',
           suitePath,
           '--out',
@@ -339,7 +348,10 @@ describe('A5 e2e script dry-run', () => {
     await execFileAsync(
       process.execPath,
       [
-        path.resolve('scripts/run-a5-real-e2e.mjs'),
+        viteNodePath,
+        '--config',
+        path.resolve('vitest.config.ts'),
+        a5RunnerPath,
         '--suite',
         suitePath,
         '--out',

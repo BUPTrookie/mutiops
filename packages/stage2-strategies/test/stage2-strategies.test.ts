@@ -2113,7 +2113,6 @@ describe('strategy optionKeys drift and frontend payload RPC', () => {
         host: '127.0.0.1',
         port: 0,
         toolchainMode: 'mock',
-        demoMode: true,
         npuDeviceIds: [0],
       }),
     });

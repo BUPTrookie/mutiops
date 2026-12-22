@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { TaskMeta } from '@multiops/contracts';
 import { loadFrozenSpec, makeWritableRecursive } from '@multiops/workspace-manager';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createScriptedTestHarnessRegistry } from './helpers/scripted-harness-stub.js';
 import {
   MultiOpsDaemonServer,
   RPC_METHODS,
@@ -44,7 +45,6 @@ describe('task.create kernel language plumbing', () => {
     const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-daemon-info-'));
     tempDirs.push(homeDir);
     const server = new MultiOpsDaemonServer({
-      config: { homeDir, port: 0, demoMode: true },
     });
     servers.push(server);
 
@@ -61,7 +61,8 @@ describe('task.create kernel language plumbing', () => {
     const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-daemon-lang-'));
     tempDirs.push(homeDir);
     const server = new MultiOpsDaemonServer({
-      config: { homeDir, port: 0, demoMode: true, demoStepDelayMs: 0 },
+      config: { homeDir, port: 0 },
+      harnessRegistry: createScriptedTestHarnessRegistry(),
     });
     servers.push(server);
 
@@ -89,7 +90,6 @@ describe('task.create kernel language plumbing', () => {
     const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-daemon-badlang-'));
     tempDirs.push(homeDir);
     const server = new MultiOpsDaemonServer({
-      config: { homeDir, port: 0, demoMode: true },
     });
     servers.push(server);
 

@@ -28,12 +28,12 @@ describe('restart-daemon: command line detection', () => {
     ).toEqual(['serve', '--port', '4210']);
   });
 
-  it('keeps demo and ssh-cann launch flags verbatim', () => {
+  it('keeps mock and ssh-cann launch flags verbatim', () => {
     expect(
       extractDaemonServeArgs(
-        '"C:\\Program Files\\nodejs\\node.exe" "D:\\sample repo\\apps\\daemon\\dist\\cli.js" serve --demo --toolchain mock --port 4210',
+        '"C:\\Program Files\\nodejs\\node.exe" "D:\\sample repo\\apps\\daemon\\dist\\cli.js" serve --toolchain mock --port 4210',
       ),
-    ).toEqual(['serve', '--demo', '--toolchain', 'mock', '--port', '4210']);
+    ).toEqual(['serve', '--toolchain', 'mock', '--port', '4210']);
 
     expect(
       extractDaemonServeArgs(
@@ -69,9 +69,8 @@ describe('restart-daemon: command line detection', () => {
 describe('restart-daemon: port normalization', () => {
   it('appends --port when the inherited args omit it', () => {
     expect(ensureServePort(['serve'], 4210)).toEqual(['serve', '--port', '4210']);
-    expect(ensureServePort(['serve', '--demo', '--toolchain', 'mock'], 4210)).toEqual([
+    expect(ensureServePort(['serve', '--toolchain', 'mock'], 4210)).toEqual([
       'serve',
-      '--demo',
       '--toolchain',
       'mock',
       '--port',
@@ -80,11 +79,10 @@ describe('restart-daemon: port normalization', () => {
   });
 
   it('keeps the target port when already present and rewrites stale values', () => {
-    const inherited = ['serve', '--demo', '--toolchain', 'mock', '--port', '4210'];
+    const inherited = ['serve', '--toolchain', 'mock', '--port', '4210'];
     expect(ensureServePort(inherited, 4210)).toEqual(inherited);
     expect(ensureServePort(inherited, 4300)).toEqual([
       'serve',
-      '--demo',
       '--toolchain',
       'mock',
       '--port',
@@ -101,13 +99,13 @@ describe('restart-daemon: port normalization', () => {
     expect(findServePort(['serve', '--port=4222'])).toBe(4222);
 
     expect(parseRestartArgs([])).toEqual({ port: 4210, explicitArgs: null });
-    expect(parseRestartArgs(['--port', '4211', '--', 'serve', '--demo', '--port', '4211'])).toEqual({
+    expect(parseRestartArgs(['--port', '4211', '--', 'serve', '--toolchain', 'mock', '--port', '4211'])).toEqual({
       port: 4211,
-      explicitArgs: ['serve', '--demo', '--port', '4211'],
+      explicitArgs: ['serve', '--toolchain', 'mock', '--port', '4211'],
     });
-    expect(parseRestartArgs(['--', 'serve', '--demo', '--port', '4321'])).toEqual({
+    expect(parseRestartArgs(['--', 'serve', '--toolchain', 'mock', '--port', '4321'])).toEqual({
       port: 4321,
-      explicitArgs: ['serve', '--demo', '--port', '4321'],
+      explicitArgs: ['serve', '--toolchain', 'mock', '--port', '4321'],
     });
     expect(() => parseRestartArgs(['--port', 'abc'])).toThrow(/Invalid --port/);
     expect(() => parseRestartArgs(['--bogus'])).toThrow(/Unknown argument/);

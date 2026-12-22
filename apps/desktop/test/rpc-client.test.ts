@@ -4,6 +4,7 @@ import path from 'node:path';
 import { MultiOpsDaemonServer } from '@multiops/daemon';
 import { makeWritableRecursive } from '@multiops/workspace-manager';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createScriptedTestHarnessRegistry } from '../../daemon/test/helpers/scripted-harness-stub.js';
 import WebSocket from 'ws';
 import {
   MultiOpsRpcClient,
@@ -82,9 +83,8 @@ describe('@multiops/desktop MultiOpsRpcClient E2E', () => {
         port: 0,
         toolchainMode: 'mock',
         npuDeviceIds: [0],
-        demoMode: true,
-        demoStepDelayMs: 0,
       },
+      harnessRegistry: createScriptedTestHarnessRegistry(),
     });
     servers.push(server);
     const address = await server.start({ host: '127.0.0.1', port: 0 });
@@ -111,7 +111,7 @@ describe('@multiops/desktop MultiOpsRpcClient E2E', () => {
 
     // 1. systemInfo
     const sysInfo = await client.systemInfo();
-    expect(sysInfo.demoMode).toBe(true);
+    expect(sysInfo).not.toHaveProperty('demoMode');
     expect(sysInfo.harnessPresets.length).toBeGreaterThanOrEqual(16);
     expect(sysInfo.stage2Strategies.some((s) => s.id === 'leader-subagent-dual-loop')).toBe(true);
     expect(sysInfo.stageSkills.map((s) => s.id)).toEqual(
@@ -391,9 +391,8 @@ describe('@multiops/desktop MultiOpsRpcClient E2E', () => {
         port: 0,
         toolchainMode: 'mock',
         npuDeviceIds: [0],
-        demoMode: true,
-        demoStepDelayMs: 35,
       },
+      harnessRegistry: createScriptedTestHarnessRegistry({ stepDelayMs: 35 }),
     });
     servers.push(server);
     const address = await server.start({ host: '127.0.0.1', port: 0 });

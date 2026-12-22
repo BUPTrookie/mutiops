@@ -1,6 +1,6 @@
 {
   "suiteName": "MultiOps A5 Five Operators",
-  "description": "Local mock/demo verification suite for the five supported Ascend operators. Real A5 execution requires an explicit MULTIOPS_SSH_TARGET and user approval.",
+  "description": "Local deterministic verification suite for the five supported Ascend operators. Real A5 execution requires an explicit MULTIOPS_SSH_TARGET and user approval.",
   "tasks": [
     {
       "taskId": "a5-rmsnorm",

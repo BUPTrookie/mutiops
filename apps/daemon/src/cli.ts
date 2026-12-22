@@ -50,8 +50,6 @@ Serve Options:
   --language-runtime-env <id>=<script>    Source-this script before that runtime's workers
   --language-runtime-path <id>=<dir>      Append to sys.path for that runtime (repeatable)
   --npu-devices <ids>                     Comma-separated NPU device IDs (default: 0)
-  --demo                                  Enable scripted demo harnesses
-  --demo-delay <ms>                       Per-step delay in demo mode (default: 0)
 
 Benchmark Options:
   --suite <file.json>                     Path to benchmark suite JSON file
@@ -61,7 +59,6 @@ Benchmark Options:
   --strategy <id>                         Stage 2 strategy (leader-subagent-dual-loop | forge-ascend-loop)
   --no-outer-loop                         Disable Stage 2 outer-loop refactoring
   --no-rag                                Disable local hybrid RAG retrieval
-  --demo                                  Use scripted demo harnesses
   --toolchain <mock|real-cann|ssh-cann>   Toolchain backend (default: mock)
   --ssh-target <user@host>                SSH target for ssh-cann
   --ssh-remote-root <dir>                 Remote work root for ssh-cann
@@ -195,8 +192,6 @@ async function runServeCommand(args: string[]): Promise<void> {
       'language-runtime-env': { type: 'string', multiple: true },
       'language-runtime-path': { type: 'string', multiple: true },
       'npu-devices': { type: 'string' },
-      demo: { type: 'boolean', default: false },
-      'demo-delay': { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
     },
     allowPositionals: false,
@@ -242,21 +237,6 @@ async function runServeCommand(args: string[]): Promise<void> {
   if (npuDeviceIds !== undefined) {
     overrides.npuDeviceIds = npuDeviceIds;
   }
-  if (parsed.values.demo) {
-    overrides.demoMode = true;
-    // Demo mode must never inherit an SSH/real toolchain from config.json unless the
-    // operator explicitly supplied --toolchain.
-    if (parsed.values.toolchain === undefined) {
-      overrides.toolchainMode = 'mock';
-    }
-  }
-  if (parsed.values['demo-delay'] !== undefined) {
-    const delay = Number(parsed.values['demo-delay']);
-    if (!Number.isInteger(delay) || delay < 0) {
-      throw new Error(`Invalid --demo-delay value "${parsed.values['demo-delay']}"`);
-    }
-    overrides.demoStepDelayMs = delay;
-  }
 
   const config = await loadDaemonConfig(parsed.values.home, overrides);
   const { server, address } = await startDaemonServer({ config });
@@ -270,7 +250,6 @@ async function runServeCommand(args: string[]): Promise<void> {
         mcpRelayUrl: address.mcpRelayUrl,
         homeDir: server.config.homeDir,
         toolchainMode: server.config.toolchainMode,
-        demoMode: server.config.demoMode,
         npuDeviceIds: server.config.npuDeviceIds,
       },
       null,
@@ -308,7 +287,6 @@ async function runBenchmarkCommand(args: string[]): Promise<void> {
       strategy: { type: 'string' },
       'no-outer-loop': { type: 'boolean', default: false },
       'no-rag': { type: 'boolean', default: false },
-      demo: { type: 'boolean', default: false },
       toolchain: { type: 'string' },
       'ssh-target': { type: 'string' },
       'ssh-remote-root': { type: 'string' },
@@ -362,7 +340,6 @@ async function runBenchmarkCommand(args: string[]): Promise<void> {
     // so each suite task's strategyOptions can supply the value.
     ...(parsed.values['no-outer-loop'] ? { enableOuterLoop: false } : {}),
     ...(parsed.values['no-rag'] ? { enableRag: false } : {}),
-    demoMode: Boolean(parsed.values.demo),
     toolchainMode,
     ...(sshCannOptions ? { sshCannOptions } : {}),
     npuDeviceIds,

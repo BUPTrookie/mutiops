@@ -1,11 +1,12 @@
-import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createScriptedTestHarnessRegistry } from './helpers/scripted-harness-stub.js';
 import WebSocket from 'ws';
 import {
   RPC_METHODS,
+  runCli,
   getDefaultDaemonConfig,
   startDaemonServer,
   type DaemonNotification,
@@ -62,10 +63,9 @@ describe('Orca-style agent communications mailbox', () => {
         host: '127.0.0.1',
         port: 0,
         toolchainMode: 'mock',
-        demoMode: true,
-        demoStepDelayMs: 0,
         npuDeviceIds: [0],
       }),
+      harnessRegistry: createScriptedTestHarnessRegistry(),
     });
     servers.push(server);
     const client = await wsClient(address.wsUrl);
@@ -172,67 +172,9 @@ describe('Orca-style agent communications mailbox', () => {
     }
   }, 60_000);
 
-  it('forces mock toolchain when serve --demo omits --toolchain despite config ssh-cann', async () => {
-    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-demo-cli-'));
-    cleanup.push(home);
-    await fs.writeFile(
-      path.join(home, 'config.json'),
-      JSON.stringify({
-        homeDir: home,
-        toolchainMode: 'ssh-cann',
-        sshCannOptions: { sshTarget: 'must-not-connect@example.invalid' },
-        demoMode: false,
-      }),
-      'utf8',
-    );
-    const child = spawn(
-      process.execPath,
-      [
-        path.resolve('apps/daemon/dist/cli.js'),
-        'serve',
-        '--demo',
-        '--host',
-        '127.0.0.1',
-        '--port',
-        '0',
-        '--home',
-        home,
-      ],
-      { cwd: path.resolve('.'), stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-    });
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const deadline = setTimeout(() => reject(new Error(`CLI start timeout: ${stderr}`)), 20_000);
-        const timer = setInterval(() => {
-          if (stdout.includes('"event": "daemon.started"')) {
-            clearInterval(timer);
-            clearTimeout(deadline);
-            resolve();
-          }
-        }, 50);
-        child.once('exit', (code) => {
-          clearInterval(timer);
-          clearTimeout(deadline);
-          reject(new Error(`CLI exited ${code}: ${stderr}`));
-        });
-      });
-      const started = JSON.parse(stdout.slice(stdout.indexOf('{'))) as {
-        toolchainMode?: string;
-        demoMode?: boolean;
-      };
-      expect(started.toolchainMode).toBe('mock');
-      expect(started.demoMode).toBe(true);
-    } finally {
-      child.kill('SIGKILL');
-      await new Promise((resolve) => child.once('close', resolve));
-    }
-  }, 30_000);
+  it('rejects the removed --demo flag for serve and benchmark commands', async () => {
+    await expect(runCli(['serve', '--demo'])).rejects.toThrow(/--demo/);
+    await expect(runCli(['benchmark', '--demo'])).rejects.toThrow(/--demo/);
+  });
+
 });

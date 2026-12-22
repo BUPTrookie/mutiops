@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { FrozenSpecContract } from '@multiops/contracts';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildDemoStage1Draft } from '../src/demo-harness.js';
+import { buildOperatorDraftFixture } from './helpers/operator-draft-fixtures.js';
 import { buildCaseManifest } from '@multiops/ascend-toolchain';
 
 const dirs: string[] = [];
@@ -14,13 +14,13 @@ afterEach(async () => {
   }
 });
 
-function contractFor(draft: ReturnType<typeof buildDemoStage1Draft>): FrozenSpecContract {
+function contractFor(draft: ReturnType<typeof buildOperatorDraftFixture>): FrozenSpecContract {
   return {
     ...draft.specContract,
     frozenFiles: {
       goldenScriptRelPath: 'golden_reference.py',
       testCasesRelPath: 'test_cases.json',
-      manifestSha256: 'demo-manifest',
+      manifestSha256: 'fixture-manifest',
     },
   };
 }
@@ -38,9 +38,9 @@ function runPython(script: string, args: string[]): Promise<{ code: number; stdo
 
 const OPERATORS = ['RmsNorm', 'MatMul', 'LayerNorm', 'Softmax', 'FlashAttention'] as const;
 
-describe('five-operator demo fixtures', () => {
+describe('five-operator fixtures', () => {
   it.each(OPERATORS)('%s freezes valid cases and CPU torch golden/baseline agree', async (operator) => {
-    const draft = buildDemoStage1Draft(`task-${operator}`, operator);
+    const draft = buildOperatorDraftFixture(`task-${operator}`, operator);
     const contract = contractFor(draft);
     const manifest = buildCaseManifest(draft.testCases, contract);
     expect(manifest.cases.length).toBeGreaterThanOrEqual(3);
@@ -50,7 +50,7 @@ describe('five-operator demo fixtures', () => {
     expect(draft.goldenScriptContent).toContain('def compute_golden');
     expect(draft.goldenScriptContent).toContain('def compute_baseline');
 
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), `multiops-demo-${operator}-`));
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), `multiops-fixture-${operator}-`));
     dirs.push(dir);
     const goldenPath = path.join(dir, 'golden_reference.py');
     await fs.writeFile(goldenPath, draft.goldenScriptContent, 'utf8');
@@ -89,7 +89,7 @@ print("OK", tuple(golden.shape), float(diff.max()))
   }, 60_000);
 
   it('threads user-provided MatMul and mixed-precision RmsNorm inputs into frozen cases', () => {
-    const matmul = buildDemoStage1Draft('task-user-matmul', 'MatMul', undefined, undefined, [
+    const matmul = buildOperatorDraftFixture('task-user-matmul', 'MatMul', undefined, undefined, [
       { name: 'a', dtype: 'FP32', targetShapes: [[2, 3]] },
       { name: 'b', dtype: 'FP32', targetShapes: [[3, 4]] },
     ]);
@@ -105,7 +105,7 @@ print("OK", tuple(golden.shape), float(diff.max()))
       ['b', [3, 4]],
     ]);
 
-    const rms = buildDemoStage1Draft('task-user-rms', 'RmsNorm', undefined, undefined, [
+    const rms = buildOperatorDraftFixture('task-user-rms', 'RmsNorm', undefined, undefined, [
       { name: 'x', dtype: 'FP16', targetShapes: [[4, 8]] },
       { name: 'weight', dtype: 'FP32', targetShapes: [[8]] },
     ]);
@@ -118,7 +118,7 @@ print("OK", tuple(golden.shape), float(diff.max()))
   });
 
   it('derives batch MatMul outputs for every user shape and keeps FP32 baseline dtype', async () => {
-    const matmul = buildDemoStage1Draft('task-user-batch-matmul', 'MatMul', undefined, undefined, [
+    const matmul = buildOperatorDraftFixture('task-user-batch-matmul', 'MatMul', undefined, undefined, [
       { name: 'a', dtype: 'FP32', targetShapes: [[2, 3, 4], [1, 5, 4]] },
       { name: 'b', dtype: 'FP32', targetShapes: [[2, 4, 5], [1, 4, 7]] },
     ]);
@@ -148,7 +148,7 @@ print("OK", tuple(golden.shape), float(diff.max()))
       ],
     ]);
 
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-demo-batch-matmul-'));
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-fixture-batch-matmul-'));
     dirs.push(dir);
     const goldenPath = path.join(dir, 'golden_reference.py');
     await fs.writeFile(goldenPath, matmul.goldenScriptContent, 'utf8');
@@ -176,7 +176,7 @@ print("OK")
   }, 60_000);
 
   it('selects the semantic primary tensor when affine inputs are ordered first', () => {
-    const rms = buildDemoStage1Draft('task-user-rms-order', 'RmsNorm', undefined, undefined, [
+    const rms = buildOperatorDraftFixture('task-user-rms-order', 'RmsNorm', undefined, undefined, [
       { name: 'weight', dtype: 'FP32', targetShapes: [[8]] },
       { name: 'x', dtype: 'FP16', targetShapes: [[4, 8]] },
     ]);

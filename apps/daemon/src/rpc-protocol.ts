@@ -363,7 +363,6 @@ export const SystemHealthResultSchema = z.object({
   uptimeMs: z.number().nonnegative(),
   version: z.string().min(1),
   toolchainMode: ToolchainModeSchema,
-  demoMode: z.boolean(),
   activeTaskCount: z.number().int().nonnegative(),
   wsClientCount: z.number().int().nonnegative(),
   mcpRelayActiveEndpoints: z.number().int().nonnegative(),
@@ -410,7 +409,6 @@ export type CollaborationCapability = z.infer<typeof CollaborationCapabilitySche
 export const SystemInfoResultSchema = z.object({
   homeDir: z.string().min(1),
   toolchainMode: ToolchainModeSchema,
-  demoMode: z.boolean(),
   npuPool: NpuLeasePoolStatusSchema,
   stage2Strategies: z.array(RegisteredStrategyInfoSchema),
   harnessPresets: z.array(RuntimeProfileSchema),

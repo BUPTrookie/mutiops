@@ -267,7 +267,6 @@ async function setupDaemon(options: { handler?: DaemonHarnessHandler } = {}): Pr
       port: 0,
       toolchainMode: 'mock',
       npuDeviceIds: [0],
-      demoStepDelayMs: 0,
     }),
     harnessRegistry: registryFor(harness),
   });

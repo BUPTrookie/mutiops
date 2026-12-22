@@ -3,15 +3,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   DefaultAgentHarnessRegistry,
-  getBuiltinPreset,
-  HarnessSessionRegistry,
   resolveRuntimeProfile,
   ScriptedHarnessInstance,
-  type ManagedSessionRecord,
   type ScriptedTurn,
 } from '@multiops/agent-harness';
 import {
-  DEFAULT_ACCURACY_POLICY_BY_DTYPE,
   DeliveryModeSchema,
   type AgentRole,
   type DeliveryMode,
@@ -20,79 +16,17 @@ import {
   type StandardAgentEvent,
   type TaskMeta,
 } from '@multiops/contracts';
-import type { Stage1DesignDraft } from '@multiops/stage1-design';
 import type {
-  AgentExecutionResult,
-  AgentHarnessHealthCheckResult,
   AgentHarnessInstance,
   AgentHarnessRegistry,
-  AgentSessionHandle,
   AgentTaskEnvelope,
 } from '@multiops/stage2-spi';
-import { DEFAULT_ROLE_BINDINGS } from './config.js';
-import { buildDemoOperatorDraft } from './demo-operator-fixtures.js';
-
-export type SessionNotificationAction =
-  | 'registered'
-  | 'pinned'
-  | 'updated'
-  | 'handed_off'
-  | 'reclaimed'
-  | 'closed';
-
-export type SessionChangeListener = (
-  action: SessionNotificationAction,
-  record: ManagedSessionRecord,
-) => void;
-
-export interface ActiveSessionStartInfo {
-  dispatchId: string;
-  taskId?: string;
-  role: string;
-  harness: AgentHarnessInstance;
-  handle: AgentSessionHandle<unknown>;
-  envelope: AgentTaskEnvelope;
-}
-
-export interface SessionTrackingWrapperOptions {
-  sessionRegistry: HarnessSessionRegistry;
-  onSessionChange?: SessionChangeListener;
-  onSessionStarted?: (info: ActiveSessionStartInfo) => void | Promise<void>;
-  onAgentEvent?: (info: {
-    dispatchId: string;
-    taskId?: string;
-    role: string;
-    event: StandardAgentEvent;
-  }) => void | Promise<void>;
-  onSessionEnded?: (dispatchId: string, handle: AgentSessionHandle<unknown>) => void;
-}
-
-function inferTaskIdFromEnvelope(envelope: AgentTaskEnvelope): string {
-  const briefMatch = /Task ID:\s*([a-zA-Z0-9._-]+)/.exec(envelope.staticBriefMarkdown);
-  if (briefMatch?.[1]) {
-    return briefMatch[1];
-  }
-  const promptMatch = /\*\*taskId\*\*:\s*`([^`]+)`/.exec(envelope.perTurnPrompt);
-  if (promptMatch?.[1]) {
-    return promptMatch[1];
-  }
-  const normalized = envelope.workingDirectory.replaceAll('\\', '/');
-  const tasksMatch = /\/tasks\/([^/]+)(?:\/|$)/.exec(normalized);
-  if (tasksMatch?.[1]) {
-    return tasksMatch[1];
-  }
-  return 'default-task';
-}
-
-function inferBranchIdFromEnvelope(envelope: AgentTaskEnvelope): string | undefined {
-  const normalized = envelope.workingDirectory.replaceAll('\\', '/');
-  const branchMatch = /\/stage2\/branches\/([^/]+)(?:\/|$)/.exec(normalized);
-  if (branchMatch?.[1]) {
-    return branchMatch[1];
-  }
-  const promptBranch = /- Branch:\s*([a-zA-Z0-9._-]+)/.exec(envelope.perTurnPrompt);
-  return promptBranch?.[1];
-}
+import { DEFAULT_ROLE_BINDINGS } from '../../src/config.js';
+import {
+  inferBranchIdFromEnvelope,
+  inferTaskIdFromEnvelope,
+} from '../../src/session-tracking-harness.js';
+import { buildOperatorDraftFixture } from './operator-draft-fixtures.js';
 
 function inferOperatorNameFromEnvelope(envelope: AgentTaskEnvelope): string {
   const promptMatch = /\*\*operatorName\*\*:\s*`([^`]+)`/.exec(envelope.perTurnPrompt);
@@ -186,243 +120,8 @@ function inferOperatorCategory(operatorName: string): {
   };
 }
 
-/**
- * Dynamically synthesize a valid double-golden Stage 1 specification draft for any `operatorName`.
- */
-export function buildDemoStage1Draft(
-  taskId: string,
-  operatorName: string,
-  deliveryMode: DeliveryMode = { kind: 'budget_optimal' },
-  feedbackHint?: string,
-  initialInputs?: readonly { name: string; dtype: string; targetShapes: number[][] }[],
-): Stage1DesignDraft {
-  return buildDemoOperatorDraft(taskId, operatorName, deliveryMode, feedbackHint, initialInputs);
-}
 
-/**
- * Wrap any `AgentHarnessInstance` so every dispatch is automatically recorded in
- * `HarnessSessionRegistry`, providerSessionId is pinned early from `session.started`,
- * and session ownership transitions to `managed_idle` upon completion.
- */
-export function wrapHarnessWithSessionTracking(
-  inner: AgentHarnessInstance,
-  opts: SessionTrackingWrapperOptions,
-): AgentHarnessInstance {
-  const { sessionRegistry, onSessionChange, onSessionStarted, onAgentEvent, onSessionEnded } = opts;
-
-  const wrappedSelf: AgentHarnessInstance = {
-    get instanceId() {
-      return inner.instanceId;
-    },
-    get presetId() {
-      return inner.presetId;
-    },
-    get protocolDriver() {
-      return inner.protocolDriver;
-    },
-    get profile() {
-      return inner.profile;
-    },
-    getCapabilities() {
-      return inner.getCapabilities();
-    },
-    healthCheck(): Promise<AgentHarnessHealthCheckResult> {
-      return inner.healthCheck();
-    },
-    async execute<TOutput = unknown>(
-      envelope: AgentTaskEnvelope,
-    ): Promise<AgentSessionHandle<TOutput>> {
-      const existing = sessionRegistry.get(envelope.dispatchId);
-      const taskId = existing?.taskId ?? inferTaskIdFromEnvelope(envelope);
-      const branchId = existing?.branchId ?? inferBranchIdFromEnvelope(envelope);
-      const profile = inner.profile ?? getBuiltinPreset(inner.presetId);
-
-      let registered: ManagedSessionRecord;
-      if (existing) {
-        sessionRegistry.assertCanExecute(envelope.dispatchId);
-        registered = sessionRegistry.markRunning(envelope.dispatchId);
-        onSessionChange?.('updated', registered);
-      } else {
-        registered = sessionRegistry.registerDispatch({
-          dispatchId: envelope.dispatchId,
-          taskId,
-          branchId,
-          role: envelope.role,
-          instanceId: inner.instanceId,
-          presetId: inner.presetId,
-          protocolDriver: inner.protocolDriver,
-          workingDirectory: envelope.workingDirectory,
-          profile,
-        });
-        onSessionChange?.('registered', registered);
-      }
-
-      let innerHandle: AgentSessionHandle<TOutput>;
-      try {
-        innerHandle = await inner.execute<TOutput>(envelope);
-      } catch (err) {
-        const current = sessionRegistry.get(envelope.dispatchId);
-        if (current && current.ownershipState === 'managed_running') {
-          const idle = sessionRegistry.markIdle(envelope.dispatchId);
-          onSessionChange?.('updated', idle);
-        }
-        throw err;
-      }
-
-      async function* trackedEvents(): AsyncIterable<StandardAgentEvent> {
-        for await (const ev of innerHandle.events) {
-          if (ev.type === 'session.started' && ev.providerSessionId) {
-            const current = sessionRegistry.get(envelope.dispatchId);
-            if (current && current.providerSessionId !== ev.providerSessionId) {
-              const pinned = sessionRegistry.pinProviderSession(
-                envelope.dispatchId,
-                ev.providerSessionId,
-                profile,
-              );
-              onSessionChange?.('pinned', pinned);
-            }
-          }
-          await onAgentEvent?.({
-            dispatchId: envelope.dispatchId,
-            taskId: registered.taskId,
-            role: envelope.role,
-            event: ev,
-          });
-          yield ev;
-        }
-      }
-
-      let wrappedHandle!: AgentSessionHandle<TOutput>;
-
-      const trackedResult: Promise<AgentExecutionResult<TOutput>> = innerHandle.result.then(
-        (res) => {
-          if (res.providerSessionId) {
-            const current = sessionRegistry.get(envelope.dispatchId);
-            if (current && current.providerSessionId !== res.providerSessionId) {
-              const pinned = sessionRegistry.pinProviderSession(
-                envelope.dispatchId,
-                res.providerSessionId,
-                profile,
-              );
-              onSessionChange?.('pinned', pinned);
-            }
-          }
-          const current = sessionRegistry.get(envelope.dispatchId);
-          if (current && current.ownershipState === 'managed_running') {
-            const idle = sessionRegistry.markIdle(envelope.dispatchId);
-            onSessionChange?.('updated', idle);
-          }
-          onSessionEnded?.(envelope.dispatchId, wrappedHandle as AgentSessionHandle<unknown>);
-          return res;
-        },
-        (err) => {
-          const current = sessionRegistry.get(envelope.dispatchId);
-          if (current && current.ownershipState === 'managed_running') {
-            const idle = sessionRegistry.markIdle(envelope.dispatchId);
-            onSessionChange?.('updated', idle);
-          }
-          onSessionEnded?.(envelope.dispatchId, wrappedHandle as AgentSessionHandle<unknown>);
-          throw err;
-        },
-      );
-
-      wrappedHandle = {
-        dispatchId: innerHandle.dispatchId,
-        events: trackedEvents(),
-        result: trackedResult,
-        ...(innerHandle.steer ? { steer: innerHandle.steer.bind(innerHandle) } : {}),
-        ...(innerHandle.respondToRequest
-          ? { respondToRequest: innerHandle.respondToRequest.bind(innerHandle) }
-          : {}),
-        abort: innerHandle.abort.bind(innerHandle),
-      };
-
-      await onSessionStarted?.({
-        dispatchId: envelope.dispatchId,
-        taskId: registered.taskId,
-        role: envelope.role,
-        harness: wrappedSelf,
-        handle: wrappedHandle as AgentSessionHandle<unknown>,
-        envelope,
-      });
-
-      return wrappedHandle;
-    },
-  };
-
-  return wrappedSelf;
-}
-
-/**
- * Wrap all instances of an existing `AgentHarnessRegistry` with `HarnessSessionRegistry` tracking.
- */
-export function wrapHarnessRegistryWithSessionTracking(
-  registry: AgentHarnessRegistry,
-  opts: SessionTrackingWrapperOptions,
-): AgentHarnessRegistry {
-  const wrappedByInstance = new WeakMap<AgentHarnessInstance, AgentHarnessInstance>();
-  const wrap = (inst: AgentHarnessInstance): AgentHarnessInstance => {
-    let wrapped = wrappedByInstance.get(inst);
-    if (!wrapped) {
-      wrapped = wrapHarnessWithSessionTracking(inst, opts);
-      wrappedByInstance.set(inst, wrapped);
-    }
-    return wrapped;
-  };
-
-  for (const inst of registry.list()) {
-    wrap(inst);
-  }
-
-  const taskAware = registry as AgentHarnessRegistry & {
-    resolveForTaskRole?: (taskMeta: TaskMeta, role: AgentRole | (string & {})) => AgentHarnessInstance;
-  };
-
-  return {
-    ...(typeof taskAware.resolveForTaskRole === 'function'
-      ? {
-          resolveForTaskRole(
-            taskMeta: TaskMeta,
-            role: AgentRole | (string & {}),
-          ): AgentHarnessInstance {
-            return wrap(taskAware.resolveForTaskRole!(taskMeta, role));
-          },
-        }
-      : {}),
-    resolveForRole(role: AgentRole | (string & {})): AgentHarnessInstance {
-      return wrap(registry.resolveForRole(role));
-    },
-    get(instanceId: string): AgentHarnessInstance | undefined {
-      const raw = registry.get(instanceId);
-      return raw ? wrap(raw) : undefined;
-    },
-    require(instanceId: string): AgentHarnessInstance {
-      return wrap(registry.require(instanceId));
-    },
-    list(): readonly AgentHarnessInstance[] {
-      return registry.list().map(wrap);
-    },
-  };
-}
-
-export interface DemoHarnessFactoryOptions {
-  stepDelayMs?: number;
-  simulateStage3Rework?: boolean;
-  sessionRegistry?: HarnessSessionRegistry;
-  onSessionChange?: SessionChangeListener;
-  onSessionStarted?: (info: ActiveSessionStartInfo) => void | Promise<void>;
-  onAgentEvent?: (info: {
-    dispatchId: string;
-    taskId?: string;
-    role: string;
-    event: StandardAgentEvent;
-  }) => void | Promise<void>;
-  onSessionEnded?: (dispatchId: string, handle: AgentSessionHandle<unknown>) => void;
-  roleBindings?: readonly RoleHarnessBinding[];
-  customProfiles?: readonly RuntimeProfile[];
-}
-
-interface TaskDemoProgress {
+interface TaskScriptedProgress {
   coordSeq: number;
   stage1Seq: number;
   leaderRound: number;
@@ -612,7 +311,7 @@ function isInteractiveFollowupEnvelope(envelope: AgentTaskEnvelope): boolean {
   return envelope.staticBriefMarkdown.includes('Mode: interactive_followup');
 }
 
-function buildDemoFollowupTurn(
+function buildScriptedFollowupTurn(
   role: string,
   profile: RuntimeProfile,
   envelope: AgentTaskEnvelope,
@@ -647,7 +346,7 @@ function buildDemoFollowupTurn(
     replyText = [
       `收到，你的问题是：「${excerpt}」。`,
       contextLine,
-      '当前为演示模式：回复由内置模拟 Harness 生成，不会调用真实模型。接入真实 Agent Harness 后，我可以结合任务上下文给出具体分析与调整建议。',
+      '当前回复由测试用脚本化 Harness 生成，不会调用真实模型。接入真实 Agent Harness 后，我可以结合任务上下文给出具体分析与调整建议。',
     ].join('\n\n');
   }
 
@@ -691,22 +390,27 @@ function buildDemoFollowupTurn(
   };
 }
 
+export interface ScriptedTestHarnessRegistryOptions {
+  stepDelayMs?: number;
+  simulateStage3Rework?: boolean;
+  roleBindings?: readonly RoleHarnessBinding[];
+  customProfiles?: readonly RuntimeProfile[];
+}
+
 /**
- * Create a high-fidelity demo `AgentHarnessRegistry` driven by `ScriptedHarnessInstance`
- * and wired to `HarnessSessionRegistry` so Stage 1, Stage 2 dual-loop, and Stage 3 audit
- * execute end-to-end with real Git branches, MCP relay calls, MockAscendToolchainRunner,
- * and LocalHybridRagEngine persistence.
+ * Create a scripted test `AgentHarnessRegistry` driven by `ScriptedHarnessInstance`
+ * so Stage 1, Stage 2 dual-loop, and Stage 3 audit execute deterministically in
+ * tests without invoking real agent CLIs.
  */
-export function createDemoHarnessRegistry(
-  options: DemoHarnessFactoryOptions = {},
+export function createScriptedTestHarnessRegistry(
+  options: ScriptedTestHarnessRegistryOptions = {},
 ): AgentHarnessRegistry {
   const stepDelayMs = options.stepDelayMs ?? 0;
   const simulateStage3Rework = options.simulateStage3Rework ?? false;
-  const sessionRegistry = options.sessionRegistry ?? new HarnessSessionRegistry();
   const bindings = options.roleBindings ?? DEFAULT_ROLE_BINDINGS;
 
-  const taskProgressMap = new Map<string, TaskDemoProgress>();
-  const getTaskProgress = (taskId: string): TaskDemoProgress => {
+  const taskProgressMap = new Map<string, TaskScriptedProgress>();
+  const getTaskProgress = (taskId: string): TaskScriptedProgress => {
     let progress = taskProgressMap.get(taskId);
     if (!progress) {
       progress = {
@@ -737,15 +441,15 @@ export function createDemoHarnessRegistry(
     return DEFAULT_ROLE_BINDINGS[0]!;
   };
 
-  const pooledDemoInstances = new Map<string, AgentHarnessInstance>();
+  const pooledInstances = new Map<string, AgentHarnessInstance>();
 
-  const createDemoInstanceForBinding = (
+  const createInstanceForBinding = (
     role: AgentRole | string,
     binding: RoleHarnessBinding,
   ): AgentHarnessInstance => {
     const profile = resolveRuntimeProfile(binding, options.customProfiles);
     const poolKey = `${role}::${binding.instanceId}::${fingerprintRuntimeProfile(profile)}`;
-    const cached = pooledDemoInstances.get(poolKey);
+    const cached = pooledInstances.get(poolKey);
     if (cached) {
       return cached;
     }
@@ -760,7 +464,7 @@ export function createDemoHarnessRegistry(
         profile,
         turns: async (envelope) => {
           if (isInteractiveFollowupEnvelope(envelope)) {
-            return buildDemoFollowupTurn(role, profile, envelope, stepDelayMs);
+            return buildScriptedFollowupTurn(role, profile, envelope, stepDelayMs);
           }
           const taskId = inferTaskIdFromEnvelope(envelope);
           const operatorName = inferOperatorNameFromEnvelope(envelope);
@@ -773,7 +477,7 @@ export function createDemoHarnessRegistry(
             envelope.perTurnPrompt,
           );
           const feedbackHint = isRevision ? feedbackMatch?.[1]?.trim() : undefined;
-          const draft = buildDemoStage1Draft(
+          const draft = buildOperatorDraftFixture(
             taskId,
             operatorName,
             deliveryMode,
@@ -830,7 +534,7 @@ export function createDemoHarnessRegistry(
         profile,
         turns: async (envelope) => {
           if (isInteractiveFollowupEnvelope(envelope)) {
-            return buildDemoFollowupTurn(role, profile, envelope, stepDelayMs);
+            return buildScriptedFollowupTurn(role, profile, envelope, stepDelayMs);
           }
           const taskId = inferTaskIdFromEnvelope(envelope);
           const operatorName = inferOperatorNameFromEnvelope(envelope);
@@ -1002,7 +706,7 @@ export function createDemoHarnessRegistry(
         profile,
         turns: async (envelope) => {
           if (isInteractiveFollowupEnvelope(envelope)) {
-            return buildDemoFollowupTurn(role, profile, envelope, stepDelayMs);
+            return buildScriptedFollowupTurn(role, profile, envelope, stepDelayMs);
           }
           const taskId = inferTaskIdFromEnvelope(envelope);
           const operatorName = inferOperatorNameFromEnvelope(envelope);
@@ -1213,7 +917,7 @@ export function createDemoHarnessRegistry(
         profile,
         turns: async (envelope) => {
           if (isInteractiveFollowupEnvelope(envelope)) {
-            return buildDemoFollowupTurn(role, profile, envelope, stepDelayMs);
+            return buildScriptedFollowupTurn(role, profile, envelope, stepDelayMs);
           }
           const taskId = inferTaskIdFromEnvelope(envelope);
           const progress = getTaskProgress(taskId);
@@ -1318,7 +1022,7 @@ export function createDemoHarnessRegistry(
         profile,
         turns: async (envelope) => {
           if (isInteractiveFollowupEnvelope(envelope)) {
-            return buildDemoFollowupTurn(role, profile, envelope, stepDelayMs);
+            return buildScriptedFollowupTurn(role, profile, envelope, stepDelayMs);
           }
           const taskId = inferTaskIdFromEnvelope(envelope);
           const operatorName = inferOperatorNameFromEnvelope(envelope);
@@ -1556,7 +1260,7 @@ export function createDemoHarnessRegistry(
       });
     }
 
-    pooledDemoInstances.set(poolKey, instance);
+    pooledInstances.set(poolKey, instance);
     return instance;
   };
 
@@ -1566,17 +1270,17 @@ export function createDemoHarnessRegistry(
   const b2Sub = resolveDefaultBinding('stage2_subagent');
   const b3 = resolveDefaultBinding('stage3_verify');
 
-  const coordinatorRaw = createDemoInstanceForBinding('coordinator', bCoord);
-  const stage1Raw = createDemoInstanceForBinding('stage1_design', b1);
-  const leaderRaw = createDemoInstanceForBinding('stage2_leader', b2Leader);
-  const subagentRaw = createDemoInstanceForBinding('stage2_subagent', b2Sub);
-  const stage3Raw = createDemoInstanceForBinding('stage3_verify', b3);
+  const coordinatorRaw = createInstanceForBinding('coordinator', bCoord);
+  const stage1Raw = createInstanceForBinding('stage1_design', b1);
+  const leaderRaw = createInstanceForBinding('stage2_leader', b2Leader);
+  const subagentRaw = createInstanceForBinding('stage2_subagent', b2Sub);
+  const stage3Raw = createInstanceForBinding('stage3_verify', b3);
 
   const rawRegistry = new DefaultAgentHarnessRegistry(bindings, {
     customProfiles: options.customProfiles,
   });
 
-  const demoByRole = new Map<string, AgentHarnessInstance>([
+  const scriptedByRole = new Map<string, AgentHarnessInstance>([
     ['coordinator', coordinatorRaw],
     ['stage1_design', stage1Raw],
     ['stage2_leader', leaderRaw],
@@ -1586,7 +1290,7 @@ export function createDemoHarnessRegistry(
 
   const taskInitialInputs = new Map<string, TaskMeta['initialInputs']>();
 
-  const demoById = new Map<string, AgentHarnessInstance>([
+  const scriptedById = new Map<string, AgentHarnessInstance>([
     [bCoord.instanceId, coordinatorRaw],
     [b1.instanceId, stage1Raw],
     [b2Leader.instanceId, leaderRaw],
@@ -1594,7 +1298,7 @@ export function createDemoHarnessRegistry(
     [b3.instanceId, stage3Raw],
   ]);
 
-  const demoRegistry: AgentHarnessRegistry & {
+  const scriptedRegistry: AgentHarnessRegistry & {
     resolveForTaskRole(taskMeta: TaskMeta, role: AgentRole | (string & {})): AgentHarnessInstance;
   } = {
     resolveForTaskRole(taskMeta: TaskMeta, role: AgentRole | (string & {})): AgentHarnessInstance {
@@ -1603,33 +1307,27 @@ export function createDemoHarnessRegistry(
       }
       const taskBinding = taskMeta.config.roleBindings.find((b) => b.role === role);
       if (taskBinding) {
-        return createDemoInstanceForBinding(role, taskBinding);
+        return createInstanceForBinding(role, taskBinding);
       }
-      return demoByRole.get(role) ?? rawRegistry.resolveForRole(role);
+      return scriptedByRole.get(role) ?? rawRegistry.resolveForRole(role);
     },
     resolveForRole(role: AgentRole | (string & {})): AgentHarnessInstance {
-      return demoByRole.get(role) ?? rawRegistry.resolveForRole(role);
+      return scriptedByRole.get(role) ?? rawRegistry.resolveForRole(role);
     },
     get(instanceId: string): AgentHarnessInstance | undefined {
-      return demoById.get(instanceId) ?? rawRegistry.get(instanceId);
+      return scriptedById.get(instanceId) ?? rawRegistry.get(instanceId);
     },
     require(instanceId: string): AgentHarnessInstance {
-      const found = demoById.get(instanceId) ?? rawRegistry.get(instanceId);
+      const found = scriptedById.get(instanceId) ?? rawRegistry.get(instanceId);
       if (!found) {
-        throw new Error(`No demo AgentHarnessInstance registered with id "${instanceId}"`);
+        throw new Error(`No scripted test AgentHarnessInstance registered with id "${instanceId}"`);
       }
       return found;
     },
     list(): readonly AgentHarnessInstance[] {
-      return Array.from(demoById.values());
+      return Array.from(scriptedById.values());
     },
   };
 
-  return wrapHarnessRegistryWithSessionTracking(demoRegistry, {
-    sessionRegistry,
-    onSessionChange: options.onSessionChange,
-    onSessionStarted: options.onSessionStarted,
-    onAgentEvent: options.onAgentEvent,
-    onSessionEnded: options.onSessionEnded,
-  });
+  return scriptedRegistry;
 }

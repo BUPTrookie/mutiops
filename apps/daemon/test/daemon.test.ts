@@ -8,6 +8,7 @@ import type { TaskAwareHarnessRegistry } from '@multiops/workflow-engine';
 import { createDefaultStage2Registry } from '@multiops/stage2-strategies';
 import { makeWritableRecursive, readJsonFile, Stage2GitWorkspace } from '@multiops/workspace-manager';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createScriptedTestHarnessRegistry } from './helpers/scripted-harness-stub.js';
 import WebSocket from 'ws';
 import {
   JSON_RPC_ERROR_CODES,
@@ -211,7 +212,7 @@ async function unlockFrozenDirsUnder(homeDir: string): Promise<void> {
   }
 }
 
-describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
+describe('@multiops/daemon E2E HTTP + WS + Benchmark', () => {
   const cleanupDirs: string[] = [];
   const serversToClose: MultiOpsDaemonServer[] = [];
 
@@ -237,8 +238,6 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       port: 4321,
       toolchainMode: 'mock',
       npuDeviceIds: [0, 1],
-      demoMode: true,
-      demoStepDelayMs: 0,
       customProfiles: [
         {
           profileId: 'my-custom-acp',
@@ -255,7 +254,7 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
     const loaded = await loadDaemonConfig(homeDir);
     expect(loaded.port).toBe(4321);
     expect(loaded.npuDeviceIds).toEqual([0, 1]);
-    expect(loaded.demoMode).toBe(true);
+    expect(loaded).not.toHaveProperty('demoMode');
     expect(loaded.customProfiles).toHaveLength(1);
     expect(loaded.customProfiles[0]!.profileId).toBe('my-custom-acp');
   });
@@ -271,8 +270,6 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         port: 0,
         toolchainMode: 'mock',
         npuDeviceIds: [0],
-        demoMode: true,
-        demoStepDelayMs: 0,
       },
     });
     serversToClose.push(server);
@@ -320,8 +317,6 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         port: 0,
         toolchainMode: 'mock',
         npuDeviceIds: [0],
-        demoMode: true,
-        demoStepDelayMs: 0,
         customProfiles: [
           {
             profileId: 'custom-team-cli',
@@ -333,6 +328,18 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
           },
         ],
       },
+      harnessRegistry: createScriptedTestHarnessRegistry({
+        customProfiles: [
+          {
+            profileId: 'custom-team-cli',
+            displayName: 'Team Custom CLI',
+            protocolDriver: 'jsonl-cli',
+            executable: 'team-agent',
+            fixedArgs: ['--jsonl'],
+            blockedArgs: ['--jsonl'],
+          },
+        ],
+      }),
     });
     serversToClose.push(server);
 
@@ -342,12 +349,11 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
     const healthJson = (await healthRes.json()) as {
       ok: boolean;
       status: string;
-      demoMode: boolean;
       toolchainMode: string;
     };
     expect(healthJson.ok).toBe(true);
     expect(healthJson.status).toBe('ready');
-    expect(healthJson.demoMode).toBe(true);
+    expect(healthJson).not.toHaveProperty('demoMode');
     expect(healthJson.toolchainMode).toBe('mock');
 
     // 2. Verify POST /rpc (system.info returns 16 built-in presets + custom profile, strategies, NPU pool)
@@ -370,6 +376,7 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         stageSkills: Array<{ id: string; stages: string[] }>;
       };
     };
+    expect(infoBody.result).not.toHaveProperty('demoMode');
     expect(infoBody.result.npuPool.totalDevices).toBe(1);
     expect(infoBody.result.npuPool.freeDeviceIds).toEqual([0]);
     expect(infoBody.result.stage2Strategies.map((s) => s.id)).toEqual([
@@ -842,9 +849,8 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         homeDir,
         host: '127.0.0.1',
         port: 0,
-        demoMode: true,
-        demoStepDelayMs: 0,
       },
+      harnessRegistry: createScriptedTestHarnessRegistry(),
       strategyRegistry,
     });
     serversToClose.push(server);
@@ -933,7 +939,7 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       strategyId: 'leader-subagent-dual-loop',
       enableOuterLoop: true,
       enableRag: true,
-      demoMode: true,
+      harnessRegistry: createScriptedTestHarnessRegistry(),
       stagnationWindowW: 2,
     });
 
@@ -944,7 +950,7 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       strategyId: 'leader-subagent-dual-loop',
       enableOuterLoop: false,
       enableRag: true,
-      demoMode: true,
+      harnessRegistry: createScriptedTestHarnessRegistry(),
       stagnationWindowW: 2,
     });
 
@@ -968,26 +974,18 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
     expect(mdContent).toContain('RmsNorm');
     expect(mdContent).toContain('MatMul');
 
-    // Verify CLI benchmark subcommand invocation
+    // CLI must reject the removed --demo flag before running any benchmark task.
     const cliOutJson = path.join(tmpRoot, 'reports', 'cli-baseline.json');
-    await runCli([
-      'benchmark',
-      '--suite',
-      suitePath,
-      '--out',
-      cliOutJson,
-      '--home',
-      path.join(tmpRoot, 'home-cli'),
-      '--strategy',
-      'leader-subagent-dual-loop',
-      '--no-outer-loop',
-      '--demo',
-    ]);
-
-    const cliReport = await readJsonFile<BenchmarkReport>(cliOutJson);
-    expect(cliReport.config.strategyId).toBe('leader-subagent-dual-loop');
-    expect(cliReport.config.enableOuterLoop).toBe(false);
-    expect(cliReport.aggregate.deliveredCount).toBe(2);
+    await expect(
+      runCli([
+        'benchmark',
+        '--suite',
+        suitePath,
+        '--out',
+        cliOutJson,
+        '--demo',
+      ]),
+    ).rejects.toThrow(/--demo/);
   }, 60_000);
 
   it('emits anomaly_alert briefings on Stage 3 rework and falls back deterministically when coordinator harness is unbound', async () => {
@@ -1000,10 +998,8 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         homeDir,
         host: '127.0.0.1',
         port: 0,
-        demoMode: true,
-        demoStepDelayMs: 0,
       },
-      simulateStage3Rework: true,
+      harnessRegistry: createScriptedTestHarnessRegistry({ simulateStage3Rework: true }),
     });
     serversToClose.push(server);
 
@@ -1139,7 +1135,27 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
     expect(healthJson.mcpRelayUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
   });
 
-  it('eliminates instanceId collisions for multi-task 5-role heterogeneous routing in both live and demo modes', async () => {
+  it('uses the real DynamicTaskHarnessRegistry by default when no harness registry is injected', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-daemon-real-registry-'));
+    cleanupDirs.push(tmpRoot);
+    const server = new MultiOpsDaemonServer({
+      config: {
+        homeDir: path.join(tmpRoot, '.multiops'),
+        port: 0,
+      },
+    });
+    serversToClose.push(server);
+
+    const dynamic = (server as unknown as { dynamicHarnessRegistry?: unknown }).dynamicHarnessRegistry;
+    expect(dynamic).toBeDefined();
+    expect(dynamic).toBe(server.harnessRegistry);
+    expect(typeof (server.harnessRegistry as TaskAwareHarnessRegistry).resolveForTaskRole).toBe(
+      'function',
+    );
+    expect(server.config).not.toHaveProperty('demoMode');
+  });
+
+  it('eliminates instanceId collisions for multi-task 5-role heterogeneous routing across live and scripted registries', async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-daemon-routing-'));
     cleanupDirs.push(tmpRoot);
 
@@ -1172,7 +1188,6 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       config: {
         homeDir: path.join(tmpRoot, 'live-home'),
         port: 0,
-        demoMode: false,
       },
     });
     serversToClose.push(liveServer);
@@ -1215,51 +1230,50 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
       expect(instB.profile?.protocolOptions?.['model']).toBe(item.bModel);
     }
 
-    // 2. Demo mode full E2E execution for 2 tasks sharing identical default instanceIds
-    const { server: demoServer, address } = await startDaemonServer({
+    // 2. Scripted registry full E2E execution for 2 tasks sharing identical default instanceIds
+    const { server: scriptedServer, address } = await startDaemonServer({
       config: {
-        homeDir: path.join(tmpRoot, 'demo-home'),
+        homeDir: path.join(tmpRoot, 'scripted-home'),
         host: '127.0.0.1',
         port: 0,
-        demoMode: true,
-        demoStepDelayMs: 0,
       },
+      harnessRegistry: createScriptedTestHarnessRegistry(),
     });
-    serversToClose.push(demoServer);
+    serversToClose.push(scriptedServer);
 
     const client = await connectWsRpcClient(address.wsUrl);
     try {
       await client.call(RPC_METHODS.TASK_CREATE, {
-        taskId: 'task-demo-a',
+        taskId: 'task-scripted-a',
         operatorName: 'RmsNorm',
-        requirementPrompt: 'Demo heterogeneous task A',
+        requirementPrompt: 'Scripted heterogeneous task A',
         stagnationWindowW: 2,
         roleBindings: taskABindings,
       });
       await client.call(RPC_METHODS.TASK_CREATE, {
-        taskId: 'task-demo-b',
+        taskId: 'task-scripted-b',
         operatorName: 'Softmax',
-        requirementPrompt: 'Demo heterogeneous task B',
+        requirementPrompt: 'Scripted heterogeneous task B',
         stagnationWindowW: 2,
         roleBindings: taskBBindings,
       });
 
-      await client.call(RPC_METHODS.SUBSCRIBE_TASK, { taskId: 'task-demo-a', afterSeq: 0 });
-      await client.call(RPC_METHODS.SUBSCRIBE_TASK, { taskId: 'task-demo-b', afterSeq: 0 });
+      await client.call(RPC_METHODS.SUBSCRIBE_TASK, { taskId: 'task-scripted-a', afterSeq: 0 });
+      await client.call(RPC_METHODS.SUBSCRIBE_TASK, { taskId: 'task-scripted-b', afterSeq: 0 });
 
-      await client.call(RPC_METHODS.TASK_STAGE1_RUN, { taskId: 'task-demo-a' });
-      await client.call(RPC_METHODS.TASK_STAGE1_RUN, { taskId: 'task-demo-b' });
-      await client.call(RPC_METHODS.TASK_STAGE1_FREEZE, { taskId: 'task-demo-a' });
-      await client.call(RPC_METHODS.TASK_STAGE1_FREEZE, { taskId: 'task-demo-b' });
+      await client.call(RPC_METHODS.TASK_STAGE1_RUN, { taskId: 'task-scripted-a' });
+      await client.call(RPC_METHODS.TASK_STAGE1_RUN, { taskId: 'task-scripted-b' });
+      await client.call(RPC_METHODS.TASK_STAGE1_FREEZE, { taskId: 'task-scripted-a' });
+      await client.call(RPC_METHODS.TASK_STAGE1_FREEZE, { taskId: 'task-scripted-b' });
 
-      await client.call(RPC_METHODS.TASK_RUN, { taskId: 'task-demo-a' });
-      await client.call(RPC_METHODS.TASK_RUN, { taskId: 'task-demo-b' });
+      await client.call(RPC_METHODS.TASK_RUN, { taskId: 'task-scripted-a' });
+      await client.call(RPC_METHODS.TASK_RUN, { taskId: 'task-scripted-b' });
 
       await Promise.all([
         client.waitForNotification(
           (n) =>
             n.method === NOTIFICATION_METHODS.EVENT_WORKFLOW &&
-            n.params.taskId === 'task-demo-a' &&
+            n.params.taskId === 'task-scripted-a' &&
             n.params.envelope.type === 'state.transitioned' &&
             (n.params.envelope.payload as { to?: string }).to === 'S7_DELIVERED',
           20_000,
@@ -1267,7 +1281,7 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         client.waitForNotification(
           (n) =>
             n.method === NOTIFICATION_METHODS.EVENT_WORKFLOW &&
-            n.params.taskId === 'task-demo-b' &&
+            n.params.taskId === 'task-scripted-b' &&
             n.params.envelope.type === 'state.transitioned' &&
             (n.params.envelope.payload as { to?: string }).to === 'S7_DELIVERED',
           20_000,
@@ -1276,10 +1290,10 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
 
       const sessA = await client.call<{
         sessions: Array<{ role: string; instanceId: string; presetId: string; protocolDriver: string }>;
-      }>(RPC_METHODS.SESSION_LIST, { taskId: 'task-demo-a' });
+      }>(RPC_METHODS.SESSION_LIST, { taskId: 'task-scripted-a' });
       const sessB = await client.call<{
         sessions: Array<{ role: string; instanceId: string; presetId: string; protocolDriver: string }>;
-      }>(RPC_METHODS.SESSION_LIST, { taskId: 'task-demo-b' });
+      }>(RPC_METHODS.SESSION_LIST, { taskId: 'task-scripted-b' });
 
       for (const item of expectedLive) {
         const recA = sessA.sessions.find((s) => s.role === item.role);
@@ -1373,9 +1387,8 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         homeDir,
         host: '127.0.0.1',
         port: 0,
-        demoMode: true,
-        demoStepDelayMs: 0,
       },
+      harnessRegistry: createScriptedTestHarnessRegistry(),
     });
     serversToClose.push(server1);
 
@@ -1472,9 +1485,8 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         homeDir,
         host: '127.0.0.1',
         port: 0,
-        demoMode: true,
-        demoStepDelayMs: 0,
       },
+      harnessRegistry: createScriptedTestHarnessRegistry(),
     });
     serversToClose.push(server2);
 
@@ -1548,9 +1560,8 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         homeDir,
         host: '127.0.0.1',
         port: 0,
-        demoMode: true,
-        demoStepDelayMs: 1200,
       },
+      harnessRegistry: createScriptedTestHarnessRegistry({ stepDelayMs: 1200 }),
     });
     serversToClose.push(server);
 
@@ -1672,9 +1683,8 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         port: 0,
         toolchainMode: 'mock',
         npuDeviceIds: [0],
-        demoMode: true,
-        demoStepDelayMs: 0,
       },
+      harnessRegistry: createScriptedTestHarnessRegistry(),
     });
     serversToClose.push(server);
 
@@ -1992,7 +2002,7 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
     }
   });
 
-  it('runs forge-ascend-loop end-to-end in demo mode (S1 -> freeze -> S2 -> S3 S7_DELIVERED) and exposes publicSnapshot via task.stage2.state', async () => {
+  it('runs forge-ascend-loop end-to-end (S1 -> freeze -> S2 -> S3 S7_DELIVERED) and exposes publicSnapshot via task.stage2.state', async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-daemon-forge-'));
     cleanupDirs.push(tmpRoot);
     const homeDir = path.join(tmpRoot, '.multiops');
@@ -2002,16 +2012,15 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         homeDir,
         host: '127.0.0.1',
         port: 0,
-        demoMode: true,
-        demoStepDelayMs: 0,
       },
+      harnessRegistry: createScriptedTestHarnessRegistry(),
     });
     serversToClose.push(server);
 
     const client = await connectWsRpcClient(address.wsUrl);
     try {
       await client.call(RPC_METHODS.TASK_CREATE, {
-        taskId: 'task-forge-demo',
+        taskId: 'task-forge-e2e',
         operatorName: 'RmsNorm',
         requirementPrompt: 'Implement FP16 RmsNorm with Forge-Ascend M0/M1 DAG optimization.',
         stage2StrategyId: 'forge-ascend-loop',
@@ -2021,12 +2030,12 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         enableM0AuditOnGreen: true,
       });
       await client.call(RPC_METHODS.SUBSCRIBE_TASK, {
-        taskId: 'task-forge-demo',
+        taskId: 'task-forge-e2e',
         afterSeq: 0,
       });
-      await client.call(RPC_METHODS.TASK_STAGE1_RUN, { taskId: 'task-forge-demo' });
-      await client.call(RPC_METHODS.TASK_STAGE1_FREEZE, { taskId: 'task-forge-demo' });
-      await client.call(RPC_METHODS.TASK_RUN, { taskId: 'task-forge-demo' });
+      await client.call(RPC_METHODS.TASK_STAGE1_RUN, { taskId: 'task-forge-e2e' });
+      await client.call(RPC_METHODS.TASK_STAGE1_FREEZE, { taskId: 'task-forge-e2e' });
+      await client.call(RPC_METHODS.TASK_RUN, { taskId: 'task-forge-e2e' });
 
       await client.waitForNotification(
         (n) =>
@@ -2042,9 +2051,9 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
           dagNodes?: Array<{ id: string; milestoneType?: string }>;
           rungStats?: Record<string, number>;
         };
-      }>(RPC_METHODS.TASK_STAGE2_STATE, { taskId: 'task-forge-demo' });
+      }>(RPC_METHODS.TASK_STAGE2_STATE, { taskId: 'task-forge-e2e' });
 
-      expect(stateRes.taskId).toBe('task-forge-demo');
+      expect(stateRes.taskId).toBe('task-forge-e2e');
       expect(stateRes.publicSnapshot).toBeDefined();
       expect(stateRes.publicSnapshot?.dagNodes?.length ?? 0).toBeGreaterThan(0);
       expect(stateRes.publicSnapshot?.dagNodes?.some((n) => n.milestoneType === 'M0')).toBe(true);
@@ -2065,8 +2074,6 @@ describe('@multiops/daemon E2E HTTP + WS + Demo + Benchmark', () => {
         homeDir,
         host: '127.0.0.1',
         port: 0,
-        demoMode: true,
-        demoStepDelayMs: 0,
       },
     });
     serversToClose.push(server);
@@ -2210,14 +2217,14 @@ describe('Stage 2 diff skips loader-owned skill mounts', () => {
     await gitWs.initRepo();
     const branch = await gitWs.createBranch('arch-0');
 
-    const mountRel = '.agents/skills/demo-skill';
+    const mountRel = '.agents/skills/fixture-skill';
     await fs.mkdir(path.join(branch.worktreePath, mountRel), { recursive: true });
     await fs.writeFile(path.join(branch.worktreePath, mountRel, 'SKILL.md'), '# skill\n', 'utf8');
     await fs.writeFile(
       path.join(branch.worktreePath, '.multiops-stage-skills.json'),
       JSON.stringify({
         schemaVersion: '1.0',
-        skills: [{ id: 'demo-skill', scope: 'stage2_shared', targetRelPath: mountRel }],
+        skills: [{ id: 'fixture-skill', scope: 'stage2_shared', targetRelPath: mountRel }],
         updatedAt: new Date().toISOString(),
       }),
       'utf8',

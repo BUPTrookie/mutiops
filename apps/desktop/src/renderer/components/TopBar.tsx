@@ -223,7 +223,13 @@ export function TopBar({
               </div>
               <div className="env-kv">
                 <span className="text-muted">运行模式</span>
-                <span className="mono">{systemHealth?.demoMode ? 'DEMO' : 'LIVE'}</span>
+                <span className="mono">
+                  {systemHealth?.status === 'shutting_down'
+                    ? 'STOPPING'
+                    : systemHealth?.ok
+                      ? 'LIVE'
+                      : 'OFFLINE'}
+                </span>
               </div>
               <div className="env-kv">
                 <span className="text-muted">NPU 卡槽</span>

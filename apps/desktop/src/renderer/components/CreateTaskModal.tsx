@@ -377,7 +377,7 @@ export function CreateTaskModal({
             {daemonOffline && (
               <div className="banner-error" style={{ fontWeight: 500 }}>
                 当前未连接到后端 Daemon（{daemonUrl ?? 'http://127.0.0.1:4210'}），因此无法检测本机
-                Harness、模型与 Skill。请先在终端启动 npm run dev:daemon:demo 后刷新。
+                Harness、模型与 Skill。请先在终端启动 npm run dev:daemon:real（或 npm run dev:daemon:a5）后刷新。
               </div>
             )}
 

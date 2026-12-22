@@ -5,7 +5,7 @@ import {
 } from '@multiops/contracts';
 import type { Stage1DesignDraft } from '@multiops/stage1-design';
 
-type DemoTensor = {
+type OperatorDraftTensor = {
   name: string;
   dtype: Dtype;
   format: 'ND';
@@ -54,10 +54,10 @@ function inferCategory(operatorName: string): {
 }
 
 /**
- * Semantic, operator-specific Stage 1 demo fixtures for the five A5 operators.
+ * Semantic, operator-specific Stage 1 fixtures for the five A5 operators.
  * The same frozen contract drives mock toolchain validation and CPU reference checks.
  */
-export function buildDemoOperatorDraft(
+export function buildOperatorDraftFixture(
   taskId: string,
   operatorName: string,
   deliveryMode: DeliveryMode = { kind: 'budget_optimal' },
@@ -79,21 +79,21 @@ export function buildDemoOperatorDraft(
   const revisionNote = feedbackHint
     ? ` Revised according to review feedback: ${feedbackHint.slice(0, 120)}.`
     : '';
-  const tensor = (name: string, shapes: number[][], tensorDtype: Dtype = dtype): DemoTensor => ({
+  const tensor = (name: string, shapes: number[][], tensorDtype: Dtype = dtype): OperatorDraftTensor => ({
     name,
     dtype: tensorDtype,
     format: 'ND',
     targetShapes: shapes,
   });
-  const provided = (name: string, defaults: DemoTensor[]): DemoTensor[] => {
+  const provided = (name: string, defaults: OperatorDraftTensor[]): OperatorDraftTensor[] => {
     const match = initialInputs?.find((input) => input.name === name);
     return match !== undefined
       ? [tensor(match.name, match.targetShapes, match.dtype as Dtype)]
       : defaults;
   };
 
-  let inputs: DemoTensor[];
-  let outputs: DemoTensor[];
+  let inputs: OperatorDraftTensor[];
+  let outputs: OperatorDraftTensor[];
   let attributes: Record<string, unknown>;
   let goldenScriptContent: string;
   let testCases: Stage1DesignDraft['testCases']['cases'];

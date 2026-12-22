@@ -110,13 +110,12 @@ import { CoordinatorReporter } from './coordinator-reporter.js';
 import { DaemonCollaborationService } from './collaboration-service.js';
 import { DaemonMeshService } from './mesh-service.js';
 import {
-  createDemoHarnessRegistry,
   wrapHarnessRegistryWithSessionTracking,
   wrapHarnessWithSessionTracking,
   type ActiveSessionStartInfo,
   type SessionNotificationAction,
   type SessionTrackingWrapperOptions,
-} from './demo-harness.js';
+} from './session-tracking-harness.js';
 import {
   JSON_RPC_ERROR_CODES,
   JSON_RPC_VERSION,
@@ -161,7 +160,6 @@ export interface MultiOpsDaemonServerOptions {
   harnessRegistry?: AgentHarnessRegistry;
   sessionRegistry?: HarnessSessionRegistry;
   mcpRelayServer?: HttpMcpRelayServer;
-  simulateStage3Rework?: boolean;
   /** Directory containing a built renderer (`index.html`); defaults to `apps/desktop/dist/renderer`. */
   rendererDir?: string;
   /** Native folder picker; injectable so tests never open a real desktop dialog. */
@@ -1196,18 +1194,6 @@ export class MultiOpsDaemonServer {
         options.harnessRegistry,
         trackingOptions,
       );
-    } else if (this.config.demoMode) {
-      this.harnessRegistry = createDemoHarnessRegistry({
-        stepDelayMs: this.config.demoStepDelayMs,
-        simulateStage3Rework: options.simulateStage3Rework ?? false,
-        sessionRegistry: this.sessionRegistry,
-        onSessionChange,
-        onSessionStarted,
-        onAgentEvent,
-        onSessionEnded,
-        roleBindings: this.config.defaultRoleBindings,
-        customProfiles: this.config.customProfiles,
-      });
     } else {
       const driverRegistry = new HarnessDriverRegistry();
       const executionBindings = this.config.defaultRoleBindings.map((binding) =>
@@ -2181,7 +2167,6 @@ export class MultiOpsDaemonServer {
         return {
           homeDir: this.config.homeDir,
           toolchainMode: this.config.toolchainMode,
-          demoMode: this.config.demoMode,
           npuPool: this.leaseManager.getStatus(),
           stage2Strategies: this.strategyRegistry.list().map((s) => ({
             id: s.id,
@@ -3934,7 +3919,6 @@ export class MultiOpsDaemonServer {
       uptimeMs: Math.max(0, Date.now() - this.startedAtMs),
       version: DAEMON_VERSION,
       toolchainMode: this.config.toolchainMode,
-      demoMode: this.config.demoMode,
       activeTaskCount: this.backgroundRuns.size,
       wsClientCount: this.wsClients.size,
       mcpRelayActiveEndpoints: this.mcpRelayServer.getActiveEndpointCount(),

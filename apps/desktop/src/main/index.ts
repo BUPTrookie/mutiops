@@ -81,9 +81,6 @@ async function ensureLocalDaemonIfNeeded(daemonUrl: string): Promise<void> {
   const host = parsed.hostname || '127.0.0.1';
   const port = parsed.port || '4210';
   const args = [daemonCliPath, 'serve', '--host', host, '--port', port];
-  if (process.env.MULTIOPS_DEMO === '1') {
-    args.push('--demo', '--demo-delay', process.env.MULTIOPS_DEMO_DELAY ?? '250');
-  }
 
   const nodeBin = process.env.MULTIOPS_NODE_BIN?.trim();
   const execBin = nodeBin && nodeBin.length > 0 ? nodeBin : process.execPath;

@@ -26,7 +26,6 @@ async function startWithRenderer(rendererDir: string) {
       host: '127.0.0.1',
       port: 0,
       toolchainMode: 'mock',
-      demoMode: true,
       npuDeviceIds: [0],
     }),
     rendererDir,
@@ -94,7 +93,7 @@ describe('daemon static renderer hosting', () => {
     expect(asset.headers['content-type']).toContain('text/javascript');
     expect(asset.body).toContain('multiops');
 
-    const spaRoute = await rawGet(baseUrl, '/tasks/task-demo/details');
+    const spaRoute = await rawGet(baseUrl, '/tasks/task-static/details');
     expect(spaRoute.status).toBe(200);
     expect(spaRoute.body).toContain('multiops-ui');
 

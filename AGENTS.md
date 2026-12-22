@@ -56,7 +56,7 @@
 - 凡修改涉及 `apps/daemon`、`apps/desktop` 或 `packages/*` 并执行 `npm run build` 后，Qoder CLI **必须主动执行 `npm run restart:daemon`**（自动保留原启动参数与端口，默认 `4210`），确认 `/health` 返回 `ready` 且 `/` 已服务最新构建产物后再回报 `worker_done`；**不得要求用户手动重启 daemon**。
 - `npm run restart:daemon`（即 `node scripts/restart-daemon.mjs`）行为约定：
   - 支持 `--port <n>` 指定目标端口（默认 `4210`），`-- <args...>` 显式覆写传给 `apps/daemon/dist/cli.js` 的参数；
-  - 默认探测监听目标端口的进程并继承其原始启动参数（如 `serve --port 4210`、`serve --demo --toolchain mock --port 4210`）；若占用端口的不是 MultiOps daemon，脚本会报错退出，绝不误杀无关进程；
+  - 默认探测监听目标端口的进程并继承其原始启动参数（如 `serve --port 4210`、`serve --toolchain mock --port 4210`）；若占用端口的不是 MultiOps daemon，脚本会报错退出，绝不误杀无关进程；
   - 优雅终止旧 daemon 后以 detached 方式启动新进程，日志写入系统临时目录 `multiops-daemon-<port>.log`（不写入仓库工作区）；
   - 通过直连 `http://127.0.0.1:<port>/health` 与 `/` 校验 `ok: true && status: "ready"` 以及最新 `assets/index-*.js`，并在 stdout 输出包含 `oldPid`、`newPid`、`port`、`args`、`health`、`indexAsset`、`logFile` 的 JSON 摘要。
 - 若本轮仅为纯文档修改或无构建变更，可跳过重启。

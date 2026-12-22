@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createScriptedTestHarnessRegistry } from './helpers/scripted-harness-stub.js';
 import {
   RPC_METHODS,
   buildWindowsFolderPickerScript,
@@ -37,7 +38,6 @@ describe('workspace directory RPC', () => {
         host: '127.0.0.1',
         port: 0,
         toolchainMode: 'mock',
-        demoMode: true,
         npuDeviceIds: [0],
       }),
     });
@@ -94,9 +94,9 @@ describe('workspace directory RPC', () => {
         host: '127.0.0.1',
         port: 0,
         toolchainMode: 'mock',
-        demoMode: true,
         npuDeviceIds: [0],
       }),
+      harnessRegistry: createScriptedTestHarnessRegistry(),
     });
     servers.push(server);
 
@@ -134,7 +134,6 @@ describe('workspace directory RPC', () => {
         host: '127.0.0.1',
         port: 0,
         toolchainMode: 'mock',
-        demoMode: true,
         npuDeviceIds: [0],
       }),
     });
@@ -205,7 +204,6 @@ describe('workspace directory RPC', () => {
         host: '127.0.0.1',
         port: 0,
         toolchainMode: 'mock',
-        demoMode: true,
         npuDeviceIds: [0],
       }),
       folderPicker: async (params) => {

@@ -5,6 +5,7 @@ import { TaskBriefSchema, type TaskBrief } from '@multiops/contracts';
 import { CollaborationStore, TaskWorkspaceManager } from '@multiops/workspace-manager';
 import { CollaborationV2Adapter } from '@multiops/workflow-engine';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createScriptedTestHarnessRegistry } from './helpers/scripted-harness-stub.js';
 import WebSocket from 'ws';
 import {
   RPC_METHODS,
@@ -116,10 +117,9 @@ async function setupDaemon(options?: {
       host: '127.0.0.1',
       port: 0,
       toolchainMode: 'mock',
-      demoMode: true,
-      demoStepDelayMs: 0,
       npuDeviceIds: [0],
     }),
+    harnessRegistry: createScriptedTestHarnessRegistry(),
     ...(options?.sqliteAvailable ? { collaborationSqliteAvailable: options.sqliteAvailable } : {}),
   });
   servers.push(server);

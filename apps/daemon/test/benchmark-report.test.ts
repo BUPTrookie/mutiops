@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createScriptedTestHarnessRegistry } from './helpers/scripted-harness-stub.js';
 import { DurableWorkflowEngine } from '@multiops/workflow-engine';
 import { TaskWorkspaceManager } from '@multiops/workspace-manager';
 import { runBenchmarkSuite } from '../src/benchmark-runner.js';
@@ -32,7 +33,7 @@ describe('benchmark report evidence', () => {
       outPath: jsonPath,
       homeDir: path.join(root, 'home'),
       toolchainMode: 'mock',
-      demoMode: true,
+      harnessRegistry: createScriptedTestHarnessRegistry(),
       enableRag: false,
       concurrency: 1,
       budgetLimit: { maxEvals: 12, maxWallClockMs: 120_000, maxBranchesK: 2 },
@@ -100,7 +101,7 @@ describe('benchmark report evidence', () => {
         outPath: path.join(root, 'report.json'),
         homeDir: path.join(root, 'home'),
         toolchainMode: 'mock',
-        demoMode: true,
+        harnessRegistry: createScriptedTestHarnessRegistry(),
         enableRag: false,
         concurrency: 1,
         budgetLimit: { maxEvals: 8, maxWallClockMs: 60_000, maxBranchesK: 2 },
@@ -171,7 +172,7 @@ describe('benchmark report evidence', () => {
         homeDir: path.join(root, 'home'),
         strategyId: 'leader-subagent-dual-loop',
         toolchainMode: 'mock',
-        demoMode: true,
+        harnessRegistry: createScriptedTestHarnessRegistry(),
         enableRag: false,
         concurrency: 1,
         budgetLimit: { maxEvals: 8, maxWallClockMs: 60_000, maxBranchesK: 2 },
@@ -256,7 +257,7 @@ describe('benchmark report evidence', () => {
         outPath: path.join(root, `${label}.json`),
         homeDir: home,
         toolchainMode: 'mock',
-        demoMode: true,
+        harnessRegistry: createScriptedTestHarnessRegistry(),
         concurrency: 1,
         budgetLimit: { maxEvals: 6, maxWallClockMs: 60_000, maxBranchesK: 2 },
         ...globals,
@@ -329,7 +330,7 @@ describe('benchmark report evidence', () => {
       outPath: path.join(root, 'report.json'),
       homeDir: home,
       toolchainMode: 'mock',
-      demoMode: true,
+      harnessRegistry: createScriptedTestHarnessRegistry(),
       concurrency: 1,
       budgetLimit: { maxEvals: 6, maxWallClockMs: 60_000, maxBranchesK: 2 },
     });
@@ -364,7 +365,7 @@ describe('benchmark report evidence', () => {
       outPath: path.join(root, 'single.json'),
       homeDir: path.join(root, 'single-home'),
       toolchainMode: 'mock',
-      demoMode: true,
+      harnessRegistry: createScriptedTestHarnessRegistry(),
       concurrency: 1,
       budgetLimit: { maxEvals: 6, maxWallClockMs: 60_000, maxBranchesK: 2 },
     });
@@ -384,7 +385,7 @@ describe('benchmark report evidence', () => {
       outPath: path.join(root, 'five.json'),
       homeDir: path.join(root, 'five-home'),
       toolchainMode: 'mock',
-      demoMode: true,
+      harnessRegistry: createScriptedTestHarnessRegistry(),
       concurrency: 5,
       budgetLimit: { maxEvals: 6, maxWallClockMs: 120_000, maxBranchesK: 2 },
     });
@@ -424,7 +425,7 @@ describe('benchmark report evidence', () => {
         outPath: path.join(root, `${label}.json`),
         homeDir: home,
         toolchainMode: 'mock',
-        demoMode: true,
+        harnessRegistry: createScriptedTestHarnessRegistry(),
         concurrency: 1,
         budgetLimit: { maxEvals: 6, maxWallClockMs: 60_000, maxBranchesK: 2 },
         ...globals,
@@ -487,7 +488,7 @@ describe('benchmark report evidence', () => {
       outPath: path.join(root, 'report.json'),
       homeDir: path.join(root, 'home'),
       toolchainMode: 'mock',
-      demoMode: true,
+      harnessRegistry: createScriptedTestHarnessRegistry(),
       enableRag: false,
       concurrency: 1,
       budgetLimit: { maxEvals: 4, maxWallClockMs: 30_000, maxBranchesK: 2 },

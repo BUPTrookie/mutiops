@@ -4,11 +4,11 @@
 
 ## 1. Web 浏览器预览模式（推荐快速联调）
 
-先以 Demo 模式启动本地 Daemon（Mock CANN 工具链 + 确定性脚本 Agent）：
+先启动本地 Daemon（默认 Mock CANN 工具链；接入真实 A5 时改用 `npm run dev:daemon:a5`）：
 
 ```bash
 npm run build
-npm run dev:daemon:demo
+npm run dev:daemon:real
 ```
 
 再另开终端启动 Vite 渲染端开发服务器：
@@ -43,7 +43,7 @@ npm run dev:electron
 npm run dev:desktop
 
 # 终端 2：启动 Electron 并指向 Vite Dev Server（Windows PowerShell）
-$env:MULTIOPS_DEV="1"; $env:MULTIOPS_DEMO="1"; npm run dev:electron
+$env:MULTIOPS_DEV="1"; npm run dev:electron
 ```
 
 - **构建并启动生产桌面应用（`apps/desktop` 目录内）**：
@@ -57,7 +57,6 @@ npm -w @multiops/desktop run start
 
 - `MULTIOPS_DAEMON_URL`：指定默认 Daemon HTTP 地址（如 `http://daemon-host:4210`）。未指定时，桌面端默认尝试连接 `http://127.0.0.1:4210`；若本机端口未启动且未显式禁用自动拉起，主进程会自动拉起 `multiopsd serve` 并在窗口退出时清理子进程。
 - `MULTIOPS_AUTO_SPAWN_DAEMON=0`：禁止主进程自动拉起本机 `multiopsd`（适用于仅连接远端 Daemon 的场景）。
-- `MULTIOPS_DEMO=1`：自动拉起 `multiopsd` 时附带 `--demo`。
 - `MULTIOPS_DEV=1`：Electron 开发态直接加载 Vite Dev Server（`http://127.0.0.1:5173`）。
 
 ## 3. 类型检查与测试

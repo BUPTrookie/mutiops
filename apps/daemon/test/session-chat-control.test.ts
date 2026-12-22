@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeWritableRecursive } from '@multiops/workspace-manager';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createScriptedTestHarnessRegistry } from './helpers/scripted-harness-stub.js';
 import { MultiOpsDaemonServer, RPC_METHODS } from '../src/index.js';
 
 const tempDirs: string[] = [];
@@ -53,9 +54,8 @@ describe('idle session chat control commands', () => {
         homeDir,
         port: 0,
         toolchainMode: 'mock',
-        demoMode: true,
-        demoStepDelayMs: 0,
       },
+      harnessRegistry: createScriptedTestHarnessRegistry(),
     });
     servers.push(server);
     const taskId = 'task-chat-stage1';
@@ -132,9 +132,8 @@ describe('idle session chat control commands', () => {
         homeDir,
         port: 0,
         toolchainMode: 'mock',
-        demoMode: true,
-        demoStepDelayMs: 80,
       },
+      harnessRegistry: createScriptedTestHarnessRegistry({ stepDelayMs: 80 }),
     });
     servers.push(server);
     const taskId = 'task-chat-pause';

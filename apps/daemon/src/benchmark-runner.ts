@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   DefaultAgentHarnessRegistry,
-  HarnessSessionRegistry,
 } from '@multiops/agent-harness';
 import {
   NpuDeviceLeaseManager,
@@ -46,7 +45,6 @@ import {
   type SshCannOptions,
   type ToolchainMode,
 } from './config.js';
-import { createDemoHarnessRegistry } from './demo-harness.js';
 
 export const BenchmarkTaskSpecSchema = z.object({
   taskId: z.string().min(1).optional(),
@@ -91,7 +89,6 @@ export interface RunBenchmarkSuiteOptions {
   cannOptions?: CannOptions;
   sshCannOptions?: SshCannOptions;
   npuDeviceIds?: number[];
-  demoMode?: boolean;
   roleBindings?: readonly RoleHarnessBinding[];
   customProfiles?: readonly RuntimeProfile[];
   harnessRegistry?: AgentHarnessRegistry;
@@ -164,7 +161,6 @@ export interface BenchmarkReport {
     strategyId: string;
     enableOuterLoop: boolean | 'per-task';
     enableRag: boolean | 'per-task';
-    demoMode: boolean;
     toolchainMode: ToolchainMode;
     stagnationWindowW: number | 'per-task';
     budgetLimit: BudgetLimit;
@@ -237,7 +233,7 @@ export function formatBenchmarkMarkdownReport(report: BenchmarkReport): string {
     `- **Generated At**: ${report.generatedAt}`,
     `- **Strategy**: \`${config.strategyId}\``,
     `- **Ablation Flags**: \`enableOuterLoop=${config.enableOuterLoop}\`, \`enableRag=${config.enableRag}\`, \`stagnationWindowW=${config.stagnationWindowW}\``,
-    `- **Runtime**: \`toolchainMode=${config.toolchainMode}\`, \`demoMode=${config.demoMode}\`, \`concurrency=${config.concurrency}\``,
+    `- **Runtime**: \`toolchainMode=${config.toolchainMode}\`, \`concurrency=${config.concurrency}\``,
     `- **Budget Limit**: \`maxEvals=${config.budgetLimit.maxEvals}\`, \`maxBranchesK=${config.budgetLimit.maxBranchesK}\`, \`maxWallClockMs=${config.budgetLimit.maxWallClockMs}\``,
     '',
     '## Summary Metrics (Table 4.4)',
@@ -380,7 +376,6 @@ export async function runBenchmarkSuite(
   const budgetLimit = opts.budgetLimit ?? { ...DEFAULT_BUDGET_LIMIT };
   const concurrency = Math.max(1, opts.concurrency ?? 1);
   const toolchainMode = opts.toolchainMode ?? 'mock';
-  const demoMode = opts.demoMode ?? false;
   const npuDeviceIds = opts.npuDeviceIds ?? [0];
   const roleBindings = opts.roleBindings ?? DEFAULT_ROLE_BINDINGS;
   const customProfiles = opts.customProfiles;
@@ -391,7 +386,6 @@ export async function runBenchmarkSuite(
     cannOptions: opts.cannOptions,
     sshCannOptions: opts.sshCannOptions,
     npuDeviceIds,
-    demoMode,
     defaultBudgetLimit: budgetLimit,
     defaultRoleBindings: [...roleBindings],
   });
@@ -465,21 +459,11 @@ export async function runBenchmarkSuite(
   );
 
   const leaseManager = new NpuDeviceLeaseManager({ deviceIds: npuDeviceIds });
-  const sessionRegistry = new HarnessSessionRegistry();
-
   const harnessRegistry: AgentHarnessRegistry =
     opts.harnessRegistry ??
-    (demoMode
-      ? createDemoHarnessRegistry({
-          stepDelayMs: 0,
-          simulateStage3Rework: false,
-          sessionRegistry,
-          roleBindings,
-          ...(customProfiles !== undefined ? { customProfiles } : {}),
-        })
-      : new DefaultAgentHarnessRegistry(roleBindings, {
-          ...(customProfiles !== undefined ? { customProfiles } : {}),
-        }));
+    new DefaultAgentHarnessRegistry(roleBindings, {
+      ...(customProfiles !== undefined ? { customProfiles } : {}),
+    });
 
   const environment = buildEnvironmentFingerprint(daemonConfig);
   const engine = new DurableWorkflowEngine({
@@ -733,7 +717,6 @@ export async function runBenchmarkSuite(
       enableRag: aggregateConfigValue('enableRag', globalEnableRag) as
         | boolean
         | 'per-task',
-      demoMode,
       toolchainMode,
       stagnationWindowW: aggregateConfigValue(
         'stagnationWindowW',

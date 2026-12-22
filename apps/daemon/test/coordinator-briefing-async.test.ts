@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { TaskCheckpoint } from '@multiops/contracts';
 import { makeWritableRecursive } from '@multiops/workspace-manager';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createScriptedTestHarnessRegistry } from './helpers/scripted-harness-stub.js';
 import { MultiOpsDaemonServer, RPC_METHODS } from '../src/index.js';
 
 const tempDirs: string[] = [];
@@ -39,7 +40,8 @@ describe('coordinator briefings stay off the RPC critical path', () => {
     const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-daemon-brief-'));
     tempDirs.push(homeDir);
     const server = new MultiOpsDaemonServer({
-      config: { homeDir, port: 0, demoMode: true, demoStepDelayMs: 0 },
+      config: { homeDir, port: 0 },
+      harnessRegistry: createScriptedTestHarnessRegistry(),
     });
     servers.push(server);
 
@@ -88,7 +90,8 @@ describe('coordinator briefings stay off the RPC critical path', () => {
     const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-daemon-brief-s1-'));
     tempDirs.push(homeDir);
     const server = new MultiOpsDaemonServer({
-      config: { homeDir, port: 0, demoMode: true, demoStepDelayMs: 0 },
+      config: { homeDir, port: 0 },
+      harnessRegistry: createScriptedTestHarnessRegistry(),
     });
     servers.push(server);
 

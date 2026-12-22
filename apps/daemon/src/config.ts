@@ -150,8 +150,6 @@ export const DaemonConfigSchema = z.object({
   cannOptions: CannOptionsSchema.optional(),
   sshCannOptions: SshCannOptionsSchema.optional(),
   npuDeviceIds: z.array(z.number().int().nonnegative()).min(1).default([0]),
-  demoMode: z.boolean().default(false),
-  demoStepDelayMs: z.number().int().nonnegative().default(0),
   customProfiles: z.array(RuntimeProfileSchema).default([]),
   defaultRoleBindings: z
     .array(RoleHarnessBindingSchema)

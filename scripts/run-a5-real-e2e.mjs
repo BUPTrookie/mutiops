@@ -1,7 +1,7 @@
-#!/usr/bin/env node
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   BenchmarkSuiteFileSchema,
   loadDaemonConfig,
@@ -52,8 +52,9 @@ async function loadSuite(suitePath) {
   return parsed;
 }
 
-async function main() {
-  const opts = parseArgs(process.argv.slice(2));
+export async function runA5E2E(argv = process.argv.slice(2), deps = {}) {
+  const runBenchmark = deps.runBenchmark ?? ((options) => runBenchmarkSuite(options));
+  const opts = parseArgs(argv);
   if (opts.help) {
     process.stdout.write(
       'Usage: node scripts/run-a5-real-e2e.mjs --suite <path> --out <path> [--dry-run]\n',
@@ -145,12 +146,11 @@ async function main() {
   await fs.mkdir(runHome, { recursive: true });
   const ragSetting = (process.env.MULTIOPS_A5_ENABLE_RAG ?? '').trim().toLowerCase();
 
-  const report = await runBenchmarkSuite({
+  const report = await runBenchmark({
     suitePath: opts.suite,
     outPath: path.resolve(opts.out),
     homeDir: runHome,
     toolchainMode: TOOLCHAIN_MODE,
-    demoMode: TOOLCHAIN_MODE === 'mock',
     // Only an explicit environment switch is a global override. Otherwise the suite
     // task's own strategyOptions decide enableRag.
     ...(ragSetting === 'false'
@@ -183,7 +183,12 @@ async function main() {
   process.exitCode = failed.length === 0 ? 0 : 1;
 }
 
-main().catch((err) => {
-  process.stderr.write(`\n[ERROR] ${err?.stack ?? String(err)}\n`);
-  process.exitCode = 1;
-});
+const isEntryPoint =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntryPoint) {
+  runA5E2E().catch((err) => {
+    process.stderr.write(`\n[ERROR] ${err?.stack ?? String(err)}\n`);
+    process.exitCode = 1;
+  });
+}
