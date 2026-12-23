@@ -398,6 +398,7 @@ export function buildReasoningEffortCliArgs(
 export function buildPermissionCliArgs(
   profile: RuntimeProfile,
   permissionMode: AgentPermissionMode,
+  options: { allowedTools?: readonly string[] } = {},
 ): string[] {
   const policy = profile.permissionPolicy;
   if (!policy) {
@@ -411,6 +412,16 @@ export function buildPermissionCliArgs(
   }
   if (policy.disallowedTools && policy.disallowedTools.length > 0 && policy.disallowedToolsFlag) {
     args.push(policy.disallowedToolsFlag, policy.disallowedTools.join(','));
+  }
+  // Auto-deny (dontAsk) modes reject MCP tools unless they are explicitly pre-approved.
+  // Only the tools actually exposed by this session's scoped relay endpoints are allowed.
+  if (
+    permissionMode === 'read_only' &&
+    policy.allowedToolsFlag &&
+    options.allowedTools &&
+    options.allowedTools.length > 0
+  ) {
+    args.push(policy.allowedToolsFlag, options.allowedTools.join(','));
   }
   return args;
 }

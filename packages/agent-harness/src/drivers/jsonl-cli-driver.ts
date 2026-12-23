@@ -115,7 +115,9 @@ class JsonlCliHarnessInstance implements AgentHarnessInstance {
       ...this.profile.fixedArgs,
       ...buildModelCliArgs(this.profile, envelope.modelOverride),
       ...buildReasoningEffortCliArgs(this.profile),
-      ...buildPermissionCliArgs(this.profile, envelope.permissionMode),
+      ...buildPermissionCliArgs(this.profile, envelope.permissionMode, {
+        allowedTools: mcp.allowedTools,
+      }),
       ...buildResumeCliArgs(this.profile, envelope.resumeSessionId),
       ...brief.cliArgs,
       ...mcp.cliArgs,

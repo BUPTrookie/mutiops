@@ -271,6 +271,8 @@ const SCAN_SKIP_DIRS = new Set([
   '.multiops-runner',
   '.multiops-mesh',
   '.venv',
+  '.claude',
+  '.agents',
   '__pycache__',
   'frozen',
   'sealed',
@@ -280,6 +282,20 @@ const SCAN_SKIP_DIRS = new Set([
   'stage3',
   'delivery',
   'mesh',
+]);
+
+/**
+ * Files generated or managed by the host/agent harness rather than authored as candidate
+ * kernel source. The managed brief legitimately mentions isolation paths, and the
+ * toolchain-owned verifier/benchmark scripts legitimately reference the frozen golden file;
+ * none of them are compiled into the authoritative candidate artifact (the runner driver
+ * rewrites its own bench_main.cpp and verify_double_golden.py).
+ */
+const SCAN_SKIP_REL_PATHS = new Set([
+  'CLAUDE.md',
+  'AGENTS.md',
+  'python/verify_double_golden.py',
+  'op_host/bench_main.cpp',
 ]);
 
 const SCAN_BINARY_EXTENSIONS = new Set([
@@ -324,6 +340,7 @@ async function collectWorktreeTextFiles(
   }
   for (const entry of entries) {
     const relPath = relativePrefix ? `${relativePrefix}/${entry.name}` : entry.name;
+    if (SCAN_SKIP_REL_PATHS.has(relPath)) continue;
     const fullPath = path.join(rootDir, entry.name);
     if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) {
@@ -2002,7 +2019,9 @@ export class OperatorToolService implements OperatorToolProvider {
             ? `msSanitizer 报告 ${result.sanitizer.issueCount} 个问题：${truncateText(sanitizerIssues || '内存/同步错误', 400)}`
             : failureClass === 'timeout'
               ? `权威验证超时：${truncateText(diagnosticText || truncateText(result.rawLog, 260), 400)}`
-              : `精度验证未通过（通过 ${passedCases}/${result.accuracy.cases.length}）：失败用例 ${failedIds || '未知'}，worstMaxRelError=${result.accuracy.worstMaxRelError}`;
+              : `精度验证未通过（通过 ${passedCases}/${result.accuracy.cases.length}）：失败用例 ${failedIds || '未知'}，worstMaxRelError=${result.accuracy.worstMaxRelError}${
+                  result.accuracy.error ? `，原因：${truncateText(result.accuracy.error, 240)}` : ''
+                }`;
       const remediationByClass: Record<FailureClass, string> = {
         compile_error: `检查 ${kernelLanguage} 语法、类型、UB 容量（32B 对齐）与头文件，参考 ragHints.staticSpecs 修正`,
         near_miss_accuracy: `核对容差边界、尾块掩码与归约顺序，参考 ragHints.staticSpecs/antiPatterns 修正精度`,

@@ -20,6 +20,9 @@ const RAW_BUILTIN_PRESETS: readonly RuntimeProfile[] = [
       'stream-json',
     ],
     blockedArgs: ['-p', '--print', '--output-format', '--input-format'],
+    // Real NPU build/verify/profile tool calls routinely exceed Claude Code's default
+    // 60s MCP tool timeout; keep it above the 15-minute toolchain budget.
+    env: { MCP_TOOL_TIMEOUT: '1200000' },
     modelFlag: '--model',
     reasoningEffortFlag: '--effort',
     briefDelivery: {
@@ -38,6 +41,7 @@ const RAW_BUILTIN_PRESETS: readonly RuntimeProfile[] = [
       workspaceWriteFlags: ['--permission-mode', 'bypassPermissions'],
       disallowedTools: ['AskUserQuestion', 'EnterPlanMode'],
       disallowedToolsFlag: '--disallowedTools',
+      allowedToolsFlag: '--allowedTools',
     },
     resumeStrategy: {
       mode: 'cli-flag',

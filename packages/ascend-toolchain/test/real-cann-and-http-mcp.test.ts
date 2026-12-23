@@ -23,6 +23,7 @@ import {
   parseMsprofSummary,
   parseMsSanitizerReport,
   RealCANNToolchainRunner,
+  resolveSshCannDefaultPeaks,
   ScopedMcpToolDispatcher,
   SshRemoteCannToolchainRunner,
   type CannCommandExecutor,
@@ -716,6 +717,58 @@ describe('HttpMcpRelayServer', () => {
     expect(server.getActiveEndpointCount()).toBe(0);
 
     budget.dispose();
+  });
+});
+
+describe('SSH CANN generation-aware Roofline peaks', () => {
+  it('uses Ascend910B peaks for dav-c220/Ascend910 targets and Ascend950 peaks otherwise', () => {
+    expect(resolveSshCannDefaultPeaks({ npuArch: 'dav-c220', socVersion: 'Ascend910B3' })).toEqual({
+      pPeakOpsPerSec: 3.2e14,
+      bPeakBytesPerSec: 1.6e12,
+    });
+    expect(resolveSshCannDefaultPeaks({ npuArch: 'dav-2201' })).toEqual({
+      pPeakOpsPerSec: 3.2e14,
+      bPeakBytesPerSec: 1.6e12,
+    });
+    expect(resolveSshCannDefaultPeaks({ socVersion: 'Ascend910_93' })).toEqual({
+      pPeakOpsPerSec: 3.2e14,
+      bPeakBytesPerSec: 1.6e12,
+    });
+    expect(resolveSshCannDefaultPeaks({ npuArch: 'dav-3510', socVersion: 'Ascend950DT_9582' })).toEqual({
+      pPeakOpsPerSec: 8.0e14,
+      bPeakBytesPerSec: 3.2e12,
+    });
+    expect(resolveSshCannDefaultPeaks({})).toEqual({
+      pPeakOpsPerSec: 8.0e14,
+      bPeakBytesPerSec: 3.2e12,
+    });
+  });
+
+  it('honours explicit peak overrides on an Ascend910B runner', () => {
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@ascend-host.example',
+      npuArch: 'dav-c220',
+      socVersion: 'Ascend910B3',
+      defaultPPeakOpsPerSec: 1.5e14,
+      defaultBPeakBytesPerSec: 9e11,
+    });
+    expect(
+      (runner as unknown as { defaultPPeakOpsPerSec: number }).defaultPPeakOpsPerSec,
+    ).toBe(1.5e14);
+    expect(
+      (runner as unknown as { defaultBPeakBytesPerSec: number }).defaultBPeakBytesPerSec,
+    ).toBe(9e11);
+    const defaulted = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@ascend-host.example',
+      npuArch: 'dav-c220',
+      socVersion: 'Ascend910B3',
+    });
+    expect(
+      (defaulted as unknown as { defaultPPeakOpsPerSec: number }).defaultPPeakOpsPerSec,
+    ).toBe(3.2e14);
+    expect(
+      (defaulted as unknown as { defaultBPeakBytesPerSec: number }).defaultBPeakBytesPerSec,
+    ).toBe(1.6e12);
   });
 });
 

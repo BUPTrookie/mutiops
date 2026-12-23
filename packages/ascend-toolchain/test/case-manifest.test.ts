@@ -366,6 +366,31 @@ describe('frozen case manifest (G2)', () => {
     expect(layerNorm).toContain('1.0f / stdVal');
   });
 
+  it('accepts float64 baseline outputs and surfaces contract mismatch reasons', () => {
+    const verifyScript = buildA5DoubleGoldenScript(makeContract());
+    expect(verifyScript).toContain('role in ("golden", "baseline")');
+    expect(verifyScript).toContain('contract_mismatch_reason');
+    expect(verifyScript).toContain('**({"error": contract_mismatch_reason} if contract_mismatch_reason else {})');
+  });
+
+  it('guards BF16 generic Add instantiation on dav-c220 (CANN 9.2 has no BF16 vadd)', () => {
+    const vectorAdd = makeContract({
+      operatorName: 'VectorAdd',
+      operatorCategory: 'elementwise',
+      mathSpec: 'z[i] = x[i] + y[i] for i in [0, n)',
+      inputs: [
+        { name: 'x', dtype: 'FP16', format: 'ND', targetShapes: [[16, 1024]] },
+        { name: 'y', dtype: 'FP16', format: 'ND', targetShapes: [[16, 1024]] },
+      ],
+      outputs: [{ name: 'z', dtype: 'FP16', format: 'ND', targetShapes: [[16, 1024]] }],
+      attributes: {},
+    });
+    const kernel = buildA5KernelSource(vectorAdd);
+    expect(kernel).toContain('kGenericSemanticsImplemented = true');
+    expect(kernel).toContain('__NPU_ARCH__ != 2201');
+    expect(kernel).toContain('return -67; // BF16 Add is unavailable on dav-c220 (CANN 9.2)');
+  });
+
   it('emits ABI admission guards and mixed-precision kernels', () => {
     const abiHeader = buildA5MultiOpsAbiHeader();
     expect(abiHeader).toContain('multiops_dtype_supported');

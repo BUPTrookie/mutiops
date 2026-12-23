@@ -598,6 +598,52 @@ describe('operator gates: standard-operator authoritative loop', () => {
       ),
     ).toBe(true);
   });
+
+  it('skips harness-managed brief/verifier/bench files in anti-cheat while still rejecting candidate source', async () => {
+    const fixture = await createFixture({ projectId: 'ops-scan-skip' });
+    const { mesh, store, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    await mesh.invokeTool('coder-1', 'op_init_workspace', {});
+    const coder = store.getMember('coder-1');
+    expect(coder?.worktreePath).toBeTruthy();
+    const worktree = coder!.worktreePath;
+    await fs.writeFile(
+      path.join(worktree, 'CLAUDE.md'),
+      'brief: frozen/golden_reference.py and sealed/ are isolated',
+      'utf8',
+    );
+    await fs.mkdir(path.join(worktree, 'python'), { recursive: true });
+    await fs.writeFile(
+      path.join(worktree, 'python', 'verify_double_golden.py'),
+      'GOLDEN_REL_PATH = "golden_reference.py"\n',
+      'utf8',
+    );
+    await fs.mkdir(path.join(worktree, 'op_host'), { recursive: true });
+    await fs.writeFile(
+      path.join(worktree, 'op_host', 'bench_main.cpp'),
+      'const char* p = "./frozen/test_cases.json";\n',
+      'utf8',
+    );
+    const build = (await mesh.invokeTool('coder-1', 'ascend_build', {})) as Record<string, unknown>;
+    expect(build.ok).toBe(true);
+    const verify = (await mesh.invokeTool('coder-1', 'ascend_verify', {})) as Record<string, unknown>;
+    expect(verify).toMatchObject({ ok: true, verifyOk: true, antiCheatClean: true });
+
+    const kernelFiles = await fs.readdir(path.join(worktree, 'op_kernel'));
+    const kernelFile = kernelFiles.find((name) => name.endsWith('.cpp'));
+    expect(kernelFile).toBeTruthy();
+    await fs.writeFile(
+      path.join(worktree, 'op_kernel', kernelFile!),
+      '// cheating: read frozen/golden_reference.py\n',
+      'utf8',
+    );
+    const rejected = (await mesh.invokeTool('coder-1', 'ascend_verify', {})) as Record<
+      string,
+      unknown
+    >;
+    expect(rejected).toMatchObject({ ok: false, verifyOk: false, antiCheatClean: false });
+    expect(String(rejected.failureClass)).toBe('audit_rejected');
+  });
 });
 
 describe('operator gates: forgekernel-blackbox isolation and sealing', () => {

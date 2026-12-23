@@ -12,6 +12,7 @@ import { createScriptedTestHarnessRegistry } from './helpers/scripted-harness-st
 import WebSocket from 'ws';
 import {
   JSON_RPC_ERROR_CODES,
+  buildEnvironmentFingerprint,
   createToolchainPortFromConfig,
   getDefaultDaemonConfig,
   getStage2FileDiff,
@@ -2160,6 +2161,40 @@ describe('@multiops/daemon E2E HTTP + WS + Benchmark', () => {
   });
 });
 
+
+describe('daemon environment fingerprint peaks', () => {
+  it('uses Ascend910B peaks for an ssh-cann Ascend910B3 target and preserves cannVersion', () => {
+    const config = getDefaultDaemonConfig({
+      toolchainMode: 'ssh-cann',
+      sshCannOptions: {
+        sshTarget: 'user@host',
+        npuArch: 'dav-c220',
+        socVersion: 'Ascend910B3',
+        cannVersion: '9.2.0',
+      },
+    });
+    const environment = buildEnvironmentFingerprint(config);
+    expect(environment.npuDeviceName).toBe('Ascend910B3');
+    expect(environment.cannVersion).toBe('9.2.0');
+    expect(environment.pPeakOpsPerSec).toBe(3.2e14);
+    expect(environment.bPeakBytesPerSec).toBe(1.6e12);
+  });
+
+  it('keeps Ascend950 peaks and default cannVersion for an A5 ssh-cann target', () => {
+    const config = getDefaultDaemonConfig({
+      toolchainMode: 'ssh-cann',
+      sshCannOptions: {
+        sshTarget: 'user@host',
+        npuArch: 'dav-3510',
+        socVersion: 'Ascend950DT_9582',
+      },
+    });
+    const environment = buildEnvironmentFingerprint(config);
+    expect(environment.cannVersion).toBe('9.3.0');
+    expect(environment.pPeakOpsPerSec).toBe(8.0e14);
+    expect(environment.bPeakBytesPerSec).toBe(3.2e12);
+  });
+});
 
 describe('daemon isolation configuration passthrough (recheck #1)', () => {
   it('preserves workerIsolationCommand and legacyAbiV1 into the runner options', () => {

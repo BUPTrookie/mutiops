@@ -5,10 +5,9 @@ import {
   DEFAULT_A5_SOC_VERSION,
   DEFAULT_ASCEND_910B_BPEAK_BYTES_PER_SEC,
   DEFAULT_ASCEND_910B_PPEAK_OPS_PER_SEC,
-  DEFAULT_ASCEND_950_BPEAK_BYTES_PER_SEC,
-  DEFAULT_ASCEND_950_PPEAK_OPS_PER_SEC,
   MockAscendToolchainRunner,
   RealCANNToolchainRunner,
+  resolveSshCannDefaultPeaks,
   SshRemoteCannToolchainRunner,
   type AscendToolchainPort,
 } from '@multiops/ascend-toolchain';
@@ -66,6 +65,8 @@ export const SshCannOptionsSchema = z.object({
   pythonBin: z.string().min(1).optional(),
   npuArch: z.string().min(1).optional(),
   socVersion: z.string().min(1).optional(),
+  /** Remote CANN version label recorded in the environment fingerprint (default: 9.3.0). */
+  cannVersion: z.string().min(1).optional(),
   defaultDeviceId: z.string().min(1).optional(),
   defaultPPeakOpsPerSec: z.number().positive().optional(),
   defaultBPeakBytesPerSec: z.number().positive().optional(),
@@ -294,18 +295,28 @@ export function createToolchainPortFromConfig(
 export function buildEnvironmentFingerprint(config: DaemonConfig): EnvironmentFingerprint {
   const isMock = config.toolchainMode === 'mock';
   const isSsh = config.toolchainMode === 'ssh-cann';
+  const sshPeaks = isSsh
+    ? resolveSshCannDefaultPeaks({
+        npuArch: config.sshCannOptions?.npuArch,
+        socVersion: config.sshCannOptions?.socVersion,
+      })
+    : undefined;
   const pPeak = isSsh
-    ? (config.sshCannOptions?.defaultPPeakOpsPerSec ?? DEFAULT_ASCEND_950_PPEAK_OPS_PER_SEC)
+    ? (config.sshCannOptions?.defaultPPeakOpsPerSec ?? sshPeaks!.pPeakOpsPerSec)
     : (config.cannOptions?.defaultPPeakOpsPerSec ?? DEFAULT_ASCEND_910B_PPEAK_OPS_PER_SEC);
   const bPeak = isSsh
-    ? (config.sshCannOptions?.defaultBPeakBytesPerSec ?? DEFAULT_ASCEND_950_BPEAK_BYTES_PER_SEC)
+    ? (config.sshCannOptions?.defaultBPeakBytesPerSec ?? sshPeaks!.bPeakBytesPerSec)
     : (config.cannOptions?.defaultBPeakBytesPerSec ?? DEFAULT_ASCEND_910B_BPEAK_BYTES_PER_SEC);
 
   return EnvironmentFingerprintSchema.parse({
     osPlatform: process.platform,
     arch: process.arch,
     nodeVersion: process.version,
-    cannVersion: isMock ? '8.5.0-mock' : isSsh ? '9.3.0' : '8.5.0',
+    cannVersion: isMock
+      ? '8.5.0-mock'
+      : isSsh
+        ? (config.sshCannOptions?.cannVersion ?? '9.3.0')
+        : '8.5.0',
     npuDeviceName: isMock
       ? 'Mock-Ascend-910B'
       : isSsh

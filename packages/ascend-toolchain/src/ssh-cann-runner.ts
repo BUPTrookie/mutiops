@@ -64,6 +64,10 @@ import {
   type RunnerDriverLayout,
 } from './runner-driver.js';
 import {
+  DEFAULT_ASCEND_910B_BPEAK_BYTES_PER_SEC,
+  DEFAULT_ASCEND_910B_PPEAK_OPS_PER_SEC,
+} from './mock-runner.js';
+import {
   buildA5BenchMain,
   buildA5DoubleGoldenScript,
   buildA5KernelSource,
@@ -95,6 +99,33 @@ export const DEFAULT_A5_CANN_ENV_SCRIPT =
 export const DEFAULT_A5_PYTHON_BIN = '/usr/bin/python3';
 export const DEFAULT_A5_NPU_ARCH = 'dav-3510';
 export const DEFAULT_A5_SOC_VERSION = 'Ascend950DT_9582';
+
+/**
+ * Resolve default Roofline peaks for the SSH CANN target. The SSH backend serves both the
+ * A5 (`Ascend950DT` / `dav-3510`) and A2 (`Ascend910B3` / `dav-c220`) generations; using
+ * A5 peaks on an A2 target overstates the compute/bandwidth ceiling by 2.5x/2x.
+ */
+export function resolveSshCannDefaultPeaks(options: {
+  npuArch?: string;
+  socVersion?: string;
+}): { pPeakOpsPerSec: number; bPeakBytesPerSec: number } {
+  const arch = (options.npuArch ?? '').trim().toLowerCase();
+  const soc = (options.socVersion ?? '').trim().toLowerCase();
+  const isAscend910BClass =
+    arch === 'dav-c220' ||
+    arch === 'dav-2201' ||
+    arch === 'arch22' ||
+    soc.startsWith('ascend910');
+  return isAscend910BClass
+    ? {
+        pPeakOpsPerSec: DEFAULT_ASCEND_910B_PPEAK_OPS_PER_SEC,
+        bPeakBytesPerSec: DEFAULT_ASCEND_910B_BPEAK_BYTES_PER_SEC,
+      }
+    : {
+        pPeakOpsPerSec: DEFAULT_ASCEND_950_PPEAK_OPS_PER_SEC,
+        bPeakBytesPerSec: DEFAULT_ASCEND_950_BPEAK_BYTES_PER_SEC,
+      };
+}
 
 function buildA5SkeletonOnlyKernelSource(snakeName: string): string {
   return `#include "kernel_operator.h"
@@ -737,10 +768,14 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       '-o',
       'ConnectTimeout=15',
     ];
+    const resolvedPeaks = resolveSshCannDefaultPeaks({
+      npuArch: this.npuArch,
+      socVersion: this.socVersion,
+    });
     this.defaultPPeakOpsPerSec =
-      options.defaultPPeakOpsPerSec ?? DEFAULT_ASCEND_950_PPEAK_OPS_PER_SEC;
+      options.defaultPPeakOpsPerSec ?? resolvedPeaks.pPeakOpsPerSec;
     this.defaultBPeakBytesPerSec =
-      options.defaultBPeakBytesPerSec ?? DEFAULT_ASCEND_950_BPEAK_BYTES_PER_SEC;
+      options.defaultBPeakBytesPerSec ?? resolvedPeaks.bPeakBytesPerSec;
     this.commandExecutor = options.commandExecutor ?? defaultSshCommandExecutor;
     this.legacyAbiV1 = options.legacyAbiV1 === true;
     this.workerIsolationCommand = options.workerIsolationCommand ?? [];

@@ -1765,12 +1765,16 @@ extern "C" __global__ __aicore__ void ${snakeName}_fp32_kernel(GM_ADDR x, GM_ADD
   op.Process();
 }
 
+#if !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 2201)
+// CANN 9.2 dav-c220 has no BF16 vadd overload for the Level-2 Add intrinsic, so the
+// BF16 instantiation is compiled only on architectures that provide it.
 extern "C" __global__ __aicore__ void ${snakeName}_bf16_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint64_t totalLen) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   ${className}<bfloat16_t> op;
   op.Init(x, y, z, totalLen);
   op.Process();
 }
+#endif
 
 extern "C" __global__ __aicore__ void ${snakeName}_int32_kernel(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint64_t totalLen) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
@@ -1830,11 +1834,15 @@ extern "C" int launch_op(
         static_cast<uint8_t*>(outputs[0].data),
         static_cast<uint64_t>(total));
   } else if (inputs[0].dtype == 1) {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
+    return -67; // BF16 Add is unavailable on dav-c220 (CANN 9.2)
+#else
     ${snakeName}_bf16_kernel<<<blockDim, nullptr, aclStream>>>(
         static_cast<uint8_t*>(inputs[0].data),
         static_cast<uint8_t*>(inputs[1].data),
         static_cast<uint8_t*>(outputs[0].data),
         static_cast<uint64_t>(total));
+#endif
   } else if (inputs[0].dtype == 0) {
     ${snakeName}_fp16_kernel<<<blockDim, nullptr, aclStream>>>(
         static_cast<uint8_t*>(inputs[0].data),
@@ -2923,8 +2931,13 @@ def _check_tensor_contract(spec: dict, tensor: torch.Tensor, role: str):
         return f"{role} '{spec['name']}' shape mismatch: manifest {list(want_shape)}, got {list(tensor.shape)}"
     want_dtype = _dtype_from_name(spec["dtype"])
     if tensor.dtype != want_dtype:
-        # The high-precision CPU golden may be represented in float64 for float outputs.
-        if not (role == "golden" and want_dtype.is_floating_point and tensor.dtype == torch.float64):
+        # The high-precision CPU golden (and a baseline that falls back to it) may be
+        # represented in float64 for float outputs.
+        if not (
+            role in ("golden", "baseline")
+            and want_dtype.is_floating_point
+            and tensor.dtype == torch.float64
+        ):
             return f"{role} '{spec['name']}' dtype mismatch: manifest {spec['dtype']}, got {tensor.dtype}"
     return None
 
@@ -3802,6 +3815,7 @@ def main():
             "rmse": ev["rmse"],
             "rmseBaseline": ev["rmseBaseline"],
             "errorBalance": ev["errorBalance"],
+            "reason": ev.get("reason"),
         })
         if not ev["passed"]:
             failed_case_ids.append(case_id)
@@ -3811,6 +3825,7 @@ def main():
         worst_abs_eb = max(worst_abs_eb, ev["absErrorBalance"])
 
     print("MULTIOPS_EXECUTED_CASES=" + ",".join(executed_ids))
+    contract_mismatch_reason = next((r.get("reason") for r in case_results if r.get("reason")), None)
     _emit({
         "passed": len(failed_case_ids) == 0 and len(case_results) == len(selected),
         "cases": case_results,
@@ -3825,6 +3840,7 @@ def main():
         "soSha256": loaded_so_sha256,
         "manifestSha256": frozen_manifest_sha256,
         "toolFailure": False,
+        **({"error": contract_mismatch_reason} if contract_mismatch_reason else {}),
     })
 
 

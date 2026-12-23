@@ -45,6 +45,7 @@ Serve Options:
   --cann-env <path>                       Remote CANN set_env.sh path for ssh-cann
   --npu-arch <arch>                       Remote NPU architecture (default: dav-3510)
   --soc-version <soc>                     Target SoC version (default: Ascend950DT_9582)
+  --cann-version <ver>                    Remote CANN version label for ssh-cann (default: 9.3.0)
   --python-bin <path>                     Remote Python binary for ssh-cann
   --language-runtime <id>=<pythonBin>     Per-kernel-language python runtime (repeatable)
   --language-runtime-env <id>=<script>    Source-this script before that runtime's workers
@@ -65,6 +66,7 @@ Benchmark Options:
   --cann-env <path>                       Remote CANN set_env.sh path for ssh-cann
   --npu-arch <arch>                       Remote NPU architecture (default: dav-3510)
   --soc-version <soc>                     Target SoC version (default: Ascend950DT_9582)
+  --cann-version <ver>                    Remote CANN version label for ssh-cann (default: 9.3.0)
   --python-bin <path>                     Remote Python binary for ssh-cann
   --language-runtime <id>=<pythonBin>     Per-kernel-language python runtime (repeatable)
   --language-runtime-env <id>=<script>    Source-this script before that runtime's workers
@@ -153,6 +155,7 @@ function buildSshCannOptionsFromFlags(values: {
   'cann-env'?: string;
   'npu-arch'?: string;
   'soc-version'?: string;
+  'cann-version'?: string;
   'python-bin'?: string;
   'language-runtime'?: readonly string[];
   'language-runtime-env'?: readonly string[];
@@ -169,6 +172,7 @@ function buildSshCannOptionsFromFlags(values: {
     ...(values['cann-env'] ? { cannEnvScript: values['cann-env'] } : {}),
     ...(values['npu-arch'] ? { npuArch: values['npu-arch'] } : {}),
     ...(values['soc-version'] ? { socVersion: values['soc-version'] } : {}),
+    ...(values['cann-version'] ? { cannVersion: values['cann-version'] } : {}),
     ...(values['python-bin'] ? { pythonBin: values['python-bin'] } : {}),
     ...(languageRuntimes ? { languageRuntimes } : {}),
   };
@@ -187,6 +191,7 @@ async function runServeCommand(args: string[]): Promise<void> {
       'cann-env': { type: 'string' },
       'npu-arch': { type: 'string' },
       'soc-version': { type: 'string' },
+      'cann-version': { type: 'string' },
       'python-bin': { type: 'string' },
       'language-runtime': { type: 'string', multiple: true },
       'language-runtime-env': { type: 'string', multiple: true },
@@ -293,6 +298,7 @@ async function runBenchmarkCommand(args: string[]): Promise<void> {
       'cann-env': { type: 'string' },
       'npu-arch': { type: 'string' },
       'soc-version': { type: 'string' },
+      'cann-version': { type: 'string' },
       'python-bin': { type: 'string' },
       'language-runtime': { type: 'string', multiple: true },
       'language-runtime-env': { type: 'string', multiple: true },

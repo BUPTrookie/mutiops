@@ -24,6 +24,8 @@ export interface PreparedMcpInjection {
   cliArgs: string[];
   env: Record<string, string>;
   acpMcpServers: AcpMcpServerSpec[];
+  /** Fully-qualified `mcp__<serverKey>__<tool>` names for CLI permission allowlists. */
+  allowedTools: string[];
   writtenFilePath?: string;
   cleanup(): Promise<void>;
 }
@@ -68,6 +70,7 @@ export async function prepareMcpInjection(
       cliArgs: [],
       env: {},
       acpMcpServers: [],
+      allowedTools: [],
       cleanup: async () => {},
     };
   }
@@ -93,6 +96,7 @@ export async function prepareMcpInjection(
       cliArgs: [],
       env: {},
       acpMcpServers,
+      allowedTools: [],
       cleanup: async () => {},
     };
   }
@@ -127,10 +131,19 @@ export async function prepareMcpInjection(
       cliArgs.push(options.config.strictFlag);
     }
 
+    const allowedTools: string[] = [];
+    endpoints.forEach((ep, idx) => {
+      const key = sanitizeServerKey(ep.endpointId, idx);
+      for (const tool of ep.allowedTools ?? []) {
+        allowedTools.push(`mcp__${key}__${tool}`);
+      }
+    });
+
     return {
       cliArgs,
       env: {},
       acpMcpServers: [],
+      allowedTools,
       writtenFilePath: jsonPath,
       cleanup: async () => {
         await fs.rm(jsonPath, { force: true });
@@ -165,6 +178,7 @@ export async function prepareMcpInjection(
       cliArgs,
       env,
       acpMcpServers: [],
+      allowedTools: [],
       cleanup: async () => {},
     };
   }
@@ -201,6 +215,7 @@ export async function prepareMcpInjection(
     cliArgs: [],
     env,
     acpMcpServers: [],
+    allowedTools: [],
     writtenFilePath: tomlPath,
     cleanup: async () => {
       await fs.rm(homeDir, { recursive: true, force: true });

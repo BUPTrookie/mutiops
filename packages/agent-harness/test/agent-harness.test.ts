@@ -9,6 +9,7 @@ import {
   AcpProtocolDriver,
   AppServerProtocolDriver,
   buildNativeResumeCommand,
+  buildPermissionCliArgs,
   buildReasoningEffortCliArgs,
   CrossHarnessDelegationTool,
   DefaultAgentHarnessRegistry,
@@ -351,6 +352,10 @@ describe('brief delivery & fail-closed MCP injection', () => {
     });
     expect(jsonMcp.cliArgs).toContain('--mcp-config');
     expect(jsonMcp.cliArgs).toContain('--strict-mcp-config');
+    expect(jsonMcp.allowedTools).toEqual([
+      'mcp__multiops_relay_1__ascend_build',
+      'mcp__multiops_relay_1__ascend_verify',
+    ]);
     const parsedJson = JSON.parse(await fs.readFile(jsonMcp.writtenFilePath!, 'utf8'));
     expect(parsedJson.mcpServers.multiops_relay_1.url).toBe(endpoint.url);
     await jsonMcp.cleanup();
@@ -367,6 +372,28 @@ describe('brief delivery & fail-closed MCP injection', () => {
     expect(codexMcp.cliArgs).toContain('-c');
     expect(codexMcp.cliArgs.some((a) => a.includes('mcp_servers.multiops_relay_1.url='))).toBe(true);
     expect(Object.values(codexMcp.env)).toContain(endpoint.bearerToken);
+  });
+
+  it('pre-approves scoped MCP tools in claude-code read-only sessions and raises MCP timeout', () => {
+    const profile = getBuiltinPreset('claude-code')!;
+    expect(profile.env?.MCP_TOOL_TIMEOUT).toBe('1200000');
+    expect(profile.permissionPolicy?.allowedToolsFlag).toBe('--allowedTools');
+    const readOnlyArgs = buildPermissionCliArgs(profile, 'read_only', {
+      allowedTools: ['mcp__multiops_relay_1__team_send', 'mcp__multiops_relay_1__op_deliver'],
+    });
+    expect(readOnlyArgs).toEqual(
+      expect.arrayContaining([
+        '--permission-mode',
+        'dontAsk',
+        '--allowedTools',
+        'mcp__multiops_relay_1__team_send,mcp__multiops_relay_1__op_deliver',
+      ]),
+    );
+    const writeArgs = buildPermissionCliArgs(profile, 'workspace_write', {
+      allowedTools: ['mcp__multiops_relay_1__team_send'],
+    });
+    expect(writeArgs).toEqual(expect.arrayContaining(['--permission-mode', 'bypassPermissions']));
+    expect(writeArgs).not.toContain('--allowedTools');
   });
 
   it('filters in-process placeholder relay URLs before CLI/ACP injection', async () => {

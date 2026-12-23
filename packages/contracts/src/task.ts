@@ -64,6 +64,8 @@ export const PermissionPolicyConfigSchema = z.object({
   acpWriteModeId: z.string().min(1).optional(),
   disallowedTools: z.array(z.string().min(1)).optional(),
   disallowedToolsFlag: z.string().min(1).optional(),
+  /** Flag used to pre-approve injected MCP tools in read-only (auto-deny) modes. */
+  allowedToolsFlag: z.string().min(1).optional(),
 });
 
 export type PermissionPolicyConfig = z.infer<typeof PermissionPolicyConfigSchema>;

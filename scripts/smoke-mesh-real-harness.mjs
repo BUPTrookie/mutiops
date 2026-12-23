@@ -20,6 +20,9 @@ const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 const DAEMON_CLI_PATH = path.join(REPO_ROOT, 'apps', 'daemon', 'dist', 'cli.js');
 const DEFAULT_HARNESS_PRIORITY = ['claude-code', 'codex-exec', 'opencode', 'qoder-cn'];
 const VALID_LANGUAGES = new Set(['ascendc', 'tilelang']);
+const VALID_TOOLCHAINS = new Set(['mock', 'ssh-cann']);
+const VALID_TEMPLATES = new Set(['standard-operator', 'forgekernel-whitebox']);
+const VALID_SCENARIOS = new Set(['smoke', 'real-vectoradd']);
 const MEMBER_IDS = ['coordinator', 'spec', 'coder-1', 'verifier'];
 const ROLE_BINDINGS = [
   'coordinator',
@@ -46,7 +49,19 @@ function printUsage() {
       `                           ${DEFAULT_HARNESS_PRIORITY.join(' -> ')})`,
       '  --model <modelId>        Optional model override applied to all four roles',
       '  --language <id>          Kernel language: ascendc (default) | tilelang',
-      '  --timeout-sec <seconds>  End-to-end timeout (default: 240)',
+      '  --timeout-sec <seconds>  End-to-end timeout (default: 240; 900 when ssh-cann)',
+      '  --toolchain <mode>       Daemon toolchain: mock (default) | ssh-cann',
+      '  --template <id>          Mesh template: standard-operator (default) | forgekernel-whitebox',
+      '  --scenario <id>          Instruction scenario: smoke | real-vectoradd',
+      '                           (default: smoke for mock, real-vectoradd for ssh-cann)',
+      '  --ssh-target <user@host> SSH target for ssh-cann (required with --toolchain ssh-cann)',
+      '  --ssh-remote-root <dir>  Remote work root for ssh-cann',
+      '  --cann-env <path>        Remote CANN set_env.sh path for ssh-cann',
+      '  --npu-arch <arch>        Remote NPU architecture (e.g. dav-c220, dav-3510)',
+      '  --soc-version <soc>      Target SoC version (e.g. Ascend910B3)',
+      '  --cann-version <ver>     Remote CANN version label for ssh-cann',
+      '  --python-bin <path>      Remote Python binary for ssh-cann',
+      '  --npu-devices <ids>      Comma-separated NPU device IDs for ssh-cann',
       '  --keep-temp              Keep the temporary home/workspace directories',
       '  -h, --help               Show this help',
       '',
@@ -61,9 +76,20 @@ function parseArgs(argv) {
     harness: undefined,
     model: undefined,
     language: 'ascendc',
-    timeoutSec: 240,
+    timeoutSec: undefined,
     keepTemp: false,
     help: false,
+    toolchain: 'mock',
+    template: 'standard-operator',
+    scenario: undefined,
+    sshTarget: undefined,
+    sshRemoteRoot: undefined,
+    cannEnv: undefined,
+    npuArch: undefined,
+    socVersion: undefined,
+    cannVersion: undefined,
+    pythonBin: undefined,
+    npuDevices: undefined,
   };
   const nextValue = (flag, index) => {
     const value = argv[index];
@@ -83,6 +109,39 @@ function parseArgs(argv) {
         break;
       case '--language':
         opts.language = nextValue(arg, ++i);
+        break;
+      case '--toolchain':
+        opts.toolchain = nextValue(arg, ++i);
+        break;
+      case '--template':
+        opts.template = nextValue(arg, ++i);
+        break;
+      case '--scenario':
+        opts.scenario = nextValue(arg, ++i);
+        break;
+      case '--ssh-target':
+        opts.sshTarget = nextValue(arg, ++i);
+        break;
+      case '--ssh-remote-root':
+        opts.sshRemoteRoot = nextValue(arg, ++i);
+        break;
+      case '--cann-env':
+        opts.cannEnv = nextValue(arg, ++i);
+        break;
+      case '--npu-arch':
+        opts.npuArch = nextValue(arg, ++i);
+        break;
+      case '--soc-version':
+        opts.socVersion = nextValue(arg, ++i);
+        break;
+      case '--cann-version':
+        opts.cannVersion = nextValue(arg, ++i);
+        break;
+      case '--python-bin':
+        opts.pythonBin = nextValue(arg, ++i);
+        break;
+      case '--npu-devices':
+        opts.npuDevices = nextValue(arg, ++i);
         break;
       case '--timeout-sec': {
         const raw = nextValue(arg, ++i);
@@ -108,6 +167,44 @@ function parseArgs(argv) {
     throw new Error(
       `Invalid --language "${opts.language}" (expected one of: ${[...VALID_LANGUAGES].join(', ')})`,
     );
+  }
+  if (!VALID_TOOLCHAINS.has(opts.toolchain)) {
+    throw new Error(
+      `Invalid --toolchain "${opts.toolchain}" (expected one of: ${[...VALID_TOOLCHAINS].join(', ')})`,
+    );
+  }
+  if (!VALID_TEMPLATES.has(opts.template)) {
+    throw new Error(
+      `Invalid --template "${opts.template}" (expected one of: ${[...VALID_TEMPLATES].join(', ')})`,
+    );
+  }
+  if (opts.scenario === undefined) {
+    opts.scenario = opts.toolchain === 'ssh-cann' ? 'real-vectoradd' : 'smoke';
+  }
+  if (!VALID_SCENARIOS.has(opts.scenario)) {
+    throw new Error(
+      `Invalid --scenario "${opts.scenario}" (expected one of: ${[...VALID_SCENARIOS].join(', ')})`,
+    );
+  }
+  if (opts.timeoutSec === undefined) {
+    opts.timeoutSec = opts.toolchain === 'ssh-cann' ? 900 : 240;
+  }
+  if (opts.toolchain === 'ssh-cann' && !opts.sshTarget) {
+    throw new Error('--toolchain ssh-cann requires --ssh-target <user@host>');
+  }
+  if (opts.toolchain === 'ssh-cann') {
+    for (const [flag, value] of [
+      ['--ssh-remote-root', opts.sshRemoteRoot],
+      ['--cann-env', opts.cannEnv],
+      ['--python-bin', opts.pythonBin],
+    ]) {
+      if (typeof value === 'string' && /^[A-Za-z]:[\\/]/.test(value)) {
+        throw new Error(
+          `${flag} received a Windows path ("${value}"), which is not a remote POSIX path. ` +
+            'When invoking from Git Bash/MSYS, prefix the command with MSYS_NO_PATHCONV=1 so POSIX paths are not rewritten.',
+        );
+      }
+    }
   }
   return opts;
 }
@@ -315,26 +412,40 @@ async function stopDaemon(child) {
   await waitForExit(child, 2000);
 }
 
-function startDaemon({ homeDir, port, log }) {
-  const child = spawn(
-    process.execPath,
-    [
-      DAEMON_CLI_PATH,
-      'serve',
-      '--toolchain',
-      'mock',
-      '--home',
-      homeDir,
-      '--port',
-      String(port),
-    ],
-    {
-      cwd: REPO_ROOT,
-      env: { ...process.env, MULTIOPS_HARNESS_DISCOVERY: '1' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    },
-  );
+function startDaemon({ homeDir, port, log, toolchain = 'mock', ssh = {} }) {
+  const args = [
+    DAEMON_CLI_PATH,
+    'serve',
+    '--toolchain',
+    toolchain,
+    '--home',
+    homeDir,
+    '--port',
+    String(port),
+  ];
+  if (toolchain === 'ssh-cann') {
+    const flagMap = [
+      ['--ssh-target', ssh.sshTarget],
+      ['--ssh-remote-root', ssh.sshRemoteRoot],
+      ['--cann-env', ssh.cannEnv],
+      ['--npu-arch', ssh.npuArch],
+      ['--soc-version', ssh.socVersion],
+      ['--cann-version', ssh.cannVersion],
+      ['--python-bin', ssh.pythonBin],
+      ['--npu-devices', ssh.npuDevices],
+    ];
+    for (const [flag, value] of flagMap) {
+      if (value !== undefined && value !== null && String(value).length > 0) {
+        args.push(flag, String(value));
+      }
+    }
+  }
+  const child = spawn(process.execPath, args, {
+    cwd: REPO_ROOT,
+    env: { ...process.env, MULTIOPS_HARNESS_DISCOVERY: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
   const logLines = [];
   const pushChunk = (chunk) => {
     const text = String(chunk ?? '');
@@ -432,7 +543,11 @@ function connectWs(wsUrl, handlers) {
   });
 }
 
-function buildVectorAddMaterials(taskId) {
+function buildVectorAddMaterials(taskId, options = {}) {
+  const normalShape = options.normalShape ?? [1024];
+  const tailShape = options.tailShape ?? [33];
+  const elementCount = (shape) => shape.reduce((acc, dim) => acc * dim, 1);
+  const primaryElements = elementCount(normalShape);
   const contract = {
     schemaVersion: '1.0',
     taskId,
@@ -440,12 +555,16 @@ function buildVectorAddMaterials(taskId) {
     operatorCategory: 'elementwise',
     mathSpec: 'z[i] = x[i] + y[i] for i in [0, n)',
     inputs: [
-      { name: 'x', dtype: 'FP16', format: 'ND', targetShapes: [[1024]] },
-      { name: 'y', dtype: 'FP16', format: 'ND', targetShapes: [[1024]] },
+      { name: 'x', dtype: 'FP16', format: 'ND', targetShapes: [normalShape, tailShape] },
+      { name: 'y', dtype: 'FP16', format: 'ND', targetShapes: [normalShape, tailShape] },
     ],
-    outputs: [{ name: 'z', dtype: 'FP16', format: 'ND', targetShapes: [[1024]] }],
+    outputs: [{ name: 'z', dtype: 'FP16', format: 'ND', targetShapes: [normalShape, tailShape] }],
     attributes: {},
-    theoreticalCost: { ops: 2048, minBytes: 6144, dominantUnit: 'vector' },
+    theoreticalCost: {
+      ops: 2 * primaryElements,
+      minBytes: 3 * primaryElements * 2,
+      dominantUnit: 'vector',
+    },
     accuracyPolicy: {
       tau: 1e-3,
       delta: 1e-3,
@@ -470,20 +589,49 @@ function buildVectorAddMaterials(taskId) {
     '    z = x.to(torch.float64) + y.to(torch.float64)',
     '    return (z,)',
     '',
+    'def compute_baseline(x, y):',
+    '    return (x + y,)',
+    '',
   ].join('\n');
   const testCases = {
     randomSeed: 2026,
     cases: [
-      { caseId: 'c0', category: 'normal', inputShapes: { x: [1024], y: [1024] } },
-      { caseId: 'c1', category: 'tail', inputShapes: { x: [33], y: [33] } },
+      {
+        caseId: options.normalCaseId ?? 'c0',
+        category: 'normal',
+        inputShapes: { x: normalShape, y: normalShape },
+      },
+      {
+        caseId: options.tailCaseId ?? 'c1',
+        category: 'tail',
+        inputShapes: { x: tailShape, y: tailShape },
+      },
     ],
   };
   return { contract, goldenReference, testCases };
 }
 
-function buildUserInstruction(taskId, language) {
+function formatFrozenMaterials(contract, goldenReference, testCases) {
+  return [
+    '===== 规格冻结材料 =====',
+    'contract:',
+    JSON.stringify(contract, null, 2),
+    '',
+    'goldenReference:',
+    goldenReference,
+    '',
+    'testCases:',
+    JSON.stringify(testCases, null, 2),
+    '===== 规格冻结材料结束 =====',
+  ].join('\n');
+}
+
+function buildUserInstruction(taskId, language, options = {}) {
+  if (options.scenario === 'real-vectoradd') {
+    return buildRealVectorAddInstruction(taskId, language, options);
+  }
   const { contract, goldenReference, testCases } = buildVectorAddMaterials(taskId);
-  // NOTE: only @coordinator and @user are mentioned here so the router wakes only the
+  // NOTE: only @coordinator is mentioned here so the router wakes only the
   // coordinator on the first hop; downstream handoffs come from the members themselves.
   return [
     '@coordinator 请统筹本次真实 CLI 端到端 VectorAdd 交付冒烟。你只负责协调、分派与检查，不要亲自写代码，也不要亲自调用 op_spec_freeze / op_init_workspace / ascend_* / op_deliver；请严格按下面 4 步推动成员协作。',
@@ -503,16 +651,51 @@ function buildUserInstruction(taskId, language) {
     '',
     '推进要求：严格按顺序唤醒下一棒，不要空转等待，不要重复冻结 spec，不要刷屏；若某个门禁报错，请读取错误信息并修正后重试，仍无法通过时向用户说明。全部完成后 coordinator 可向用户做一次简洁总结。',
     '',
-    '===== 规格冻结材料 =====',
-    'contract:',
-    JSON.stringify(contract, null, 2),
+    formatFrozenMaterials(contract, goldenReference, testCases),
+  ].join('\n');
+}
+
+function buildRealVectorAddInstruction(taskId, language, options = {}) {
+  const { contract, goldenReference, testCases } = buildVectorAddMaterials(taskId, {
+    normalShape: options.normalShape ?? [16, 1024],
+    tailShape: options.tailShape ?? [7, 257],
+    normalCaseId: 'c0_normal_16x1024',
+    tailCaseId: 'c1_tail_7x257',
+  });
+  const template = options.template ?? 'forgekernel-whitebox';
+  const templateNote =
+    template === 'forgekernel-whitebox'
+      ? '本次使用 forgekernel-whitebox 明盒模板：保留 M0 架构优先与反作弊门禁；禁止读取或抄袭 frozen/golden_reference.py，禁止调用 aclnn/torch_npu 等外部算子；可正常读取自己 worktree 内的源码。'
+      : '本次使用 standard-operator 模板：禁止读取或抄袭 frozen/golden_reference.py，禁止调用 aclnn/torch_npu 等外部算子。';
+  // NOTE: only @coordinator is mentioned here so the router wakes only the
+  // coordinator on the first hop; downstream handoffs come from the members themselves.
+  return [
+    '@coordinator 请统筹本次全真端到端 VectorAdd 交付（真实 Agent Mesh + 真实 CLI Harness + 真实 Ascend910B3 NPU，零 mock）。请严格按下面 4 步推动成员协作。',
     '',
-    'goldenReference:',
-    goldenReference,
+    `团队固定成员：coordinator（你）、spec（规格设计）、coder-1（算子实现，独立 worktree）、verifier（验收审计，可执行权威交付）。内核语言：${language}；模板：${template}。`,
     '',
-    'testCases:',
-    JSON.stringify(testCases, null, 2),
-    '===== 规格冻结材料结束 =====',
+    '工具约定：优先使用原生 MCP 工具 team_* / op_* / ascend_*；只有当 MCP 工具确实不可用时，才使用 shell 回退命令（例如 `node "$MULTIOPS_CLI_PATH" team <action> --json`，环境变量已注入）。',
+    '消息约定：请用 team_send 发定向消息；要唤醒下一棒成员，必须把对方 agentId 放入 team_send 的 to 数组（如 to: ["spec"]）。过程同步一律用 team_send 定向发送，避免用 team_post 并在正文里 @ 其他成员造成循环唤醒；只有在最终向用户汇报时才用 team_post 并在正文开头写 @user（且不要 @ 其他成员）。',
+    templateNote,
+    '',
+    '第 1 步（由你 coordinator 执行）：',
+    '  1a. 先在公共板（team_post）公布 FP16 VectorAdd 的 MFU / MBU Roofline 上限：目标芯片 Ascend910B3（20 Cube / 40 Vector），平台峰值参数 FP16 算力 320 TFLOPS（3.2e14 ops/s）、HBM 峰值带宽 1.6 TB/s（1.6e12 B/s）。基于下方 contract 的主用例 [16, 1024] 的 theoreticalCost（FLOPs 与最小 GM 读写字节数），明确写出 FLOPs、最小 GM Bytes、算术强度 AI = FLOPs / Bytes、Compute-bound / Memory-bound 判定、理论计算下界 t_compute_floor、访存下界 t_mem_floor 与总下界 t_floor_us = max(t_compute_floor, t_mem_floor)。注意：这条公共板正文不要使用 @ 符号提及任何其他成员（只写普通文本），以免提前唤醒其他成员。',
+    '  1b. 然后用 team_send 发给 spec（to: ["spec"]），正文原样包含下面的“规格冻结材料”和“第 2 步要求”，要求 spec 调用 op_spec_freeze 冻结规格，冻结成功后立即用 team_send 通知 coder-1 并继续第 3 步。发出后本轮立即收尾结束，不要用 sleep 或循环轮询等待进展，后续由成员的消息唤醒你。',
+    '',
+    '第 2 步（由 spec 执行）：调用 op_spec_freeze（优先使用 MCP 工具），传入下面给定的 contract、goldenReference、testCases（不要改写或用占位符）；确认返回 ok=true 且 version>=1 后，调用 team_send 发给 coder-1（to: ["coder-1"]），正文说明已冻结的 spec version、告知公共板上 coordinator 公布的 Roofline 上限，并传达“第 3 步要求”。不要用 team_post @ 其他成员，避免循环唤醒。',
+    '',
+    '第 3 步（由 coder-1 执行）：始终在自己被分配的独立 worktree 中操作，不要修改共享根目录或 frozen 目录。依次调用：',
+    '  3a. op_init_workspace（overwrite 默认 true），检查生成的 op_kernel/vector_add_kernel.cpp 与 op_host/bench_main.cpp 是否已正确实现 FP16 VectorAdd（z = x + y，含 [7, 257] 尾块安全搬运）；如脚手架已满足契约可直接使用，如需修正可编辑自己 worktree 内的源码（严禁读取或修改 frozen/golden_reference.py）。',
+    '  3b. ascend_build（建议传 timeoutMs: 600000），确认 ok=true；若编译失败，读取 diagnostics/rawLog 修正源码后重试。',
+    '  3c. ascend_verify（fidelityTier: "r2_full"，timeoutMs: 900000，hypothesis: "VectorAdd FP16 elementwise add on Ascend910B3 NPU"），确认 ok=true、verifyOk=true、antiCheatClean=true，记录 candidateId、双黄金精度（RMSE / maxRel）与 msSanitizer（0 error）结果；失败时按 diagnostics/rawLog 修复后重试。',
+    '  3d. ascend_profile（candidateId 使用上一步的候选，timeoutMs: 900000，hypothesis 同上），确认 ok=true，记录 medianLatencyUs、bottleneckType、roofline 与 msprof 指标；对照 coordinator 公布的 Roofline 上限计算实测 MFU% / MBU% 及与 t_floor_us 的剩余空间。',
+    '  3e. 完成后调用 team_send 发给 verifier（to: ["verifier"]），正文包含 candidateId、specVersion、verifyOk、antiCheatClean、medianLatencyUs、MFU%/MBU% 与 Roofline 对照结论，并传达“第 4 步要求”。',
+    '',
+    '第 4 步（由 verifier 执行）：先调用 op_leaderboard 检查榜单，再调用 op_deliver（传入上一步得到的 candidateId）完成权威交付；这两步必须直接使用 MCP 工具（工具名形如 mcp__multiops_*__op_leaderboard 与 mcp__multiops_*__op_deliver；若当前工具列表里未显示，可用 ToolSearch 加载后再调用），禁止改用 shell/CLI 代替，只有 MCP 工具不可用或调用报错时才回退到 CLI 命令。确认 op_deliver 返回 ok=true 且 delivered=true 后，用 team_post 在公共留言板向用户汇报，正文以 @user 开头并包含 candidateId、specVersion、deliveryDir、medianLatencyUs、精度/msSanitizer 与 Roofline 对照结论；正文不要 @ 其他成员（避免再次唤醒 spec/coder-1/coordinator）。',
+    '',
+    '推进要求：严格按顺序唤醒下一棒，不要空转等待，不要重复冻结 spec，不要刷屏；若某个门禁报错，请读取错误信息并修正后重试，仍无法通过时向用户说明。全部完成后 coordinator 可向用户做一次简洁总结。',
+    '',
+    formatFrozenMaterials(contract, goldenReference, testCases),
   ].join('\n');
 }
 
@@ -598,6 +781,7 @@ async function readTranscriptEvidence(sessionsDir, sanitize = redactSecrets) {
     files: [],
     agents: {},
     toolCalls: [],
+    toolResults: [],
     parseErrors: 0,
   };
   let entries = [];
@@ -637,9 +821,11 @@ async function readTranscriptEvidence(sessionsDir, sanitize = redactSecrets) {
         entries: 0,
         providerSessionIds: [],
         toolCalls: [],
+        toolResults: [],
         terminalStatuses: [],
         assistantTextTail: '',
         runtimeRequests: [],
+        usage: null,
       });
       agent.entries += 1;
       if (typeof meta.providerSessionId === 'string' && meta.providerSessionId.length > 0) {
@@ -653,11 +839,35 @@ async function readTranscriptEvidence(sessionsDir, sanitize = redactSecrets) {
         const call = {
           agentId,
           toolName,
+          callId: typeof meta.callId === 'string' ? meta.callId : null,
           argsSummary: sanitize(argsSummary).slice(0, 1200),
           channel: classifyToolCall(toolName, argsSummary),
         };
         agent.toolCalls.push(call);
         evidence.toolCalls.push(call);
+      } else if (record.kind === 'tool_finished') {
+        const resultSummary = sanitize(
+          String(meta.resultSummary ?? record.content ?? ''),
+        ).slice(0, 2000);
+        const call = agent.toolCalls.find(
+          (entry) => !entry.callId || !meta.callId || entry.callId === meta.callId,
+        );
+        const result = {
+          agentId,
+          toolName: call?.toolName ?? null,
+          callId: typeof meta.callId === 'string' ? meta.callId : null,
+          ok: meta.ok !== false,
+          durationMs: typeof meta.durationMs === 'number' ? meta.durationMs : null,
+          resultSummary,
+        };
+        agent.toolResults.push(result);
+        evidence.toolResults.push(result);
+      } else if (record.kind === 'usage') {
+        agent.usage = {
+          inputTokens: typeof meta.inputTokens === 'number' ? meta.inputTokens : null,
+          outputTokens: typeof meta.outputTokens === 'number' ? meta.outputTokens : null,
+          cachedTokens: typeof meta.cachedTokens === 'number' ? meta.cachedTokens : null,
+        };
       } else if (record.kind === 'assistant_text' && typeof record.content === 'string') {
         agent.assistantTextTail = (
           agent.assistantTextTail + (agent.assistantTextTail ? '\n' : '') + record.content
@@ -688,9 +898,14 @@ function summarizeCandidates(candidates) {
     antiCheatClean: candidate.antiCheatClean,
     medianLatencyUs: candidate.medianLatencyUs ?? null,
     speedupVsBase: candidate.speedupVsBase ?? null,
+    ratioVsSealedRef: candidate.ratioVsSealedRef ?? null,
+    bottleneckType: candidate.bottleneckType ?? null,
     hypothesis: candidate.hypothesis ?? null,
+    iterationLayer: candidate.iterationLayer ?? null,
+    parentCandidateId: candidate.parentCandidateId ?? null,
     fidelityTier: candidate.fidelityTier ?? null,
     statusTag: candidate.statusTag ?? null,
+    verificationEvidence: candidate.verificationEvidence ?? null,
     createdAt: candidate.createdAt,
   }));
 }
@@ -702,7 +917,10 @@ async function runAttempt(opts, harnessId, log) {
   const baseTempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-mesh-smoke-'));
   const homeDir = path.join(baseTempDir, 'home');
   const workspaceDir = path.join(baseTempDir, 'workspace');
-  const sanitize = createRedactor([[baseTempDir, '<tmp>']]);
+  const sanitize = createRedactor([
+    [baseTempDir, '<tmp>'],
+    ...(opts.sshTarget ? [[opts.sshTarget, '<ssh-target>']] : []),
+  ]);
   const taskId = `mesh-smoke-${Date.now().toString(36)}`;
   const sessionsDir = path.join(homeDir, 'tasks', taskId, 'sessions');
   const deliveryReportPath = path.join(homeDir, 'tasks', taskId, 'delivery', 'verification_report.json');
@@ -718,6 +936,10 @@ async function runAttempt(opts, harnessId, log) {
     model: opts.model ?? null,
     requestedModel: opts.model ?? null,
     language: opts.language,
+    toolchain: opts.toolchain ?? 'mock',
+    template: opts.template ?? 'standard-operator',
+    scenario: opts.scenario ?? 'smoke',
+    sshTargetProvided: Boolean(opts.sshTarget),
     timeoutSec: opts.timeoutSec,
     taskId,
     availableHarnesses: [],
@@ -766,7 +988,22 @@ async function runAttempt(opts, harnessId, log) {
     const baseUrl = `http://127.0.0.1:${port}`;
     const wsUrl = `ws://127.0.0.1:${port}/ws`;
     report.daemon = { port, httpUrl: baseUrl, wsUrl };
-    daemon = startDaemon({ homeDir, port, log });
+    daemon = startDaemon({
+      homeDir,
+      port,
+      log,
+      toolchain: opts.toolchain ?? 'mock',
+      ssh: {
+        sshTarget: opts.sshTarget,
+        sshRemoteRoot: opts.sshRemoteRoot,
+        cannEnv: opts.cannEnv,
+        npuArch: opts.npuArch,
+        socVersion: opts.socVersion,
+        cannVersion: opts.cannVersion,
+        pythonBin: opts.pythonBin,
+        npuDevices: opts.npuDevices,
+      },
+    });
     await waitForDaemonReady(baseUrl, daemon);
     rpc = createRpcClient(baseUrl);
 
@@ -885,9 +1122,11 @@ async function runAttempt(opts, harnessId, log) {
       taskId,
       operatorName: 'VectorAdd',
       requirementPrompt:
-        '真实 CLI Harness Agent Mesh 端到端冒烟：冻结 VectorAdd 最小规格、实现、验证、剖析并完成权威交付。',
+        (opts.scenario ?? 'smoke') === 'real-vectoradd'
+          ? '全真端到端 VectorAdd 交付：真实 Agent Mesh + 真实 CLI Harness + 真实 Ascend910B3 NPU，先估算 MFU/MBU Roofline，再冻结最小规格、实现、验证、剖析并完成权威交付。'
+          : '真实 CLI Harness Agent Mesh 端到端冒烟：冻结 VectorAdd 最小规格、实现、验证、剖析并完成权威交付。',
       executionMode: 'mesh',
-      meshTemplate: 'standard-operator',
+      meshTemplate: opts.template ?? 'standard-operator',
       kernelLanguage: opts.language,
       workspaceDir,
       enableRag: true,
@@ -910,13 +1149,19 @@ async function runAttempt(opts, harnessId, log) {
         `independent=${independentWorktreeCreated}`,
     );
 
-    const instruction = buildUserInstruction(taskId, opts.language);
+    const instruction = buildUserInstruction(taskId, opts.language, {
+      scenario: opts.scenario ?? 'smoke',
+      template: opts.template ?? 'standard-operator',
+    });
     log(`posting end-to-end user instruction (${instruction.length} chars)`);
     await rpc.call('mesh.post', {
       projectId: taskId,
       fromAgentId: 'user',
       channel: 'board',
-      subject: '端到端冒烟：VectorAdd 交付（真实 CLI Harness）',
+      subject:
+        (opts.scenario ?? 'smoke') === 'real-vectoradd'
+          ? '全真端到端：VectorAdd 交付（真实 Agent Mesh + 真实 CLI + 真实 NPU）'
+          : '端到端冒烟：VectorAdd 交付（真实 CLI Harness）',
       body: instruction,
     });
 
@@ -1165,6 +1410,7 @@ async function runAttempt(opts, harnessId, log) {
     const bareMcpToolNames = [
       ...new Set(mcpCalls.map((call) => call.toolName.replace(/^mcp__.*?__/, ''))),
     ];
+    report.toolResults = transcript.evidence.toolResults ?? [];
     report.channels = {
       mcp: {
         hit: mcpCalls.length > 0,
@@ -1405,6 +1651,15 @@ async function runAttempt(opts, harnessId, log) {
       bodyPreview: previewText(sanitize(message.body), 200),
       hopCount: message.hopCount,
     }));
+    const ROOFLINE_RE = /(roofline|mfu|mbu|算术强度|memory[- ]bound|compute[- ]bound|t_floor|t_mem_floor|t_compute_floor)/i;
+    report.rooflineBoardMentions = finalMessages
+      .filter((message) => ROOFLINE_RE.test(`${message.subject ?? ''}\n${message.body ?? ''}`))
+      .map((message) => ({
+        seq: message.seq,
+        fromAgentId: message.fromAgentId,
+        subject: message.subject ?? null,
+        bodyPreview: previewText(sanitize(message.body), 1200),
+      }));
 
     const missingCore = [];
     if (!checks.defaultRosterSeeded) missingCore.push('defaultRosterSeeded');
@@ -1645,6 +1900,7 @@ if (isMain) {
 }
 
 export {
+  buildRealVectorAddInstruction,
   buildUserInstruction,
   buildVectorAddMaterials,
   classifyToolCall,
