@@ -1570,6 +1570,12 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       'aclnn',
       'Coder 职责',
       '跨分支经验迁移',
+      'MFU / MBU Roofline 上限与对照',
+      't_compute_floor',
+      't_mem_floor',
+      't_floor_us',
+      'MFU%',
+      'MBU%',
     ]) {
       expect(brief).toContain(snippet);
     }
@@ -1583,6 +1589,17 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     expect(coordinatorPlaybook).toContain('## 自迭代策略 Playbook');
     expect(coordinatorPlaybook).toContain('Coordinator 职责');
     expect(coordinatorPlaybook).toContain('T.Pipelined');
+    expect(coordinatorPlaybook).toContain('MFU / MBU Roofline 上限');
+    expect(coordinatorPlaybook).toContain('MFU% / MBU%');
+
+    const profilerPlaybook = buildStrategyPlaybook({
+      templateId: 'standard-operator',
+      kernelLanguage: 'ascendc',
+      agentId: 'profiler-1',
+    });
+    expect(profilerPlaybook).toContain('Profiler 职责');
+    expect(profilerPlaybook).toContain('MFU / MBU Roofline');
+    expect(profilerPlaybook).toContain('t_floor_us');
 
     const blackboxPlaybook = buildStrategyPlaybook({
       templateId: 'forgekernel-blackbox',

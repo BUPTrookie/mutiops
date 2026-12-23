@@ -78,6 +78,7 @@ function roleSpecificLines(context: StrategyPlaybookContext): string[] {
     '- 实验台账（全员）：用 `op_leaderboard` 查看延迟排行、lineage 与实时 stagnation 诊断；用 `op_experiment_annotate` 为候选补齐 `parentCandidateId` / `hypothesis` / `iterationLayer`（m0_arch/m1_tune/debug_fix）/ `statusTag` / `notes`；标记 `dead_end` 且附带 notes 或 hypothesis 会自动沉淀 anti_pattern，防止重复踩坑。',
     '- 多保真分层：`ascend_verify` / `ascend_profile` 支持 `fidelityTier=r0_smoke|r1_fast|r2_full`（默认 r2_full），并透传 `hypothesis` / `parentCandidateId` / `iterationLayer` 到候选记录；`op_deliver` 强制要求 `r2_full`，r0_smoke/r1_fast 必须重新 `ascend_verify(fidelityTier="r2_full")` 升级后才能交付。',
     '- RAG 诊断与沉淀：失败返回中的 `ragHints` 给出对症 antiPatterns/staticSpecs 或 refactorCases/hwMechanisms，先读再改；验证失败会自动幂等沉淀 anti_pattern，显著提速（speedupVsBase>=1.1 或刷新最佳延迟>=10%）与交付成功会自动沉淀 refactor_experience；也可用 `op_rag_record` 显式沉淀（自动补 taskId/kernelLanguage/targetSoc/cannVersion，operationId 幂等）。每次沉淀产生 `gate.rag_recorded` 事件。',
+    '- MFU / MBU Roofline 上限与对照：规格冻结后、首轮编码/调优前，由 Coordinator（或 Profiler）先依据目标芯片峰值算力与 HBM 峰值带宽，结合算子理论 FLOPs 与最小 GM 读写字节数，计算 MFU / MBU Roofline 上限——算术强度 AI = FLOPs / Bytes、Compute-bound / Memory-bound 判定、理论计算下界 `t_compute_floor` 与访存下界 `t_mem_floor`、总下界 `t_floor_us = max(t_compute_floor, t_mem_floor)`——并在公共板明确写出本算子的优化天花板；此后每次 `ascend_profile` 返回延迟与 `msprof` 指标后，必须同步对照该 Roofline 上限核算当前实测 MFU%、MBU% 及与 `t_floor_us` 的剩余空间，再结合瓶颈归因决定 M1 微调、M0 架构重构或接近上限收敛交付。',
   ];
   if (templateId === 'forgekernel-blackbox') {
     common.push(
@@ -101,7 +102,7 @@ function roleSpecificLines(context: StrategyPlaybookContext): string[] {
   switch (role) {
     case 'coordinator':
       common.push(
-        '- Coordinator 职责：维护探索节奏与分工，优先读取 `op_leaderboard` 的 stagnation 诊断决定继续调优/外循环重构/封存收敛；为每条新分支指定清晰 `hypothesis` 与 `parentCandidateId`，协调 verifier 执行 `op_seal_baseline` 与 `op_deliver`，汇总 `gate.rag_recorded` 经验沉淀。',
+        '- Coordinator 职责：维护探索节奏与分工，优先读取 `op_leaderboard` 的 stagnation 诊断决定继续调优/外循环重构/封存收敛；开局（规格冻结后、首轮编码前）先组织核算并公布本算子的 MFU / MBU Roofline 上限（AI、Compute/Memory-bound 判定、`t_floor_us`），每轮 `ascend_profile` 后同步对照 Roofline 评估实测 MFU% / MBU% 与剩余优化空间；为每条新分支指定清晰 `hypothesis` 与 `parentCandidateId`，协调 verifier 执行 `op_seal_baseline` 与 `op_deliver`，汇总 `gate.rag_recorded` 经验沉淀。',
       );
       break;
     case 'verifier':
@@ -121,7 +122,7 @@ function roleSpecificLines(context: StrategyPlaybookContext): string[] {
       break;
     case 'profiler':
       common.push(
-        '- Profiler 职责：聚焦性能剖析与证据解读——优先用 `ascend_profile`（`r1_fast` 快速定位、`r2_full` 出权威延迟与 Roofline）读出瓶颈类型（cube/vector/mte/bubble 等），结合 `op_leaderboard` 与 `op_candidate_diff` 对比候选延迟/加速比/反汇编画像；用 `op_experiment_annotate` 标注假设与 `dead_end`，用 `op_rag_record` 沉淀可复用重构经验或反模式；不改写实现工作区（workspaceWrite=false），把结构化剖析结论通过 `team_post` / `team_send` 交给 coder 与 coordinator。',
+        '- Profiler 职责：聚焦性能剖析与证据解读——开局先核算本算子的 MFU / MBU Roofline 上限（FLOPs、最小 GM Bytes、AI、Compute/Memory-bound 判定与 `t_floor_us`），每轮 `ascend_profile` 后同步给出实测 MFU% / MBU% 及其与 `t_floor_us` 的差距；优先用 `ascend_profile`（`r1_fast` 快速定位、`r2_full` 出权威延迟与 Roofline）读出瓶颈类型（cube/vector/mte/bubble 等），结合 `op_leaderboard` 与 `op_candidate_diff` 对比候选延迟/加速比/反汇编画像；用 `op_experiment_annotate` 标注假设与 `dead_end`，用 `op_rag_record` 沉淀可复用重构经验或反模式；不改写实现工作区（workspaceWrite=false），把结构化剖析结论通过 `team_post` / `team_send` 交给 coder 与 coordinator。',
       );
       break;
     default:

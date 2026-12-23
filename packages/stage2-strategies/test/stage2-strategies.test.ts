@@ -1472,6 +1472,17 @@ describe('LeaderSubagentDualLoopStrategy end-to-end trajectories', () => {
     const staticBrief = host.leaderEnvelopes[0]?.staticBriefMarkdown ?? '';
     expect(staticBrief).toContain('msprof Attribution Priority');
     expect(staticBrief).toContain('sanitizerZeroError');
+    expect(staticBrief).toContain('MFU / MBU Roofline Ceiling & Per-Round Comparison');
+    expect(staticBrief).toContain('t_floor_us');
+    expect(staticBrief).toContain('MFU%');
+    expect(staticBrief).toContain('MBU%');
+
+    // Round 1 Leader prompt demands computing the MFU/MBU Roofline ceiling first.
+    expect(
+      host.leaderEnvelopes.some((env) =>
+        env.perTurnPrompt.includes('MFU / MBU Roofline Ceiling (Round 1 Mandatory)'),
+      ),
+    ).toBe(true);
 
     // Subsequent Leader prompts contain objective msprof trace table, Roofline floor, [dead end], and constant_output_flag!
     const finalLeaderPrompt = host.leaderEnvelopes[6]?.perTurnPrompt ?? '';
@@ -1479,6 +1490,7 @@ describe('LeaderSubagentDualLoopStrategy end-to-end trajectories', () => {
       '| Round | Branch | Decisions | lat_us | etaHw | Cube% | Vec% | MTE% | Scalar% | Bubble% | MemAmp | Verdict |',
     );
     expect(finalLeaderPrompt).toContain('t_floor_us');
+    expect(finalLeaderPrompt).toContain('MFU / MBU Roofline Comparison (Mandatory)');
     expect(finalLeaderPrompt).toContain('[dead end]');
     expect(finalLeaderPrompt).toContain('constant_output_flag');
   });

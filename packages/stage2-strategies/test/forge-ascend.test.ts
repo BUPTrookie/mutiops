@@ -1228,6 +1228,26 @@ describe('ForgeAscendLoopStrategy E2E Lifecycle', () => {
     expect(cp.fruitlessReopenStreak).toBe(1);
     expect(cp.deadEndDirections.length).toBeGreaterThanOrEqual(1);
     expect(cp.deadEndDirections.some((d) => d.direction === 'direction-1')).toBe(true);
+
+    // Leader static brief, distill DAG, M0 audit, meta diagnose, and subagent turn prompts all demand MFU/MBU Roofline bounds + per-round comparison.
+    const forgeStatic = host.leaderEnvelopes[0]?.staticBriefMarkdown ?? '';
+    expect(forgeStatic).toContain('MFU / MBU Roofline Ceiling & Per-Round Comparison');
+    expect(forgeStatic).toContain('t_floor_us');
+    expect(forgeStatic).toContain('MFU%');
+    expect(forgeStatic).toContain('MBU%');
+    const distillPrompt =
+      host.leaderEnvelopes.find((e) => e.dispatchId.includes('forge-distill'))?.perTurnPrompt ?? '';
+    expect(distillPrompt).toContain('MFU / MBU Roofline Ceiling (Mandatory)');
+    expect(distillPrompt).toContain('t_floor_us');
+    const m0AuditPrompt =
+      host.leaderEnvelopes.find((e) => e.dispatchId.includes('forge-m0audit'))?.perTurnPrompt ?? '';
+    expect(m0AuditPrompt).toContain('MFU / MBU Roofline');
+    const metaPrompt =
+      host.leaderEnvelopes.find((e) => e.dispatchId.includes('forge-meta'))?.perTurnPrompt ?? '';
+    expect(metaPrompt).toContain('MFU / MBU Roofline Comparison (Mandatory)');
+    expect(metaPrompt).toContain('MFU%');
+    expect(metaPrompt).toContain('MBU%');
+    expect(host.subagentEnvelopes[0]?.perTurnPrompt ?? '').toContain('MFU / MBU Roofline Check');
   });
 
   it('supports S4 checkpoint resume without re-executing completed rounds', async () => {

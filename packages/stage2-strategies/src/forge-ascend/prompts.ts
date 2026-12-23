@@ -64,6 +64,11 @@ export function buildForgeLeaderStaticBrief(
         `), (4) Cube/Vector execution utilization.`,
     ].join('\n'),
     [
+      `## MFU / MBU Roofline Ceiling & Per-Round Comparison`,
+      `- Before the first implementation (Phase 0 DAG distillation), compute the operator's theoretical FLOPs, minimum GM read+write Bytes, arithmetic intensity AI = FLOPs / Bytes, the Compute/Memory ridge point, and the MFU / MBU Roofline theoretical lower bound \`t_floor_us\` from the target chip peak OPS and HBM peak bandwidth; state this optimization ceiling explicitly.`,
+      `- On every round when reviewing \`Profiling Trace\` / \`msprof\` results, quantitatively compare measured latency, Cube/Vector/MTE ratios, and \`etaHw\` against the MFU / MBU Roofline ceiling: report achieved MFU% / MBU% and the remaining headroom to \`t_floor_us\`, then choose tuning, reopen, or converge accordingly.`,
+    ].join('\n'),
+    [
       `## DAG Hierarchy & Outer-Loop Rules`,
       `- Structure work as a typed DAG across phases ` +
         '`M0`' +
@@ -143,6 +148,13 @@ export function buildDistillDagPrompt(
 
   sections.push(
     [
+      `## MFU / MBU Roofline Ceiling (Mandatory)`,
+      `Before proposing the initial M0/M1 DAG, compute the operator's theoretical FLOPs, minimum GM read+write Bytes, arithmetic intensity AI = FLOPs / Bytes, Compute-bound vs Memory-bound classification (ridge point), and the MFU / MBU Roofline theoretical lower bound \`t_floor_us = max(t_compute_floor, t_mem_floor)\` using the target peak OPS and HBM peak bandwidth; state the MFU% / MBU% ceiling and \`t_floor_us\` in \`rationale\`.`,
+    ].join('\n'),
+  );
+
+  sections.push(
+    [
       `## Required JSON Output`,
       `Return ONLY a JSON object matching DistilledDagOutputSchema: { "rationale": string, "decisions": AscendDecisionNode[] }.`,
       `Include at least one M0 kernel skeleton node (e.g., "D0.1"), an explicit "M0-gate" node (phase="M0", verifyTag="accuracy", dependsOn=["D0.1"]), and M1/M2 optimization nodes depending on "M0-gate".`,
@@ -190,6 +202,7 @@ export function buildM0AuditPrompt(
       `Classify each structural finding as (a) expected_in_m0, (b) student_defect, or (c) milestone_defect in "attributions".`,
       `Any R1 reopen touching M0 requires a grounded "reopenPrice" with kind measured_evidence | kb_entry | lever_pricing and non-empty source + metricSummary.`,
       `Verify whether the green M0 implementation has structural flaws (e.g., excessive GM traffic, scalar loops, non-aligned UB buffers, insufficient double-buffering) that block downstream M1..M3 scaling.`,
+      `When reviewing the Profiling Trace, compare measured latency and Cube/Vector/MTE ratios against the MFU / MBU Roofline ceiling (achieved MFU% / MBU%, gap to \`t_floor_us\`) before classifying findings or requesting an R1 reopen.`,
       `Return ONLY a JSON object matching M0AuditOutputSchema:`,
       `{ "verdict": "OK" | "G1" | "G2" | "G3" | "G4" | "G5" | "R1" | "R2" | "DEFERRED", "diagnosis": string, "reopenIds"?: string[], "reopenPrice"?: { "kind": string, "source": string, "metricSummary": string, "kbEntryId"?: string }, "attributions"?: Array<{ "axis": string, "category": "expected_in_m0" | "student_defect" | "milestone_defect", "detail": string }>, "updatedNodes"?: AscendDecisionNode[], "newNodes"?: AscendDecisionNode[], "newBranchName"?: string, "targetLocus"?: string, "directionSummary"?: string }.`,
     ].join('\n'),
@@ -263,6 +276,13 @@ export function buildMetaDiagnosePrompt(
   if (options.pendingSteering.length > 0) {
     sections.push(`## Human Live Steering\n${formatSteeringMessages(options.pendingSteering)}`);
   }
+
+  sections.push(
+    [
+      `## MFU / MBU Roofline Comparison (Mandatory)`,
+      `When reviewing the Profiling Trace / msprof Trace Ledger, quantitatively compare measured latency, Cube/Vector/MTE ratios, and \`etaHw\` against the MFU / MBU Roofline ceiling: compute the achieved MFU% and MBU% plus the remaining gap to \`t_floor_us\`, and base your tuning (G1/G2/G4), reopen (G3/R1), or CONVERGE decision on that headroom.`,
+    ].join('\n'),
+  );
 
   sections.push(
     [
@@ -415,6 +435,13 @@ export function buildForgeSubagentTurnPrompt(
   if (options.pendingSteering.length > 0) {
     sections.push(`## Human Live Steering\n${formatSteeringMessages(options.pendingSteering)}`);
   }
+
+  sections.push(
+    [
+      `## MFU / MBU Roofline Check`,
+      `When reviewing \`Profiling Trace\` / \`msprof\` feedback, compare measured latency and Cube/Vector/MTE ratios against the MFU / MBU Roofline ceiling (achieved MFU% / MBU% and gap to \`t_floor_us\`); use that headroom to justify your tuning, reopen, or converge recommendation.`,
+    ].join('\n'),
+  );
 
   sections.push(
     options.hasInjectableMcp === false
