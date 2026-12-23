@@ -2800,12 +2800,17 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       );
       if (staged.exitCode === 0) {
         const remoteCandidate = `${remoteDir}/build/libmultiops_op.so`;
+        // Paired latency phases need enough warmup and batched launches to amortize
+        // host enqueue latency on short kernels; otherwise spreadPct stays dominated
+        // by launch jitter even though the measurement itself is correct.
+        const pairedWarmup = Math.max(5, req.warmupRuns ?? 5);
+        const pairedRepeat = Math.max(50, req.repeatRuns ?? 50);
         const pairedCommand = [
           this.buildCannEnvPrefix(),
           `cd ${shellQuote(remoteDir)}`,
           `ref_sha=$(sha256sum ${shellQuote(remoteRef)} | awk '{print $1}')`,
           `if [ "$ref_sha" != ${shellQuote(sealed.soSha256)} ]; then exit 43; fi`,
-          `./build/multiops_bench --warmup 2 --repeat 5 --artifact-path ${shellQuote(remoteCandidate)} --ref-so ${shellQuote(remoteRef)} --expect-ref-so-sha256 ${shellQuote(sealed.soSha256)} --paired`,
+          `./build/multiops_bench --warmup ${pairedWarmup} --repeat ${pairedRepeat} --artifact-path ${shellQuote(remoteCandidate)} --ref-so ${shellQuote(remoteRef)} --expect-ref-so-sha256 ${shellQuote(sealed.soSha256)} --paired`,
         ].join(' && ');
         const pairedRes = await this.runRemoteBashSafe(pairedCommand, {
           cwd: req.workDir,

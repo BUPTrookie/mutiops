@@ -2186,28 +2186,42 @@ static double measure_handle(LaunchFn launchFn, int warmup, int repeat, aclrtStr
     return -1.0;
   }
   const int runs = std::max(1, repeat);
-  bool ok = aclrtRecordEvent(startEvent, stream) == ACL_ERROR_NONE;
-  for (int r = 0; r < runs && ok; ++r) {
-    if (launchFn() != 0) {
-      ok = false;
-      break;
+  const int sampleCount = 5;
+  std::vector<double> samples;
+  samples.reserve(static_cast<size_t>(sampleCount));
+  bool ok = true;
+  for (int s = 0; s < sampleCount && ok; ++s) {
+    // Batch timing amortizes host enqueue latency across repeat back-to-back launches.
+    ok = aclrtRecordEvent(startEvent, stream) == ACL_ERROR_NONE;
+    for (int r = 0; r < runs && ok; ++r) {
+      if (launchFn() != 0) {
+        ok = false;
+      }
     }
-  }
-  if (ok) {
-    ok = aclrtRecordEvent(endEvent, stream) == ACL_ERROR_NONE &&
-         aclrtSynchronizeStream(stream) == ACL_ERROR_NONE;
-  }
-  float elapsedMs = 0.0f;
-  if (ok) {
-    ok = aclrtEventElapsedTime(&elapsedMs, startEvent, endEvent) == ACL_ERROR_NONE;
+    if (ok) {
+      ok = aclrtRecordEvent(endEvent, stream) == ACL_ERROR_NONE &&
+           aclrtSynchronizeStream(stream) == ACL_ERROR_NONE;
+    }
+    float elapsedMs = 0.0f;
+    if (ok) {
+      ok = aclrtEventElapsedTime(&elapsedMs, startEvent, endEvent) == ACL_ERROR_NONE;
+    }
+    if (ok) {
+      const double us = static_cast<double>(elapsedMs) * 1000.0 / static_cast<double>(runs);
+      if (!(us > 0.0) || !std::isfinite(us)) {
+        ok = false;
+      } else {
+        samples.push_back(us);
+      }
+    }
   }
   aclrtDestroyEvent(startEvent);
   aclrtDestroyEvent(endEvent);
-  if (!ok) return -1.0;
-  // Batch timing amortizes host enqueue latency across repeat back-to-back launches.
-  const double us = static_cast<double>(elapsedMs) * 1000.0 / static_cast<double>(runs);
-  if (!(us > 0.0) || !std::isfinite(us)) return -1.0;
-  return us;
+  if (!ok || samples.empty()) return -1.0;
+  // Median across batches suppresses transient host-scheduler jitter without hiding
+  // a real candidate/ref gap.
+  std::sort(samples.begin(), samples.end());
+  return samples[samples.size() / 2];
 }
 
 static std::string multiops_paired_json(

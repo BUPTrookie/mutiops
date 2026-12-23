@@ -160,8 +160,8 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
       command: 'real-npu-platform-probe',
       device: 'Ascend950DT',
       cannVersion: 'CANN 9.3.0',
-      metrics: { cubeCores: 32, vectorCores: 64, l1Kb: 512, l0aKb: 64, l0bKb: 64, l0cKb: 256, ubKb: 248, btKb: 4, l2Mb: 128, hbmGb: 96, cubeFreqMhz: 1650 },
-      logExcerpt: 'Ascend950DT_9582 platform config (CANN 9.3.0): 32 AIC / 64 AIV, L1 512KB, L0A/L0B 64KB, L0C 256KB, BT 4KB, user UB 248KB (253952B) per AIV, L2 128MB, HBM 96GB.',
+      metrics: { cubeCores: 32, vectorCores: 64, l1Kb: 512, l0aKb: 64, l0bKb: 64, l0cKb: 256, ubKb: 248, btKb: 4, l2Mb: 128, hbmGb: 96, cubeFreqMhz: 1650, sparsity42: 0 },
+      logExcerpt: 'Native probe on Ascend950DT_9582 (CANN 9.3.0): 32 AIC / 64 AIV, L1 512KB, L0A/L0B 64KB, L0C 256KB, BT 4KB, user UB 248KB (253952B) per AIV, L2 128MB (134217728B), HBM 96GB (103079215104B), sparsity=0; runtime torch_npu device props report Ascend950DT_9582, 32 cube / 64 vector cores, 128MB L2.',
     }
   ),
   seed(
@@ -230,6 +230,7 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
     '// main path: 32B aligned body\nDataCopyParams p;\np.blockLen = alignedBytes / 32; // unit: 32B block\nDataCopy(ub, gm + off, p);\n// tail path: byte-granular\nDataCopyExtParams ep;\nep.blockLen = validBytes; // unit: byte\nDataCopyPad(ubTail, gm + tailOff, ep, padParams);',
     [
       '实测 Ascend910B3 上对齐地址的 DataCopyPad 与 DataCopy 延迟基本持平；吞吐下降主要来自非对齐地址/长度拆分（+8B 偏移时约 +15.5%）',
+      '远端 A5 真机（Ascend950DT / dav-3510 / CANN 9.3.0）原生探针同样显示对齐 DataCopyPad 与对齐 DataCopy 持平（213.3us vs 213.3us），+8B 非对齐开销约 +24.1%',
       '对齐长度向上取整后仍需在计算阶段屏蔽无效 lane',
     ],
     ['32b', 'alignment', 'datacopy', 'datacopypad', 'blocklen', 'mte2', 'burst'],
