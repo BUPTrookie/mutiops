@@ -8,9 +8,6 @@
   "references": [
     {
       "path": "../contracts"
-    },
-    {
-      "path": "../stage2-spi"
     }
   ]
 }

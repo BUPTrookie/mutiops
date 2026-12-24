@@ -1,10 +1,22 @@
 import { z } from 'zod';
 import { TensorSpecSchema } from './metrics.js';
-import { SkillInstallDirSchema, StageSkillSelectionSchema } from './stage-skills.js';
 import { AgentRoleSchema, BudgetLimitSchema, DeliveryModeSchema } from './states.js';
 import { GenerationStartModeSchema, ReferenceModeSchema } from './forgekernel.js';
 import { BaselineDeclarationSchema } from './baselines.js';
 import { MeshTemplateIdSchema, ProjectExecutionModeSchema } from './mesh.js';
+
+/** Canonical relative install directory owned by a runtime profile (e.g. `.claude/skills`). */
+export const SkillInstallDirSchema = z
+  .string()
+  .min(1)
+  .refine(
+    (value) =>
+      !value.startsWith('/') &&
+      !value.startsWith('\\') &&
+      !/^[A-Za-z]:/.test(value) &&
+      !value.split(/[\\/]+/).some((part) => part === '..'),
+    'skillInstallDir must be a relative path without parent traversal',
+  );
 
 /**
  * Underlying protocol driver families for heterogeneous coding agent execution.
@@ -213,9 +225,6 @@ export const TaskConfigSchema = z.object({
   enableM0AuditOnGreen: z.boolean().optional(),
   enableCompanionPackageExemption: z.boolean().optional(),
   strategyOptions: z.record(z.unknown()).optional(),
-  /** Stage-scoped reference skills are enabled unless explicitly set to false. */
-  enableStageSkills: z.boolean().optional(),
-  stageSkills: StageSkillSelectionSchema.optional(),
   /** Additional task-scoped skill library, resolved on the daemon host. */
   skillLibraryDir: z.string().min(1).optional(),
   /** Kernel authoring backend; defaults to the legacy Ascend C pipeline. */

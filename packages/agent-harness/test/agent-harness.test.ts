@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { RoleHarnessBinding, RuntimeProfile } from '@multiops/contracts';
-import type { AgentTaskEnvelope, ScopedMcpEndpoint } from '@multiops/stage2-spi';
+import type { AgentTaskEnvelope, ScopedMcpEndpoint } from '@multiops/contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {

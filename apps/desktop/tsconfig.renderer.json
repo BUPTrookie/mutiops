@@ -15,8 +15,6 @@
     "noEmit": true,
     "paths": {
       "@multiops/contracts": ["../../packages/contracts/src/index.ts"],
-      "@multiops/stage1-design": ["../../packages/stage1-design/src/index.ts"],
-      "@multiops/stage3-verify": ["../../packages/stage3-verify/src/index.ts"],
       "@multiops/daemon": ["../daemon/src/index.ts"]
     }
   },

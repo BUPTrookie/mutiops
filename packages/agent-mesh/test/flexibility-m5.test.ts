@@ -12,7 +12,7 @@ import type {
   AgentSessionHandle,
   AgentTaskEnvelope,
   HarnessCapabilities,
-} from '@multiops/stage2-spi';
+} from '@multiops/contracts';
 import {
   MeshStore,
   TaskWorkspaceManager,

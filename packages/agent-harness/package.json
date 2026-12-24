@@ -18,7 +18,6 @@
   },
   "dependencies": {
     "@multiops/contracts": "*",
-    "@multiops/stage2-spi": "*",
     "zod": "^3.25.76"
   }
 }

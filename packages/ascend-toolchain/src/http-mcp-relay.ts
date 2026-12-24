@@ -28,7 +28,7 @@ export interface HttpScopedMcpToolResult {
 
 /**
  * Live HTTP-backed scoped MCP endpoint returned by `HttpMcpRelayServer.mountDispatcher`.
- * Structurally compatible with both `@multiops/ascend-toolchain` and `@multiops/stage2-spi`.
+ * Structurally compatible with both `@multiops/ascend-toolchain` and `@multiops/contracts`.
  */
 export interface HttpScopedMcpEndpoint extends ScopedMcpEndpoint {
   readonly url: string;

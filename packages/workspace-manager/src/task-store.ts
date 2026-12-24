@@ -61,12 +61,6 @@ export class TaskWorkspaceLayout {
   readonly stage2DispatchesDir: string;
   readonly stage3Dir: string;
   readonly deliveryDir: string;
-  /** Collaboration v2 host-managed mailbox directory (`stage2/collaboration`). */
-  readonly collaborationDir: string;
-  /** Per-task SQLite database for collaboration v2 records. */
-  readonly collaborationDbFile: string;
-  /** Controlled root directory for collaboration artifacts (v2 blobs and legacy files). */
-  readonly collaborationArtifactsDir: string;
   /** Agent Mesh project directory (`mesh`). */
   readonly meshDir: string;
   /** Per-project SQLite database for Agent Mesh roster, messages, deliveries and events. */
@@ -91,9 +85,6 @@ export class TaskWorkspaceLayout {
     this.stage2DispatchesDir = path.join(this.stage2Dir, 'dispatches');
     this.stage3Dir = path.join(this.taskDir, 'stage3');
     this.deliveryDir = path.join(this.taskDir, 'delivery');
-    this.collaborationDir = path.join(this.stage2Dir, 'collaboration');
-    this.collaborationDbFile = path.join(this.collaborationDir, 'collaboration.sqlite');
-    this.collaborationArtifactsDir = path.join(this.collaborationDir, 'artifacts');
     this.meshDir = path.join(this.taskDir, 'mesh');
     this.meshDbFile = path.join(this.meshDir, 'mesh.sqlite');
   }

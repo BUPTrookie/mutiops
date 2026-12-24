@@ -7,7 +7,7 @@ import type {
   AgentSessionHandle,
   AgentTaskEnvelope,
   HarnessCapabilities,
-} from '@multiops/stage2-spi';
+} from '@multiops/contracts';
 import { HttpMcpRelayServer } from '@multiops/ascend-toolchain';
 import type { MeshDelivery, MeshEvent, MeshMessage } from '@multiops/contracts';
 import { MeshStore, TaskWorkspaceManager, type TaskWorkspaceLayout } from '@multiops/workspace-manager';

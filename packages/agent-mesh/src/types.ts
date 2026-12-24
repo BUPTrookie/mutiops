@@ -98,7 +98,7 @@ export interface MeshToolSetEndpointLike {
   revoke(reason?: string): Promise<void>;
 }
 
-/** Adapt a generic toolset endpoint to the stage2-spi `ScopedMcpEndpoint` shape. */
+/** Adapt a generic toolset endpoint to the `@multiops/contracts` `ScopedMcpEndpoint` shape. */
 export function toScopedEndpoint(endpoint: MeshToolSetEndpointLike): ScopedMcpEndpoint {
   return {
     endpointId: endpoint.endpointId,

@@ -27,11 +27,6 @@
     "@multiops/contracts": "*",
     "@multiops/kernel-language": "*",
     "@multiops/rag-engine": "*",
-    "@multiops/stage1-design": "*",
-    "@multiops/stage2-spi": "*",
-    "@multiops/stage2-strategies": "*",
-    "@multiops/stage3-verify": "*",
-    "@multiops/workflow-engine": "*",
     "@multiops/workspace-manager": "*",
     "ws": "^8.23.1",
     "zod": "^3.25.76"
