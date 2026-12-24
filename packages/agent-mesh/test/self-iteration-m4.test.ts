@@ -378,27 +378,27 @@ async function freezeSpec(
   );
 }
 
-function memberKernelPath(fixture: OperatorFixture, agentId = 'coder-1'): string {
+function memberKernelPath(fixture: OperatorFixture, agentId = 'executor'): string {
   const member = fixture.store.getMember(agentId);
   if (!member) throw new Error(`missing member ${agentId}`);
   return path.join(member.worktreePath, 'op_kernel', 'vector_add.cpp');
 }
 
-async function readKernel(fixture: OperatorFixture, agentId = 'coder-1'): Promise<string> {
+async function readKernel(fixture: OperatorFixture, agentId = 'executor'): Promise<string> {
   return fs.readFile(memberKernelPath(fixture, agentId), 'utf8');
 }
 
 async function writeKernel(
   fixture: OperatorFixture,
   content: string,
-  agentId = 'coder-1',
+  agentId = 'executor',
 ): Promise<void> {
   await fs.writeFile(memberKernelPath(fixture, agentId), content, 'utf8');
 }
 
 async function initBuildVerify(
   fixture: OperatorFixture,
-  agentId = 'coder-1',
+  agentId = 'executor',
   args: Record<string, unknown> = {},
 ): Promise<Json> {
   await meshInvoke(fixture, agentId, 'op_init_workspace', {});
@@ -538,18 +538,18 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     });
     const { mesh, projectId } = fixture;
     await freezeSpec(mesh, projectId);
-    await meshInvoke(fixture, 'coder-1', 'op_init_workspace', {});
-    await meshInvoke(fixture, 'coder-1', 'ascend_build', {});
+    await meshInvoke(fixture, 'executor', 'op_init_workspace', {});
+    await meshInvoke(fixture, 'executor', 'ascend_build', {});
     const baseSource = await readKernel(fixture);
 
     await writeKernel(fixture, `${baseSource}\n// MOCK_ACCURACY_FAIL: nan\n`);
-    const accuracyFail = await meshInvoke(fixture, 'coder-1', 'ascend_verify', {
+    const accuracyFail = await meshInvoke(fixture, 'executor', 'ascend_verify', {
       hypothesis: 'FP16 直接累加导致精度失败',
     });
     expect(accuracyFail).toMatchObject({
       ok: false,
       verifyOk: false,
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
       failureClass: 'systematic_accuracy',
     });
     expect(obj(accuracyFail.candidate).hypothesis).toBe('FP16 直接累加导致精度失败');
@@ -566,7 +566,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     const accuracyRecord = obj(accuracyFail.ragRecorded);
     expect(accuracyRecord).toMatchObject({
       collection: 'anti_patterns',
-      operationId: `mesh|anti|${projectId}|cand-coder-1-v1|systematic_accuracy`,
+      operationId: `mesh|anti|${projectId}|cand-executor-v1|systematic_accuracy`,
       eventEmitted: true,
     });
     const accuracyDocId = String(accuracyRecord.docId);
@@ -580,16 +580,16 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
         collection: 'anti_patterns',
         docId: accuracyDocId,
         reason: 'verify_failure:systematic_accuracy',
-        agentId: 'coder-1',
-        candidateId: 'cand-coder-1-v1',
+        agentId: 'executor',
+        candidateId: 'cand-executor-v1',
       }),
     ]);
 
-    const accuracyReplay = await meshInvoke(fixture, 'coder-1', 'ascend_verify', {
+    const accuracyReplay = await meshInvoke(fixture, 'executor', 'ascend_verify', {
       hypothesis: 'FP16 直接累加导致精度失败',
     });
     expect(accuracyReplay.ragRecorded).toMatchObject({
-      operationId: `mesh|anti|${projectId}|cand-coder-1-v1|systematic_accuracy`,
+      operationId: `mesh|anti|${projectId}|cand-executor-v1|systematic_accuracy`,
       docId: accuracyDocId,
       eventEmitted: false,
     });
@@ -601,7 +601,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     expect(eventsOfKind(fixture.events, 'gate.rag_recorded')).toHaveLength(1);
 
     await writeKernel(fixture, `${baseSource}\n// MOCK_SANITIZER_FAIL: illegal_write\n`);
-    const memoryFail = await meshInvoke(fixture, 'coder-1', 'ascend_verify', {
+    const memoryFail = await meshInvoke(fixture, 'executor', 'ascend_verify', {
       hypothesis: '尾块越界写入相邻缓冲',
     });
     expect(memoryFail).toMatchObject({
@@ -615,7 +615,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     const memoryRecord = obj(memoryFail.ragRecorded);
     expect(memoryRecord).toMatchObject({
       collection: 'anti_patterns',
-      operationId: `mesh|anti|${projectId}|cand-coder-1-v1|memory_violation`,
+      operationId: `mesh|anti|${projectId}|cand-executor-v1|memory_violation`,
       eventEmitted: true,
     });
     expect(eventsOfKind(fixture.events, 'gate.rag_recorded')).toHaveLength(2);
@@ -634,17 +634,17 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     });
     const { mesh, projectId } = fixture;
     await freezeSpec(mesh, projectId);
-    await meshInvoke(fixture, 'coder-1', 'op_init_workspace', {});
-    await meshInvoke(fixture, 'coder-1', 'ascend_build', {});
+    await meshInvoke(fixture, 'executor', 'op_init_workspace', {});
+    await meshInvoke(fixture, 'executor', 'ascend_build', {});
     const baseSource = await readKernel(fixture);
-    const verified = await meshInvoke(fixture, 'coder-1', 'ascend_verify', {});
+    const verified = await meshInvoke(fixture, 'executor', 'ascend_verify', {});
     expect(verified).toMatchObject({ ok: true, verifyOk: true });
 
-    const profile1 = await meshInvoke(fixture, 'coder-1', 'ascend_profile', {
+    const profile1 = await meshInvoke(fixture, 'executor', 'ascend_profile', {
       hypothesis: '双缓冲掩盖 MTE2 搬运延迟',
       iterationLayer: 'm1_tune',
     });
-    expect(profile1).toMatchObject({ ok: true, candidateId: 'cand-coder-1-v1' });
+    expect(profile1).toMatchObject({ ok: true, candidateId: 'cand-executor-v1' });
     expect(profile1.ragRecorded).toBeUndefined();
     const hints1 = obj(profile1.ragHints);
     expect(String(hints1.querySummary)).toContain('kernelLanguage=ascendc');
@@ -659,14 +659,14 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     });
 
     await writeKernel(fixture, `${baseSource}\n// OPT: DOUBLE_BUFFER\n`);
-    const reverified = await meshInvoke(fixture, 'coder-1', 'ascend_verify', {
-      candidateId: 'cand-coder-1-v1',
+    const reverified = await meshInvoke(fixture, 'executor', 'ascend_verify', {
+      candidateId: 'cand-executor-v1',
     });
     expect(reverified).toMatchObject({ ok: true, verifyOk: true });
     expect(obj(reverified.candidate).hypothesis).toBe('双缓冲掩盖 MTE2 搬运延迟');
 
-    const profile2 = await meshInvoke(fixture, 'coder-1', 'ascend_profile', {
-      candidateId: 'cand-coder-1-v1',
+    const profile2 = await meshInvoke(fixture, 'executor', 'ascend_profile', {
+      candidateId: 'cand-executor-v1',
     });
     const speedup2 = Number(profile2.speedupVsBase);
     expect(profile2.ok).toBe(true);
@@ -674,7 +674,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     const profileRecord = obj(profile2.ragRecorded);
     expect(profileRecord).toMatchObject({
       collection: 'refactor_experiences',
-      operationId: `mesh|refactor|${projectId}|cand-coder-1-v1|profile_speedup`,
+      operationId: `mesh|refactor|${projectId}|cand-executor-v1|profile_speedup`,
       eventEmitted: true,
     });
     const profileDocId = String(profileRecord.docId);
@@ -684,8 +684,8 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
         .filter((doc) => doc.operationId === profileRecord.operationId),
     ).toHaveLength(1);
 
-    const profile3 = await meshInvoke(fixture, 'coder-1', 'ascend_profile', {
-      candidateId: 'cand-coder-1-v1',
+    const profile3 = await meshInvoke(fixture, 'executor', 'ascend_profile', {
+      candidateId: 'cand-executor-v1',
     });
     expect((obj(profile3.ragHints).refactorCases as unknown[]).length).toBeGreaterThan(0);
     expect(profile3.ragRecorded).toMatchObject({
@@ -700,24 +700,24 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     ).toHaveLength(1);
 
     const delivered = await meshInvoke(fixture, 'verifier', 'op_deliver', {
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
     });
     expect(delivered).toMatchObject({
       ok: true,
       delivered: true,
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
     });
     const deliverRecord = obj(delivered.ragRecorded);
     expect(deliverRecord).toMatchObject({
       collection: 'refactor_experiences',
-      operationId: `mesh|refactor|${projectId}|cand-coder-1-v1|deliver`,
+      operationId: `mesh|refactor|${projectId}|cand-executor-v1|deliver`,
       eventEmitted: true,
     });
     expect(deliverRecord.docId).not.toBe(profileDocId);
     const deliverDocId = String(deliverRecord.docId);
 
     const deliveredAgain = await meshInvoke(fixture, 'verifier', 'op_deliver', {
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
     });
     expect(deliveredAgain.ragRecorded).toMatchObject({
       docId: deliverDocId,
@@ -887,11 +887,11 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     });
 
     await freezeSpec(disabledByEngine.mesh, disabledByEngine.projectId);
-    await meshInvoke(disabledByEngine, 'coder-1', 'op_init_workspace', {});
-    await meshInvoke(disabledByEngine, 'coder-1', 'ascend_build', {});
+    await meshInvoke(disabledByEngine, 'executor', 'op_init_workspace', {});
+    await meshInvoke(disabledByEngine, 'executor', 'ascend_build', {});
     const disabledBase = await readKernel(disabledByEngine);
     await writeKernel(disabledByEngine, `${disabledBase}\n// MOCK_ACCURACY_FAIL: nan\n`);
-    const disabledVerify = await meshInvoke(disabledByEngine, 'coder-1', 'ascend_verify', {});
+    const disabledVerify = await meshInvoke(disabledByEngine, 'executor', 'ascend_verify', {});
     expect(disabledVerify).toMatchObject({
       ok: false,
       failureClass: 'systematic_accuracy',
@@ -913,8 +913,8 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     });
     const { mesh, projectId, store } = fixture;
     await freezeSpec(mesh, projectId);
-    await meshInvoke(fixture, 'coder-1', 'op_init_workspace', {});
-    await meshInvoke(fixture, 'coder-1', 'ascend_build', {});
+    await meshInvoke(fixture, 'executor', 'op_init_workspace', {});
+    await meshInvoke(fixture, 'executor', 'ascend_build', {});
     const baseSource = await readKernel(fixture);
 
     const verifyAndProfile = async (
@@ -926,18 +926,18 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
         fixture,
         `${baseSource}\n// MOCK_LATENCY_US: ${latencyUs}\n// HYPOTHESIS: ${hypothesis}\n`,
       );
-      const verify = await meshInvoke(fixture, 'coder-1', 'ascend_verify', {
+      const verify = await meshInvoke(fixture, 'executor', 'ascend_verify', {
         candidateId,
         hypothesis,
       });
       expect(verify).toMatchObject({ ok: true, verifyOk: true, candidateId });
-      const profile = await meshInvoke(fixture, 'coder-1', 'ascend_profile', { candidateId });
+      const profile = await meshInvoke(fixture, 'executor', 'ascend_profile', { candidateId });
       expect(profile.ok).toBe(true);
       expect(profile.medianLatencyUs).toBe(latencyUs);
     };
 
     await verifyAndProfile('cand-c1', 1200, 'baseline tiling');
-    const initialBoard = await meshInvoke(fixture, 'coder-1', 'op_leaderboard', {});
+    const initialBoard = await meshInvoke(fixture, 'executor', 'op_leaderboard', {});
     expect(initialBoard.stagnation).toMatchObject({
       totalVerified: 1,
       bestCandidateId: 'cand-c1',
@@ -987,16 +987,16 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     });
 
     await expect(
-      meshInvoke(fixture, 'coder-1', 'op_experiment_annotate', { candidateId: 'cand-c5' }),
+      meshInvoke(fixture, 'executor', 'op_experiment_annotate', { candidateId: 'cand-c5' }),
     ).rejects.toThrow(/provide at least one/);
     await expect(
-      meshInvoke(fixture, 'coder-1', 'op_experiment_annotate', {
+      meshInvoke(fixture, 'executor', 'op_experiment_annotate', {
         candidateId: 'cand-c5',
         statusTag: 'invalid_status',
       }),
     ).rejects.toThrow(/statusTag must be one of/);
 
-    const annotated = await meshInvoke(fixture, 'coder-1', 'op_experiment_annotate', {
+    const annotated = await meshInvoke(fixture, 'executor', 'op_experiment_annotate', {
       candidateId: 'cand-c5',
       parentCandidateId: 'cand-c2',
       hypothesis: '激进展开减少循环开销',
@@ -1078,19 +1078,19 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
   it('produces standard source diffs and keeps forgekernel-blackbox diffs source-free', async () => {
     const standard = await createFixture({ projectId: 'm4-diff-standard' });
     await freezeSpec(standard.mesh, standard.projectId);
-    await meshInvoke(standard, 'coder-1', 'op_init_workspace', {});
+    await meshInvoke(standard, 'executor', 'op_init_workspace', {});
     const baseSource = await readKernel(standard);
     await writeKernel(standard, `${baseSource}\n// BASE_VARIANT_A\n`);
-    await meshInvoke(standard, 'coder-1', 'ascend_build', {});
+    await meshInvoke(standard, 'executor', 'ascend_build', {});
     expect(
-      await meshInvoke(standard, 'coder-1', 'ascend_verify', {
+      await meshInvoke(standard, 'executor', 'ascend_verify', {
         candidateId: 'cand-a',
         hypothesis: 'baseline variant',
         iterationLayer: 'm0_arch',
       }),
     ).toMatchObject({ ok: true, verifyOk: true });
     expect(
-      (await meshInvoke(standard, 'coder-1', 'ascend_profile', { candidateId: 'cand-a' })).ok,
+      (await meshInvoke(standard, 'executor', 'ascend_profile', { candidateId: 'cand-a' })).ok,
     ).toBe(true);
 
     const spawned = await meshInvoke(standard, 'coordinator', 'team_spawn', {
@@ -1154,7 +1154,7 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     expect(String(kernelDiff?.excerpt)).toContain('BASE_VARIANT_A');
     expect(String(kernelDiff?.excerpt)).toContain('VARIANT_B_OPT');
 
-    const autoDiff = await meshInvoke(standard, 'coder-1', 'op_candidate_diff', {
+    const autoDiff = await meshInvoke(standard, 'executor', 'op_candidate_diff', {
       candidateA: 'cand-a',
     });
     expect(obj(autoDiff.candidateB)).toMatchObject({ candidateId: 'cand-b' });
@@ -1165,17 +1165,17 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       referenceMode: 'blackbox',
     });
     await freezeSpec(blackbox.mesh, blackbox.projectId);
-    await meshInvoke(blackbox, 'coder-1', 'op_init_workspace', {});
+    await meshInvoke(blackbox, 'executor', 'op_init_workspace', {});
     const blackboxBase = await readKernel(blackbox);
     await writeKernel(blackbox, `${blackboxBase}\n// ISOLATED_SECRET_TOKEN_XYZ\n`);
-    await meshInvoke(blackbox, 'coder-1', 'ascend_build', {});
+    await meshInvoke(blackbox, 'executor', 'ascend_build', {});
     expect(
-      await meshInvoke(blackbox, 'coder-1', 'ascend_verify', {
+      await meshInvoke(blackbox, 'executor', 'ascend_verify', {
         candidateId: 'cand-base',
       }),
     ).toMatchObject({ ok: true, verifyOk: true });
     expect(
-      (await meshInvoke(blackbox, 'coder-1', 'ascend_profile', { candidateId: 'cand-base' })).ok,
+      (await meshInvoke(blackbox, 'executor', 'ascend_profile', { candidateId: 'cand-base' })).ok,
     ).toBe(true);
 
     await writeKernel(
@@ -1183,14 +1183,14 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       `${blackboxBase}\n// ISOLATED_SECRET_TOKEN_XYZ\n// OPT: DOUBLE_BUFFER\n`,
     );
     expect(
-      await meshInvoke(blackbox, 'coder-1', 'ascend_verify', {
+      await meshInvoke(blackbox, 'executor', 'ascend_verify', {
         candidateId: 'cand-opt',
       }),
     ).toMatchObject({ ok: true, verifyOk: true });
     expect(
-      (await meshInvoke(blackbox, 'coder-1', 'ascend_profile', { candidateId: 'cand-opt' })).ok,
+      (await meshInvoke(blackbox, 'executor', 'ascend_profile', { candidateId: 'cand-opt' })).ok,
     ).toBe(true);
-    await meshInvoke(blackbox, 'coder-1', 'op_experiment_annotate', {
+    await meshInvoke(blackbox, 'executor', 'op_experiment_annotate', {
       candidateId: 'cand-opt',
       parentCandidateId: 'cand-base',
       hypothesis: 'blackbox secret hypothesis',
@@ -1198,7 +1198,7 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       statusTag: 'promising',
     });
 
-    const isolatedDiff = await meshInvoke(blackbox, 'coder-1', 'op_candidate_diff', {
+    const isolatedDiff = await meshInvoke(blackbox, 'executor', 'op_candidate_diff', {
       candidateA: 'cand-base',
       candidateB: 'cand-opt',
     });
@@ -1233,10 +1233,10 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     const fixture = await createFixture({ projectId: 'm4-fidelity' });
     const { mesh, projectId } = fixture;
     await freezeSpec(mesh, projectId);
-    await meshInvoke(fixture, 'coder-1', 'op_init_workspace', {});
-    await meshInvoke(fixture, 'coder-1', 'ascend_build', {});
+    await meshInvoke(fixture, 'executor', 'op_init_workspace', {});
+    await meshInvoke(fixture, 'executor', 'ascend_build', {});
 
-    const r0 = await meshInvoke(fixture, 'coder-1', 'ascend_verify', {
+    const r0 = await meshInvoke(fixture, 'executor', 'ascend_verify', {
       candidateId: 'cand-r0',
       fidelityTier: 'r0_smoke',
       hypothesis: '快速冒烟验证',
@@ -1254,13 +1254,13 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       meshInvoke(fixture, 'verifier', 'op_deliver', { candidateId: 'cand-r0' }),
     ).rejects.toThrow(/fidelityTier=r0_smoke and is not deliverable/);
     await expect(
-      meshInvoke(fixture, 'coder-1', 'ascend_verify', {
+      meshInvoke(fixture, 'executor', 'ascend_verify', {
         candidateId: 'cand-r0',
         fidelityTier: 'r9_invalid',
       }),
     ).rejects.toThrow(/fidelityTier must be one of r0_smoke\|r1_fast\|r2_full/);
 
-    const r1 = await meshInvoke(fixture, 'coder-1', 'ascend_verify', {
+    const r1 = await meshInvoke(fixture, 'executor', 'ascend_verify', {
       candidateId: 'cand-r1',
       fidelityTier: 'r1_fast',
       hypothesis: '快速筛选',
@@ -1272,7 +1272,7 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       meshInvoke(fixture, 'verifier', 'op_deliver', { candidateId: 'cand-r1' }),
     ).rejects.toThrow(/fidelityTier=r1_fast and is not deliverable/);
 
-    const upgraded = await meshInvoke(fixture, 'coder-1', 'ascend_verify', {
+    const upgraded = await meshInvoke(fixture, 'executor', 'ascend_verify', {
       candidateId: 'cand-r0',
       fidelityTier: 'r2_full',
     });
@@ -1283,7 +1283,7 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       iterationLayer: 'm0_arch',
       parentCandidateId: 'cand-parent',
     });
-    const profiled = await meshInvoke(fixture, 'coder-1', 'ascend_profile', {
+    const profiled = await meshInvoke(fixture, 'executor', 'ascend_profile', {
       candidateId: 'cand-r0',
     });
     expect(profiled.ok).toBe(true);
@@ -1303,20 +1303,20 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     const fixture = await createFixture({ projectId: 'm4-progress-auto' });
     const { mesh, projectId, events } = fixture;
     await freezeSpec(mesh, projectId);
-    await meshInvoke(fixture, 'coder-1', 'op_init_workspace', {});
-    await meshInvoke(fixture, 'coder-1', 'ascend_build', {});
+    await meshInvoke(fixture, 'executor', 'op_init_workspace', {});
+    await meshInvoke(fixture, 'executor', 'ascend_build', {});
     expect(
-      await meshInvoke(fixture, 'coder-1', 'ascend_verify', {
+      await meshInvoke(fixture, 'executor', 'ascend_verify', {
         candidateId: 'cand-first',
       }),
     ).toMatchObject({ ok: true, verifyOk: true });
     expect(
-      await meshInvoke(fixture, 'coder-1', 'ascend_verify', {
+      await meshInvoke(fixture, 'executor', 'ascend_verify', {
         candidateId: 'cand-second',
       }),
     ).toMatchObject({ ok: true, verifyOk: true });
     expect(
-      await meshInvoke(fixture, 'coder-1', 'ascend_profile', { candidateId: 'cand-first' }),
+      await meshInvoke(fixture, 'executor', 'ascend_profile', { candidateId: 'cand-first' }),
     ).toMatchObject({ ok: true });
     expect(
       await meshInvoke(fixture, 'verifier', 'op_seal_baseline', { candidateId: 'cand-first' }),
@@ -1328,11 +1328,11 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
         expect.objectContaining({ reason: 'spec_freeze:v1', agentId: 'spec' }),
         expect.objectContaining({
           reason: 'verify_first_valid:cand-first',
-          agentId: 'coder-1',
+          agentId: 'executor',
         }),
         expect.objectContaining({
           reason: 'profile_new_best:cand-first',
-          agentId: 'coder-1',
+          agentId: 'executor',
         }),
         expect.objectContaining({
           reason: 'seal_baseline:gen-cand-first',
@@ -1540,10 +1540,10 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     fixture.mesh.postMessage({
       fromAgentId: 'user',
       channel: 'board',
-      body: '@coder-1 请按策略开始 TileLang 实验',
+      body: '@executor 请按策略开始 TileLang 实验',
     });
     await fixture.mesh.waitForIdle(15_000);
-    const envelope = fixture.harness.callsByAgent.get('coder-1')?.[0];
+    const envelope = fixture.harness.callsByAgent.get('executor')?.[0];
     expect(envelope).toBeDefined();
     const brief = envelope!.staticBriefMarkdown;
     expect(brief).toContain('# MultiOps Agent Mesh 成员简报');
@@ -1590,7 +1590,23 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     expect(coordinatorPlaybook).toContain('Coordinator 职责');
     expect(coordinatorPlaybook).toContain('T.Pipelined');
     expect(coordinatorPlaybook).toContain('MFU / MBU Roofline 上限');
-    expect(coordinatorPlaybook).toContain('MFU% / MBU%');
+    expect(coordinatorPlaybook).toContain('@leader');
+    expect(coordinatorPlaybook).toContain('默认收敛门槛');
+
+    const leaderPlaybook = buildStrategyPlaybook({
+      templateId: 'standard-operator',
+      kernelLanguage: 'ascendc',
+      agentId: 'leader',
+    });
+    expect(leaderPlaybook).toContain('Leader 职责');
+    expect(leaderPlaybook).toContain('MFU% / MBU%');
+    expect(leaderPlaybook).toContain('MFU/MBU Roofline');
+    expect(leaderPlaybook).toContain('msprof');
+    expect(leaderPlaybook).toContain('op_seal_baseline');
+    expect(leaderPlaybook).toContain('op_leaderboard');
+    expect(leaderPlaybook).toContain('workspaceWrite=false');
+    expect(leaderPlaybook).toContain('默认收敛门槛');
+    expect(leaderPlaybook).toContain('禁止首版跑绿后直接草率交付');
 
     const profilerPlaybook = buildStrategyPlaybook({
       templateId: 'standard-operator',
@@ -1604,7 +1620,7 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     const blackboxPlaybook = buildStrategyPlaybook({
       templateId: 'forgekernel-blackbox',
       kernelLanguage: 'ascendc',
-      agentId: 'coder-1',
+      agentId: 'executor',
     });
     expect(blackboxPlaybook).toContain('黑盒跨分支对比');
     expect(blackboxPlaybook).toContain('跨代封存规则');
@@ -1756,22 +1772,22 @@ describe('M4 daemon wiring: hardware review/probe and correctness monitor gates'
     const okDaemon = await setupDaemon();
     const okTask = await createDaemonTask(okDaemon.server, okDaemon.daemon, 'm4-correctness-ok');
     await freezeSpec(okTask.mesh, 'm4-correctness-ok');
-    await okTask.mesh.invokeTool('coder-1', 'op_init_workspace', {});
-    await okTask.mesh.invokeTool('coder-1', 'ascend_build', {});
+    await okTask.mesh.invokeTool('executor', 'op_init_workspace', {});
+    await okTask.mesh.invokeTool('executor', 'ascend_build', {});
     expect(
-      await okTask.mesh.invokeTool('coder-1', 'ascend_verify', {
-        candidateId: 'cand-coder-1-v1',
+      await okTask.mesh.invokeTool('executor', 'ascend_verify', {
+        candidateId: 'cand-executor-v1',
       }),
     ).toMatchObject({ ok: true, verifyOk: true });
     const delivered = obj(
       await okTask.mesh.invokeTool('verifier', 'op_deliver', {
-        candidateId: 'cand-coder-1-v1',
+        candidateId: 'cand-executor-v1',
       }),
     );
     expect(delivered).toMatchObject({
       ok: true,
       delivered: true,
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
     });
     const correctness = obj(delivered.correctness);
     expect(correctness.verdict).toBe('Info');
@@ -1808,21 +1824,21 @@ describe('M4 daemon wiring: hardware review/probe and correctness monitor gates'
       'm4-correctness-alarm',
     );
     await freezeSpec(alarmTask.mesh, 'm4-correctness-alarm');
-    await alarmTask.mesh.invokeTool('coder-1', 'op_init_workspace', {});
-    const coder = alarmTask.mesh.getMember('coder-1');
+    await alarmTask.mesh.invokeTool('executor', 'op_init_workspace', {});
+    const coder = alarmTask.mesh.getMember('executor');
     expect(coder).toBeDefined();
     const kernelPath = path.join(coder!.worktreePath, 'op_kernel', 'vector_add.cpp');
     const originalSource = await fs.readFile(kernelPath, 'utf8');
     await fs.writeFile(kernelPath, `// MOCK_CORRECTNESS_ALARM\n${originalSource}`, 'utf8');
-    await alarmTask.mesh.invokeTool('coder-1', 'ascend_build', {});
+    await alarmTask.mesh.invokeTool('executor', 'ascend_build', {});
     const alarmVerify = obj(
-      await alarmTask.mesh.invokeTool('coder-1', 'ascend_verify', {
-        candidateId: 'cand-coder-1-v1',
+      await alarmTask.mesh.invokeTool('executor', 'ascend_verify', {
+        candidateId: 'cand-executor-v1',
       }),
     );
     expect(alarmVerify).toMatchObject({ ok: true, verifyOk: true });
     const storedCandidate = alarmTask.mesh.snapshot().candidates.find(
-      (candidate) => candidate.candidateId === 'cand-coder-1-v1',
+      (candidate) => candidate.candidateId === 'cand-executor-v1',
     );
     expect(storedCandidate).toBeDefined();
     expect((storedCandidate!.verificationEvidence as Json | undefined)?.forceAlarm).toBe(true);
@@ -1830,7 +1846,7 @@ describe('M4 daemon wiring: hardware review/probe and correctness monitor gates'
     let deliveryError: unknown;
     try {
       await alarmTask.mesh.invokeTool('verifier', 'op_deliver', {
-        candidateId: 'cand-coder-1-v1',
+        candidateId: 'cand-executor-v1',
       });
     } catch (err) {
       deliveryError = err;
@@ -1840,7 +1856,7 @@ describe('M4 daemon wiring: hardware review/probe and correctness monitor gates'
     expect(message).toContain('independent correctness monitor raised Alarm');
     expect(message).toContain('explicit alarm flag in verification evidence');
     const alarmCandidate = alarmTask.mesh.snapshot().candidates.find(
-      (candidate) => candidate.candidateId === 'cand-coder-1-v1',
+      (candidate) => candidate.candidateId === 'cand-executor-v1',
     );
     expect(alarmCandidate?.statusTag).not.toBe('delivered');
     await expect(

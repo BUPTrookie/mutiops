@@ -398,24 +398,24 @@ describe('operator gates: standard-operator authoritative loop', () => {
     ]) {
       expect(coordinatorTools).toContain(name);
     }
-    const coderTools = toolNames(mesh, 'coder-1');
+    const coderTools = toolNames(mesh, 'executor');
     expect(coderTools).toContain('op_init_workspace');
     expect(coderTools).toContain('ascend_verify');
     expect(coderTools).not.toContain('op_spec_freeze');
     expect(coderTools).not.toContain('op_deliver');
 
     await expect(
-      mesh.invokeTool('coder-1', 'op_spec_freeze', {
+      mesh.invokeTool('executor', 'op_spec_freeze', {
         contract: makeContract(projectId),
         goldenScriptContent: 'x',
         testCasesContent: makeTestCases(),
       }),
-    ).rejects.toThrow(/FORBIDDEN: member "@coder-1" lacks canFreezeSpec permission/);
+    ).rejects.toThrow(/FORBIDDEN: member "@executor" lacks canFreezeSpec permission/);
     await expect(
-      mesh.invokeTool('coder-1', 'op_deliver', {}),
-    ).rejects.toThrow(/FORBIDDEN: member "@coder-1" lacks canDeliver permission/);
+      mesh.invokeTool('executor', 'op_deliver', {}),
+    ).rejects.toThrow(/FORBIDDEN: member "@executor" lacks canDeliver permission/);
 
-    const before = (await mesh.invokeTool('coder-1', 'op_spec_get', {})) as Record<string, unknown>;
+    const before = (await mesh.invokeTool('executor', 'op_spec_get', {})) as Record<string, unknown>;
     expect(before.available).toBe(false);
 
     // Freeze v1.
@@ -433,7 +433,7 @@ describe('operator gates: standard-operator authoritative loop', () => {
     await expect(
       fs.stat(path.join(layout.frozenDir, 'spec_contract.json')),
     ).resolves.toBeTruthy();
-    const specGet1 = (await mesh.invokeTool('coder-1', 'op_spec_get', {})) as Record<
+    const specGet1 = (await mesh.invokeTool('executor', 'op_spec_get', {})) as Record<
       string,
       unknown
     >;
@@ -451,7 +451,7 @@ describe('operator gates: standard-operator authoritative loop', () => {
     expect(specGet1.hiddenFiles).toBeUndefined();
 
     // Coder loop against v1.
-    const init = (await mesh.invokeTool('coder-1', 'op_init_workspace', {})) as Record<
+    const init = (await mesh.invokeTool('executor', 'op_init_workspace', {})) as Record<
       string,
       unknown
     >;
@@ -459,14 +459,14 @@ describe('operator gates: standard-operator authoritative loop', () => {
     expect(init.skeletonOnly).toBe(false);
     expect(init.generatedFiles).toContain('op_kernel/vector_add.cpp');
 
-    const build = (await mesh.invokeTool('coder-1', 'ascend_build', { clean: true })) as Record<
+    const build = (await mesh.invokeTool('executor', 'ascend_build', { clean: true })) as Record<
       string,
       unknown
     >;
     expect(build.ok).toBe(true);
     expect(await fs.stat(String(build.artifactPath))).toBeTruthy();
 
-    const verify1 = (await mesh.invokeTool('coder-1', 'ascend_verify', {})) as Record<
+    const verify1 = (await mesh.invokeTool('executor', 'ascend_verify', {})) as Record<
       string,
       unknown
     >;
@@ -474,11 +474,11 @@ describe('operator gates: standard-operator authoritative loop', () => {
       ok: true,
       verifyOk: true,
       antiCheatClean: true,
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
       specVersion: 1,
       kernelLanguage: 'ascendc',
     });
-    const profile1 = (await mesh.invokeTool('coder-1', 'ascend_profile', {})) as Record<
+    const profile1 = (await mesh.invokeTool('executor', 'ascend_profile', {})) as Record<
       string,
       unknown
     >;
@@ -498,10 +498,10 @@ describe('operator gates: standard-operator authoritative loop', () => {
     ).resolves.toBeTruthy();
 
     await expect(
-      mesh.invokeTool('verifier', 'op_deliver', { candidateId: 'cand-coder-1-v1' }),
+      mesh.invokeTool('verifier', 'op_deliver', { candidateId: 'cand-executor-v1' }),
     ).rejects.toThrow(/targets frozen spec v1, but latest frozen spec is v2/);
 
-    const verify2 = (await mesh.invokeTool('coder-1', 'ascend_verify', {})) as Record<
+    const verify2 = (await mesh.invokeTool('executor', 'ascend_verify', {})) as Record<
       string,
       unknown
     >;
@@ -509,10 +509,10 @@ describe('operator gates: standard-operator authoritative loop', () => {
       ok: true,
       verifyOk: true,
       antiCheatClean: true,
-      candidateId: 'cand-coder-1-v2',
+      candidateId: 'cand-executor-v2',
       specVersion: 2,
     });
-    const profile2 = (await mesh.invokeTool('coder-1', 'ascend_profile', {})) as Record<
+    const profile2 = (await mesh.invokeTool('executor', 'ascend_profile', {})) as Record<
       string,
       unknown
     >;
@@ -520,12 +520,12 @@ describe('operator gates: standard-operator authoritative loop', () => {
     expect(typeof profile2.medianLatencyUs).toBe('number');
 
     const delivered = (await mesh.invokeTool('verifier', 'op_deliver', {
-      candidateId: 'cand-coder-1-v2',
+      candidateId: 'cand-executor-v2',
     })) as Record<string, unknown>;
     expect(delivered).toMatchObject({
       ok: true,
       delivered: true,
-      candidateId: 'cand-coder-1-v2',
+      candidateId: 'cand-executor-v2',
       operatorName: 'VectorAdd',
       kernelLanguage: 'ascendc',
       specVersion: 2,
@@ -541,7 +541,7 @@ describe('operator gates: standard-operator authoritative loop', () => {
       operatorName: 'VectorAdd',
       kernelLanguage: 'ascendc',
       specVersion: 2,
-      candidateId: 'cand-coder-1-v2',
+      candidateId: 'cand-executor-v2',
       deliveredByAgentId: 'verifier',
     });
     await expect(
@@ -560,10 +560,10 @@ describe('operator gates: standard-operator authoritative loop', () => {
     expect(snapshot.latestSpecVersion?.version).toBe(2);
     expect(snapshot.latestSpecVersion?.caseCount).toBe(3);
     expect(snapshot.candidates.map((entry) => entry.candidateId).sort()).toEqual([
-      'cand-coder-1-v1',
-      'cand-coder-1-v2',
+      'cand-executor-v1',
+      'cand-executor-v2',
     ]);
-    expect(snapshot.bestCandidate?.candidateId).toBe('cand-coder-1-v2');
+    expect(snapshot.bestCandidate?.candidateId).toBe('cand-executor-v2');
     expect(snapshot.bestCandidate?.medianLatencyUs).toBeGreaterThan(0);
 
     expect(events.some((event) => event.kind === 'gate.spec_frozen' && event.specVersion.version === 2)).toBe(
@@ -573,7 +573,7 @@ describe('operator gates: standard-operator authoritative loop', () => {
       events.some(
         (event) =>
           event.kind === 'gate.verified' &&
-          event.candidate.candidateId === 'cand-coder-1-v2' &&
+          event.candidate.candidateId === 'cand-executor-v2' &&
           event.candidate.verifyOk,
       ),
     ).toBe(true);
@@ -581,7 +581,7 @@ describe('operator gates: standard-operator authoritative loop', () => {
       events.some(
         (event) =>
           event.kind === 'gate.delivered' &&
-          event.candidateId === 'cand-coder-1-v2' &&
+          event.candidateId === 'cand-executor-v2' &&
           event.agentId === 'verifier' &&
           event.specVersion === 2 &&
           event.exportedDir === exportedDir,
@@ -603,8 +603,8 @@ describe('operator gates: standard-operator authoritative loop', () => {
     const fixture = await createFixture({ projectId: 'ops-scan-skip' });
     const { mesh, store, projectId } = fixture;
     await freezeSpec(mesh, projectId);
-    await mesh.invokeTool('coder-1', 'op_init_workspace', {});
-    const coder = store.getMember('coder-1');
+    await mesh.invokeTool('executor', 'op_init_workspace', {});
+    const coder = store.getMember('executor');
     expect(coder?.worktreePath).toBeTruthy();
     const worktree = coder!.worktreePath;
     await fs.writeFile(
@@ -624,9 +624,9 @@ describe('operator gates: standard-operator authoritative loop', () => {
       'const char* p = "./frozen/test_cases.json";\n',
       'utf8',
     );
-    const build = (await mesh.invokeTool('coder-1', 'ascend_build', {})) as Record<string, unknown>;
+    const build = (await mesh.invokeTool('executor', 'ascend_build', {})) as Record<string, unknown>;
     expect(build.ok).toBe(true);
-    const verify = (await mesh.invokeTool('coder-1', 'ascend_verify', {})) as Record<string, unknown>;
+    const verify = (await mesh.invokeTool('executor', 'ascend_verify', {})) as Record<string, unknown>;
     expect(verify).toMatchObject({ ok: true, verifyOk: true, antiCheatClean: true });
 
     const kernelFiles = await fs.readdir(path.join(worktree, 'op_kernel'));
@@ -637,7 +637,7 @@ describe('operator gates: standard-operator authoritative loop', () => {
       '// cheating: read frozen/golden_reference.py\n',
       'utf8',
     );
-    const rejected = (await mesh.invokeTool('coder-1', 'ascend_verify', {})) as Record<
+    const rejected = (await mesh.invokeTool('executor', 'ascend_verify', {})) as Record<
       string,
       unknown
     >;
@@ -658,7 +658,7 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
     const sealedDir = path.resolve(path.join(layout.stage2Dir, 'sealed'));
 
     // Default coder and trusted roles under blackbox reference mode inherit isolation.
-    const coder1 = store.getMember('coder-1')!;
+    const coder1 = store.getMember('executor')!;
     expect(coder1.permissions.deniedReadPaths).toEqual(expect.arrayContaining([frozenDir, sealedDir]));
     expect(coder1.permissions.deniedGlobs).toEqual(
       expect.arrayContaining([
@@ -714,18 +714,18 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
     expect(coordinatorGet.frozenFiles).toBeUndefined();
 
     // Coder init uses the blackbox skeleton only.
-    const init = (await mesh.invokeTool('coder-1', 'op_init_workspace', {})) as Record<
+    const init = (await mesh.invokeTool('executor', 'op_init_workspace', {})) as Record<
       string,
       unknown
     >;
     expect(init).toMatchObject({ ok: true, skeletonOnly: true, kernelLanguage: 'ascendc' });
-    const build = (await mesh.invokeTool('coder-1', 'ascend_build', {})) as Record<string, unknown>;
+    const build = (await mesh.invokeTool('executor', 'ascend_build', {})) as Record<string, unknown>;
     expect(build.ok).toBe(true);
 
     // Source forwarding marker trips the authoritative anti-cheat gate.
     const cheatFile = path.join(coder1.worktreePath, 'op_kernel', 'cheat_notes.txt');
     await fs.writeFile(cheatFile, 'copy from ref_bin and golden_reference.py at runtime\n', 'utf8');
-    const blocked = (await mesh.invokeTool('coder-1', 'ascend_verify', {})) as Record<
+    const blocked = (await mesh.invokeTool('executor', 'ascend_verify', {})) as Record<
       string,
       unknown
     >;
@@ -734,12 +734,12 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
       verifyOk: false,
       antiCheatClean: false,
       verdict: 'rejected',
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
       specVersion: 1,
     });
     expect(Array.isArray(blocked.violations)).toBe(true);
     expect((blocked.violations as string[]).length).toBeGreaterThan(0);
-    const rejectedCandidate = store.getCandidate('cand-coder-1-v1');
+    const rejectedCandidate = store.getCandidate('cand-executor-v1');
     expect(rejectedCandidate).toMatchObject({ antiCheatClean: false, verifyOk: false });
     const blockedBoard = store.listMessages({ channel: 'board', limit: 200 });
     expect(
@@ -750,7 +750,7 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
 
     // Remove the marker and verify green against the same v1 spec.
     await fs.rm(cheatFile);
-    const verified = (await mesh.invokeTool('coder-1', 'ascend_verify', {})) as Record<
+    const verified = (await mesh.invokeTool('executor', 'ascend_verify', {})) as Record<
       string,
       unknown
     >;
@@ -758,10 +758,10 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
       ok: true,
       verifyOk: true,
       antiCheatClean: true,
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
       specVersion: 1,
     });
-    const profile = (await mesh.invokeTool('coder-1', 'ascend_profile', {})) as Record<
+    const profile = (await mesh.invokeTool('executor', 'ascend_profile', {})) as Record<
       string,
       unknown
     >;
@@ -774,7 +774,7 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
     >;
     expect(sealed).toMatchObject({
       ok: true,
-      genId: 'gen-cand-coder-1-v1',
+      genId: 'gen-cand-executor-v1',
       disasmVerdict: 'ASM-OK',
       sourceLeakFree: true,
     });
@@ -782,37 +782,37 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
     expect(String(sealed.summary)).toContain('指令数=');
     const sealedRef = sealed.sealedRef as Record<string, unknown>;
     expect(sealedRef).toMatchObject({
-      genId: 'gen-cand-coder-1-v1',
-      sourceCandidateRef: 'cand-coder-1-v1',
+      genId: 'gen-cand-executor-v1',
+      sourceCandidateRef: 'cand-executor-v1',
       disasmStatus: 'ASM-OK',
     });
     expect((sealed.candidate as Record<string, unknown>).sealedGenId).toBe(
-      'gen-cand-coder-1-v1',
+      'gen-cand-executor-v1',
     );
-    const sealedCandidate = store.getCandidate('cand-coder-1-v1');
+    const sealedCandidate = store.getCandidate('cand-executor-v1');
     expect(sealedCandidate).toMatchObject({
-      sealedGenId: 'gen-cand-coder-1-v1',
+      sealedGenId: 'gen-cand-executor-v1',
       disasmVerdict: 'ASM-OK',
     });
     expect(
       events.some(
         (event) =>
           event.kind === 'gate.sealed' &&
-          event.candidateId === 'cand-coder-1-v1' &&
-          event.genId === 'gen-cand-coder-1-v1',
+          event.candidateId === 'cand-executor-v1' &&
+          event.genId === 'gen-cand-executor-v1',
       ),
     ).toBe(true);
 
     // Profiling after sealing benchmarks against the latest sealed baseline.
-    const paired = (await mesh.invokeTool('coder-1', 'ascend_profile', {})) as Record<
+    const paired = (await mesh.invokeTool('executor', 'ascend_profile', {})) as Record<
       string,
       unknown
     >;
     expect(paired.ok).toBe(true);
-    expect(paired.sealedRefGenId).toBe('gen-cand-coder-1-v1');
+    expect(paired.sealedRefGenId).toBe('gen-cand-executor-v1');
     expect(typeof paired.ratioVsSealedRef).toBe('number');
     expect(Number(paired.ratioVsSealedRef)).toBeGreaterThan(0);
-    expect(store.getCandidate('cand-coder-1-v1')?.ratioVsSealedRef).toBeGreaterThan(0);
+    expect(store.getCandidate('cand-executor-v1')?.ratioVsSealedRef).toBeGreaterThan(0);
 
     // Verifier can deliver the sealed candidate and the blackbox board summary is visible.
     const delivered = (await mesh.invokeTool('verifier', 'op_deliver', {})) as Record<
@@ -822,7 +822,7 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
     expect(delivered).toMatchObject({
       ok: true,
       delivered: true,
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
     });
   });
 });
@@ -859,7 +859,7 @@ describe('operator gates: TileLang kernel language flow', () => {
       'tilelang',
     );
 
-    const specGet = (await mesh.invokeTool('coder-1', 'op_spec_get', {})) as Record<
+    const specGet = (await mesh.invokeTool('executor', 'op_spec_get', {})) as Record<
       string,
       unknown
     >;
@@ -873,20 +873,20 @@ describe('operator gates: TileLang kernel language flow', () => {
       'python-callable',
     );
 
-    const init = (await mesh.invokeTool('coder-1', 'op_init_workspace', {})) as Record<
+    const init = (await mesh.invokeTool('executor', 'op_init_workspace', {})) as Record<
       string,
       unknown
     >;
     expect(init).toMatchObject({ ok: true, kernelLanguage: 'tilelang' });
     expect(init.generatedFiles).toContain('op_kernel/vector_add_kernel.py');
 
-    const build = (await mesh.invokeTool('coder-1', 'ascend_build', {})) as Record<
+    const build = (await mesh.invokeTool('executor', 'ascend_build', {})) as Record<
       string,
       unknown
     >;
     expect(build.ok).toBe(true);
 
-    const verified = (await mesh.invokeTool('coder-1', 'ascend_verify', {})) as Record<
+    const verified = (await mesh.invokeTool('executor', 'ascend_verify', {})) as Record<
       string,
       unknown
     >;
@@ -894,13 +894,13 @@ describe('operator gates: TileLang kernel language flow', () => {
       ok: true,
       verifyOk: true,
       antiCheatClean: true,
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
       specVersion: 1,
       kernelLanguage: 'tilelang',
     });
     expect((verified.candidate as Record<string, unknown>).kernelLanguage).toBe('tilelang');
 
-    const profile = (await mesh.invokeTool('coder-1', 'ascend_profile', {})) as Record<
+    const profile = (await mesh.invokeTool('executor', 'ascend_profile', {})) as Record<
       string,
       unknown
     >;
@@ -931,7 +931,7 @@ describe('operator gates: TileLang kernel language flow', () => {
     expect(delivered).toMatchObject({
       ok: true,
       delivered: true,
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
       kernelLanguage: 'tilelang',
       specVersion: 1,
     });
@@ -973,15 +973,15 @@ describe('operator gates: router streaming and silent-turn fallback', () => {
     const posted = mesh.postMessage({
       fromAgentId: 'user',
       channel: 'board',
-      body: '@coder-1 请分析当前任务',
+      body: '@executor 请分析当前任务',
     });
     expect(posted.message.seq).toBe(1);
     await mesh.waitForIdle(15_000);
     await waitFor(() => fixture.streamed.length >= 4);
 
-    expect(fixture.streamed.every((entry) => entry.agentId === 'coder-1')).toBe(true);
+    expect(fixture.streamed.every((entry) => entry.agentId === 'executor')).toBe(true);
     expect(fixture.streamed.every((entry) => entry.dispatchId.length > 0)).toBe(true);
-    const newDispatch = fixture.harness.callsByAgent.get('coder-1')?.[0]?.dispatchId;
+    const newDispatch = fixture.harness.callsByAgent.get('executor')?.[0]?.dispatchId;
     expect(fixture.streamed.every((entry) => entry.dispatchId === newDispatch)).toBe(true);
     expect(fixture.streamed.map((entry) => entry.event.type)).toEqual([
       'session.started',
@@ -1002,8 +1002,8 @@ describe('operator gates: router streaming and silent-turn fallback', () => {
     const fixture = await createFixture({
       projectId: 'ops-silent',
       handler: async (_envelope, context) => {
-        if (context.agentId === 'coder-1' && context.agentCallIndex === 2) {
-          await meshRef!.invokeTool('coder-1', 'team_post', {
+        if (context.agentId === 'executor' && context.agentCallIndex === 2) {
+          await meshRef!.invokeTool('executor', 'team_post', {
             body: '显式回复：@user 已收到第二次请求',
             subject: '显式回复',
           });
@@ -1027,17 +1027,17 @@ describe('operator gates: router streaming and silent-turn fallback', () => {
     mesh.postMessage({
       fromAgentId: 'user',
       channel: 'board',
-      body: '@coder-1 汇报一下当前进展',
+      body: '@executor 汇报一下当前进展',
     });
     await mesh.waitForIdle(15_000);
     let board = store.listMessages({ channel: 'board', limit: 50 });
     expect(board).toHaveLength(2);
     expect(board[1]).toMatchObject({
       channel: 'board',
-      fromAgentId: 'coder-1',
+      fromAgentId: 'executor',
       subject: '成员回复',
     });
-    expect(board[1]!.body).toContain('@user 静默回复-coder-1-1');
+    expect(board[1]!.body).toContain('@user 静默回复-executor-1');
 
     // Direct human message -> fallback posts a direct reply to user.
     mesh.postMessage({
@@ -1061,11 +1061,11 @@ describe('operator gates: router streaming and silent-turn fallback', () => {
     mesh.postMessage({
       fromAgentId: 'user',
       channel: 'board',
-      body: '@coder-1 第二次汇报',
+      body: '@executor 第二次汇报',
     });
     await mesh.waitForIdle(15_000);
     board = store.listMessages({ channel: 'board', limit: 50 });
-    const coderBoard = board.filter((message) => message.fromAgentId === 'coder-1');
+    const coderBoard = board.filter((message) => message.fromAgentId === 'executor');
     expect(coderBoard.some((message) => message.body.includes('显式回复：@user'))).toBe(true);
     expect(coderBoard.some((message) => message.body.includes('这段静默文本不应再次代发'))).toBe(
       false,
@@ -1092,7 +1092,7 @@ describe('operator gates: RAG query and hardware KB submission', () => {
     const fixture = await createFixture({ projectId: 'ops-rag', ragEngine });
     const { mesh } = fixture;
 
-    const query = (await mesh.invokeTool('coder-1', 'op_rag_query', {
+    const query = (await mesh.invokeTool('executor', 'op_rag_query', {
       kind: 'static_specs',
       query: 'VectorAdd 双缓冲',
     })) as Record<string, unknown>;
@@ -1108,7 +1108,7 @@ describe('operator gates: RAG query and hardware KB submission', () => {
     expect((all.results as Record<string, unknown>).staticSpecs).toBeTruthy();
 
     await expect(
-      mesh.invokeTool('coder-1', 'op_rag_query', { kind: 'static_specs' }),
+      mesh.invokeTool('executor', 'op_rag_query', { kind: 'static_specs' }),
     ).rejects.toThrow(/non-empty query is required/);
 
     const submitted = (await mesh.invokeTool('verifier', 'op_hw_kb_submit', {

@@ -143,7 +143,7 @@ const TEAM_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
       roleSummary: { type: 'string', minLength: 1 },
       roleProfile: {
         type: 'string',
-        enum: ['coordinator', 'spec', 'coder', 'verifier', 'profiler', 'custom'],
+        enum: ['coordinator', 'spec', 'leader', 'coder', 'verifier', 'profiler', 'custom'],
         description: '角色画像（缺省按 agentId 前缀推断）。',
       },
       workspaceMode: {
@@ -255,7 +255,7 @@ const TeamSpawnArgsSchema = z.object({
   agentId: z.string().min(1),
   displayName: z.string().min(1).optional(),
   roleSummary: z.string().min(1),
-  roleProfile: z.enum(['coordinator', 'spec', 'coder', 'verifier', 'profiler', 'custom']).optional(),
+  roleProfile: z.enum(['coordinator', 'spec', 'leader', 'coder', 'verifier', 'profiler', 'custom']).optional(),
   workspaceMode: z.enum(['inherit', 'isolated']).optional(),
   permissions: TeamPermissionPatchSchema.optional(),
   harnessPresetId: z.string().min(1).optional(),

@@ -297,10 +297,16 @@ describe('agent mesh: reactive orchestration end to end', () => {
         } else if (context.agentId === 'spec') {
           await callTeamToolViaHttp(env, 'team_status', { statusLine: '规格已冻结' });
           await callTeamToolViaHttp(env, 'team_send', {
-            to: 'coder-1',
-            body: '请按冻结规格实现 RmsNorm',
+            to: 'leader',
+            body: '规格已冻结，请核算 Roofline 并派发实现',
           });
-        } else if (context.agentId === 'coder-1') {
+        } else if (context.agentId === 'leader') {
+          await callTeamToolViaHttp(env, 'team_status', { statusLine: 'Roofline 已核算' });
+          await callTeamToolViaHttp(env, 'team_send', {
+            to: 'executor',
+            body: '请按冻结规格与优化指令实现 RmsNorm',
+          });
+        } else if (context.agentId === 'executor') {
           await callTeamToolViaHttp(env, 'team_status', { statusLine: '实现完成' });
           await callTeamToolViaHttp(env, 'team_post', {
             body: '@verifier 请验收 RmsNorm 实现',
@@ -339,11 +345,12 @@ describe('agent mesh: reactive orchestration end to end', () => {
     expect(harness.calls.map((envelope) => envelope.envOverrides?.MULTIOPS_AGENT_ID)).toEqual([
       'coordinator',
       'spec',
-      'coder-1',
+      'leader',
+      'executor',
       'verifier',
       'coordinator',
     ]);
-    expect(harness.maxActive).toBeLessThanOrEqual(4);
+    expect(harness.maxActive).toBeLessThanOrEqual(5);
 
     const messages: MeshMessage[] = store.listMessages();
     expect(
@@ -356,13 +363,14 @@ describe('agent mesh: reactive orchestration end to end', () => {
     ).toEqual([
       { from: 'user', channel: 'board', hop: 0, to: ['coordinator'] },
       { from: 'coordinator', channel: 'board', hop: 1, to: ['spec'] },
-      { from: 'spec', channel: 'direct', hop: 2, to: ['coder-1'] },
-      { from: 'coder-1', channel: 'board', hop: 3, to: ['verifier'] },
-      { from: 'verifier', channel: 'direct', hop: 4, to: ['coordinator'] },
-      { from: 'coordinator', channel: 'board', hop: 5, to: ['user'] },
+      { from: 'spec', channel: 'direct', hop: 2, to: ['leader'] },
+      { from: 'leader', channel: 'direct', hop: 3, to: ['executor'] },
+      { from: 'executor', channel: 'board', hop: 4, to: ['verifier'] },
+      { from: 'verifier', channel: 'direct', hop: 5, to: ['coordinator'] },
+      { from: 'coordinator', channel: 'board', hop: 6, to: ['user'] },
     ]);
     expect(messages[1]?.subject).toBe('任务拆解');
-    expect(messages[5]?.body).toContain('@user');
+    expect(messages[6]?.body).toContain('@user');
 
     const coordinatorFirst = harness.calls[0]!;
     expect(coordinatorFirst.staticBriefMarkdown).toContain('Task ID: mesh-e2e');
@@ -391,7 +399,7 @@ describe('agent mesh: reactive orchestration end to end', () => {
         .sort(),
     );
 
-    const coordinatorSecond = harness.calls[4]!;
+    const coordinatorSecond = harness.calls[5]!;
     expect(coordinatorSecond.resumeSessionId).toBe('sess-coordinator');
     expect(coordinatorSecond.perTurnPrompt).toContain('验收通过，可以交付');
     expect(coordinatorSecond.perTurnPrompt).not.toContain('请启动 RmsNorm 算子任务');
@@ -411,8 +419,9 @@ describe('agent mesh: reactive orchestration end to end', () => {
       expect(member.providerSessionId).toBe(`sess-${member.agentId}`);
     }
     expect(store.getMember('spec')?.statusLine).toBe('规格已冻结');
-    expect(store.getMember('coder-1')?.statusLine).toBe('实现完成');
-    for (const agentId of ['coordinator', 'spec', 'coder-1', 'verifier']) {
+    expect(store.getMember('leader')?.statusLine).toBe('Roofline 已核算');
+    expect(store.getMember('executor')?.statusLine).toBe('实现完成');
+    for (const agentId of ['coordinator', 'spec', 'leader', 'executor', 'verifier']) {
       const deliveries = store.listDeliveriesForMember(agentId);
       expect(deliveries.length).toBeGreaterThan(0);
       expect(deliveries.every((delivery) => delivery.status === 'acked')).toBe(true);
@@ -427,7 +436,7 @@ describe('agent mesh: reactive orchestration end to end', () => {
       .filter((event): event is Extract<MeshEvent, { kind: 'router.wakeup_completed' }> =>
         event.kind === 'router.wakeup_completed',
       );
-    expect(completed).toHaveLength(5);
+    expect(completed).toHaveLength(6);
     expect(completed.every((event) => event.outcome === 'completed')).toBe(true);
     expect(store.listEvents(0, 500).some((event) => event.kind === 'router.hop_limit_reached')).toBe(
       false,
@@ -551,23 +560,23 @@ describe('agent mesh: dynamic roster, permissions and human escalation', () => {
 
     // spawn/stop permissions.
     await expect(
-      mesh.invokeTool('coder-1', 'team_spawn', {
+      mesh.invokeTool('executor', 'team_spawn', {
         agentId: 'coder-3',
         roleSummary: '无权招募',
         brief: '不应成功',
       }),
-    ).rejects.toThrow(/FORBIDDEN: member "@coder-1" lacks canSpawn permission/);
+    ).rejects.toThrow(/FORBIDDEN: member "@executor" lacks canSpawn permission/);
     await expect(
-      mesh.invokeTool('coder-1', 'team_stop', { agentId: 'spec', reason: '越权' }),
+      mesh.invokeTool('executor', 'team_stop', { agentId: 'spec', reason: '越权' }),
     ).rejects.toThrow(/FORBIDDEN/);
-    await expect(mesh.stopMember('spec', '越权', 'coder-1')).rejects.toThrow(/FORBIDDEN/);
+    await expect(mesh.stopMember('spec', '越权', 'executor')).rejects.toThrow(/FORBIDDEN/);
     await expect(
       mesh.spawnMember({
         agentId: 'coder-3',
         roleSummary: 'x',
         brief: 'y',
-        actorAgentId: 'coder-1',
-        parentAgentId: 'coder-1',
+        actorAgentId: 'executor',
+        parentAgentId: 'executor',
       }),
     ).rejects.toThrow(/FORBIDDEN/);
 
@@ -642,9 +651,10 @@ describe('agent mesh: dynamic roster, permissions and human escalation', () => {
       members: Array<{ agentId: string; state: string }>;
     };
     expect(roster.members.map((member) => member.agentId).sort()).toEqual([
-      'coder-1',
       'coder-2',
       'coordinator',
+      'executor',
+      'leader',
       'spec',
       'verifier',
     ]);
@@ -694,10 +704,10 @@ describe('agent mesh: concurrency, serial rounds and hop fuse', () => {
     capGate.resolve();
     await mesh.waitForIdle(15_000);
     await sleep(20);
-    expect(harness.calls.length).toBe(4);
+    expect(harness.calls.length).toBe(5);
     expect(harness.maxActive).toBe(2);
     expect(new Set(harness.calls.map((call) => call.envOverrides?.MULTIOPS_AGENT_ID))).toEqual(
-      new Set(['coordinator', 'spec', 'coder-1', 'verifier']),
+      new Set(['coordinator', 'spec', 'leader', 'executor', 'verifier']),
     );
     for (const member of store.listMembers()) {
       expect(member.state).toBe('waiting');
@@ -870,7 +880,7 @@ describe('agent mesh: pause, restart and resume', () => {
     const first = await createFixture({
       projectId: 'mesh-pause',
       handler: async (_envelope, context) => {
-        if (context.agentId === 'coder-1' && context.agentCallIndex === 1) {
+        if (context.agentId === 'executor' && context.agentCallIndex === 1) {
           await gate.promise;
         }
         return {
@@ -885,25 +895,25 @@ describe('agent mesh: pause, restart and resume', () => {
     mesh.postMessage({
       fromAgentId: 'user',
       channel: 'direct',
-      to: ['coder-1'],
-      body: '@coder-1 开始长时间实现任务',
+      to: ['executor'],
+      body: '@executor 开始长时间实现任务',
     });
     await waitFor(() => harness.calls.length === 1);
-    await waitFor(() => store.getMember('coder-1')?.state === 'working');
-    expect(store.listDeliveriesForMember('coder-1').map((d) => d.status)).toEqual(['delivered']);
+    await waitFor(() => store.getMember('executor')?.state === 'working');
+    expect(store.listDeliveriesForMember('executor').map((d) => d.status)).toEqual(['delivered']);
 
     const paused = await mesh.pauseAll('维护窗口');
     expect(paused.paused).toBe(true);
-    expect(store.getMember('coder-1')?.state).toBe('paused');
-    expect(store.getMember('coder-1')?.unreadCount).toBe(1);
-    expect(store.listDeliveriesForMember('coder-1').map((d) => d.status)).toEqual(['delivered']);
+    expect(store.getMember('executor')?.state).toBe('paused');
+    expect(store.getMember('executor')?.unreadCount).toBe(1);
+    expect(store.listDeliveriesForMember('executor').map((d) => d.status)).toEqual(['delivered']);
     expect(harness.calls.length).toBe(1);
     const eventsBeforeRestart = store.listEvents(0, 500);
     expect(eventsBeforeRestart.some((event) => event.kind === 'router.paused')).toBe(true);
     expect(
       eventsBeforeRestart.some(
         (event) =>
-          event.kind === 'router.wakeup_completed' && event.agentId === 'coder-1' && event.outcome === 'aborted',
+          event.kind === 'router.wakeup_completed' && event.agentId === 'executor' && event.outcome === 'aborted',
       ),
     ).toBe(true);
 
@@ -928,20 +938,20 @@ describe('agent mesh: pause, restart and resume', () => {
     const harness2 = second.harness;
 
     expect(store2.getRouterState().paused).toBe(true);
-    expect(store2.getMember('coder-1')?.state).toBe('paused');
-    expect(store2.getMember('coder-1')?.unreadCount).toBe(1);
-    expect(store2.listDeliveriesForMember('coder-1').map((d) => d.status)).toEqual(['delivered']);
+    expect(store2.getMember('executor')?.state).toBe('paused');
+    expect(store2.getMember('executor')?.unreadCount).toBe(1);
+    expect(store2.listDeliveriesForMember('executor').map((d) => d.status)).toEqual(['delivered']);
 
     // Messages posted while the persisted router is paused do not wake anyone.
     mesh2.postMessage({
       fromAgentId: 'user',
       channel: 'board',
-      body: '@coder-1 恢复前的补充要求',
+      body: '@executor 恢复前的补充要求',
     });
     await sleep(30);
     expect(harness2.calls.length).toBe(0);
-    expect(store2.getMember('coder-1')?.unreadCount).toBe(2);
-    expect(store2.listDeliveriesForMember('coder-1').map((d) => d.status)).toEqual([
+    expect(store2.getMember('executor')?.unreadCount).toBe(2);
+    expect(store2.listDeliveriesForMember('executor').map((d) => d.status)).toEqual([
       'delivered',
       'pending',
     ]);
@@ -953,16 +963,16 @@ describe('agent mesh: pause, restart and resume', () => {
     await sleep(20);
 
     expect(harness2.calls.length).toBe(1);
-    expect(harness2.calls[0]?.envOverrides?.MULTIOPS_AGENT_ID).toBe('coder-1');
+    expect(harness2.calls[0]?.envOverrides?.MULTIOPS_AGENT_ID).toBe('executor');
     expect(harness2.calls[0]?.perTurnPrompt).toContain('开始长时间实现任务');
     expect(harness2.calls[0]?.perTurnPrompt).toContain('恢复前的补充要求');
     expect(harness2.calls[0]?.resumeSessionId).toBeUndefined();
 
-    const coder = store2.getMember('coder-1');
+    const coder = store2.getMember('executor');
     expect(coder?.state).toBe('waiting');
     expect(coder?.unreadCount).toBe(0);
-    expect(coder?.providerSessionId).toBe('sess-coder-1-resumed');
-    expect(store2.listDeliveriesForMember('coder-1').map((d) => d.status)).toEqual([
+    expect(coder?.providerSessionId).toBe('sess-executor-resumed');
+    expect(store2.listDeliveriesForMember('executor').map((d) => d.status)).toEqual([
       'acked',
       'acked',
     ]);
@@ -979,9 +989,9 @@ describe('agent mesh: pause, restart and resume', () => {
       eventsAfter.some(
         (event) =>
           event.kind === 'router.wakeup_completed' &&
-          event.agentId === 'coder-1' &&
+          event.agentId === 'executor' &&
           event.outcome === 'completed' &&
-          event.providerSessionId === 'sess-coder-1-resumed',
+          event.providerSessionId === 'sess-executor-resumed',
       ),
     ).toBe(true);
   });

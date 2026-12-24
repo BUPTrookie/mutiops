@@ -426,8 +426,9 @@ describe('@multiops/daemon pure mesh server', () => {
       { projectId: 'task-forced-mesh' },
     );
     expect(snapshot.members.map((m) => m.agentId).sort()).toEqual([
-      'coder-1',
       'coordinator',
+      'executor',
+      'leader',
       'spec',
       'verifier',
     ]);
@@ -492,6 +493,9 @@ describe('@multiops/daemon pure mesh server', () => {
     expect(fetched.checkpoint.state).toBe('S1_SPEC_DESIGNING');
     expect(fetched.deliveryReport).toBeUndefined();
 
+    const nestedDir = path.join(homeDir, 'tasks', 'task-forced-mesh', 'nested');
+    await fs.mkdir(nestedDir, { recursive: true });
+    await fs.writeFile(path.join(nestedDir, 'artifact.txt'), 'nested artifact', 'utf8');
     const deleted = await server.invokeMethod<{ taskId: string; deleted: boolean }>(
       RPC_METHODS.TASK_DELETE,
       { taskId: 'task-forced-mesh' },
@@ -503,6 +507,10 @@ describe('@multiops/daemon pure mesh server', () => {
     await expect(
       server.invokeMethod(RPC_METHODS.TASK_GET, { taskId: 'task-forced-mesh' }),
     ).rejects.toThrow(/ENOENT|not found/i);
+    const afterDelete = await server.invokeMethod<{ tasks: Array<{ taskId: string }> }>(
+      RPC_METHODS.TASK_LIST,
+    );
+    expect(afterDelete.tasks.some((task) => task.taskId === 'task-forced-mesh')).toBe(false);
   });
 
   it('serves HTTP /health & /rpc with CORS, validation and static fallbacks', async () => {

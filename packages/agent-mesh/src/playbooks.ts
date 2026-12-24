@@ -3,6 +3,7 @@ import type { MeshRoleProfile, MeshTemplateId } from '@multiops/contracts';
 export type StrategyPlaybookRole =
   | 'coordinator'
   | 'spec'
+  | 'leader'
   | 'verifier'
   | 'coder'
   | 'profiler'
@@ -32,9 +33,11 @@ export function classifyPlaybookRole(
   }
   if (/^coordinator(?:$|[-_])/.test(agentId)) return 'coordinator';
   if (/^spec(?:$|[-_])/.test(agentId)) return 'spec';
+  if (/^leader(?:$|[-_])/.test(agentId)) return 'leader';
   if (/^verifier(?:$|[-_])/.test(agentId)) return 'verifier';
   if (/^profiler(?:$|[-_])/.test(agentId)) return 'profiler';
   if (/^coder(?:$|[-_])/.test(agentId)) return 'coder';
+  if (/^executor(?:$|[-_])/.test(agentId)) return 'coder';
   return 'member';
 }
 
@@ -51,8 +54,9 @@ export function resolveStrategyPlaybookContext(
 }
 
 const ROLE_LABELS: Record<StrategyPlaybookRole, string> = {
-  coordinator: 'Coordinator（策略统筹）',
+  coordinator: 'Coordinator（总控汇报）',
   spec: 'Spec（规格与契约）',
+  leader: 'Leader（优化主控）',
   verifier: 'Verifier（证据与交付门禁）',
   coder: 'Coder（实现与实验）',
   profiler: 'Profiler（性能剖析）',
@@ -78,7 +82,8 @@ function roleSpecificLines(context: StrategyPlaybookContext): string[] {
     '- 实验台账（全员）：用 `op_leaderboard` 查看延迟排行、lineage 与实时 stagnation 诊断；用 `op_experiment_annotate` 为候选补齐 `parentCandidateId` / `hypothesis` / `iterationLayer`（m0_arch/m1_tune/debug_fix）/ `statusTag` / `notes`；标记 `dead_end` 且附带 notes 或 hypothesis 会自动沉淀 anti_pattern，防止重复踩坑。',
     '- 多保真分层：`ascend_verify` / `ascend_profile` 支持 `fidelityTier=r0_smoke|r1_fast|r2_full`（默认 r2_full），并透传 `hypothesis` / `parentCandidateId` / `iterationLayer` 到候选记录；`op_deliver` 强制要求 `r2_full`，r0_smoke/r1_fast 必须重新 `ascend_verify(fidelityTier="r2_full")` 升级后才能交付。',
     '- RAG 诊断与沉淀：失败返回中的 `ragHints` 给出对症 antiPatterns/staticSpecs 或 refactorCases/hwMechanisms，先读再改；验证失败会自动幂等沉淀 anti_pattern，显著提速（speedupVsBase>=1.1 或刷新最佳延迟>=10%）与交付成功会自动沉淀 refactor_experience；也可用 `op_rag_record` 显式沉淀（自动补 taskId/kernelLanguage/targetSoc/cannVersion，operationId 幂等）。每次沉淀产生 `gate.rag_recorded` 事件。',
-    '- MFU / MBU Roofline 上限与对照：规格冻结后、首轮编码/调优前，由 Coordinator（或 Profiler）先依据目标芯片峰值算力与 HBM 峰值带宽，结合算子理论 FLOPs 与最小 GM 读写字节数，计算 MFU / MBU Roofline 上限——算术强度 AI = FLOPs / Bytes、Compute-bound / Memory-bound 判定、理论计算下界 `t_compute_floor` 与访存下界 `t_mem_floor`、总下界 `t_floor_us = max(t_compute_floor, t_mem_floor)`——并在公共板明确写出本算子的优化天花板；此后每次 `ascend_profile` 返回延迟与 `msprof` 指标后，必须同步对照该 Roofline 上限核算当前实测 MFU%、MBU% 及与 `t_floor_us` 的剩余空间，再结合瓶颈归因决定 M1 微调、M0 架构重构或接近上限收敛交付。',
+    '- MFU / MBU Roofline 上限与对照：规格冻结后、首轮编码/调优前，由 Leader（或 Profiler）先依据目标芯片峰值算力与 HBM 峰值带宽，结合算子理论 FLOPs 与最小 GM 读写字节数，计算 MFU / MBU Roofline 上限——算术强度 AI = FLOPs / Bytes、Compute-bound / Memory-bound 判定、理论计算下界 `t_compute_floor` 与访存下界 `t_mem_floor`、总下界 `t_floor_us = max(t_compute_floor, t_mem_floor)`——并在公共板明确写出本算子的优化天花板；此后每次 `ascend_profile` 返回延迟与 `msprof` 指标后，必须同步对照该 Roofline 上限核算当前实测 MFU%、MBU% 及与 `t_floor_us` 的剩余空间，再结合瓶颈归因决定 M1 微调、M0 架构重构或接近上限收敛交付。',
+    '- 默认收敛门槛：当用户未显式给出延迟或 MFU/MBU 目标时，禁止首版跑绿后直接草率交付——`@leader` 必须结合 MFU/MBU Roofline 上限与 `msprof` 瓶颈至少驱动 1 轮以上针对性优化（必要时封存基线对比或做 M0 外循环重构），直到逼近 Roofline 上限或停滞窗口确认无显著增益后，再交由 `@verifier` 执行 `op_deliver`。',
   ];
   if (templateId === 'forgekernel-blackbox') {
     common.push(
@@ -102,7 +107,12 @@ function roleSpecificLines(context: StrategyPlaybookContext): string[] {
   switch (role) {
     case 'coordinator':
       common.push(
-        '- Coordinator 职责：维护探索节奏与分工，优先读取 `op_leaderboard` 的 stagnation 诊断决定继续调优/外循环重构/封存收敛；开局（规格冻结后、首轮编码前）先组织核算并公布本算子的 MFU / MBU Roofline 上限（AI、Compute/Memory-bound 判定、`t_floor_us`），每轮 `ascend_profile` 后同步对照 Roofline 评估实测 MFU% / MBU% 与剩余优化空间；为每条新分支指定清晰 `hypothesis` 与 `parentCandidateId`，协调 verifier 执行 `op_seal_baseline` 与 `op_deliver`，汇总 `gate.rag_recorded` 经验沉淀。',
+        '- Coordinator 职责：专注对外对接 `@user`、拆解全局目标并协调 `@spec`（冻结规格）→ `@leader`（核算 Roofline 与驱动优化迭代）→ `@verifier`（验收交付）的节奏，汇总进展并向 `@user` 汇报。',
+      );
+      break;
+    case 'leader':
+      common.push(
+        '- Leader 职责：专职核算本算子的 MFU/MBU Roofline 上限（FLOPs、最小 GM Bytes、AI、Compute/Memory-bound 判定与 `t_floor_us`）；每轮读取 `op_leaderboard` 的延迟排行/停滞信号与 `msprof` 瓶颈归因（cube/vector/mte/bubble 等），对照实测 MFU% / MBU% 决策 M1 局部微调或 M0 架构重构/跨代封存（`op_seal_baseline`）；通过 `team_send` / `team_post` 向 `@executor`（或 `team_spawn` 额外招募的 coder）派发带 `hypothesis` / `parentCandidateId` 的具体优化指令；不改写算子源码（workspaceWrite=false），不亲自执行 `op_deliver`。',
       );
       break;
     case 'verifier':

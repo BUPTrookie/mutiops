@@ -53,7 +53,17 @@ export interface MeshWorkbenchProps {
   busy?: boolean;
 }
 
-const QUICK_MENTIONS = ['coordinator', 'spec', 'coder-1', 'verifier', 'all'] as const;
+const QUICK_MENTIONS = ['coordinator', 'spec', 'leader', 'executor', 'verifier', 'all'] as const;
+
+const ROLE_PROFILE_LABELS: Record<string, string> = {
+  coordinator: '总控',
+  spec: '规格设计',
+  leader: '优化主控',
+  coder: '算子执行',
+  verifier: '验收审计',
+  profiler: '性能剖析',
+  custom: '自定义',
+};
 
 const REF_KIND_LABELS: Record<MeshMessageRefKind, string> = {
   file: '文件',
@@ -168,7 +178,7 @@ function messageGateTone(message: MeshMessage): string | undefined {
 function senderLabel(agentId: string): string {
   if (agentId === 'user') return '用户';
   if (agentId === 'system') return '系统门禁';
-  return `@${agentId}`;
+  return agentId;
 }
 
 function transcriptKindLabel(entry: {
@@ -201,7 +211,7 @@ function transcriptKindLabel(entry: {
 
 function specSummaryText(spec?: MeshSpecVersionSummary): string {
   if (!spec) return '尚未冻结';
-  return `v${spec.version} 已冻结 · ${spec.caseCount} 用例 · @${spec.frozenByAgentId}`;
+  return `v${spec.version} 已冻结 · ${spec.caseCount} 用例 · ${spec.frozenByAgentId}`;
 }
 
 function candidateSpeedupText(candidate?: MeshCandidateRecord): string {
@@ -501,7 +511,7 @@ export function MeshWorkbench({
             <span className="mesh-msg-channel">
               私信 →{' '}
               {message.toAgentIds
-                .map((id) => (id === 'user' ? '@user' : `@${id}`))
+                .map((id) => (id === 'user' ? '用户' : id))
                 .join('、')}
             </span>
           )}
@@ -785,7 +795,7 @@ export function MeshWorkbench({
                   </span>
                   <span className="mesh-rag-event-title">{entry.title}</span>
                   <span className="mesh-rag-event-source mono">
-                    @{entry.agentId}
+                    {entry.agentId}
                     {entry.candidateId ? ` · ${entry.candidateId}` : ''}
                   </span>
                   <span className="mesh-rag-event-reason text-muted">{entry.reason}</span>
@@ -887,7 +897,12 @@ export function MeshWorkbench({
                   <ArrowLeft size={13} />
                   <span>留言板</span>
                 </button>
-                <span className="mesh-member-id-big mono">@{viewAgentId}</span>
+                <span className="mesh-member-id-big">{viewAgentId}</span>
+                {member?.roleProfile && (
+                  <span className="mesh-badge mesh-member-role-label">
+                    {ROLE_PROFILE_LABELS[member.roleProfile] ?? member.roleProfile}
+                  </span>
+                )}
                 {memberStateMeta && (
                   <span className={`mesh-member-state-pill tone-${memberStateMeta.tone}`}>
                     {memberStateMeta.label}
@@ -1061,7 +1076,7 @@ export function MeshWorkbench({
           <div className="mesh-composer-target">
             <div className="mesh-composer-target-head">
               <span className="mesh-composer-target-label">
-                {viewKind === 'board' ? '发送到 # 公共留言板' : `私信 @${viewAgentId}`}
+                {viewKind === 'board' ? '发送到 # 公共留言板' : `私信 ${viewAgentId}`}
               </span>
               {replyTarget && (
                 <span className="mesh-composer-reply">
@@ -1084,9 +1099,10 @@ export function MeshWorkbench({
                     key={mention}
                     type="button"
                     className="mesh-mention-chip"
+                    title={`提及 @${mention}`}
                     onClick={() => insertMention(mention)}
                   >
-                    @{mention}
+                    {mention}
                   </button>
                 ))}
               </div>
@@ -1103,7 +1119,7 @@ export function MeshWorkbench({
               placeholder={
                 viewKind === 'board'
                   ? '在公共留言板发言，支持 @coordinator / @all ...（Enter 发送，Shift+Enter 换行）'
-                  : `发送私信给 @${viewAgentId}，立即唤醒该成员...（Enter 发送，Shift+Enter 换行）`
+                  : `发送私信给 ${viewAgentId}，立即唤醒该成员...（Enter 发送，Shift+Enter 换行）`
               }
             />
             <button

@@ -27,6 +27,7 @@ import {
   buildStrategyPlaybook,
   classifyPlaybookRole,
   createDefaultMeshMembers,
+  inferRoleProfileFromAgentId,
   isIsolatedWorkerAgent,
   resolveMemberCapabilities,
   resolveMeshTemplate,
@@ -255,16 +256,16 @@ async function createFixture(options: M5FixtureOptions): Promise<M5Fixture> {
 
   const events: MeshEvent[] = [];
   const store = new MeshStore(layout, { onEvent: (event) => events.push(event) });
-  const coderIsolatedPath = path.join(projectDir, 'worktrees', 'coder-1');
+  const coderIsolatedPath = path.join(projectDir, 'worktrees', 'executor');
   await fs.mkdir(coderIsolatedPath, { recursive: true });
   const members = createDefaultMeshMembers({
     worktreePath: layout.taskDir,
     harnessPresetId: 'claude-code',
     template,
     isolatedWorktreeByAgent: {
-      'coder-1': {
+      'executor': {
         worktreePath: coderIsolatedPath,
-        branchId: `mesh/${projectId}/coder-1`,
+        branchId: `mesh/${projectId}/executor`,
       },
     },
   });
@@ -330,12 +331,12 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
       projectId: 'm5-profiles',
     });
 
-    const coder1 = store.getMember('coder-1')!;
+    const coder1 = store.getMember('executor')!;
     expect(coder1).toMatchObject({
       roleProfile: 'coder',
       workspaceMode: 'isolated',
-      branchId: 'mesh/m5-profiles/coder-1',
-      worktreePath: path.join(projectDir, 'worktrees', 'coder-1'),
+      branchId: 'mesh/m5-profiles/executor',
+      worktreePath: path.join(projectDir, 'worktrees', 'executor'),
       permissions: {
         canInitWorkspace: true,
         canBuildVerify: true,
@@ -373,7 +374,7 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     for (const [agentId, body] of [
       ['coordinator', '@coordinator 统筹本轮'],
       ['spec', '@spec 准备冻结'],
-      ['coder-1', '@coder-1 实现算子'],
+      ['executor', '@executor 实现算子'],
       ['verifier', '@verifier 审计候选'],
     ] as const) {
       mesh.postMessage({ fromAgentId: 'user', channel: 'board', body });
@@ -385,8 +386,8 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     expect(turnOf('coordinator')?.workingDirectory).toBe(layout.taskDir);
     expect(turnOf('spec')?.permissionMode).toBe('workspace_write');
     expect(turnOf('spec')?.workingDirectory).toBe(layout.taskDir);
-    expect(turnOf('coder-1')?.permissionMode).toBe('workspace_write');
-    expect(turnOf('coder-1')?.workingDirectory).toBe(coder1.worktreePath);
+    expect(turnOf('executor')?.permissionMode).toBe('workspace_write');
+    expect(turnOf('executor')?.workingDirectory).toBe(coder1.worktreePath);
     expect(turnOf('verifier')?.permissionMode).toBe('read_only');
     expect(turnOf('verifier')?.workingDirectory).toBe(layout.taskDir);
 
@@ -554,6 +555,72 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
       workspaceWrite: false,
       isolationLevel: 'trusted',
     });
+    expect(ROLE_PROFILE_DEFAULTS.leader).toMatchObject({
+      roleProfile: 'leader',
+      workspaceMode: 'inherit',
+      isolationLevel: 'trusted',
+      canSpawn: true,
+      canFreezeSpec: false,
+      canDeliver: false,
+      canInitWorkspace: false,
+      canBuildVerify: true,
+      canSealBaseline: true,
+      canRecordRag: true,
+      workspaceWrite: false,
+    });
+
+    expect(inferRoleProfileFromAgentId('leader')).toBe('leader');
+    expect(inferRoleProfileFromAgentId('leader-2')).toBe('leader');
+    expect(inferRoleProfileFromAgentId('executor')).toBe('coder');
+    expect(inferRoleProfileFromAgentId('executor-3')).toBe('coder');
+    expect(inferRoleProfileFromAgentId('coder-1')).toBe('coder');
+    expect(classifyPlaybookRole('leader')).toBe('leader');
+    expect(classifyPlaybookRole('leader-2')).toBe('leader');
+    expect(classifyPlaybookRole('executor-1')).toBe('coder');
+    expect(classifyPlaybookRole('coder-1')).toBe('coder');
+    expect(isIsolatedWorkerAgent('leader')).toBe(false);
+    expect(isIsolatedWorkerAgent('executor')).toBe(true);
+    expect(isIsolatedWorkerAgent('coder-1')).toBe(true);
+
+    const defaultMembers = createDefaultMeshMembers({
+      worktreePath: '/tmp/m5-default-roster',
+      harnessPresetId: 'claude-code',
+    });
+    expect(defaultMembers.map((member) => member.agentId)).toEqual([
+      'coordinator',
+      'spec',
+      'leader',
+      'executor',
+      'verifier',
+    ]);
+    expect(defaultMembers.find((member) => member.agentId === 'leader')).toMatchObject({
+      displayName: '优化主控',
+      roleProfile: 'leader',
+      workspaceMode: 'inherit',
+      permissions: {
+        canSpawn: true,
+        canFreezeSpec: false,
+        canDeliver: false,
+        canInitWorkspace: false,
+        canBuildVerify: true,
+        canSealBaseline: true,
+        canRecordRag: true,
+        workspaceWrite: false,
+        isolationLevel: 'trusted',
+      },
+    });
+    expect(defaultMembers.find((member) => member.agentId === 'executor')).toMatchObject({
+      displayName: '算子执行',
+      roleProfile: 'coder',
+      workspaceMode: 'isolated',
+      permissions: {
+        canSpawn: false,
+        canFreezeSpec: false,
+        canDeliver: false,
+        workspaceWrite: true,
+        isolationLevel: 'blackbox',
+      },
+    });
 
     expect(classifyPlaybookRole('tiling-guru', 'profiler')).toBe('profiler');
     expect(classifyPlaybookRole('tiling-guru')).toBe('member');
@@ -568,7 +635,7 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
   it('promotes clean candidate files in standard mode and skips excluded directories', async () => {
     const { mesh, store, projectId } = await createFixture({ projectId: 'm5-promote-std' });
     await freezeSpec(mesh, projectId);
-    const coder1 = store.getMember('coder-1')!;
+    const coder1 = store.getMember('executor')!;
     await mesh.spawnMember({
       agentId: 'coder-2',
       roleProfile: 'coder',
@@ -584,8 +651,8 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     store.recordCandidate(
       {
         candidateId: 'cand-coder1-v1',
-        agentId: 'coder-1',
-        branchId: coder1.branchId ?? 'mesh/m5-promote-std/coder-1',
+        agentId: 'executor',
+        branchId: coder1.branchId ?? 'mesh/m5-promote-std/executor',
         specVersion: 1,
         kernelLanguage: 'ascendc',
         buildOk: true,
@@ -624,7 +691,7 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     })) as Record<string, unknown>;
     expect(promoted).toMatchObject({
       ok: true,
-      sourceAgentId: 'coder-1',
+      sourceAgentId: 'executor',
       sourceCandidateId: 'cand-coder1-v1',
       targetAgentId: 'coder-2',
       copiedFiles: ['op_kernel/tiling.h', 'op_kernel/vector_add.cpp', 'scripts/helper.py'],
@@ -640,18 +707,18 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
       .find((message) => message.subject === '分支迁移完成');
     expect(summary?.fromAgentId).toBe('system');
     expect(summary?.body).toContain('@coder-2');
-    expect(summary?.body).toContain('@coder-1');
+    expect(summary?.body).toContain('@executor');
     expect(summary?.body).toContain('cand-coder1-v1');
     expect(summary?.body).toContain('3 个文件');
 
     await expect(
       mesh.invokeTool('coder-2', 'op_branch_promote', {
-        sourceAgentId: 'coder-1',
+        sourceAgentId: 'executor',
         files: ['../escape.cpp'],
       }),
     ).rejects.toThrow(/escapes|outside/);
     const skippedExplicit = (await mesh.invokeTool('coder-2', 'op_branch_promote', {
-      sourceAgentId: 'coder-1',
+      sourceAgentId: 'executor',
       files: ['node_modules/pkg/index.js'],
     })) as Record<string, unknown>;
     expect(skippedExplicit.copiedFiles).toEqual([]);
@@ -665,7 +732,7 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
       referenceMode: 'blackbox',
     });
     await freezeSpec(mesh, projectId);
-    const coder1 = store.getMember('coder-1')!;
+    const coder1 = store.getMember('executor')!;
     await mesh.spawnMember({
       agentId: 'coder-2',
       roleProfile: 'coder',
@@ -679,8 +746,8 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     store.recordCandidate(
       {
         candidateId: 'cand-clean',
-        agentId: 'coder-1',
-        branchId: coder1.branchId ?? 'mesh/m5-promote-bb/coder-1',
+        agentId: 'executor',
+        branchId: coder1.branchId ?? 'mesh/m5-promote-bb/executor',
         specVersion: 1,
         kernelLanguage: 'ascendc',
         buildOk: true,
@@ -694,8 +761,8 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     store.recordCandidate(
       {
         candidateId: 'cand-dirty',
-        agentId: 'coder-1',
-        branchId: coder1.branchId ?? 'mesh/m5-promote-bb/coder-1',
+        agentId: 'executor',
+        branchId: coder1.branchId ?? 'mesh/m5-promote-bb/executor',
         specVersion: 1,
         kernelLanguage: 'ascendc',
         buildOk: true,
@@ -736,7 +803,7 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     })) as Record<string, unknown>;
     expect(promoted).toMatchObject({
       ok: true,
-      sourceAgentId: 'coder-1',
+      sourceAgentId: 'executor',
       targetAgentId: 'coder-2',
       copiedFiles: ['op_kernel/vector_add.cpp'],
     });
@@ -757,10 +824,10 @@ describe('M5 flexibility: dynamic control and live status', () => {
       projectId: 'm5-control',
       withOperator: false,
     });
-    store.updateMemberState('coder-1', 'waiting', { providerSessionId: 'sess-old', model: 'old-model' });
+    store.updateMemberState('executor', 'waiting', { providerSessionId: 'sess-old', model: 'old-model' });
 
     const userUpdated = mesh.updateMemberConfig(
-      'coder-1',
+      'executor',
       { model: 'qwen-max', reasoningEffort: 'high' },
       'user',
     );
@@ -772,21 +839,21 @@ describe('M5 flexibility: dynamic control and live status', () => {
     });
 
     const switched = (await mesh.invokeTool('coordinator', 'team_switch_model', {
-      agentId: 'coder-1',
+      agentId: 'executor',
       model: 'deepseek-v3',
       reasoningEffort: 'low',
       reason: '切换模型验证',
     })) as { member: Record<string, unknown> };
     expect(switched.member).toMatchObject({
-      agentId: 'coder-1',
+      agentId: 'executor',
       harnessPresetId: 'claude-code',
       model: 'deepseek-v3',
       reasoningEffort: 'low',
       providerSessionId: 'sess-old',
     });
 
-    const selfSwitched = (await mesh.invokeTool('coder-1', 'team_switch_model', {
-      agentId: 'coder-1',
+    const selfSwitched = (await mesh.invokeTool('executor', 'team_switch_model', {
+      agentId: 'executor',
       model: 'self-model',
     })) as { member: Record<string, unknown> };
     expect(selfSwitched.member).toMatchObject({
@@ -794,14 +861,14 @@ describe('M5 flexibility: dynamic control and live status', () => {
       providerSessionId: 'sess-old',
     });
     await expect(
-      mesh.invokeTool('coder-1', 'team_switch_model', {
+      mesh.invokeTool('executor', 'team_switch_model', {
         agentId: 'verifier',
         model: 'forbidden-model',
       }),
-    ).rejects.toThrow(/FORBIDDEN: member "@coder-1" lacks canSpawn permission/);
+    ).rejects.toThrow(/FORBIDDEN: member "@executor" lacks canSpawn permission/);
 
     const reharnessed = (await mesh.invokeTool('coordinator', 'team_switch_model', {
-      agentId: 'coder-1',
+      agentId: 'executor',
       harnessPresetId: 'qoder',
       model: null,
       reasoningEffort: null,
@@ -812,9 +879,9 @@ describe('M5 flexibility: dynamic control and live status', () => {
     expect(reharnessed.member.providerSessionId).toBeUndefined();
 
     // Same harness keeps the new session across another update.
-    store.updateMemberState('coder-1', 'waiting', { providerSessionId: 'sess-keep' });
+    store.updateMemberState('executor', 'waiting', { providerSessionId: 'sess-keep' });
     const sameHarness = mesh.updateMemberConfig(
-      'coder-1',
+      'executor',
       { harnessPresetId: 'qoder', model: 'qwen-plus' },
       'user',
     );
@@ -822,34 +889,34 @@ describe('M5 flexibility: dynamic control and live status', () => {
     expect(sameHarness.model).toBe('qwen-plus');
 
     // Working conflict blocks config changes.
-    store.updateMemberState('coder-1', 'working');
-    expect(() => mesh.updateMemberConfig('coder-1', { model: 'blocked' }, 'user')).toThrow(
+    store.updateMemberState('executor', 'working');
+    expect(() => mesh.updateMemberConfig('executor', { model: 'blocked' }, 'user')).toThrow(
       /is working/,
     );
     await expect(
       mesh.invokeTool('coordinator', 'team_switch_model', {
-        agentId: 'coder-1',
+        agentId: 'executor',
         model: 'blocked',
       }),
     ).rejects.toThrow(/is working/);
-    store.updateMemberState('coder-1', 'waiting');
+    store.updateMemberState('executor', 'waiting');
 
     // Self-escalation and non-spawner updates are forbidden.
     expect(() =>
-      mesh.updateMemberConfig('coder-1', { roleProfile: 'coordinator' }, 'coder-1'),
-    ).toThrow(/FORBIDDEN: member "@coder-1" cannot change its own/);
-    expect(() => mesh.updateMemberConfig('spec', { model: 'nope' }, 'coder-1')).toThrow(
-      /FORBIDDEN: member "@coder-1" lacks canSpawn permission/,
+      mesh.updateMemberConfig('executor', { roleProfile: 'coordinator' }, 'executor'),
+    ).toThrow(/FORBIDDEN: member "@executor" cannot change its own/);
+    expect(() => mesh.updateMemberConfig('spec', { model: 'nope' }, 'executor')).toThrow(
+      /FORBIDDEN: member "@executor" lacks canSpawn permission/,
     );
 
     // Switching roleProfile without explicit permissions re-derives defaults but keeps denials.
     mesh.updateMemberConfig(
-      'coder-1',
+      'executor',
       { permissions: { deniedGlobs: ['**/secret/**'] } },
       'user',
     );
-    store.updateMemberState('coder-1', 'waiting', { providerSessionId: 'sess-role' });
-    const profiled = mesh.updateMemberConfig('coder-1', { roleProfile: 'profiler' }, 'user');
+    store.updateMemberState('executor', 'waiting', { providerSessionId: 'sess-role' });
+    const profiled = mesh.updateMemberConfig('executor', { roleProfile: 'profiler' }, 'user');
     expect(profiled).toMatchObject({
       roleProfile: 'profiler',
       providerSessionId: 'sess-role',
@@ -878,7 +945,7 @@ describe('M5 flexibility: dynamic control and live status', () => {
     mesh.postMessage({
       fromAgentId: 'spec',
       channel: 'direct',
-      to: ['coder-1'],
+      to: ['executor'],
       body: '接力实现下一轮',
       hopCount: 2,
     });
@@ -887,9 +954,9 @@ describe('M5 flexibility: dynamic control and live status', () => {
         .listMessages({ channel: 'board', limit: 200 })
         .some((message) => message.subject === '自动唤醒跳数熔断'),
     ).toBe(true);
-    expect(store.getMember('coder-1')?.unreadCount).toBe(1);
+    expect(store.getMember('executor')?.unreadCount).toBe(1);
     expect(events.some((event) => event.kind === 'router.hop_limit_reached')).toBe(true);
-    expect(harness.callsByAgent.get('coder-1')).toBeUndefined();
+    expect(harness.callsByAgent.get('executor')).toBeUndefined();
 
     await mesh.pauseAll('等待人工确认');
     mesh.postMessage({
@@ -909,7 +976,7 @@ describe('M5 flexibility: dynamic control and live status', () => {
       maxConcurrentAgents: 4,
       maxAutoHops: 10,
     });
-    expect([...extended.awakenedAgentIds].sort()).toEqual(['coder-1', 'spec']);
+    expect([...extended.awakenedAgentIds].sort()).toEqual(['executor', 'spec']);
     expect(
       events.some(
         (event) =>
@@ -924,11 +991,11 @@ describe('M5 flexibility: dynamic control and live status', () => {
     expect(recovery?.body).toContain('新增 8 跳预算');
 
     await mesh.waitForIdle(15_000);
-    expect(harness.callsByAgent.get('coder-1')).toHaveLength(1);
+    expect(harness.callsByAgent.get('executor')).toHaveLength(1);
     expect(harness.callsByAgent.get('spec')).toHaveLength(1);
-    expect(harness.callsByAgent.get('coder-1')?.[0]?.perTurnPrompt).toContain('接力实现下一轮');
+    expect(harness.callsByAgent.get('executor')?.[0]?.perTurnPrompt).toContain('接力实现下一轮');
     expect(harness.callsByAgent.get('spec')?.[0]?.perTurnPrompt).toContain('请准备恢复工作');
-    expect(store.getMember('coder-1')?.unreadCount).toBe(0);
+    expect(store.getMember('executor')?.unreadCount).toBe(0);
     expect(store.getMember('spec')?.unreadCount).toBe(0);
   });
 
@@ -956,8 +1023,8 @@ describe('M5 flexibility: dynamic control and live status', () => {
     store.recordCandidate(
       {
         candidateId: 'cand-best',
-        agentId: 'coder-1',
-        branchId: 'mesh/m5-status/coder-1',
+        agentId: 'executor',
+        branchId: 'mesh/m5-status/executor',
         specVersion: 1,
         kernelLanguage: 'ascendc',
         buildOk: true,
@@ -974,8 +1041,8 @@ describe('M5 flexibility: dynamic control and live status', () => {
       store.recordCandidate(
         {
           candidateId: index === 2 ? 'cand-dead' : `cand-slow-${index + 1}`,
-          agentId: 'coder-1',
-          branchId: 'mesh/m5-status/coder-1',
+          agentId: 'executor',
+          branchId: 'mesh/m5-status/executor',
           specVersion: 1,
           kernelLanguage: 'ascendc',
           buildOk: true,
@@ -1000,14 +1067,14 @@ describe('M5 flexibility: dynamic control and live status', () => {
       docId: 'doc-m5-1',
       title: '双缓冲流水案例',
       reason: 'profile_speedup',
-      agentId: 'coder-1',
+      agentId: 'executor',
     });
 
     const statusLines = buildMeshLiveStatusSection(store);
     const statusText = statusLines.join('\n');
     expect(statusLines[0]).toBe('## 当前项目实时状态');
     expect(statusText).toContain('- 冻结规格：v1 · VectorAdd（ascendc，2 用例）');
-    expect(statusText).toContain('cand-best / @coder-1 / 延迟 100us / 加速比 2.50x');
+    expect(statusText).toContain('cand-best / @executor / 延迟 100us / 加速比 2.50x');
     expect(statusText).toContain('- Top-1：cand-best');
     expect(statusText).toContain('- Top-3：cand-slow-2');
     expect(statusText).toContain('停滞诊断：roundsWithoutGain=3/3');
@@ -1029,11 +1096,11 @@ describe('M5 flexibility: dynamic control and live status', () => {
     mesh.postMessage({
       fromAgentId: 'user',
       channel: 'direct',
-      to: ['coder-1'],
+      to: ['executor'],
       body: '读取实时状态并调整优化方向',
     });
     await mesh.waitForIdle(15_000);
-    const promptDelivered = harness.callsByAgent.get('coder-1')?.[0]?.perTurnPrompt ?? '';
+    const promptDelivered = harness.callsByAgent.get('executor')?.[0]?.perTurnPrompt ?? '';
     expect(promptDelivered).toContain('## 当前项目实时状态');
     expect(promptDelivered).toContain('最佳候选：cand-best');
     expect(promptDelivered).toContain('已证伪 dead_end 方向');

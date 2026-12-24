@@ -222,14 +222,14 @@ async function createFixture(options: {
   const meta = makeTaskMeta({ projectId, meshTemplate: options.templateId, referenceMode });
   const events: MeshEvent[] = [];
   const store = new MeshStore(layout, { onEvent: (event) => events.push(event) });
-  const coderWorktreePath = path.join(projectDir, 'worktrees', 'coder-1');
+  const coderWorktreePath = path.join(projectDir, 'worktrees', 'executor');
   await fs.mkdir(coderWorktreePath, { recursive: true });
   const members = createDefaultMeshMembers({
     worktreePath: layout.taskDir,
     harnessPresetId: 'claude-code',
     template,
     isolatedWorktreeByAgent: {
-      'coder-1': { worktreePath: coderWorktreePath, branchId: `mesh/${projectId}/coder-1` },
+      'executor': { worktreePath: coderWorktreePath, branchId: `mesh/${projectId}/executor` },
     },
   });
   for (const member of members) {
@@ -278,7 +278,7 @@ async function writeFile(root: string, relPath: string, content: string): Promis
 async function prepareVerifiedCandidate(
   fixture: WhiteboxFixture,
   taskId: string,
-  agentId = 'coder-1',
+  agentId = 'executor',
 ): Promise<Record<string, unknown>> {
   const { mesh, store } = fixture;
   await freezeSpec(mesh, taskId);
@@ -333,14 +333,14 @@ describe('forgekernel-whitebox template policy', () => {
     expect(template.briefSection).toContain('torch_npu');
     expect(
       templateSkeletonOnlyForAgent(template, {
-        agentId: 'coder-1',
+        agentId: 'executor',
         roleProfile: 'coder',
         permissions: { isolationLevel: 'blackbox' },
       }),
     ).toBe(false);
     const playbook = buildStrategyPlaybook({
       templateId: 'forgekernel-whitebox',
-      agentId: 'coder-1',
+      agentId: 'executor',
       roleProfile: 'coder',
       kernelLanguage: 'ascendc',
     });
@@ -361,7 +361,7 @@ describe('forgekernel-whitebox template policy', () => {
     const { store, layout, template, mesh } = fixture;
     const frozenDir = path.resolve(layout.frozenDir);
     const sealedDir = path.resolve(path.join(layout.stage2Dir, 'sealed'));
-    for (const agentId of ['coder-1', 'coordinator', 'spec', 'verifier']) {
+    for (const agentId of ['executor', 'coordinator', 'spec', 'verifier']) {
       const member = store.getMember(agentId)!;
       const deniedPaths = member.permissions.deniedReadPaths ?? [];
       expect(deniedPaths).not.toContain(frozenDir);
@@ -369,21 +369,21 @@ describe('forgekernel-whitebox template policy', () => {
       expect(member.permissions.deniedGlobs ?? []).not.toContain('**/sealed/**');
       expect(member.permissions.deniedGlobs ?? []).not.toContain('**/ref_bin/**');
     }
-    expect(store.getMember('coder-1')!.permissions.deniedGlobs).toEqual([
+    expect(store.getMember('executor')!.permissions.deniedGlobs).toEqual([
       '**/frozen/golden_reference.py',
     ]);
     expect(store.getMember('coordinator')!.permissions.deniedGlobs ?? []).toEqual([]);
     expect(
-      templateSkeletonOnlyForAgent(template, store.getMember('coder-1')!),
+      templateSkeletonOnlyForAgent(template, store.getMember('executor')!),
     ).toBe(false);
     await freezeSpec(mesh, 'whitebox-perms');
-    const init = (await mesh.invokeTool('coder-1', 'op_init_workspace', {})) as Record<
+    const init = (await mesh.invokeTool('executor', 'op_init_workspace', {})) as Record<
       string,
       unknown
     >;
     expect(init).toMatchObject({ ok: true, skeletonOnly: false });
     const kernelPath = path.join(
-      store.getMember('coder-1')!.worktreePath,
+      store.getMember('executor')!.worktreePath,
       'op_kernel',
       'vector_add.cpp',
     );
@@ -406,7 +406,7 @@ describe('forgekernel-whitebox cross-generation source collaboration', () => {
     >;
     expect(sealed).toMatchObject({
       ok: true,
-      genId: 'gen-cand-coder-1-v1',
+      genId: 'gen-cand-executor-v1',
       disasmVerdict: 'ASM-OK',
       sourceLeakFree: true,
     });
@@ -420,7 +420,7 @@ describe('forgekernel-whitebox cross-generation source collaboration', () => {
     );
 
     // Latest generation defaults, list-only, targeted file and traversal guards.
-    const latest = (await mesh.invokeTool('coder-1', 'op_sealed_source_read', {})) as Record<
+    const latest = (await mesh.invokeTool('executor', 'op_sealed_source_read', {})) as Record<
       string,
       unknown
     >;
@@ -443,7 +443,7 @@ describe('forgekernel-whitebox cross-generation source collaboration', () => {
       archivedKernel,
     );
 
-    const listOnly = (await mesh.invokeTool('coder-1', 'op_sealed_source_read', {
+    const listOnly = (await mesh.invokeTool('executor', 'op_sealed_source_read', {
       genId,
       listOnly: true,
     })) as Record<string, unknown>;
@@ -451,7 +451,7 @@ describe('forgekernel-whitebox cross-generation source collaboration', () => {
     expect(listOnly.files as string[]).toContain('op_kernel/vector_add.cpp');
     expect(listOnly.contents).toEqual({});
 
-    const single = (await mesh.invokeTool('coder-1', 'op_sealed_source_read', {
+    const single = (await mesh.invokeTool('executor', 'op_sealed_source_read', {
       genId,
       filePath: 'op_kernel/vector_add.cpp',
     })) as Record<string, unknown>;
@@ -459,16 +459,16 @@ describe('forgekernel-whitebox cross-generation source collaboration', () => {
     expect(single.contents).toEqual({ 'op_kernel/vector_add.cpp': archivedKernel });
 
     await expect(
-      mesh.invokeTool('coder-1', 'op_sealed_source_read', {
+      mesh.invokeTool('executor', 'op_sealed_source_read', {
         genId,
         filePath: '../index.json',
       }),
     ).rejects.toThrow(/Invalid arguments for op_sealed_source_read/);
     await expect(
-      mesh.invokeTool('coder-1', 'op_sealed_source_read', { genId: '../gen-x' }),
+      mesh.invokeTool('executor', 'op_sealed_source_read', { genId: '../gen-x' }),
     ).rejects.toThrow(/Invalid arguments for op_sealed_source_read: invalid genId/);
     await expect(
-      mesh.invokeTool('coder-1', 'op_sealed_source_read', { genId: 'gen-missing' }),
+      mesh.invokeTool('executor', 'op_sealed_source_read', { genId: 'gen-missing' }),
     ).rejects.toThrow(/sealed generation "gen-missing" not found/);
 
     // Spawn a second isolated coder and warm-start it from the sealed source generation.
@@ -480,7 +480,7 @@ describe('forgekernel-whitebox cross-generation source collaboration', () => {
     });
     await mesh.waitForIdle(15_000);
     const coder2 = store.getMember('coder-2')!;
-    expect(coder2.worktreePath).not.toBe(store.getMember('coder-1')!.worktreePath);
+    expect(coder2.worktreePath).not.toBe(store.getMember('executor')!.worktreePath);
 
     const promoted = (await mesh.invokeTool('coder-2', 'op_branch_promote', {
       sourceGenId: genId,
@@ -516,7 +516,7 @@ describe('forgekernel-whitebox cross-generation source collaboration', () => {
       antiCheatClean: true,
     });
     const diff = (await mesh.invokeTool('coder-2', 'op_candidate_diff', {
-      candidateA: 'cand-coder-1-v1',
+      candidateA: 'cand-executor-v1',
       candidateB: 'cand-coder-2-v1',
     })) as Record<string, unknown>;
     expect(diff).toMatchObject({
@@ -560,23 +560,23 @@ describe('forgekernel-blackbox isolation remains strict', () => {
     const { mesh, store, projectId } = fixture;
     await freezeSpec(mesh, projectId);
 
-    await expect(mesh.invokeTool('coder-1', 'op_sealed_source_read', {})).rejects.toThrow(
-      /FORBIDDEN: op_sealed_source_read rejected: isolated member "@coder-1" cannot read previous-generation sealed source/,
+    await expect(mesh.invokeTool('executor', 'op_sealed_source_read', {})).rejects.toThrow(
+      /FORBIDDEN: op_sealed_source_read rejected: isolated member "@executor" cannot read previous-generation sealed source/,
     );
     await expect(
-      mesh.invokeTool('coder-1', 'op_sealed_source_read', { genId: 'gen-any' }),
+      mesh.invokeTool('executor', 'op_sealed_source_read', { genId: 'gen-any' }),
     ).rejects.toThrow(/FORBIDDEN: op_sealed_source_read rejected/);
     // Trusted verifier roles still pass the whitebox gate and reach generation lookup.
     await expect(mesh.invokeTool('verifier', 'op_sealed_source_read', {})).rejects.toThrow(
       /op_sealed_source_read rejected: no sealed generation is available yet/,
     );
     await expect(
-      mesh.invokeTool('coder-1', 'op_branch_promote', { sourceGenId: 'gen-any' }),
+      mesh.invokeTool('executor', 'op_branch_promote', { sourceGenId: 'gen-any' }),
     ).rejects.toThrow(
-      /FORBIDDEN: op_branch_promote rejected: isolated member "@coder-1" cannot pull sealed source from generation "gen-any"/,
+      /FORBIDDEN: op_branch_promote rejected: isolated member "@executor" cannot pull sealed source from generation "gen-any"/,
     );
 
-    const coder1 = store.getMember('coder-1')!;
+    const coder1 = store.getMember('executor')!;
     await writeFile(
       coder1.worktreePath,
       'op_kernel/vector_add.cpp',
@@ -598,8 +598,8 @@ describe('forgekernel-blackbox isolation remains strict', () => {
     store.recordCandidate(
       {
         candidateId: 'cand-bb-a',
-        agentId: 'coder-1',
-        branchId: coder1.branchId ?? 'mesh/whitebox-blackbox-guard/coder-1',
+        agentId: 'executor',
+        branchId: coder1.branchId ?? 'mesh/whitebox-blackbox-guard/executor',
         specVersion: 1,
         kernelLanguage: 'ascendc',
         buildOk: true,
@@ -625,7 +625,7 @@ describe('forgekernel-blackbox isolation remains strict', () => {
       },
       { emitEvent: false },
     );
-    const diff = (await mesh.invokeTool('coder-1', 'op_candidate_diff', {
+    const diff = (await mesh.invokeTool('executor', 'op_candidate_diff', {
       candidateA: 'cand-bb-a',
       candidateB: 'cand-bb-b',
     })) as Record<string, unknown>;

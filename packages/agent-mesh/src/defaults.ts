@@ -70,6 +70,19 @@ export const ROLE_PROFILE_DEFAULTS: Record<MeshRoleProfile, ResolvedMemberCapabi
     canRecordRag: true,
     workspaceWrite: true,
   },
+  leader: {
+    roleProfile: 'leader',
+    workspaceMode: 'inherit',
+    isolationLevel: 'trusted',
+    canSpawn: true,
+    canFreezeSpec: false,
+    canDeliver: false,
+    canInitWorkspace: false,
+    canBuildVerify: true,
+    canSealBaseline: true,
+    canRecordRag: true,
+    workspaceWrite: false,
+  },
   coder: {
     roleProfile: 'coder',
     workspaceMode: 'isolated',
@@ -133,9 +146,11 @@ export type MemberCapabilityInput = Pick<ProjectMember, 'agentId' | 'permissions
 export function inferRoleProfileFromAgentId(agentId: string): MeshRoleProfile {
   if (/^coordinator(?:$|[-_])/.test(agentId)) return 'coordinator';
   if (/^spec(?:$|[-_])/.test(agentId)) return 'spec';
+  if (/^leader(?:$|[-_])/.test(agentId)) return 'leader';
   if (/^verifier(?:$|[-_])/.test(agentId)) return 'verifier';
   if (/^profiler(?:$|[-_])/.test(agentId)) return 'profiler';
   if (/^coder(?:$|[-_])/.test(agentId)) return 'coder';
+  if (/^executor(?:$|[-_])/.test(agentId)) return 'coder';
   return 'custom';
 }
 
@@ -233,12 +248,12 @@ export function buildMemberPermissions(input: {
   return { roleProfile, permissions };
 }
 
-/** Default 4-member roster seeded into every new mesh-mode project. */
+/** Default 5-member roster seeded into every new mesh-mode project. */
 export const DEFAULT_MESH_MEMBERS: readonly DefaultMeshMemberSpec[] = [
   {
     agentId: 'coordinator',
     displayName: '总控',
-    roleSummary: '总控与汇报：拆解目标、协调成员分工、汇总进展并向用户汇报',
+    roleSummary: '总控与汇报：对接用户、拆解全局目标、协调规格/优化/验收节奏并汇总进展',
     roleProfile: 'coordinator',
     workspaceMode: 'inherit',
     permissions: { canSpawn: true, canFreezeSpec: true, canDeliver: true },
@@ -252,9 +267,18 @@ export const DEFAULT_MESH_MEMBERS: readonly DefaultMeshMemberSpec[] = [
     permissions: { canSpawn: false, canFreezeSpec: true, canDeliver: false },
   },
   {
-    agentId: 'coder-1',
-    displayName: '算子实现',
-    roleSummary: '算子实现与性能优化：在独立 worktree 中实现并优化 Ascend C / TileLang 算子',
+    agentId: 'leader',
+    displayName: '优化主控',
+    roleSummary:
+      '优化主控：核算 MFU/MBU Roofline 上限、解读 msprof 与停滞信号、决策 M1 微调与 M0 重构/跨代封存，并向执行算子派发优化指令',
+    roleProfile: 'leader',
+    workspaceMode: 'inherit',
+    permissions: { canSpawn: true, canFreezeSpec: false, canDeliver: false },
+  },
+  {
+    agentId: 'executor',
+    displayName: '算子执行',
+    roleSummary: '算子执行与实现：在独立 worktree 中编写 Ascend C / TileLang 算子并执行构建、验证与性能剖析',
     roleProfile: 'coder',
     workspaceMode: 'isolated',
     permissions: { canSpawn: false, canFreezeSpec: false, canDeliver: false },
@@ -288,7 +312,7 @@ export interface CreateDefaultMeshMembersOptions {
   overrides?: Partial<Record<string, Partial<ProjectMemberInput>>>;
 }
 
-/** Build the default 4 member records ready for `MeshStore.upsertMember`. */
+/** Build the default 5 member records ready for `MeshStore.upsertMember`. */
 export function createDefaultMeshMembers(
   options: CreateDefaultMeshMembersOptions,
 ): ProjectMemberInput[] {

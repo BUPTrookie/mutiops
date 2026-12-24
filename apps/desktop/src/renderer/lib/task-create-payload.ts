@@ -9,12 +9,14 @@ import type { RoleFormValue } from './task-form-defaults';
 export type TaskRoleKey =
   | 'coordinator'
   | 'stage1_design'
+  | 'stage2_leader'
   | 'stage2_subagent'
   | 'stage3_verify';
 
 export const MESH_ROLE_KEYS: readonly TaskRoleKey[] = [
   'coordinator',
   'stage1_design',
+  'stage2_leader',
   'stage2_subagent',
   'stage3_verify',
 ];

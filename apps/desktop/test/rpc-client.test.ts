@@ -276,13 +276,14 @@ describe('@multiops/desktop MultiOpsRpcClient pure mesh E2E', () => {
     expect(initialSnapshot.templateId).toBe('standard-operator');
     expect(initialSnapshot.routerState.paused).toBe(false);
     expect(initialSnapshot.members.map((member) => member.agentId).sort()).toEqual([
-      'coder-1',
       'coordinator',
+      'executor',
+      'leader',
       'spec',
       'verifier',
     ]);
     const initialRoster = await client.meshRoster(taskId);
-    expect(initialRoster.members).toHaveLength(4);
+    expect(initialRoster.members).toHaveLength(5);
 
     const posted = await client.meshPost({
       projectId: taskId,

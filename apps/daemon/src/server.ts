@@ -687,6 +687,7 @@ function createDaemonHwProbeRunner(params: {
 
 function meshMemberRole(agentId: string): AgentRole {
   if (agentId === 'coordinator') return 'coordinator';
+  if (agentId === 'leader' || agentId.startsWith('leader-')) return 'stage2_leader';
   if (agentId === 'spec' || agentId.startsWith('spec-')) return 'stage1_design';
   if (agentId.startsWith('verifier')) return 'stage3_verify';
   return 'stage2_subagent';
@@ -1013,9 +1014,14 @@ export class MultiOpsDaemonServer {
             !binding ||
             member.harnessPresetId === binding.presetId ||
             (!binding.presetId && Boolean(binding.customProfile));
-          const isDefaultMember = ['coordinator', 'spec', 'coder-1', 'verifier'].includes(
-            member.agentId,
-          );
+          const isDefaultMember = [
+            'coordinator',
+            'spec',
+            'leader',
+            'executor',
+            'coder-1',
+            'verifier',
+          ].includes(member.agentId);
           if (binding && isDefaultMember && matchesModel && matchesEffort && matchesPreset) {
             return dynamic.resolveForTaskRole(meta, role);
           }
@@ -1945,7 +1951,12 @@ export class MultiOpsDaemonServer {
             // Ignore sessions that cannot transition.
           }
         }
-        await fs.rm(layout.taskDir, { recursive: true, force: true });
+        await fs.rm(layout.taskDir, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 100,
+        });
         return { taskId: p.taskId, deleted: true };
       }
 

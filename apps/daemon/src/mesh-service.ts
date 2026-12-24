@@ -58,8 +58,17 @@ export interface DaemonMeshServiceOptions {
 
 function roleForAgent(agentId: string): string {
   if (agentId === 'coordinator') return 'coordinator';
+  if (agentId === 'leader' || agentId.startsWith('leader-')) return 'stage2_leader';
   if (agentId === 'spec' || agentId.startsWith('spec-')) return 'stage1_design';
   if (agentId.startsWith('verifier')) return 'stage3_verify';
+  if (
+    agentId === 'executor' ||
+    agentId.startsWith('executor-') ||
+    agentId.startsWith('coder-') ||
+    agentId === 'coder'
+  ) {
+    return 'stage2_subagent';
+  }
   return 'stage2_subagent';
 }
 
@@ -276,7 +285,9 @@ export class DaemonMeshService {
       const roleOfAgent: Record<string, string> = {
         coordinator: 'coordinator',
         spec: 'stage1_design',
-        'coder-1': 'stage2_subagent',
+        leader: 'stage2_leader',
+        executor: 'stage2_subagent',
+        coder: 'stage2_subagent',
         verifier: 'stage3_verify',
       };
       const presetFor = (role: string): string | undefined => bindingFor(role)?.presetId;
@@ -328,7 +339,9 @@ export class DaemonMeshService {
           presetByAgent: {
             coordinator: presetFor('coordinator') ?? defaultHarnessPresetId,
             spec: presetFor('stage1_design') ?? defaultHarnessPresetId,
-            'coder-1': presetFor('stage2_subagent') ?? defaultHarnessPresetId,
+            leader: presetFor('stage2_leader') ?? defaultHarnessPresetId,
+            executor: presetFor('stage2_subagent') ?? defaultHarnessPresetId,
+            coder: presetFor('stage2_subagent') ?? defaultHarnessPresetId,
             verifier: presetFor('stage3_verify') ?? defaultHarnessPresetId,
           },
           modelByAgent: mapByAgent((binding) => binding?.model),

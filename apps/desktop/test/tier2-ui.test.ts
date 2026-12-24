@@ -212,7 +212,7 @@ describe('@multiops/desktop pure Agent Mesh App layout', () => {
 });
 
 describe('@multiops/desktop simplified CreateTaskModal', () => {
-  it('contains only pure Mesh task fields: operator, workspace picker, team template, kernel language and 4 members', async () => {
+  it('contains only pure Mesh task fields: operator, workspace picker, team template, kernel language and 5 members', async () => {
     const source = await readRenderer('components/CreateTaskModal.tsx');
 
     for (const token of [
@@ -238,13 +238,16 @@ describe('@multiops/desktop simplified CreateTaskModal', () => {
       'ForgeKernel 黑盒（禁读上一代源码 + 二进制/反汇编对齐）',
       "meshTemplate === 'forgekernel-blackbox'",
       "meshTemplate === 'forgekernel-whitebox'",
-      'Agent Mesh 会创建 @coordinator / @spec / @coder-1 / @verifier 四个常驻成员',
-      '4 成员默认编队与 Harness 配置',
+      'Agent Mesh 会创建 coordinator / spec / leader / executor / verifier 五个常驻成员',
+      '5 成员默认编队与 Harness 配置',
       'MESH_ROLE_KEYS',
-      '@coordinator · 总控',
-      '@spec · 规格',
-      '@coder-1 · 算子实现',
-      '@verifier · 验收审计',
+      'coordinator · 总控',
+      'spec · 规格设计',
+      'leader · 优化主控',
+      'executor · 算子执行',
+      'verifier · 验收审计',
+      'stage2_leader',
+      'stage2_subagent',
       '探测本机 CLI 与模型中…',
       '重新检测',
       'harness.displayName',
@@ -267,7 +270,6 @@ describe('@multiops/desktop simplified CreateTaskModal', () => {
       'executionMode',
       'stage2StrategyId',
       'stageSkills',
-      'stage2_leader',
       '5 角色异构',
       '双循环多分支（Dual-Loop）',
       'ForgeKernel（M0 架构优先）',
@@ -299,7 +301,7 @@ describe('@multiops/desktop simplified CreateTaskModal', () => {
     expect(source).toContain('forgekernel-whitebox');
     expect(source).not.toContain('executionMode');
     expect(source).not.toContain('stage2StrategyId');
-    expect(source).not.toContain('stage2_leader');
+    expect(source).toContain('stage2_leader');
     expect(source).not.toContain('budgetLimit');
     expect(source).not.toContain('enableStageSkills');
   });
@@ -324,11 +326,59 @@ describe('@multiops/desktop pure task sidebar and workspace drawer', () => {
       'member.workspaceMode',
       'sidebar-mesh',
       'mesh-member-badge',
+      'Trash2',
+      'onDeleteTask',
+      'task-row-delete',
+      'stopPropagation',
+      'window.confirm',
+      '删除任务',
+      'mesh-member-id',
     ]) {
       expect(sidebar, token).toContain(token);
     }
     for (const legacy of ['formatStrategyShort', 'stage2StrategyId', 'task.executionMode', 'workflow']) {
       expect(sidebar, legacy).not.toContain(legacy);
+    }
+  });
+
+  it('wires hover task deletion confirmation and selection refresh through TaskSidebar and App', async () => {
+    const sidebar = await readRenderer('components/TaskSidebar.tsx');
+    for (const token of [
+      "import { Pause, Play, Plus, Trash2 } from 'lucide-react'",
+      'onDeleteTask?: (taskId: string) => Promise<void> | void',
+      'className="task-row-delete"',
+      'aria-label={`删除任务 ${task.operatorName}`}',
+      'window.confirm(',
+      '该操作不可恢复',
+      'event.stopPropagation();',
+      'onDeleteTask(task.taskId)',
+      '<Trash2 size={12} />',
+    ]) {
+      expect(sidebar, token).toContain(token);
+    }
+    const app = await readRenderer('App.tsx');
+    for (const token of [
+      'handleDeleteTask',
+      'remaining = tasks.filter((task) => task.taskId !== taskId)',
+      'deletedSelected = selectedTaskIdRef.current === taskId',
+      "withBusy('task:delete', () => client.deleteTask(taskId))",
+      'await refreshGlobalState();',
+      'setSelectedTask(null);',
+      'setSelectedTaskId(remaining[0]?.taskId);',
+      'onDeleteTask={handleDeleteTask}',
+    ]) {
+      expect(app, token).toContain(token);
+    }
+    const styles = await readRenderer('styles.css');
+    for (const token of [
+      '.task-row-delete',
+      '.task-row:hover .task-row-delete',
+      '.task-row.selected .task-row-delete',
+      '.task-row:focus-within .task-row-delete',
+      'opacity: 0;',
+      'color: var(--accent-rose);',
+    ]) {
+      expect(styles, token).toContain(token);
     }
   });
 
@@ -438,9 +488,12 @@ describe('@multiops/desktop Agent Mesh workbench, spawn modal and protocol wirin
       '实时执行流',
       '停止成员',
       'groupMeshTranscriptsByAgent',
-      "const QUICK_MENTIONS = ['coordinator', 'spec', 'coder-1', 'verifier', 'all']",
-      '@coordinator',
-      '@all',
+      "const QUICK_MENTIONS = ['coordinator', 'spec', 'leader', 'executor', 'verifier', 'all']",
+      'const insertMention = (mention: string) => {',
+      'return `${prefix}@${mention} `;',
+      'mesh-member-id-big',
+      'leader: \'优化主控\'',
+      'mesh-mention-chip',
       'Esc 暂停',
       'event.defaultPrevented',
       'mesh-ref-badge',
@@ -724,6 +777,25 @@ describe('@multiops/desktop responsive layout and removed legacy files', () => {
       '.mesh-fuse-banner',
       '.mesh-member-config-strip',
       '.mesh-template-badge.whitebox',
+    ]) {
+      expect(css, token).toContain(token);
+    }
+  });
+
+  it('uses modern CJK-friendly sans and mono typography with readable defaults', async () => {
+    const css = await readRenderer('styles.css');
+    for (const token of [
+      "--font-sans: 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Segoe UI Variable Text', 'Microsoft YaHei UI', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;",
+      "--font-mono: 'Cascadia Code', 'JetBrains Mono', 'Sarasa Mono SC', 'Fira Code', Consolas, monospace;",
+      'font-size: 13.5px;',
+      'line-height: 1.6;',
+      'font-variant-numeric: tabular-nums;',
+      'text-rendering: optimizeLegibility;',
+      '-webkit-font-smoothing: antialiased;',
+      '-moz-osx-font-smoothing: grayscale;',
+      '.mesh-member-id {',
+      '.mesh-member-id-big {',
+      'font-weight: 600;',
     ]) {
       expect(css, token).toContain(token);
     }

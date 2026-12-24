@@ -263,6 +263,65 @@ describe('mesh store: messages, mentions, deliveries', () => {
     ).toThrow(MeshValidationError);
   });
 
+  it('auto-wakes coordinator for unmentioned user board messages while keeping explicit mentions precise', async () => {
+    const layout = await createLayout();
+    const store = openStore(layout);
+    seedRoster(store);
+
+    const unmentioned = store.postMessage({
+      fromAgentId: 'user',
+      channel: 'board',
+      body: '请开始优化 RmsNorm 算子',
+    });
+    expect(unmentioned.message.mentions).toEqual([]);
+    expect(unmentioned.message.toAgentIds).toEqual(['coordinator']);
+    expect(unmentioned.deliveries.map((delivery) => delivery.agentId)).toEqual(['coordinator']);
+    expect(unmentioned.deliveries[0]?.status).toBe('pending');
+    expect(store.getMember('coordinator')?.unreadCount).toBe(1);
+
+    const explicit = store.postMessage({
+      fromAgentId: 'user',
+      channel: 'board',
+      body: '@spec 只补充规格约束',
+    });
+    expect(explicit.message.mentions).toEqual(['spec']);
+    expect(explicit.message.toAgentIds).toEqual(['spec']);
+    expect(explicit.deliveries.map((delivery) => delivery.agentId)).toEqual(['spec']);
+    expect(store.getMember('coordinator')?.unreadCount).toBe(1);
+    expect(store.getMember('spec')?.unreadCount).toBe(1);
+
+    const broadcast = store.postMessage({
+      fromAgentId: 'user',
+      channel: 'board',
+      body: '@all 全员同步进展',
+    });
+    expect(broadcast.message.toAgentIds).toEqual([
+      'coordinator',
+      'spec',
+      'coder-1',
+      'verifier',
+    ]);
+    expect(store.getMember('coordinator')?.unreadCount).toBe(2);
+
+    const agentSilent = store.postMessage({
+      fromAgentId: 'spec',
+      channel: 'board',
+      body: '群内记录同步，无任何提及',
+    });
+    expect(agentSilent.message.mentions).toEqual([]);
+    expect(agentSilent.message.toAgentIds).toEqual([]);
+    expect(agentSilent.deliveries).toEqual([]);
+
+    store.updateMemberState('coordinator', 'stopped');
+    const afterStop = store.postMessage({
+      fromAgentId: 'user',
+      channel: 'board',
+      body: '暂停后仍无提及',
+    });
+    expect(afterStop.message.toAgentIds).toEqual([]);
+    expect(afterStop.deliveries).toEqual([]);
+  });
+
   it('increments hop count and threads replies', async () => {
     const layout = await createLayout();
     const store = openStore(layout);

@@ -53,7 +53,7 @@ interface RoleProfileOption {
 const ROLE_PROFILE_OPTIONS: RoleProfileOption[] = [
   {
     id: 'coder',
-    label: 'coder · 算子实现',
+    label: 'coder · 算子执行',
     workspaceMode: 'isolated',
     permissions: {
       canSpawn: false,
@@ -65,6 +65,22 @@ const ROLE_PROFILE_OPTIONS: RoleProfileOption[] = [
       canRecordRag: true,
       workspaceWrite: true,
       isolationLevel: 'blackbox',
+    },
+  },
+  {
+    id: 'leader',
+    label: 'leader · 优化主控',
+    workspaceMode: 'inherit',
+    permissions: {
+      canSpawn: true,
+      canFreezeSpec: false,
+      canDeliver: false,
+      canInitWorkspace: false,
+      canBuildVerify: true,
+      canSealBaseline: true,
+      canRecordRag: true,
+      workspaceWrite: false,
+      isolationLevel: 'trusted',
     },
   },
   {

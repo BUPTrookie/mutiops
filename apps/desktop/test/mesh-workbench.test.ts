@@ -637,6 +637,7 @@ describe('@multiops/desktop buildTaskCreateParams pure mesh payload', () => {
     roleConfig: {
       coordinator: role,
       stage1_design: role,
+      stage2_leader: { presetId: 'claude-code', model: 'opus-4.5', reasoningEffort: 'high' },
       stage2_subagent: { presetId: 'codex-exec', model: 'gpt-5-mini', reasoningEffort: 'high' },
       stage3_verify: { presetId: 'qoder', model: 'qwen3-coder-plus', reasoningEffort: '' },
     },
@@ -647,7 +648,7 @@ describe('@multiops/desktop buildTaskCreateParams pure mesh payload', () => {
     ],
   };
 
-  it('builds a pure mesh task.create payload with template, language, workspace and only the 4 mesh role bindings', () => {
+  it('builds a pure mesh task.create payload with template, language, workspace and only the 5 mesh role bindings', () => {
     const params = buildTaskCreateParams({
       ...baseInput,
       meshTemplate: 'standard-operator',
@@ -665,6 +666,7 @@ describe('@multiops/desktop buildTaskCreateParams pure mesh payload', () => {
     expect(params.roleBindings.map((binding) => binding.role)).toEqual([
       'coordinator',
       'stage1_design',
+      'stage2_leader',
       'stage2_subagent',
       'stage3_verify',
     ]);
@@ -691,7 +693,13 @@ describe('@multiops/desktop buildTaskCreateParams pure mesh payload', () => {
       protocolDriver: 'acp',
       model: 'qwen3-coder-plus',
     });
-    expect(params.roleBindings.find((binding) => binding.role === 'stage2_leader')).toBeUndefined();
+    expect(params.roleBindings.find((binding) => binding.role === 'stage2_leader')).toMatchObject({
+      instanceId: 'stage2_leader-claude-code',
+      presetId: 'claude-code',
+      protocolDriver: 'stream-json',
+      model: 'opus-4.5',
+      reasoningEffort: 'high',
+    });
   });
 
   it('passes referenceMode through strategyOptions only for ForgeKernel templates', () => {
@@ -726,6 +734,7 @@ describe('@multiops/desktop buildTaskCreateParams pure mesh payload', () => {
       roleConfig: {
         coordinator: { presetId: 'claude-code', model: '   ', reasoningEffort: '  ' },
         stage1_design: { presetId: 'claude-code', model: '', reasoningEffort: '' },
+        stage2_leader: { presetId: 'claude-code', model: '   ', reasoningEffort: '  ' },
         stage2_subagent: { presetId: 'codex-exec', model: ' gpt-5 ', reasoningEffort: ' high ' },
         stage3_verify: {
           presetId: 'unknown-preset',

@@ -471,8 +471,9 @@ describe('mesh daemon: MCP toolset mounting', () => {
     };
     expect(rosterResult.isError).toBe(false);
     expect(rosterResult.structuredContent?.members.map((member) => member.agentId).sort()).toEqual([
-      'coder-1',
       'coordinator',
+      'executor',
+      'leader',
       'spec',
       'verifier',
     ]);
@@ -505,7 +506,13 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
     expect(snapshot.messages).toEqual([]);
     expect(snapshot.nextSeq).toBe(1);
     const membersById = new Map(snapshot.members.map((member) => [member.agentId, member]));
-    expect([...membersById.keys()].sort()).toEqual(['coder-1', 'coordinator', 'spec', 'verifier']);
+    expect([...membersById.keys()].sort()).toEqual([
+      'coordinator',
+      'executor',
+      'leader',
+      'spec',
+      'verifier',
+    ]);
     expect(membersById.get('coordinator')).toMatchObject({
       displayName: '总控',
       state: 'waiting',
@@ -518,12 +525,31 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
       harnessPresetId: 'claude-code',
       permissions: { canSpawn: false, canFreezeSpec: true, canDeliver: false },
     });
-    expect(membersById.get('coder-1')).toMatchObject({
+    expect(membersById.get('leader')).toMatchObject({
+      displayName: '优化主控',
+      roleProfile: 'leader',
+      harnessPresetId: 'direct-llm-api',
+      workspaceMode: 'inherit',
+      worktreePath: layout.taskDir,
+      permissions: {
+        canSpawn: true,
+        canFreezeSpec: false,
+        canDeliver: false,
+        canInitWorkspace: false,
+        canBuildVerify: true,
+        canSealBaseline: true,
+        canRecordRag: true,
+        workspaceWrite: false,
+        isolationLevel: 'trusted',
+      },
+    });
+    expect(membersById.get('executor')).toMatchObject({
+      displayName: '算子执行',
       harnessPresetId: 'qoder',
       roleProfile: 'coder',
       workspaceMode: 'isolated',
-      branchId: 'mesh/mesh-default/coder-1',
-      worktreePath: path.join(layout.taskDir, '.multiops-mesh', 'worktrees', 'coder-1'),
+      branchId: 'mesh/mesh-default/executor',
+      worktreePath: path.join(layout.taskDir, '.multiops-mesh', 'worktrees', 'executor'),
       permissions: {
         canSpawn: false,
         canFreezeSpec: false,
@@ -554,15 +580,16 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
     );
     expect(roster.projectId).toBe('mesh-default');
     expect(roster.members.map((member) => member.agentId).sort()).toEqual([
-      'coder-1',
       'coordinator',
+      'executor',
+      'leader',
       'spec',
       'verifier',
     ]);
 
     await waitFor(
       () =>
-        meshEvents(client, 'mesh-default').filter((event) => event.kind === 'member.added').length >= 4,
+        meshEvents(client, 'mesh-default').filter((event) => event.kind === 'member.added').length >= 5,
     );
     expect(
       meshEvents(client, 'mesh-default')
@@ -571,7 +598,7 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
         )
         .map((event) => event.member.agentId)
         .sort(),
-    ).toEqual(['coder-1', 'coordinator', 'spec', 'verifier']);
+    ).toEqual(['coordinator', 'executor', 'leader', 'spec', 'verifier']);
 
     const posted = await client.call<{ message: MeshMessage; deliveries: MeshDelivery[] }>(
       RPC_METHODS.MESH_POST,
@@ -673,8 +700,9 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
       projectId: 'forced-mesh',
     });
     expect(forcedRoster.members.map((member) => member.agentId).sort()).toEqual([
-      'coder-1',
       'coordinator',
+      'executor',
+      'leader',
       'spec',
       'verifier',
     ]);
@@ -747,14 +775,14 @@ describe('mesh daemon: spawn/stop permissions', () => {
     expect(mesh.getMember('coder-2')).toMatchObject({ state: 'waiting', unreadCount: 0 });
     expect(mesh.store.listDeliveriesForMember('coder-2').map((d) => d.status)).toEqual(['acked']);
 
-    // coder-1 lacks canSpawn -> FORBIDDEN.
+    // executor lacks canSpawn -> FORBIDDEN.
     const forbiddenSpawn = await expectRpcError(
       client.call(RPC_METHODS.MESH_MEMBER_SPAWN, {
         projectId: 'mesh-spawn',
         agentId: 'coder-3',
         roleSummary: '越权招募',
         brief: '不应成功',
-        actorAgentId: 'coder-1',
+        actorAgentId: 'executor',
       }),
       {
         code: JSON_RPC_ERROR_CODES.FORBIDDEN,
@@ -782,7 +810,7 @@ describe('mesh daemon: spawn/stop permissions', () => {
         projectId: 'mesh-spawn',
         agentId: 'coder-2',
         reason: '越权停止',
-        actorAgentId: 'coder-1',
+        actorAgentId: 'executor',
       }),
       {
         code: JSON_RPC_ERROR_CODES.FORBIDDEN,
@@ -826,7 +854,7 @@ describe('mesh daemon: pause and resume', () => {
     const gate = deferred();
     const fixture = await setupDaemon({
       handler: async (_envelope, context) => {
-        if (context.agentId === 'coder-1' && context.agentCallIndex === 1) {
+        if (context.agentId === 'executor' && context.agentCallIndex === 1) {
           await gate.promise;
         }
         return {
@@ -843,15 +871,15 @@ describe('mesh daemon: pause and resume', () => {
     const posted = await client.call<{ message: MeshMessage }>(RPC_METHODS.MESH_POST, {
       projectId: 'mesh-pause',
       channel: 'direct',
-      to: ['coder-1'],
-      body: '@coder-1 开始长任务',
+      to: ['executor'],
+      body: '@executor 开始长任务',
     });
     expect(posted.message.channel).toBe('direct');
-    expect(posted.message.toAgentIds).toEqual(['coder-1']);
+    expect(posted.message.toAgentIds).toEqual(['executor']);
 
-    await waitFor(() => (harness.callsByAgent.get('coder-1') ?? []).length === 1);
-    await waitFor(() => mesh.getMember('coder-1')?.state === 'working');
-    expect(mesh.store.listDeliveriesForMember('coder-1').map((d) => d.status)).toEqual([
+    await waitFor(() => (harness.callsByAgent.get('executor') ?? []).length === 1);
+    await waitFor(() => mesh.getMember('executor')?.state === 'working');
+    expect(mesh.store.listDeliveriesForMember('executor').map((d) => d.status)).toEqual([
       'delivered',
     ]);
 
@@ -865,11 +893,11 @@ describe('mesh daemon: pause and resume', () => {
       maxConcurrentAgents: 4,
       maxAutoHops: 16,
     });
-    expect(mesh.getMember('coder-1')).toMatchObject({ state: 'paused', unreadCount: 1 });
-    expect(mesh.store.listDeliveriesForMember('coder-1').map((d) => d.status)).toEqual([
+    expect(mesh.getMember('executor')).toMatchObject({ state: 'paused', unreadCount: 1 });
+    expect(mesh.store.listDeliveriesForMember('executor').map((d) => d.status)).toEqual([
       'delivered',
     ]);
-    expect((harness.callsByAgent.get('coder-1') ?? []).length).toBe(1);
+    expect((harness.callsByAgent.get('executor') ?? []).length).toBe(1);
 
     const pausedEvents = mesh.store.listEvents(0, 500);
     expect(
@@ -881,7 +909,7 @@ describe('mesh daemon: pause and resume', () => {
       pausedEvents.some(
         (event) =>
           event.kind === 'router.wakeup_completed' &&
-          event.agentId === 'coder-1' &&
+          event.agentId === 'executor' &&
           event.outcome === 'aborted',
       ),
     ).toBe(true);
@@ -890,19 +918,19 @@ describe('mesh daemon: pause and resume', () => {
     await client.call(RPC_METHODS.MESH_POST, {
       projectId: 'mesh-pause',
       channel: 'board',
-      body: '@coder-1 恢复前补充要求',
+      body: '@executor 恢复前补充要求',
     });
     await sleep(30);
-    expect((harness.callsByAgent.get('coder-1') ?? []).length).toBe(1);
-    expect(mesh.getMember('coder-1')).toMatchObject({ state: 'paused', unreadCount: 2 });
-    expect(mesh.store.listDeliveriesForMember('coder-1').map((d) => d.status)).toEqual([
+    expect((harness.callsByAgent.get('executor') ?? []).length).toBe(1);
+    expect(mesh.getMember('executor')).toMatchObject({ state: 'paused', unreadCount: 2 });
+    expect(mesh.store.listDeliveriesForMember('executor').map((d) => d.status)).toEqual([
       'delivered',
       'pending',
     ]);
 
     gate.resolve();
     await sleep(20);
-    expect((harness.callsByAgent.get('coder-1') ?? []).length).toBe(1);
+    expect((harness.callsByAgent.get('executor') ?? []).length).toBe(1);
 
     const resumed = await client.call<{ routerState: MeshRouterConfig }>(
       RPC_METHODS.MESH_RESUME,
@@ -912,17 +940,17 @@ describe('mesh daemon: pause and resume', () => {
     await mesh.waitForIdle(15_000);
     await sleep(20);
 
-    const coderCalls = harness.callsByAgent.get('coder-1') ?? [];
+    const coderCalls = harness.callsByAgent.get('executor') ?? [];
     expect(coderCalls).toHaveLength(2);
     expect(coderCalls[1]?.perTurnPrompt).toContain('开始长任务');
     expect(coderCalls[1]?.perTurnPrompt).toContain('恢复前补充要求');
     expect(coderCalls[1]?.resumeSessionId).toBeUndefined();
-    expect(mesh.getMember('coder-1')).toMatchObject({
+    expect(mesh.getMember('executor')).toMatchObject({
       state: 'waiting',
       unreadCount: 0,
-      providerSessionId: 'sess-coder-1-2',
+      providerSessionId: 'sess-executor-2',
     });
-    expect(mesh.store.listDeliveriesForMember('coder-1').map((d) => d.status)).toEqual([
+    expect(mesh.store.listDeliveriesForMember('executor').map((d) => d.status)).toEqual([
       'acked',
       'acked',
     ]);
@@ -954,7 +982,7 @@ describe('mesh daemon: /team-api HTTP endpoint', () => {
     const mesh = await server.meshService.getMesh('mesh-http-api');
     const coordinatorToken = mesh.getMemberToken('coordinator');
     const specToken = mesh.getMemberToken('spec');
-    const coder1Token = mesh.getMemberToken('coder-1');
+    const coder1Token = mesh.getMemberToken('executor');
 
     const missingAuth = await callTeamApi(address, 'mesh-http-api', {
       body: { action: 'roster' },
@@ -1037,7 +1065,7 @@ describe('mesh daemon: /team-api HTTP endpoint', () => {
       (roster.json.result as { members: Array<{ agentId: string }> }).members
         .map((member) => member.agentId)
         .sort(),
-    ).toEqual(['coder-1', 'coordinator', 'spec', 'verifier']);
+    ).toEqual(['coordinator', 'executor', 'leader', 'spec', 'verifier']);
 
     const status = await callTeamApi(address, 'mesh-http-api', {
       token: coordinatorToken,
@@ -1097,7 +1125,7 @@ describe('mesh daemon: /team-api HTTP endpoint', () => {
     });
     expect(forbiddenSpawn.status).toBe(403);
     expect(String(forbiddenSpawn.json.error)).toContain(
-      'FORBIDDEN: member "@coder-1" lacks canSpawn permission',
+      'FORBIDDEN: member "@executor" lacks canSpawn permission',
     );
 
     const askHuman = await callTeamApi(address, 'mesh-http-api', {
@@ -1115,11 +1143,11 @@ describe('mesh daemon: /team-api HTTP endpoint', () => {
 
     const stop = await callTeamApi(address, 'mesh-http-api', {
       token: coordinatorToken,
-      body: { action: 'stop', agentId: 'coder-1', reason: '完成' },
+      body: { action: 'stop', agentId: 'executor', reason: '完成' },
     });
     expect(stop.status).toBe(200);
     expect((stop.json.result as { member: ProjectMember }).member).toMatchObject({
-      agentId: 'coder-1',
+      agentId: 'executor',
       state: 'stopped',
       statusLine: '完成',
     });
@@ -1196,6 +1224,13 @@ describe('mesh daemon: template inheritance and role model bindings', () => {
         reasoningEffort: 'medium',
       },
       {
+        role: 'stage2_leader',
+        instanceId: 'mesh-inherit-leader',
+        presetId: 'direct-llm-api',
+        model: 'model-leader',
+        reasoningEffort: 'high',
+      },
+      {
         role: 'stage2_subagent',
         instanceId: 'mesh-inherit-coder',
         presetId: 'qoder',
@@ -1235,7 +1270,12 @@ describe('mesh daemon: template inheritance and role model bindings', () => {
       model: 'model-spec',
       reasoningEffort: 'medium',
     });
-    expect(members.get('coder-1')).toMatchObject({
+    expect(members.get('leader')).toMatchObject({
+      harnessPresetId: 'direct-llm-api',
+      model: 'model-leader',
+      reasoningEffort: 'high',
+    });
+    expect(members.get('executor')).toMatchObject({
       harnessPresetId: 'qoder',
       model: 'model-coder',
       reasoningEffort: 'low',
@@ -1248,7 +1288,7 @@ describe('mesh daemon: template inheritance and role model bindings', () => {
 
     const frozenDir = path.resolve(layout.frozenDir);
     const sealedDir = path.resolve(path.join(layout.stage2Dir, 'sealed'));
-    for (const agentId of ['coordinator', 'spec', 'coder-1', 'verifier']) {
+    for (const agentId of ['coordinator', 'spec', 'leader', 'executor', 'verifier']) {
       const member = members.get(agentId)!;
       expect(member.permissions.deniedReadPaths).toEqual(
         expect.arrayContaining([frozenDir, sealedDir]),
@@ -1262,17 +1302,17 @@ describe('mesh daemon: template inheritance and role model bindings', () => {
       );
     }
     const mesh = await server.meshService.getMesh('mesh-inherit');
-    const coderGet = (await mesh.invokeTool('coder-1', 'op_spec_get', {})) as Record<
+    const coderGet = (await mesh.invokeTool('executor', 'op_spec_get', {})) as Record<
       string,
       unknown
     >;
     expect(coderGet).toMatchObject({ available: false });
 
     expect(
-      mesh.getTeamToolset('coder-1').tools.map((tool) => tool.name),
+      mesh.getTeamToolset('executor').tools.map((tool) => tool.name),
     ).toContain('op_sealed_source_read');
-    await expect(mesh.invokeTool('coder-1', 'op_sealed_source_read', {})).rejects.toThrow(
-      /FORBIDDEN: op_sealed_source_read rejected: isolated member "@coder-1" cannot read previous-generation sealed source/,
+    await expect(mesh.invokeTool('executor', 'op_sealed_source_read', {})).rejects.toThrow(
+      /FORBIDDEN: op_sealed_source_read rejected: isolated member "@executor" cannot read previous-generation sealed source/,
     );
   });
 
@@ -1293,7 +1333,7 @@ describe('mesh daemon: template inheritance and role model bindings', () => {
     const members = new Map(snapshot.members.map((member) => [member.agentId, member]));
     const frozenDir = path.resolve(layout.frozenDir);
     const sealedDir = path.resolve(path.join(layout.stage2Dir, 'sealed'));
-    for (const agentId of ['coordinator', 'spec', 'coder-1', 'verifier']) {
+    for (const agentId of ['coordinator', 'spec', 'leader', 'executor', 'verifier']) {
       const member = members.get(agentId)!;
       expect(member.permissions.deniedReadPaths ?? []).not.toEqual(
         expect.arrayContaining([frozenDir]),
@@ -1302,19 +1342,19 @@ describe('mesh daemon: template inheritance and role model bindings', () => {
         expect.arrayContaining([sealedDir]),
       );
     }
-    const coder = members.get('coder-1')!;
+    const coder = members.get('executor')!;
     expect(coder.permissions.deniedGlobs).toEqual(['**/frozen/golden_reference.py']);
     expect(coder.permissions.deniedGlobs).not.toContain('**/sealed/**');
     expect(members.get('coordinator')!.permissions.deniedGlobs ?? []).toEqual([]);
 
     const mesh = await server.meshService.getMesh('mesh-whitebox');
-    expect(mesh.getTeamToolset('coder-1').tools.map((tool) => tool.name)).toContain(
+    expect(mesh.getTeamToolset('executor').tools.map((tool) => tool.name)).toContain(
       'op_sealed_source_read',
     );
-    await expect(mesh.invokeTool('coder-1', 'op_sealed_source_read', {})).rejects.toThrow(
+    await expect(mesh.invokeTool('executor', 'op_sealed_source_read', {})).rejects.toThrow(
       /op_sealed_source_read rejected: no sealed generation is available yet/,
     );
-    const coderToken = mesh.getMemberToken('coder-1');
+    const coderToken = mesh.getMemberToken('executor');
     const viaHttp = await callTeamApi(address, 'mesh-whitebox', {
       token: coderToken,
       body: { action: 'op_sealed_source_read', listOnly: true },
@@ -1332,7 +1372,7 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
     const mesh = await server.meshService.getMesh('mesh-ops');
     const layout = server.workspaceManager.getLayout('mesh-ops');
     const specToken = mesh.getMemberToken('spec');
-    const coderToken = mesh.getMemberToken('coder-1');
+    const coderToken = mesh.getMemberToken('executor');
     const verifierToken = mesh.getMemberToken('verifier');
 
     const initialSnapshot = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
@@ -1354,7 +1394,7 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
     });
     expect(forbiddenFreeze.status).toBe(403);
     expect(String(forbiddenFreeze.json.error)).toContain(
-      'FORBIDDEN: member "@coder-1" lacks canFreezeSpec permission',
+      'FORBIDDEN: member "@executor" lacks canFreezeSpec permission',
     );
     const forbiddenDeliver = await callTeamApi(address, 'mesh-ops', {
       token: coderToken,
@@ -1362,7 +1402,7 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
     });
     expect(forbiddenDeliver.status).toBe(403);
     expect(String(forbiddenDeliver.json.error)).toContain(
-      'FORBIDDEN: member "@coder-1" lacks canDeliver permission',
+      'FORBIDDEN: member "@executor" lacks canDeliver permission',
     );
 
     const freeze = await callTeamApi(address, 'mesh-ops', {
@@ -1436,7 +1476,7 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
       ok: true,
       verifyOk: true,
       antiCheatClean: true,
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
       specVersion: 1,
     });
 
@@ -1455,14 +1495,14 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
     });
     expect(afterProfile.candidates).toHaveLength(1);
     expect(afterProfile.candidates?.[0]).toMatchObject({
-      candidateId: 'cand-coder-1-v1',
-      agentId: 'coder-1',
+      candidateId: 'cand-executor-v1',
+      agentId: 'executor',
       specVersion: 1,
       verifyOk: true,
       antiCheatClean: true,
     });
     expect(afterProfile.bestCandidate).toMatchObject({
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
       specVersion: 1,
       verifyOk: true,
     });
@@ -1470,13 +1510,13 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
 
     const deliver = await callTeamApi(address, 'mesh-ops', {
       token: verifierToken,
-      body: { action: 'op_deliver', candidateId: 'cand-coder-1-v1' },
+      body: { action: 'op_deliver', candidateId: 'cand-executor-v1' },
     });
     expect(deliver.status).toBe(200);
     expect(deliver.json.result).toMatchObject({
       ok: true,
       delivered: true,
-      candidateId: 'cand-coder-1-v1',
+      candidateId: 'cand-executor-v1',
       operatorName: 'RmsNorm',
       kernelLanguage: 'ascendc',
       specVersion: 1,
@@ -1490,7 +1530,7 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
       meshEvents(client, 'mesh-ops').some(
         (event) =>
           event.kind === 'gate.delivered' &&
-          event.candidateId === 'cand-coder-1-v1' &&
+          event.candidateId === 'cand-executor-v1' &&
           event.agentId === 'verifier',
       ),
     );
@@ -1516,7 +1556,7 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
       env: {
         MULTIOPS_DAEMON_URL: address.httpUrl,
         MULTIOPS_PROJECT_ID: 'mesh-ops',
-        MULTIOPS_AGENT_ID: 'coder-1',
+        MULTIOPS_AGENT_ID: 'executor',
         MULTIOPS_AGENT_TOKEN: coderToken,
       },
       ...cliCapture.ctx,
@@ -1558,7 +1598,7 @@ describe('mesh daemon: multiops team CLI fallback', () => {
     await createTask(client, 'mesh-cli');
     const mesh = await server.meshService.getMesh('mesh-cli');
     const coordinatorToken = mesh.getMemberToken('coordinator');
-    const coder1Token = mesh.getMemberToken('coder-1');
+    const coder1Token = mesh.getMemberToken('executor');
     const baseEnv: Record<string, string> = {
       MULTIOPS_DAEMON_URL: address.httpUrl,
       MULTIOPS_PROJECT_ID: 'mesh-cli',
@@ -1582,7 +1622,7 @@ describe('mesh daemon: multiops team CLI fallback', () => {
     expect(rosterResult).toMatchObject({ action: 'roster', status: 200, ok: true });
     expect(rosterCapture.text()).toContain('@coordinator');
     expect(rosterCapture.text()).toContain('@spec');
-    expect(rosterCapture.text()).toContain('@coder-1');
+    expect(rosterCapture.text()).toContain('@executor');
     expect(rosterCapture.text()).toContain('@verifier');
 
     const statusCapture = captureStdout();
@@ -1673,7 +1713,7 @@ describe('mesh daemon: multiops team CLI fallback', () => {
 
     const coder1Env: Record<string, string> = {
       ...baseEnv,
-      MULTIOPS_AGENT_ID: 'coder-1',
+      MULTIOPS_AGENT_ID: 'executor',
       MULTIOPS_AGENT_TOKEN: coder1Token,
     };
     await expect(
@@ -1689,7 +1729,7 @@ describe('mesh daemon: multiops team CLI fallback', () => {
         ],
         { env: coder1Env, ...captureStdout().ctx },
       ),
-    ).rejects.toThrow(/FORBIDDEN: member "@coder-1" lacks canSpawn permission/);
+    ).rejects.toThrow(/FORBIDDEN: member "@executor" lacks canSpawn permission/);
 
     await expect(
       runTeamCommand(['roster'], {
@@ -1847,7 +1887,7 @@ describe('mesh daemon: M5 flexibility and dynamic control', () => {
     await createTask(client, 'mesh-flex-control');
     const mesh = await server.meshService.getMesh('mesh-flex-control');
 
-    mesh.store.updateMemberState('coder-1', 'waiting', {
+    mesh.store.updateMemberState('executor', 'waiting', {
       providerSessionId: 'sess-rpc',
       model: 'old-model',
     });
@@ -1855,13 +1895,13 @@ describe('mesh daemon: M5 flexibility and dynamic control', () => {
       RPC_METHODS.MESH_MEMBER_UPDATE,
       {
         projectId: 'mesh-flex-control',
-        agentId: 'coder-1',
+        agentId: 'executor',
         model: 'qwen-max',
         reasoningEffort: 'high',
       },
     );
     expect(updated.member).toMatchObject({
-      agentId: 'coder-1',
+      agentId: 'executor',
       harnessPresetId: 'qoder',
       model: 'qwen-max',
       reasoningEffort: 'high',
@@ -1873,7 +1913,7 @@ describe('mesh daemon: M5 flexibility and dynamic control', () => {
       token: coordinatorToken,
       body: {
         action: 'switch_model',
-        agentId: 'coder-1',
+        agentId: 'executor',
         harnessPresetId: 'qoder-next',
         model: null,
         reasoningEffort: null,
@@ -1887,7 +1927,7 @@ describe('mesh daemon: M5 flexibility and dynamic control', () => {
     expect(switchedMember.reasoningEffort).toBeUndefined();
     expect(switchedMember.providerSessionId).toBeUndefined();
 
-    mesh.store.updateMemberState('coder-1', 'waiting', { providerSessionId: 'sess-cli' });
+    mesh.store.updateMemberState('executor', 'waiting', { providerSessionId: 'sess-cli' });
     let cliOut = '';
     const cliCaptureCtx = {
       stdout: {
@@ -1898,7 +1938,7 @@ describe('mesh daemon: M5 flexibility and dynamic control', () => {
       },
     };
     const cliResult = await runTeamCommand(
-      ['switch-model', '--agent-id', 'coder-1', '--model', 'cli-model'],
+      ['switch-model', '--agent-id', 'executor', '--model', 'cli-model'],
       {
         env: {
           MULTIOPS_DAEMON_URL: address.httpUrl,
@@ -1910,18 +1950,18 @@ describe('mesh daemon: M5 flexibility and dynamic control', () => {
       },
     );
     expect(cliResult.status).toBe(200);
-    expect(cliOut).toContain('已切换 @coder-1');
-    expect(mesh.getMember('coder-1')).toMatchObject({
+    expect(cliOut).toContain('已切换 @executor');
+    expect(mesh.getMember('executor')).toMatchObject({
       harnessPresetId: 'qoder-next',
       model: 'cli-model',
       providerSessionId: 'sess-cli',
     });
 
-    mesh.store.updateMemberState('coder-1', 'working');
+    mesh.store.updateMemberState('executor', 'working');
     const conflict = await expectRpcError(
       client.call(RPC_METHODS.MESH_MEMBER_UPDATE, {
         projectId: 'mesh-flex-control',
-        agentId: 'coder-1',
+        agentId: 'executor',
         model: 'blocked-model',
       }),
       {
@@ -1930,7 +1970,7 @@ describe('mesh daemon: M5 flexibility and dynamic control', () => {
       },
     );
     expect(conflict.message).toContain('is working');
-    mesh.store.updateMemberState('coder-1', 'waiting');
+    mesh.store.updateMemberState('executor', 'waiting');
 
     await client.call<{ member: ProjectMember }>(RPC_METHODS.MESH_MEMBER_SPAWN, {
       projectId: 'mesh-flex-control',

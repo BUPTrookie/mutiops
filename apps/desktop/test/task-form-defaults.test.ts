@@ -4,11 +4,17 @@ import {
   type RoleFormValue,
 } from '../src/renderer/lib/task-form-defaults.js';
 
-type Role = 'stage1_design' | 'stage2_subagent' | 'stage3_verify' | 'coordinator';
+type Role =
+  | 'stage1_design'
+  | 'stage2_leader'
+  | 'stage2_subagent'
+  | 'stage3_verify'
+  | 'coordinator';
 
 const initialRoles: Record<Role, RoleFormValue> = {
   coordinator: { presetId: 'claude-code', model: 'sonnet', reasoningEffort: 'medium' },
   stage1_design: { presetId: 'claude-code', model: 'sonnet', reasoningEffort: 'medium' },
+  stage2_leader: { presetId: 'claude-code', model: 'opus-4.5', reasoningEffort: 'high' },
   stage2_subagent: { presetId: 'qoder', model: 'qwen', reasoningEffort: '' },
   stage3_verify: { presetId: 'workbuddy', model: 'deepseek', reasoningEffort: '' },
 };

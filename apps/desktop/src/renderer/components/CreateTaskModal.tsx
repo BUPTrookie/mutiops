@@ -29,10 +29,11 @@ export interface CreateTaskModalProps {
 }
 
 const MESH_ROLE_LABELS: Record<TaskRoleKey, string> = {
-  coordinator: '@coordinator · 总控',
-  stage1_design: '@spec · 规格',
-  stage2_subagent: '@coder-1 · 算子实现',
-  stage3_verify: '@verifier · 验收审计',
+  coordinator: 'coordinator · 总控',
+  stage1_design: 'spec · 规格设计',
+  stage2_leader: 'leader · 优化主控',
+  stage2_subagent: 'executor · 算子执行',
+  stage3_verify: 'verifier · 验收审计',
 };
 
 const FALLBACK_KERNEL_LANGUAGES: Array<{
@@ -48,6 +49,7 @@ const FALLBACK_KERNEL_LANGUAGES: Array<{
 const DEFAULT_FALLBACK_BINDINGS: Record<TaskRoleKey, RoleFormValue> = {
   coordinator: { presetId: 'claude-code', model: '', reasoningEffort: '' },
   stage1_design: { presetId: 'claude-code', model: '', reasoningEffort: '' },
+  stage2_leader: { presetId: 'direct-llm-api', model: '', reasoningEffort: '' },
   stage2_subagent: { presetId: 'qoder', model: '', reasoningEffort: '' },
   stage3_verify: { presetId: 'workbuddy', model: '', reasoningEffort: '' },
 };
@@ -372,7 +374,7 @@ export function CreateTaskModal({
                 className="text-muted"
                 style={{ fontSize: 11.5, marginTop: 8, lineHeight: 1.5 }}
               >
-                Agent Mesh 会创建 @coordinator / @spec / @coder-1 / @verifier 四个常驻成员，
+                Agent Mesh 会创建 coordinator / spec / leader / executor / verifier 五个常驻成员，
                 通过公共留言板与私信协作，并支持运行中动态添加成员。
               </div>
             </div>
@@ -380,7 +382,7 @@ export function CreateTaskModal({
             <div className="modal-section">
               <div className="modal-section-title role-section-title">
                 <span>
-                  4 成员默认编队与 Harness 配置
+                  5 成员默认编队与 Harness 配置
                   {daemonOffline ? '（未连接后端）' : ''}
                 </span>
                 <button

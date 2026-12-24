@@ -427,6 +427,18 @@ export function App() {
     }
   };
 
+  const handleDeleteTask = async (taskId: string) => {
+    const client = clientRef.current!;
+    const remaining = tasks.filter((task) => task.taskId !== taskId);
+    const deletedSelected = selectedTaskIdRef.current === taskId;
+    await withBusy('task:delete', () => client.deleteTask(taskId));
+    await refreshGlobalState();
+    if (deletedSelected) {
+      setSelectedTask(null);
+      setSelectedTaskId(remaining[0]?.taskId);
+    }
+  };
+
   const handleCreateTask = async (params: TaskCreateParams) => {
     const client = clientRef.current!;
     const created = await withBusy('task:create', () => client.createTask(params));
@@ -811,6 +823,7 @@ export function App() {
             tasks={tasks}
             selectedTaskId={selectedTaskId}
             onSelectTask={setSelectedTaskId}
+            onDeleteTask={handleDeleteTask}
             onOpenCreateModal={openCreateModal}
             meshSelected={selectedTaskIsMesh}
             meshSnapshot={selectedTaskIsMesh ? meshSnapshot : undefined}

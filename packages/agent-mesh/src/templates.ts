@@ -63,11 +63,11 @@ export const FORGEKERNEL_WHITEBOX_BRIEF_SECTION = [
 
 /**
  * Whether `agentId` is an implementation worker subject to template source isolation.
- * Coordinator/spec/verifier (and profiler) are trusted roles; every other member inherits
- * the template's deniedReadPaths / deniedGlobs.
+ * Coordinator/spec/leader/verifier (and profiler) are trusted roles; every other member
+ * inherits the template's deniedReadPaths / deniedGlobs.
  */
 export function legacyIsolatedWorkerAgent(agentId: string): boolean {
-  return !/^(coordinator|spec|verifier|profiler)(?:$|[-_])/.test(agentId);
+  return !/^(coordinator|spec|leader|verifier|profiler)(?:$|[-_])/.test(agentId);
 }
 
 function profileIsBlackbox(profile: MeshRoleProfile): boolean {

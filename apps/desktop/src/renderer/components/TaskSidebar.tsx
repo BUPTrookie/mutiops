@@ -1,4 +1,4 @@
-import { Pause, Play, Plus } from 'lucide-react';
+import { Pause, Play, Plus, Trash2 } from 'lucide-react';
 import type { ProjectMember, ProjectMemberState } from '@multiops/contracts';
 import { formatLatencyUs, TASK_STATE_META } from '../lib/formatters';
 import {
@@ -13,6 +13,7 @@ export interface TaskSidebarProps {
   tasks: TaskSummary[];
   selectedTaskId?: string;
   onSelectTask: (taskId: string) => void;
+  onDeleteTask?: (taskId: string) => Promise<void> | void;
   onOpenCreateModal: () => void;
   meshSelected?: boolean;
   meshSnapshot?: MeshSnapshotResult;
@@ -57,7 +58,7 @@ function MemberRow({
         >
           {MEMBER_STATE_GLYPH[member.state] ?? '○'}
         </span>
-        <span className="mesh-member-id mono">@{member.agentId}</span>
+        <span className="mesh-member-id">{member.agentId}</span>
         {member.unreadCount > 0 && (
           <span className="mesh-unread-badge" title={`${member.unreadCount} 条未读`}>
             {member.unreadCount}
@@ -87,6 +88,7 @@ export function TaskSidebar({
   tasks,
   selectedTaskId,
   onSelectTask,
+  onDeleteTask,
   onOpenCreateModal,
   meshSelected = false,
   meshSnapshot,
@@ -134,24 +136,55 @@ export function TaskSidebar({
               ? formatLatencyUs(task.bestCandidate.metrics.medianLatencyUs)
               : stateMeta.concise;
             return (
-              <button
+              <div
                 key={task.taskId}
-                type="button"
+                role="button"
+                tabIndex={0}
                 className={`task-row ${selected ? 'selected' : ''}`}
                 onClick={() => onSelectTask(task.taskId)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    onSelectTask(task.taskId);
+                  }
+                }}
               >
                 <div className="task-row-top">
                   <span className="task-row-title">{task.operatorName}</span>
-                  <span
-                    className={`task-row-dot tone-${stateMeta.tone} ${task.isActive ? 'live' : ''}`}
-                    title={stateMeta.label}
-                  />
+                  <span className="task-row-actions">
+                    <span
+                      className={`task-row-dot tone-${stateMeta.tone} ${task.isActive ? 'live' : ''}`}
+                      title={stateMeta.label}
+                    />
+                    {onDeleteTask && (
+                      <button
+                        type="button"
+                        className="task-row-delete"
+                        aria-label={`删除任务 ${task.operatorName}`}
+                        title="删除任务"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (
+                            window.confirm(
+                              `确定删除任务「${task.operatorName}」吗？该操作不可恢复。`,
+                            )
+                          ) {
+                            void Promise.resolve(onDeleteTask(task.taskId)).catch(
+                              () => undefined,
+                            );
+                          }
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                  </span>
                 </div>
                 <div className="task-row-sub">
                   <span className="task-mode-badge mesh">Mesh</span>
                   <span className="mono">{secondMetric}</span>
                 </div>
-              </button>
+              </div>
             );
           })
         )}

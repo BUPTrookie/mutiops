@@ -122,6 +122,7 @@ export type ProjectMemberPermissions = z.infer<typeof ProjectMemberPermissionsSc
 export const MeshRoleProfileSchema = z.enum([
   'coordinator',
   'spec',
+  'leader',
   'coder',
   'verifier',
   'profiler',

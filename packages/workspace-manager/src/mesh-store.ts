@@ -1567,6 +1567,13 @@ export class MeshStore {
             addTarget(mention);
           }
         }
+        if (
+          parsed.fromAgentId === 'user' &&
+          mentions.length === 0 &&
+          members.some((member) => member.agentId === 'coordinator' && member.state !== 'stopped')
+        ) {
+          addTarget('coordinator');
+        }
       } else {
         const rawTargets = parsed.to ?? [];
         if (rawTargets.length === 0) {
