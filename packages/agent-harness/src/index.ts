@@ -3,7 +3,6 @@ export * from './process-tree.js';
 export * from './brief-delivery.js';
 export * from './mcp-config.js';
 export * from './session-registry.js';
-export * from './delegation-tool.js';
 export * from './dialects.js';
 export * from './presets.js';
 export * from './discovery.js';

@@ -31,19 +31,6 @@ export {
 } from './task-store.js';
 
 export {
-  CANDIDATE_REF_PREFIX,
-  GitWorkspaceError,
-  Stage2GitWorkspace,
-  type BranchWorkspaceHandle,
-  type CandidateCommitMeta,
-  type CandidateSnapshot,
-  type CandidateTags,
-  type CreateBranchOptions,
-  type InitRepoResult,
-  type UnifiedDiffResult,
-} from './git-branches.js';
-
-export {
   SealedArtifactStore,
   type ReadSealedSourceFilesOptions,
   type SealedGenerationIndex,

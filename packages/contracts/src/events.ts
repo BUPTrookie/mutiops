@@ -1,11 +1,5 @@
 import { z } from 'zod';
-import {
-  CandidateMetricsSchema,
-  PrimaryBottleneckSchema,
-  ProfilingBottleneckSummarySchema,
-  RooflineMetricsSchema,
-} from './metrics.js';
-import { RejectionDiagnosticSchema, RunSummarySchema } from './payloads.js';
+import { CandidateMetricsSchema } from './metrics.js';
 import { BudgetUsageSchema, TaskLifecycleStateSchema } from './states.js';
 
 /**
@@ -96,164 +90,6 @@ export const StandardAgentEventSchema = z.discriminatedUnion('type', [
 ]);
 
 export type StandardAgentEvent = z.infer<typeof StandardAgentEventSchema>;
-
-export const Stage2CoordinatorFeedbackCategorySchema = z.enum([
-  'spec_contract',
-  'test_manifest',
-  'toolchain',
-  'environment',
-  'harness',
-  'verification',
-  'strategy_blocked',
-  'other',
-]);
-
-export type Stage2CoordinatorFeedbackCategory = z.infer<
-  typeof Stage2CoordinatorFeedbackCategorySchema
->;
-
-export const Stage2CoordinatorFeedbackFromRoleSchema = z.enum([
-  'stage2_leader',
-  'stage2_subagent',
-  'stage2_runtime',
-]);
-
-export type Stage2CoordinatorFeedbackFromRole = z.infer<
-  typeof Stage2CoordinatorFeedbackFromRoleSchema
->;
-
-/**
- * Direct escalation channel from any Stage 2 actor to the Coordinator/operator.
- * Emitted both explicitly (strategy actions) and automatically for terminal outcomes.
- */
-export const Stage2CoordinatorFeedbackEventSchema = z.object({
-  kind: z.literal('coordinator.feedback'),
-  feedbackId: z.string().min(1),
-  fromRole: Stage2CoordinatorFeedbackFromRoleSchema,
-  category: Stage2CoordinatorFeedbackCategorySchema,
-  summary: z.string().min(1),
-  details: z.string().optional(),
-  branchId: z.string().min(1).optional(),
-  blocking: z.boolean().default(true),
-  suggestedActions: z.array(z.string()).default([]),
-  createdAt: z.string().datetime().optional(),
-});
-
-export type Stage2CoordinatorFeedbackEvent = z.infer<
-  typeof Stage2CoordinatorFeedbackEventSchema
->;
-
-/**
- * Domain observability events emitted by Stage 2 plugins to drive UI evolution trees and logs.
- */
-export const Stage2DomainEventSchema = z.discriminatedUnion('kind', [
-  z.object({
-    kind: z.literal('branch.created'),
-    branchId: z.string().min(1),
-    fromCandidateRef: z.string().min(1).optional(),
-    reason: z.string().optional(),
-  }),
-  z.object({
-    kind: z.literal('candidate.committed'),
-    branchId: z.string().min(1),
-    candidateId: z.string().min(1),
-    candidateRef: z.string().min(1),
-    metrics: CandidateMetricsSchema.optional(),
-  }),
-  z.object({
-    kind: z.literal('branch.rolled_back'),
-    branchId: z.string().min(1),
-    toCandidateRef: z.string().min(1),
-    reason: z.string().min(1),
-  }),
-  z.object({
-    kind: z.literal('profiling.collected'),
-    branchId: z.string().min(1),
-    candidateRef: z.string().min(1).optional(),
-    summary: ProfilingBottleneckSummarySchema,
-    roofline: RooflineMetricsSchema.optional(),
-  }),
-  z.object({
-    kind: z.literal('outer_loop.triggered'),
-    fromBranchId: z.string().min(1),
-    toBranchId: z.string().min(1),
-    stagnationRounds: z.number().int().nonnegative(),
-    primaryBottleneck: PrimaryBottleneckSchema.optional(),
-    reason: z.string().min(1),
-  }),
-  z.object({
-    kind: z.literal('rag.hit'),
-    queryKind: z.enum(['static_specs', 'refactor_cases']),
-    hitCount: z.number().int().nonnegative(),
-    snippetIds: z.array(z.string()),
-  }),
-  z.object({
-    kind: z.literal('human.assistance_requested'),
-    requestId: z.string().min(1),
-    reason: z.string().min(1),
-    suggestedActions: z.array(z.string()),
-  }),
-  z.object({
-    kind: z.literal('dispatch.completed'),
-    dispatchId: z.string().min(1),
-    branchId: z.string().min(1),
-    summary: RunSummarySchema,
-  }),
-  z.object({
-    kind: z.literal('anti_cheat_violation'),
-    branchId: z.string().min(1),
-    violations: z.array(z.string()),
-    reason: z.string().min(1),
-  }),
-  z.object({
-    kind: z.literal('campaign.generation_started'),
-    campaignId: z.string().min(1),
-    genId: z.string().min(1),
-    genIndex: z.number().int().nonnegative(),
-    targetRatio: z.number().positive(),
-  }),
-  z.object({
-    kind: z.literal('campaign.generation_sealed'),
-    campaignId: z.string().min(1),
-    genId: z.string().min(1),
-    sealedSoSha256: z.string().min(1),
-    disasmVerdict: z.string().min(1),
-  }),
-  z.object({
-    kind: z.literal('campaign.generation_promoted'),
-    campaignId: z.string().min(1),
-    genId: z.string().min(1),
-    ratio: z.number().positive().optional(),
-    noiseFloorPct: z.number().nonnegative().optional(),
-  }),
-  z.object({
-    kind: z.literal('campaign.stopped'),
-    campaignId: z.string().min(1),
-    reason: z.string().min(1),
-  }),
-  z.object({
-    kind: z.literal('m0.frozen'),
-    branchId: z.string().min(1),
-    version: z.number().int().nonnegative(),
-  }),
-  z.object({
-    kind: z.literal('m0.reopen_denied'),
-    branchId: z.string().min(1),
-    reason: z.string().min(1),
-    reopenIds: z.array(z.string().min(1)).default([]),
-  }),
-  z.object({
-    kind: z.literal('m0.reopened'),
-    branchId: z.string().min(1),
-    version: z.number().int().nonnegative(),
-    reopenIds: z.array(z.string().min(1)).default([]),
-    priceKind: z.string().min(1),
-    priceSource: z.string().min(1),
-  }),
-  Stage2CoordinatorFeedbackEventSchema,
-]);
-
-export type Stage2DomainEvent = z.infer<typeof Stage2DomainEventSchema>;
 
 export const WorkflowEventTypeSchema = z.enum([
   'task.created',
@@ -356,7 +192,6 @@ export const TaskCheckpointSchema = z.object({
     )
     .optional(),
   reworkAttempt: z.number().int().nonnegative(),
-  latestRejection: RejectionDiagnosticSchema.optional(),
   stage2OpaqueState: z.unknown().optional(),
   updatedAt: z.string().datetime(),
 });

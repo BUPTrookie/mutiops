@@ -7,9 +7,7 @@ import {
 } from '@multiops/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  BudgetTracker,
   McpRelayError,
-  MeteredToolchainService,
   MockAscendToolchainRunner,
   NpuDeviceLeaseManager,
   ScopedMcpToolDispatcher,
@@ -139,91 +137,6 @@ describe('NpuDeviceLeaseManager', () => {
   });
 });
 
-describe('BudgetTracker', () => {
-  it('records eval usage past maxEvals as advisory telemetry without throwing or aborting', () => {
-    const tracker = new BudgetTracker({
-      maxEvals: 3,
-      maxWallClockMs: 60_000,
-      maxBranchesK: 2,
-    });
-
-    expect(tracker.hasEvalBudget(3)).toBe(true);
-    expect(tracker.signal.aborted).toBe(false);
-
-    const s1 = tracker.consumeEval(1);
-    expect(s1.usedEvals).toBe(1);
-    expect(s1.remainingEvals).toBe(2);
-    expect(s1.exhausted).toBe(false);
-    expect(tracker.signal.aborted).toBe(false);
-
-    const s2 = tracker.consumeEval(2);
-    expect(s2.usedEvals).toBe(3);
-    expect(s2.remainingEvals).toBe(0);
-    expect(s2.exhausted).toBe(false);
-    expect(s2.exhaustedReason).toBeUndefined();
-    expect(tracker.signal.aborted).toBe(false);
-    expect(tracker.hasEvalBudget(1)).toBe(true);
-
-    const s3 = tracker.consumeEval(1);
-    expect(s3.usedEvals).toBe(4);
-    expect(s3.remainingEvals).toBe(0);
-    expect(s3.exhausted).toBe(false);
-    expect(tracker.signal.aborted).toBe(false);
-    tracker.dispose();
-  });
-
-  it('records branches past maxBranchesK while keeping same branchId idempotent', () => {
-    const tracker = new BudgetTracker({
-      maxEvals: 10,
-      maxWallClockMs: 60_000,
-      maxBranchesK: 2,
-    });
-
-    tracker.registerBranch('arch-0');
-    tracker.registerBranch('arch-0'); // idempotent
-    expect(tracker.getSnapshot().branchesCreated).toBe(1);
-    expect(tracker.hasBranchBudget('arch-1')).toBe(true);
-
-    tracker.registerBranch('arch-1');
-    expect(tracker.getSnapshot().branchesCreated).toBe(2);
-    expect(tracker.getSnapshot().remainingBranchesK).toBe(0);
-    expect(tracker.hasBranchBudget('arch-0')).toBe(true);
-    expect(tracker.hasBranchBudget('arch-2')).toBe(true);
-
-    const over = tracker.registerBranch('arch-2');
-    expect(over.branchesCreated).toBe(3);
-    expect(over.remainingBranchesK).toBe(0);
-    tracker.dispose();
-  });
-
-  it('tracks wall-clock usage with a custom clock without arming abort timers', () => {
-    vi.useFakeTimers();
-    let nowMs = 1_000;
-    const tracker = new BudgetTracker(
-      { maxEvals: 10, maxWallClockMs: 500, maxBranchesK: 2 },
-      { now: () => nowMs },
-    );
-
-    const onAbort = vi.fn();
-    tracker.signal.addEventListener('abort', onAbort);
-
-    expect(tracker.signal.aborted).toBe(false);
-    nowMs = 1_500;
-    vi.advanceTimersByTime(500);
-
-    expect(tracker.signal.aborted).toBe(false);
-    expect(tracker.wallClockSignal.aborted).toBe(false);
-    expect(onAbort).not.toHaveBeenCalled();
-    const snapshot = tracker.getSnapshot();
-    expect(snapshot.elapsedWallClockMs).toBe(500);
-    expect(snapshot.remainingWallClockMs).toBe(0);
-    expect(snapshot.exhausted).toBe(false);
-    expect(snapshot.exhaustedReason).toBeUndefined();
-    expect(tracker.consumeEval(1).usedEvals).toBe(1);
-    tracker.dispose();
-  });
-});
-
 describe('ScopedMcpToolDispatcher', () => {
   it('records local eval usage as advisory, supports revoke(), RAG permissions, and records auditLog', async () => {
     const workDir = await createTempDir('multiops-mcp-');
@@ -232,11 +145,6 @@ describe('ScopedMcpToolDispatcher', () => {
     await port.initOperatorProject({ workDir, contract });
 
     const leaseManager = new NpuDeviceLeaseManager({ deviceIds: [0] });
-    const budget = new BudgetTracker({
-      maxEvals: 10,
-      maxWallClockMs: 60_000,
-      maxBranchesK: 3,
-    });
     const ragSpy = vi.fn(async (args) => [{ id: 'spec-1', title: args.queryText }]);
 
     const dispatcher = new ScopedMcpToolDispatcher({
@@ -248,7 +156,6 @@ describe('ScopedMcpToolDispatcher', () => {
       allowRag: true,
       port,
       leaseManager,
-      budget,
       ragQuery: ragSpy,
     });
 
@@ -256,7 +163,6 @@ describe('ScopedMcpToolDispatcher', () => {
     const buildRes = (await dispatcher.invoke('ascend_build', {})) as { ok: boolean };
     expect(buildRes.ok).toBe(true);
     expect(dispatcher.getQuotaStatus().localEvalsUsed).toBe(0);
-    expect(budget.getSnapshot().usedEvals).toBe(0);
 
     // RAG allowed
     const ragRes = await dispatcher.invoke('ascend_rag_query', {
@@ -271,14 +177,12 @@ describe('ScopedMcpToolDispatcher', () => {
     await dispatcher.invoke('ascend_profile', {});
     expect(dispatcher.getQuotaStatus().localEvalsUsed).toBe(2);
     expect(dispatcher.getQuotaStatus().remainingLocalQuota).toBe(0);
-    expect(budget.getSnapshot().usedEvals).toBe(2);
 
     // 3rd eval is still admitted and recorded past the advisory local quota
     const thirdVerify = (await dispatcher.invoke('ascend_verify', {})) as { ok: boolean };
     expect(thirdVerify.ok).toBe(true);
     expect(dispatcher.getQuotaStatus().localEvalsUsed).toBe(3);
     expect(dispatcher.getQuotaStatus().remainingLocalQuota).toBe(0);
-    expect(budget.getSnapshot().usedEvals).toBe(3);
 
     // Revoke blocks even non-eval tools
     dispatcher.revoke('dispatch finished');
@@ -309,18 +213,15 @@ describe('ScopedMcpToolDispatcher', () => {
       allowRag: false,
       port,
       leaseManager,
-      budget,
       ragQuery: ragSpy,
     });
     await expect(
       noRagDispatcher.invoke('ascend_rag_query', { queryText: 'anything' }),
     ).rejects.toMatchObject({ code: 'RAG_NOT_ALLOWED' });
-
-    budget.dispose();
   });
 });
 
-describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () => {
+describe('MockAscendToolchainRunner end-to-end', () => {
   it('runs init -> build fail -> fix -> accuracy/sanitizer fail -> fix -> OPT evolution -> Stage 3 Clean Build', async () => {
     const workDir = await createTempDir('multiops-e2e-work-');
     const cleanDir = await createTempDir('multiops-e2e-clean-');
@@ -330,19 +231,9 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
 
     const port = new MockAscendToolchainRunner();
     const leaseManager = new NpuDeviceLeaseManager({ deviceIds: [0, 1] });
-    const budget = new BudgetTracker({
-      maxEvals: 16,
-      maxWallClockMs: 60_000,
-      maxBranchesK: 2,
-    });
-    const service = new MeteredToolchainService({
-      port,
-      leaseManager,
-      budget,
-    });
 
     // 1. Initialize operator project
-    const initRes = await service.initOperatorProject({ workDir, contract });
+    const initRes = await port.initOperatorProject({ workDir, contract });
     expect(initRes.ok).toBe(true);
     const kernelAbsPath = path.join(workDir, initRes.kernelSourceRelPath);
     const originalKernel = await fs.readFile(kernelAbsPath, 'utf8');
@@ -354,7 +245,7 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
       `// MOCK_BUILD_ERROR: missing semicolon in CopyIn\n${originalKernel}`,
       'utf8',
     );
-    const failedBuild = await service.build({ workDir, operatorName: contract.operatorName });
+    const failedBuild = await port.build({ workDir, operatorName: contract.operatorName });
     expect(failedBuild.ok).toBe(false);
     expect(failedBuild.diagnostics).toHaveLength(1);
     expect(failedBuild.diagnostics[0]).toMatchObject({
@@ -365,15 +256,15 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
     });
 
     await fs.writeFile(kernelAbsPath, originalKernel, 'utf8');
-    const firstPassBuild = await service.build({ workDir, operatorName: contract.operatorName });
+    const firstPassBuild = await port.build({ workDir, operatorName: contract.operatorName });
     expect(firstPassBuild.ok).toBe(true);
-    const secondPassBuild = await service.build({ workDir, operatorName: contract.operatorName });
+    const secondPassBuild = await port.build({ workDir, operatorName: contract.operatorName });
     expect(secondPassBuild.ok).toBe(true);
     expect(secondPassBuild.ccacheHitRate).toBeGreaterThan(firstPassBuild.ccacheHitRate ?? 0);
 
     // 3. Accuracy failure (evaluated via real evaluateDoubleGolden) -> Sanitizer failure -> Fix
     await fs.writeFile(kernelAbsPath, `// MOCK_ACCURACY_FAIL\n${originalKernel}`, 'utf8');
-    const accFailVerify = await service.verifyAccuracyAndMemory({ workDir, contract });
+    const accFailVerify = await port.verifyAccuracyAndMemory({ workDir, contract });
     expect(accFailVerify.ok).toBe(false);
     expect(accFailVerify.accuracy.passed).toBe(false);
     expect(accFailVerify.accuracy.failedCaseIds.length).toBeGreaterThan(0);
@@ -384,20 +275,20 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
       `// MOCK_SANITIZER_FAIL: illegal_write\n${originalKernel}`,
       'utf8',
     );
-    const sanFailVerify = await service.verifyAccuracyAndMemory({ workDir, contract });
+    const sanFailVerify = await port.verifyAccuracyAndMemory({ workDir, contract });
     expect(sanFailVerify.ok).toBe(false);
     expect(sanFailVerify.accuracy.passed).toBe(true);
     expect(sanFailVerify.sanitizer.zeroError).toBe(false);
     expect(sanFailVerify.sanitizer.issues[0]?.kind).toBe('illegal_write');
 
     await fs.writeFile(kernelAbsPath, originalKernel, 'utf8');
-    const cleanVerify = await service.verifyAccuracyAndMemory({ workDir, contract });
+    const cleanVerify = await port.verifyAccuracyAndMemory({ workDir, contract });
     expect(cleanVerify.ok).toBe(true);
     expect(cleanVerify.accuracy.passed).toBe(true);
     expect(cleanVerify.sanitizer.zeroError).toBe(true);
 
     // 4. Optimization evolution: base -> DOUBLE_BUFFER -> TILING_ALIGN -> PIPELINE_OVERLAP -> ARCH_REFACTOR
-    const baseProf = await service.benchmarkAndProfile({ workDir, contract });
+    const baseProf = await port.benchmarkAndProfile({ workDir, contract });
     const tBaseUs = baseProf.profiling.medianLatencyUs;
     expect(baseProf.roofline.speedup).toBeCloseTo(1, 5);
     expect(baseProf.profiling.primaryBottleneck).toBe('memory_gm_ub');
@@ -415,7 +306,7 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
 
     for (const markers of stages) {
       await fs.writeFile(kernelAbsPath, `${markers}\n${originalKernel}`, 'utf8');
-      const prof = await service.benchmarkAndProfile({
+      const prof = await port.benchmarkAndProfile({
         workDir,
         contract,
         baselineLatencyUs: tBaseUs,
@@ -433,7 +324,7 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
     }
 
     // 5. Stage 3 Clean Build verification passes all gates (including targetSpeedup >= 2.5)
-    const stage3Pass = await service.runCleanBuildVerification({
+    const stage3Pass = await port.runCleanBuildVerification({
       cleanDir,
       sourceDir: workDir,
       contract,
@@ -447,14 +338,16 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
     expect(stage3Pass.build.ccacheHitRate).toBe(0);
     expect(stage3Pass.profile?.roofline.speedup).toBeGreaterThanOrEqual(2.5);
 
-    // 6. Stage 2 scoped relay integration check
-    const relay = service.issueBranchMcpRelay({
+    // 6. Scoped MCP relay integration check
+    const relay = new ScopedMcpToolDispatcher({
       taskId: contract.taskId,
       branchId: 'arch-0',
       worktreePath: workDir,
       contract,
       maxEvalQuota: 2,
       allowRag: false,
+      port,
+      leaseManager,
       baselineLatencyUs: tBaseUs,
       firstCandidateLatencyUs: tBaseUs,
     });
@@ -462,9 +355,6 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
       roofline: { speedup: number };
     };
     expect(relayProfile.roofline.speedup).toBeGreaterThanOrEqual(2.5);
-    expect(budget.getSnapshot().branchesCreated).toBe(1);
-
-    budget.dispose();
   });
 
   it('rejects Stage 3 Clean Build when perf_target or manifest check fails', async () => {
@@ -491,7 +381,7 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
     expect(res.failedGates).toContain('perf_target');
   });
 
-  it('records global eval usage past advisory maxEvals and catches NaN in double-golden', async () => {
+  it('catches NaN in double-golden and records dispatcher eval usage past advisory local quota', async () => {
     const workDir = await createTempDir('multiops-nan-');
     const contract = makeSampleContract();
     const port = new MockAscendToolchainRunner();
@@ -505,9 +395,8 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
     expect(nanVerify.accuracy.passed).toBe(false);
     expect(nanVerify.accuracy.cases.some((c) => c.hasNanOrInf)).toBe(true);
 
-    // Global budget = 1, dispatcher local quota = 5 -> 2nd eval is still recorded as advisory usage
+    // Dispatcher local quota = 5 -> both evals stay admitted and are recorded in the audit log
     const leaseManager = new NpuDeviceLeaseManager({ deviceIds: [0] });
-    const budget = new BudgetTracker({ maxEvals: 1, maxWallClockMs: 60_000, maxBranchesK: 2 });
     const dispatcher = new ScopedMcpToolDispatcher({
       taskId: contract.taskId,
       branchId: 'arch-0',
@@ -517,16 +406,13 @@ describe('MockAscendToolchainRunner + MeteredToolchainService end-to-end', () =>
       allowRag: false,
       port,
       leaseManager,
-      budget,
     });
 
     await dispatcher.invoke('ascend_verify', {});
     await expect(dispatcher.invoke('ascend_profile', {})).resolves.toBeDefined();
-    expect(budget.getSnapshot().usedEvals).toBe(2);
-    expect(budget.getSnapshot().exhausted).toBe(false);
+    expect(dispatcher.getQuotaStatus().localEvalsUsed).toBe(2);
     const lastAudit = dispatcher.getAuditLog().at(-1);
     expect(lastAudit?.ok).toBe(true);
     expect(lastAudit?.errorCode).toBeUndefined();
-    budget.dispose();
   });
 });

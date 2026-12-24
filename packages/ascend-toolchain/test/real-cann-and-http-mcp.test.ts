@@ -9,7 +9,6 @@ import {
 } from '@multiops/contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  BudgetTracker,
   buildA5BenchMain,
   buildDoubleGoldenDriverScript,
   buildStreamSyncBenchmarkScript,
@@ -575,11 +574,6 @@ describe('HttpMcpRelayServer', () => {
     await port.initOperatorProject({ workDir, contract });
 
     const leaseManager = new NpuDeviceLeaseManager({ deviceIds: [0] });
-    const budget = new BudgetTracker({
-      maxEvals: 10,
-      maxWallClockMs: 60_000,
-      maxBranchesK: 4,
-    });
 
     const server = new HttpMcpRelayServer();
     activeServers.push(server);
@@ -596,7 +590,6 @@ describe('HttpMcpRelayServer', () => {
       allowRag: false,
       port,
       leaseManager,
-      budget,
     });
     const endpoint = server.mountDispatcher(dispatcher);
     expect(endpoint.url).toBe(`${addr.baseUrl}/mcp/${endpoint.endpointId}`);
@@ -674,7 +667,6 @@ describe('HttpMcpRelayServer', () => {
     expect(overQuotaRpc.json.result.structuredContent.ok).toBe(true);
     expect(dispatcher.getQuotaStatus().localEvalsUsed).toBe(3);
     expect(dispatcher.getQuotaStatus().remainingLocalQuota).toBe(0);
-    expect(budget.getSnapshot().usedEvals).toBe(3);
 
     // 6. revoke() unmounts route and subsequent requests fail immediately (404)
     await endpoint.revoke('branch finished');
@@ -701,7 +693,6 @@ describe('HttpMcpRelayServer', () => {
       allowRag: true,
       port,
       leaseManager,
-      budget,
     });
     const endpoint2 = server.mountDispatcher(dispatcher2);
     dispatcher2.revoke('external host abort');
@@ -715,8 +706,6 @@ describe('HttpMcpRelayServer', () => {
     });
     expect(revokedDirectlyRes.status).toBe(401);
     expect(server.getActiveEndpointCount()).toBe(0);
-
-    budget.dispose();
   });
 });
 

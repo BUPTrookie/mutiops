@@ -1,7 +1,6 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { BudgetExhaustedError } from './budget.js';
 import { McpRelayError, type McpToolName, type ScopedMcpToolDispatcher } from './mcp-relay.js';
 import type { ScopedMcpEndpoint } from './ports.js';
 
@@ -338,12 +337,7 @@ export class HttpMcpRelayServer {
             durationMs: Math.max(0, Date.now() - startedMs),
           };
         } catch (err) {
-          const errorCode =
-            err instanceof McpRelayError
-              ? err.code
-              : err instanceof BudgetExhaustedError
-                ? 'GLOBAL_BUDGET_EXHAUSTED'
-                : 'EXECUTION_ERROR';
+          const errorCode = err instanceof McpRelayError ? err.code : 'EXECUTION_ERROR';
           const errorMessage = err instanceof Error ? err.message : String(err);
           return {
             ok: false,
@@ -653,12 +647,7 @@ export class HttpMcpRelayServer {
       },
       invoke: (toolName, args) => dispatcher.invoke(toolName, args),
       describeError: (err) => {
-        const errorCode =
-          err instanceof McpRelayError
-            ? err.code
-            : err instanceof BudgetExhaustedError
-              ? 'GLOBAL_BUDGET_EXHAUSTED'
-              : 'EXECUTION_ERROR';
+        const errorCode = err instanceof McpRelayError ? err.code : 'EXECUTION_ERROR';
         return { errorCode, message: err instanceof Error ? err.message : String(err) };
       },
     };

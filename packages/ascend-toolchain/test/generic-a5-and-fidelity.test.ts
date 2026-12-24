@@ -10,7 +10,6 @@ import {
 } from '@multiops/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  BudgetTracker,
   buildA5BenchMain,
   buildA5DoubleGoldenScript,
   buildA5KernelSource,
@@ -19,7 +18,6 @@ import {
   buildDoubleGoldenDriverScript,
   buildStreamSyncBenchmarkScript,
   HttpMcpRelayServer,
-  MeteredToolchainService,
   MockAscendToolchainRunner,
   MULTIOPS_JSON_BEGIN_MARKER,
   MULTIOPS_JSON_END_MARKER,
@@ -623,7 +621,7 @@ __MULTIOPS_CACHE_FILES__ready
     expect(executedCmds.some((c) => c.includes('msprof'))).toBe(false);
   });
 
-  it('supports rung1_smoke vs rung2_full_verify vs rung3_profile on MockAscendToolchainRunner, RealCANNToolchainRunner, and MeteredToolchainService', async () => {
+  it('supports rung1_smoke vs rung2_full_verify vs rung3_profile on MockAscendToolchainRunner and RealCANNToolchainRunner', async () => {
     const workDir = await createTempDir('multiops-rung-mock-');
     const contract = makeContract();
     const mockRunner = new MockAscendToolchainRunner();
@@ -633,23 +631,19 @@ __MULTIOPS_CACHE_FILES__ready
     // Inject sanitizer marker to prove smokeOnly skips msSanitizer while full verify catches it
     await fs.writeFile(kernelAbs, `// MOCK_SANITIZER_FAIL: out_of_bounds\n${orig}`, 'utf8');
 
-    const leaseManager = new NpuDeviceLeaseManager({ deviceIds: [0] });
-    const budget = new BudgetTracker({ maxEvals: 10, maxWallClockMs: 60_000, maxBranchesK: 2 });
-    const metered = new MeteredToolchainService({ port: mockRunner, leaseManager, budget });
-
-    const smokeRes = await metered.verifyAccuracyAndMemory({ workDir, contract, smokeOnly: true });
+    const smokeRes = await mockRunner.verifyAccuracyAndMemory({ workDir, contract, smokeOnly: true });
     expect(smokeRes.ok).toBe(true);
     expect(smokeRes.achievedRung).toBe('rung1_smoke');
     expect(smokeRes.accuracy.cases).toHaveLength(2);
     expect(smokeRes.sanitizer.rawSummary).toContain('rung1_smoke');
 
-    const fullRes = await metered.verifyAccuracyAndMemory({ workDir, contract, maxRung: 'rung2_full_verify' });
+    const fullRes = await mockRunner.verifyAccuracyAndMemory({ workDir, contract, maxRung: 'rung2_full_verify' });
     expect(fullRes.ok).toBe(false);
     expect(fullRes.achievedRung).toBe('rung2_full_verify');
     expect(fullRes.accuracy.cases).toHaveLength(3);
     expect(fullRes.sanitizer.zeroError).toBe(false);
 
-    const profRes = await metered.benchmarkAndProfile({ workDir, contract });
+    const profRes = await mockRunner.benchmarkAndProfile({ workDir, contract });
     expect(profRes.achievedRung).toBe('rung3_profile');
 
     // Also verify RealCANNToolchainRunner forwards --smoke-only and sets achievedRung
@@ -728,8 +722,6 @@ __MULTIOPS_CACHE_FILES__ready
     });
     expect(realFull.achievedRung).toBe('rung2_full_verify');
     expect(realCalls.some((c) => c.startsWith('mssanitizer'))).toBe(true);
-
-    budget.dispose();
   });
 });
 
@@ -739,7 +731,6 @@ describe('MCP ascend_rag_query anti_patterns & collection routing', () => {
     const contract = makeContract();
     const port = new MockAscendToolchainRunner();
     const leaseManager = new NpuDeviceLeaseManager({ deviceIds: [0] });
-    const budget = new BudgetTracker({ maxEvals: 5, maxWallClockMs: 60_000, maxBranchesK: 2 });
 
     const queryStaticSpecs = vi.fn(async () => [
       { id: 'spec-1', collection: 'cann_static_specs' as const, title: 'UB alignment', content: '32B align' },
@@ -774,7 +765,6 @@ describe('MCP ascend_rag_query anti_patterns & collection routing', () => {
       allowRag: true,
       port,
       leaseManager,
-      budget,
       ragPort,
     });
 
@@ -841,7 +831,6 @@ describe('MCP ascend_rag_query anti_patterns & collection routing', () => {
       allowRag: true,
       port,
       leaseManager,
-      budget,
       ragPort: portWithoutAntiPatterns,
     });
     const degradedRes = await degradedDispatcher.invoke('ascend_rag_query', {
@@ -878,7 +867,5 @@ describe('MCP ascend_rag_query anti_patterns & collection routing', () => {
     expect(ragTool.inputSchema.properties.targetSoc).toBeDefined();
     expect(ragTool.inputSchema.properties.cannVersion).toBeDefined();
     expect(ragTool.inputSchema.properties.includeAntiPatterns).toBeDefined();
-
-    budget.dispose();
   });
 });

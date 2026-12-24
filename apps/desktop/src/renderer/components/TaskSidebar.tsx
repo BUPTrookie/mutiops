@@ -123,7 +123,12 @@ export function TaskSidebar({
           <div className="sidebar-empty">暂无任务</div>
         ) : (
           tasks.map((task) => {
-            const stateMeta = TASK_STATE_META[task.state];
+            const stateMeta = TASK_STATE_META[task.state] ?? {
+              short: '—',
+              concise: task.state,
+              label: task.state,
+              tone: 'slate' as const,
+            };
             const selected = task.taskId === selectedTaskId;
             const secondMetric = task.bestCandidate
               ? formatLatencyUs(task.bestCandidate.metrics.medianLatencyUs)

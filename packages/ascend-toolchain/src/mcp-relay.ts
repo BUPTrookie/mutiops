@@ -13,13 +13,6 @@ import {
   type RagSpecQuery,
 } from '@multiops/contracts';
 import { z } from 'zod';
-import { BudgetExhaustedError, type BudgetReservation, type BudgetTracker } from './budget.js';
-import {
-  newEvalOperationId,
-  runChargedOperation,
-  type EvalOperationKind,
-  type EvalOperationLedger,
-} from './eval-operation.js';
 import type { NpuDeviceLeaseManager } from './npu-lease.js';
 import type {
   AscendToolchainPort,
@@ -37,8 +30,6 @@ export type McpToolName =
 
 export type McpRelayErrorCode =
   | 'DISPATCH_REVOKED'
-  | 'LOCAL_QUOTA_EXCEEDED'
-  | 'GLOBAL_BUDGET_EXHAUSTED'
   | 'RAG_NOT_ALLOWED'
   | 'RAG_UNAVAILABLE'
   | 'UNKNOWN_TOOL'
@@ -163,10 +154,8 @@ export interface ScopedMcpDispatcherConfig {
   allowRag: boolean;
   port: AscendToolchainPort;
   leaseManager: NpuDeviceLeaseManager;
-  budget: BudgetTracker;
   ragQuery?: McpRagQueryHandler;
   ragPort?: McpRagPort;
-  evalLedger?: EvalOperationLedger;
   frozenDirPath?: string;
   baselineLatencyUs?: number;
   firstCandidateLatencyUs?: number;
@@ -199,10 +188,8 @@ export class ScopedMcpToolDispatcher {
   private readonly contract: FrozenSpecContract;
   private readonly port: AscendToolchainPort;
   private readonly leaseManager: NpuDeviceLeaseManager;
-  private readonly budget: BudgetTracker;
   private readonly ragQuery?: McpRagQueryHandler;
   private readonly ragPort?: McpRagPort;
-  private readonly evalLedger?: EvalOperationLedger;
   private readonly frozenDirPath?: string;
   private readonly baselineLatencyUs?: number;
   private readonly firstCandidateLatencyUs?: number;
@@ -213,7 +200,6 @@ export class ScopedMcpToolDispatcher {
   private readonly auditLog: McpToolAuditEntry[] = [];
 
   private localEvalsUsed = 0;
-  private localReserved = 0;
   private lastEvalDeviceId: number | undefined;
   private revoked = false;
   private revokeReason?: string;
@@ -234,10 +220,8 @@ export class ScopedMcpToolDispatcher {
     this.allowRag = config.allowRag;
     this.port = config.port;
     this.leaseManager = config.leaseManager;
-    this.budget = config.budget;
     this.ragQuery = config.ragQuery;
     this.ragPort = config.ragPort;
-    this.evalLedger = config.evalLedger;
     this.frozenDirPath = config.frozenDirPath;
     this.baselineLatencyUs = config.baselineLatencyUs;
     this.firstCandidateLatencyUs = config.firstCandidateLatencyUs;
@@ -359,58 +343,35 @@ export class ScopedMcpToolDispatcher {
 
   private async runEvalTool<T>(
     toolName: 'ascend_verify' | 'ascend_profile',
-    kind: EvalOperationKind,
     startedMs: number,
     fn: (
       lease: { env: Readonly<Record<string, string>>; deviceId: number },
       signal: AbortSignal | undefined,
     ) => Promise<T>,
   ): Promise<T> {
-    this.localReserved += 1;
-    let started = false;
-    let localReleased = false;
-    const releaseLocal = (): void => {
-      if (!localReleased) {
-        localReleased = true;
-        this.localReserved = Math.max(0, this.localReserved - 1);
-      }
-    };
     const signal = this.revokeController.signal;
-    let deviceId: number | undefined;
+    let lease: Awaited<ReturnType<NpuDeviceLeaseManager['acquire']>>;
     try {
-      return await runChargedOperation({
-        operationId: newEvalOperationId(kind, `${this.taskId}:${this.branchId}`),
-        kind,
-        ownerTag: `${this.taskId}:${this.branchId}:${kind}`,
-        budget: this.budget,
-        leaseManager: this.leaseManager,
-        ...(this.evalLedger !== undefined ? { evalLedger: this.evalLedger } : {}),
-        ...(signal !== undefined ? { signal } : {}),
-        onStarted: () => {
-          started = true;
-          releaseLocal();
-          this.localEvalsUsed += 1;
-        },
-        onCancelled: releaseLocal,
-        fn: (lease) => {
-          deviceId = lease.deviceId;
-          this.lastEvalDeviceId = lease.deviceId;
-          return fn(lease, signal);
-        },
-      });
-    } catch (err) {
-      releaseLocal();
-      const message = err instanceof Error ? err.message : String(err);
-      this.recordAudit(
-        toolName,
-        false,
-        startedMs,
-        started ? 1 : 0,
-        deviceId,
-        err instanceof BudgetExhaustedError ? 'GLOBAL_BUDGET_EXHAUSTED' : 'EXECUTION_ERROR',
-        message,
+      lease = await this.leaseManager.acquire(
+        `${this.taskId}:${this.branchId}:${toolName}`,
+        signal,
       );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.recordAudit(toolName, false, startedMs, 0, undefined, 'EXECUTION_ERROR', message);
       throw err;
+    }
+    const deviceId = lease.deviceId;
+    this.lastEvalDeviceId = deviceId;
+    this.localEvalsUsed += 1;
+    try {
+      return await fn(lease, signal);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.recordAudit(toolName, false, startedMs, 1, deviceId, 'EXECUTION_ERROR', message);
+      throw err;
+    } finally {
+      lease.release();
     }
   }
 
@@ -424,7 +385,6 @@ export class ScopedMcpToolDispatcher {
 
     const result = await this.runEvalTool(
       'ascend_verify',
-      'mcp_verify',
       startedMs,
       (lease, signal) =>
         this.port.verifyAccuracyAndMemory({
@@ -457,7 +417,6 @@ export class ScopedMcpToolDispatcher {
 
     const result = await this.runEvalTool(
       'ascend_profile',
-      'mcp_profile',
       startedMs,
       (lease, signal) =>
         this.port.benchmarkAndProfile({

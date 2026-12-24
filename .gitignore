@@ -5,6 +5,7 @@ dist/
 coverage/
 .turbo/
 *.log
+.tmp-daemon*.log
 .qoder/
 
 # Local review notes

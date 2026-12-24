@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { SealedArtifactStore, Stage2GitWorkspace } from '../src/index.js';
+import { SealedArtifactStore } from '../src/index.js';
 
 const tempDirs: string[] = [];
 
@@ -176,58 +176,5 @@ describe('SealedArtifactStore', () => {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== 'EPERM' && code !== 'EACCES' && code !== 'ENOSYS') throw err;
     }
-  });
-});
-
-describe('clean-slate branches and artifact-free candidate commits', () => {
-  it('creates a branch from an empty root and excludes build artifacts from candidate commits', async () => {
-    const root = await tempDir('multiops-clean-slate-');
-    const repoDir = path.join(root, 'repo.git');
-    const branchesDir = path.join(root, 'branches');
-    const workspace = new Stage2GitWorkspace(repoDir, branchesDir);
-    await workspace.initRepo();
-
-    const legacy = await workspace.createBranch('arch-legacy');
-    await fs.writeFile(
-      path.join(legacy.worktreePath, 'legacy_kernel.cpp'),
-      'int legacy = 1;\n',
-      'utf8',
-    );
-    const legacySnapshot = await workspace.commitCandidate('arch-legacy', {
-      candidateId: 'cand-legacy',
-      summary: 'legacy candidate',
-    });
-
-    const clean = await workspace.createBranch('arch-clean', legacySnapshot.candidateRef, {
-      cleanSlate: true,
-    });
-    await expect(fs.access(path.join(clean.worktreePath, 'legacy_kernel.cpp'))).rejects.toThrow();
-
-    await fs.mkdir(path.join(clean.worktreePath, 'op_kernel'), { recursive: true });
-    await fs.writeFile(
-      path.join(clean.worktreePath, 'op_kernel', 'rms_norm.cpp'),
-      'void rms_norm_kernel() {}\n',
-      'utf8',
-    );
-    await fs.mkdir(path.join(clean.worktreePath, 'build'), { recursive: true });
-    await fs.writeFile(
-      path.join(clean.worktreePath, 'build', 'libmultiops_op.so'),
-      'binary',
-      'utf8',
-    );
-    await fs.writeFile(path.join(clean.worktreePath, 'stale.o'), 'object', 'utf8');
-    const snapshot = await workspace.commitCandidate('arch-clean', {
-      candidateId: 'cand-clean',
-      summary: 'clean candidate',
-    });
-
-    const exportDir = await tempDir('multiops-clean-export-');
-    await workspace.checkoutCandidateToCleanDir(snapshot.candidateRef, exportDir);
-    await expect(
-      fs.access(path.join(exportDir, 'op_kernel', 'rms_norm.cpp')),
-    ).resolves.toBeUndefined();
-    await expect(fs.access(path.join(exportDir, 'legacy_kernel.cpp'))).rejects.toThrow();
-    await expect(fs.access(path.join(exportDir, 'build', 'libmultiops_op.so'))).rejects.toThrow();
-    await expect(fs.access(path.join(exportDir, 'stale.o'))).rejects.toThrow();
   });
 });

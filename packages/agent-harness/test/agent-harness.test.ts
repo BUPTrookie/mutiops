@@ -11,9 +11,7 @@ import {
   buildNativeResumeCommand,
   buildPermissionCliArgs,
   buildReasoningEffortCliArgs,
-  CrossHarnessDelegationTool,
   DefaultAgentHarnessRegistry,
-  DelegationGuardError,
   DirectLlmApiProtocolDriver,
   getBuiltinPreset,
   HarnessDriverRegistry,
@@ -21,7 +19,6 @@ import {
   JsonlCliProtocolDriver,
   listBuiltinPresets,
   McpInjectionUnsupportedError,
-  MULTIOPS_DELEGATE_HARNESS_TOOL_NAME,
   prepareBriefDelivery,
   prepareMcpInjection,
   ReplayTransport,
@@ -1336,169 +1333,6 @@ describe('HarnessSessionRegistry, native resume commands, and cross-harness dele
     expect(reclaimed.ownershipState).toBe('managed_idle');
     expect(registry.assertCanExecute('disp-root').ownershipState).toBe('managed_idle');
     expect(registry.listByTask('task-1')).toHaveLength(1);
-  });
-
-  it('delegates across harnesses with lineage tracking, permission narrowing, depth limit, and abort inheritance', async () => {
-    const sessionRegistry = new HarnessSessionRegistry();
-    const qoderProfile = getBuiltinPreset('qoder')!;
-
-    const qoderScripted = new ScriptedHarnessInstance({
-      instanceId: 'qoder-acp',
-      presetId: 'qoder',
-      protocolDriver: 'acp',
-      profile: qoderProfile,
-      turns: [
-        {
-          events: [
-            { type: 'session.started', providerSessionId: 'q-child-sess-1' },
-            { type: 'text.delta', text: 'Sub-task analyzed.' },
-          ],
-          result: {
-            outputText: 'Sub-task analyzed.',
-            providerSessionId: 'q-child-sess-1',
-          },
-        },
-        {
-          delayMs: 5000,
-          result: { outputText: 'Should be aborted' },
-        },
-      ],
-    });
-
-    const harnessRegistry = new DefaultAgentHarnessRegistry([], {});
-    // Inject scripted instance via custom DriverRegistry
-    const driverRegistry = new HarnessDriverRegistry();
-    driverRegistry.registerDriver({
-      protocolDriver: 'acp',
-      createInstance: () => qoderScripted,
-    });
-    const wiredRegistry = new DefaultAgentHarnessRegistry(
-      [
-        {
-          role: 'stage2_subagent',
-          instanceId: 'qoder-acp',
-          presetId: 'qoder',
-        },
-      ],
-      { driverRegistry },
-    );
-    void harnessRegistry;
-
-    sessionRegistry.registerDispatch({
-      dispatchId: 'parent-1',
-      taskId: 'task-9',
-      branchId: 'arch-0',
-      role: 'stage2_leader',
-      instanceId: 'claude-main',
-      presetId: 'claude-code',
-      protocolDriver: 'stream-json',
-      workingDirectory: '/repo',
-    });
-
-    const delegationTool = new CrossHarnessDelegationTool({
-      harnessRegistry: wiredRegistry,
-      sessionRegistry,
-      maxDepth: 2,
-      idGenerator: (() => {
-        let n = 0;
-        return () => `child-disp-${++n}`;
-      })(),
-    });
-
-    // 1. Successful cross-harness delegation via ScopedMcp handler
-    const handler = delegationTool.asScopedMcpHandler({
-      parentDispatchId: 'parent-1',
-      taskId: 'task-9',
-      branchId: 'arch-0',
-      workingDirectory: '/repo',
-      permissionMode: 'read_only',
-      abortSignal: new AbortController().signal,
-    });
-
-    const toolRes = await handler({
-      toolName: MULTIOPS_DELEGATE_HARNESS_TOOL_NAME,
-      arguments: {
-        targetPresetId: 'qoder',
-        prompt: 'Inspect kernel bottleneck',
-      },
-    });
-    expect(toolRes.ok).toBe(true);
-    const delegated = toolRes.output as {
-      dispatchId: string;
-      providerSessionId: string;
-      outputText: string;
-    };
-    expect(delegated.dispatchId).toBe('child-disp-1');
-    expect(delegated.providerSessionId).toBe('q-child-sess-1');
-
-    const children = sessionRegistry.getChildren('parent-1');
-    expect(children).toHaveLength(1);
-    expect(children[0]?.ownershipState).toBe('managed_idle');
-    expect(children[0]?.nativeResumeCommand).toBe('qodercli --resume q-child-sess-1');
-    expect(sessionRegistry.getLineage('child-disp-1').map((r) => r.dispatchId)).toEqual([
-      'parent-1',
-      'child-disp-1',
-    ]);
-
-    // 2. Permission escalation denied (read_only parent -> workspace_write child)
-    await expect(
-      delegationTool.delegate(
-        {
-          targetPresetId: 'qoder',
-          prompt: 'Try writing files',
-          permissionMode: 'workspace_write',
-        },
-        {
-          parentDispatchId: 'parent-1',
-          workingDirectory: '/repo',
-          permissionMode: 'read_only',
-          abortSignal: new AbortController().signal,
-        },
-      ),
-    ).rejects.toMatchObject({
-      code: 'PERMISSION_ESCALATION_DENIED',
-    } satisfies Partial<DelegationGuardError>);
-
-    // 3. Max depth protection: child-disp-1 (depth 1) -> depth 2 allowed; depth 3 rejected
-    sessionRegistry.registerDispatch({
-      dispatchId: 'grandchild-2',
-      parentDispatchId: 'child-disp-1',
-      role: 'stage2_subagent',
-      instanceId: 'qoder-acp',
-      presetId: 'qoder',
-      protocolDriver: 'acp',
-      workingDirectory: '/repo',
-    });
-
-    await expect(
-      delegationTool.delegate(
-        { targetPresetId: 'qoder', prompt: 'Too deep' },
-        {
-          parentDispatchId: 'grandchild-2',
-          workingDirectory: '/repo',
-          permissionMode: 'read_only',
-          abortSignal: new AbortController().signal,
-        },
-      ),
-    ).rejects.toMatchObject({
-      code: 'MAX_DEPTH_EXCEEDED',
-    } satisfies Partial<DelegationGuardError>);
-
-    // 4. Parent abortSignal inheritance cancels running child
-    const parentAbort = new AbortController();
-    const pendingPromise = delegationTool.delegate(
-      { targetPresetId: 'qoder', prompt: 'Long running child' },
-      {
-        parentDispatchId: 'parent-1',
-        workingDirectory: '/repo',
-        permissionMode: 'read_only',
-        abortSignal: parentAbort.signal,
-      },
-    );
-    setTimeout(() => parentAbort.abort(new Error('Parent cancelled')), 30);
-    const abortedResult = await pendingPromise;
-    expect(abortedResult.status).toBe('interrupted');
-    expect(abortedResult.errorCode).toBe('ABORTED');
   });
 
   it('supports antigravity ACP and codex-exec JSONL presets plus Windows .cmd command resolution', async () => {

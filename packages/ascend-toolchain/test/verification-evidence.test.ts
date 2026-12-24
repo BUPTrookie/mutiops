@@ -1222,8 +1222,7 @@ describe('Stage 2 MCP profile forwards the task frozen directory (recheck #5)', 
         throw new Error('unused');
       },
     };
-    const { BudgetTracker, NpuDeviceLeaseManager } = await import('../src/index.js');
-    const budget = new BudgetTracker({ maxEvals: 5, maxWallClockMs: 60_000, maxBranchesK: 2 });
+    const { NpuDeviceLeaseManager } = await import('../src/index.js');
     const dispatcher = new ScopedMcpToolDispatcher({
       taskId: 'task-mcp-frozen',
       branchId: 'arch-0',
@@ -1233,13 +1232,11 @@ describe('Stage 2 MCP profile forwards the task frozen directory (recheck #5)', 
       allowRag: false,
       port: fakePort as never,
       leaseManager: new NpuDeviceLeaseManager({ deviceIds: [0] }),
-      budget,
       frozenDirPath: frozenDir,
     });
     const res = (await dispatcher.invoke('ascend_profile', {})) as { ok: boolean };
     expect(res.ok).toBe(true);
     expect(seen).toEqual([frozenDir]);
-    budget.dispose();
   }, 30_000);
 });
 

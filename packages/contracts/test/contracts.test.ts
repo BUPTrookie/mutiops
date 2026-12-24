@@ -7,9 +7,7 @@ import {
   AntiPatternDraftSchema,
   AntiPatternEntrySchema,
   BottleneckClassSchema,
-  BudgetSnapshotSchema,
   computeRooflineMetrics,
-  canTransition,
   CoordinatorBriefingKindSchema,
   CoordinatorBriefingSchema,
   DEFAULT_ACCURACY_POLICY_BY_DTYPE,
@@ -21,8 +19,6 @@ import {
   FidelityRungStatsSchema,
   FrozenSpecContractSchema,
   HardwareValiditySchema,
-  isTerminalState,
-  LEGAL_STATE_TRANSITIONS,
   OutboxEntrySchema,
   ProtocolDriverTypeSchema,
   RagBottleneckQuerySchema,
@@ -32,18 +28,13 @@ import {
   RagSnippetSchema,
   RefactorExperienceDraftSchema,
   RefactorExperienceSchema,
-  RejectionDiagnosticSchema,
   RejectionGateSchema,
   RoleHarnessBindingSchema,
-  RunSummarySchema,
   RuntimeProfileSchema,
-  Stage2DomainEventSchema,
   Stage2StrategyOptionsSchema,
   StandardAgentEventSchema,
-  TaskBriefSchema,
   TaskCheckpointSchema,
   TaskConfigSchema,
-  TaskLifecycleStateSchema,
   TaskMetaSchema,
   TriageActionSchema,
   VerificationEvidenceSchema,
@@ -53,86 +44,17 @@ import {
   type AccuracyPolicy,
 } from '@multiops/contracts';
 
-describe('states & workflow FSM', () => {
-  it('permits all documented S1-S8 legal transitions and rejects illegal ones', () => {
-    const happyPath: Array<[Parameters<typeof canTransition>[0], Parameters<typeof canTransition>[1]]> = [
-      ['S1_SPEC_DESIGNING', 'S2_SPEC_FROZEN'],
-      ['S2_SPEC_FROZEN', 'S3_SELF_ITERATING'],
-      ['S3_SELF_ITERATING', 'S6_VERIFYING'],
-      ['S6_VERIFYING', 'S7_DELIVERED'],
-    ];
-    for (const [from, to] of happyPath) {
-      expect(canTransition(from, to)).toBe(true);
-    }
-
-    // Rework, interruption, and budget stops
-    expect(canTransition('S6_VERIFYING', 'S5_REJECTED_REWORK')).toBe(true);
-    expect(canTransition('S5_REJECTED_REWORK', 'S3_SELF_ITERATING')).toBe(true);
-    expect(canTransition('S5_REJECTED_REWORK', 'S8_BUDGET_STOP')).toBe(true);
-    expect(canTransition('S1_SPEC_DESIGNING', 'S4_INTERRUPTED')).toBe(true);
-    expect(canTransition('S3_SELF_ITERATING', 'S4_INTERRUPTED')).toBe(true);
-    expect(canTransition('S6_VERIFYING', 'S4_INTERRUPTED')).toBe(true);
-    expect(canTransition('S4_INTERRUPTED', 'S1_SPEC_DESIGNING')).toBe(true);
-    expect(canTransition('S4_INTERRUPTED', 'S3_SELF_ITERATING')).toBe(true);
-    expect(canTransition('S4_INTERRUPTED', 'S6_VERIFYING')).toBe(true);
-    expect(canTransition('S3_SELF_ITERATING', 'S8_BUDGET_STOP')).toBe(true);
-    expect(canTransition('S6_VERIFYING', 'S8_BUDGET_STOP')).toBe(true);
-    // Stage 1 can be reopened for spec revision from every non-terminal active state
-    expect(canTransition('S2_SPEC_FROZEN', 'S1_SPEC_DESIGNING')).toBe(true);
-    expect(canTransition('S3_SELF_ITERATING', 'S1_SPEC_DESIGNING')).toBe(true);
-    expect(canTransition('S5_REJECTED_REWORK', 'S1_SPEC_DESIGNING')).toBe(true);
-    expect(canTransition('S6_VERIFYING', 'S1_SPEC_DESIGNING')).toBe(true);
-    expect(canTransition('S7_DELIVERED', 'S1_SPEC_DESIGNING')).toBe(false);
-    expect(canTransition('S8_BUDGET_STOP', 'S1_SPEC_DESIGNING')).toBe(false);
-
-    // Illegal transitions: bypassing freeze, jumping from S4 to S2/S7, leaving terminal states
-    expect(canTransition('S1_SPEC_DESIGNING', 'S3_SELF_ITERATING')).toBe(false);
-    expect(canTransition('S2_SPEC_FROZEN', 'S6_VERIFYING')).toBe(false);
-    expect(canTransition('S4_INTERRUPTED', 'S2_SPEC_FROZEN')).toBe(false);
-    expect(canTransition('S4_INTERRUPTED', 'S7_DELIVERED')).toBe(false);
-    expect(canTransition('S7_DELIVERED', 'S3_SELF_ITERATING')).toBe(false);
-    expect(canTransition('S8_BUDGET_STOP', 'S3_SELF_ITERATING')).toBe(false);
-
-    for (const state of TaskLifecycleStateSchema.options) {
-      expect(Array.isArray(LEGAL_STATE_TRANSITIONS[state])).toBe(true);
-    }
-  });
-
-  it('identifies terminal states accurately', () => {
-    expect(isTerminalState('S7_DELIVERED')).toBe(true);
-    expect(isTerminalState('S8_BUDGET_STOP')).toBe(true);
-    expect(isTerminalState('S1_SPEC_DESIGNING')).toBe(false);
-    expect(isTerminalState('S3_SELF_ITERATING')).toBe(false);
-    expect(isTerminalState('S4_INTERRUPTED')).toBe(false);
-    expect(isTerminalState('S5_REJECTED_REWORK')).toBe(false);
-    expect(isTerminalState('S6_VERIFYING')).toBe(false);
-  });
-
-  it('validates DeliveryMode and BudgetSnapshot schemas', () => {
+describe('state schemas', () => {
+  it('validates DeliveryMode schema', () => {
     expect(DeliveryModeSchema.safeParse({ kind: 'budget_optimal' }).success).toBe(true);
     expect(
       DeliveryModeSchema.safeParse({ kind: 'explicit_target', targetSpeedup: 1.5 }).success,
     ).toBe(true);
     expect(DeliveryModeSchema.safeParse({ kind: 'explicit_target' }).success).toBe(false);
-
-    expect(
-      BudgetSnapshotSchema.safeParse({
-        totalEvals: 20,
-        usedEvals: 5,
-        remainingEvals: 15,
-        maxWallClockMs: 600_000,
-        elapsedWallClockMs: 120_000,
-        remainingWallClockMs: 480_000,
-        maxBranchesK: 4,
-        branchesCreated: 2,
-        remainingBranchesK: 2,
-        exhausted: false,
-      }).success,
-    ).toBe(true);
   });
 });
 
-describe('four structured handoff payloads', () => {
+describe('structured frozen spec handoff payload', () => {
   it('validates FrozenSpecContract (Payload 1)', () => {
     const validSpec = {
       schemaVersion: '1.0',
@@ -197,115 +119,6 @@ describe('four structured handoff payloads', () => {
     ).toBe(false);
   });
 
-  it('validates TaskBrief (Payload 2)', () => {
-    const validBrief = {
-      briefId: 'brief-001',
-      branchId: 'arch-1',
-      baseCandidateRef: 'refs/multiops/candidates/c-003',
-      loopKind: 'outer_refactor',
-      objective: 'Switch to 32B-aligned double buffering in UB to eliminate MTE stalls',
-      architecturePlan: {
-        tilingStrategy: 'Split M across AI Cores, tile K in multiples of 16',
-        ubLayoutAndReuse: 'Double buffer ping-pong UB tiles with 32B alignment',
-        pipelineStages: 'CopyIn -> VectorCompute -> CopyOut overlapped',
-        syncStrategy: 'TQue EnQue/DeQue event synchronization',
-        computeInstructions: 'Mul + ReduceSum + Rsqrt + Mul',
-      },
-      ragSnippets: [
-        {
-          id: 'spec-ub-32b',
-          collection: 'cann_static_specs',
-          title: 'UB 32B Alignment Rule',
-          content: 'Global-to-UB DataCopy offsets and row strides must align to 32 bytes.',
-          score: 0.92,
-        },
-      ],
-      constraints: ['Do not call high-level aclnn API inside kernel', 'Handle non-aligned tails'],
-      maxLocalEvalBudget: 4,
-    };
-
-    expect(TaskBriefSchema.parse(validBrief).branchId).toBe('arch-1');
-    expect(
-      TaskBriefSchema.safeParse({
-        ...validBrief,
-        maxLocalEvalBudget: 0,
-      }).success,
-    ).toBe(false);
-  });
-
-  it('validates RunSummary (Payload 3)', () => {
-    const validSummary = {
-      briefId: 'brief-001',
-      dispatchId: 'disp-004',
-      branchId: 'arch-1',
-      outcome: 'promoted',
-      candidateRef: 'refs/multiops/candidates/c-004',
-      changeSummary: 'Enabled double-buffer TQue<2> and aligned tail copy in rms_norm_kernel.cpp',
-      metrics: {
-        accuracyPassed: true,
-        sanitizerZeroError: true,
-        medianLatencyUs: 42.5,
-        speedupVsBase: 1.82,
-        gainVsFirst: 1.45,
-        etaHw: 0.71,
-      },
-      profilingFeatures: {
-        medianLatencyUs: 42.5,
-        cubeUtil: 0,
-        vectorUtil: 0.64,
-        scalarRatio: 0.08,
-        mteRatio: 0.55,
-        bubbleRatio: 0.12,
-        memoryAmplification: 1.05,
-        primaryBottleneck: 'memory_gm_ub',
-      },
-      evalsConsumed: 2,
-      rawLogRef: 'stage2/dispatches/disp-004/raw.log',
-    };
-
-    expect(RunSummarySchema.parse(validSummary).outcome).toBe('promoted');
-    expect(
-      RunSummarySchema.safeParse({
-        ...validSummary,
-        outcome: 'unknown_outcome',
-      }).success,
-    ).toBe(false);
-  });
-
-  it('validates RejectionDiagnostic (Payload 4)', () => {
-    const validRejection = {
-      attempt: 1,
-      candidateRef: 'refs/multiops/candidates/c-004',
-      failedGates: ['double_golden', 'semantic_audit'],
-      deterministicFindings: {
-        failedTestCaseIds: ['tail-4099'],
-        maxRelError: 0.024,
-        maxAbsError: 0.008,
-        rmse: 0.012,
-        errorBalance: 0.004,
-      },
-      semanticAuditFindings: {
-        verdict: 'reject',
-        violations: [
-          {
-            rule: 'input_hardcoding',
-            file: 'op_kernel/rms_norm.cpp',
-            lineRange: [42, 48],
-            explanation: 'Hardcoded hidden_dim == 4096 branch.',
-          },
-        ],
-      },
-      rawReportRef: 'stage3/clean-build-1/report.json',
-    };
-
-    expect(RejectionDiagnosticSchema.parse(validRejection).failedGates).toHaveLength(2);
-    expect(
-      RejectionDiagnosticSchema.safeParse({
-        ...validRejection,
-        failedGates: [],
-      }).success,
-    ).toBe(false);
-  });
 });
 
 describe('evaluateDoubleGolden (Eq. 4-1 & Eq. 4-2)', () => {
@@ -552,17 +365,6 @@ describe('rag, events, checkpoint, outbox, and task schemas', () => {
         errorCode: 'TOOLCHAIN_BUILD_ERROR',
       }).status,
     ).toBe('failed');
-
-    expect(
-      Stage2DomainEventSchema.parse({
-        kind: 'outer_loop.triggered',
-        fromBranchId: 'arch-0',
-        toBranchId: 'arch-1',
-        stagnationRounds: 3,
-        primaryBottleneck: 'pipeline_bubble',
-        reason: 'Gain plateaued below threshold across last 3 iterations',
-      }).kind,
-    ).toBe('outer_loop.triggered');
 
     const envelope = WorkflowEventEnvelopeSchema.parse({
       seq: 1,
@@ -920,7 +722,7 @@ describe('Wave 1 backward-compatible extensions (DRDebug, KernelBrain, ASCENDEVO
     expect(() => HardwareValiditySchema.parse({ validityScore: -0.1 })).toThrow();
   });
 
-  it('extends AntiPattern, RefactorExperience, RunSummary, and RAG schemas while preserving legacy JSON compatibility', () => {
+  it('extends AntiPattern, RefactorExperience, and RAG schemas while preserving legacy JSON compatibility', () => {
     const legacyAntiPattern = {
       taskId: 'task-1',
       branchId: 'arch-0',
@@ -958,22 +760,6 @@ describe('Wave 1 backward-compatible extensions (DRDebug, KernelBrain, ASCENDEVO
     });
     expect(extendedExp.targetSoc).toBe('Ascend950DT');
     expect(extendedExp.cannVersion).toBe('8.5.1');
-
-    const extendedSummary = RunSummarySchema.parse({
-      briefId: 'brief-1',
-      dispatchId: 'disp-1',
-      branchId: 'arch-0',
-      outcome: 'reverted_accuracy_fail',
-      changeSummary: 'Adjusted tail loop',
-      failureClass: 'near_miss_accuracy',
-      triageAction: 'debug_resume',
-      achievedRung: 'rung1_smoke',
-      evalsConsumed: 1,
-      rawLogRef: 'stage2/dispatches/disp-1/raw.log',
-    });
-    expect(extendedSummary.failureClass).toBe('near_miss_accuracy');
-    expect(extendedSummary.triageAction).toBe('debug_resume');
-    expect(extendedSummary.achievedRung).toBe('rung1_smoke');
 
     const ragQuery = RagBottleneckQuerySchema.parse({
       queryText: 'ub memory bound',
@@ -1112,16 +898,6 @@ describe('verification evidence contract (G1)', () => {
     ]);
     expect(RejectionGateSchema.options).toContain('profiling');
     expect(RejectionGateSchema.options).toContain('verification_evidence');
-
-    const rejection = RejectionDiagnosticSchema.parse({
-      attempt: 1,
-      candidateRef: 'cand-1',
-      failedGates: ['verification_evidence'],
-      deterministicFindings: {},
-      verificationEvidence: evidence,
-      rawReportRef: 'report.log',
-    });
-    expect(rejection.verificationEvidence?.accuracy?.status).toBe('passed');
   });
 });
 
@@ -1144,33 +920,6 @@ describe('RAG lineage and effect labels (G4)', () => {
       confidence: EFFECT_CONFIDENCE.conflicting,
     });
     expect(deriveEffectLabel({})).toEqual({});
-  });
-
-  it('parses coordinator.feedback Stage 2 domain events with defaults', () => {
-    const parsed = Stage2DomainEventSchema.parse({
-      kind: 'coordinator.feedback',
-      feedbackId: 'fb-test-1',
-      fromRole: 'stage2_subagent',
-      category: 'test_manifest',
-      summary: 'Test manifest output shapes are misaligned with T',
-      details: 'qr must be [T, 1280], swa [T, 512], q [T, 64, 512]',
-      suggestedActions: ['Reopen Stage 1 and add explicit outputShapes'],
-    });
-    expect(parsed.kind).toBe('coordinator.feedback');
-    if (parsed.kind === 'coordinator.feedback') {
-      expect(parsed.blocking).toBe(true);
-      expect(parsed.fromRole).toBe('stage2_subagent');
-      expect(parsed.suggestedActions).toEqual(['Reopen Stage 1 and add explicit outputShapes']);
-    }
-    expect(
-      Stage2DomainEventSchema.safeParse({
-        kind: 'coordinator.feedback',
-        feedbackId: 'fb-bad',
-        fromRole: 'stage2_leader',
-        category: 'test_manifest',
-        summary: '',
-      }).success,
-    ).toBe(false);
   });
 
   it('accepts legacy documents without lineage and parses optional matchState', async () => {

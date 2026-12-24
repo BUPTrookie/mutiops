@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 /**
- * Task lifecycle states aligned with the S1-S8 deterministic workflow state machine.
+ * Task lifecycle state labels persisted in task metadata/checkpoints and shown in the UI.
  */
 export const TaskLifecycleStateSchema = z.enum([
   'S1_SPEC_DESIGNING',
@@ -15,43 +15,6 @@ export const TaskLifecycleStateSchema = z.enum([
 ]);
 
 export type TaskLifecycleState = z.infer<typeof TaskLifecycleStateSchema>;
-
-/** Terminal lifecycle states from which no further transitions are allowed. */
-export const TERMINAL_STATES: readonly TaskLifecycleState[] = [
-  'S7_DELIVERED',
-  'S8_BUDGET_STOP',
-] as const;
-
-/**
- * Legal state transition matrix enforcing the S1-S8 workflow graph.
- * S6 -> S4 is included to support checkpoint suspension and recovery during Stage 3.
- */
-export const LEGAL_STATE_TRANSITIONS: Readonly<
-  Record<TaskLifecycleState, readonly TaskLifecycleState[]>
-> = {
-  S1_SPEC_DESIGNING: ['S2_SPEC_FROZEN', 'S4_INTERRUPTED'],
-  S2_SPEC_FROZEN: ['S3_SELF_ITERATING', 'S1_SPEC_DESIGNING'],
-  S3_SELF_ITERATING: ['S6_VERIFYING', 'S4_INTERRUPTED', 'S8_BUDGET_STOP', 'S1_SPEC_DESIGNING'],
-  S4_INTERRUPTED: ['S1_SPEC_DESIGNING', 'S3_SELF_ITERATING', 'S6_VERIFYING'],
-  S5_REJECTED_REWORK: ['S3_SELF_ITERATING', 'S8_BUDGET_STOP', 'S1_SPEC_DESIGNING'],
-  S6_VERIFYING: ['S7_DELIVERED', 'S5_REJECTED_REWORK', 'S4_INTERRUPTED', 'S8_BUDGET_STOP', 'S1_SPEC_DESIGNING'],
-  S7_DELIVERED: [],
-  S8_BUDGET_STOP: [],
-} as const;
-
-/**
- * Check whether transitioning from `from` to `to` is permitted by the workflow FSM.
- */
-export function canTransition(from: TaskLifecycleState, to: TaskLifecycleState): boolean {
-  return LEGAL_STATE_TRANSITIONS[from].includes(to);
-}
-
-/**
- * Return true when `state` is a terminal workflow state (`S7_DELIVERED` or `S8_BUDGET_STOP`).
- */
-export function isTerminalState(state: TaskLifecycleState): boolean {
-  return TERMINAL_STATES.includes(state);
-}
 
 /**
  * Collaborating agent roles across the coordinator and three isolated workflow stages.
@@ -113,22 +76,3 @@ export const BudgetUsageSchema = z.object({
 });
 
 export type BudgetUsage = z.infer<typeof BudgetUsageSchema>;
-
-/**
- * Read-only budget snapshot exposed to Stage 2 strategies and UI observers.
- */
-export const BudgetSnapshotSchema = z.object({
-  totalEvals: z.number().int().positive(),
-  usedEvals: z.number().int().nonnegative(),
-  remainingEvals: z.number().int().nonnegative(),
-  maxWallClockMs: z.number().int().positive(),
-  elapsedWallClockMs: z.number().nonnegative(),
-  remainingWallClockMs: z.number().nonnegative(),
-  maxBranchesK: z.number().int().positive(),
-  branchesCreated: z.number().int().nonnegative(),
-  remainingBranchesK: z.number().int().nonnegative(),
-  exhausted: z.boolean(),
-  exhaustedReason: z.enum(['evals', 'wall_clock']).optional(),
-});
-
-export type BudgetSnapshot = z.infer<typeof BudgetSnapshotSchema>;

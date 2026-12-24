@@ -696,7 +696,7 @@ describe('@multiops/desktop responsive layout and removed legacy files', () => {
     expect(css).toContain('@media (max-width: 1100px)');
     const narrow = css.slice(css.indexOf('@media (max-width: 1100px)'));
     expect(narrow).toContain('grid-template-columns: minmax(0, 1fr)');
-    expect(narrow).toContain('.workspace-body.with-drawer > .live-drawer');
+    expect(narrow).toContain('.workspace-body.with-drawer > .right-workbench-drawer');
     expect(narrow).toContain('overflow-x: hidden');
     expect(narrow).toContain('flex-direction: column');
 
@@ -712,7 +712,6 @@ describe('@multiops/desktop responsive layout and removed legacy files', () => {
       '.cw-overlay',
       '.cw-tabs-header',
       '.cw-diff-table',
-      '.mode-switch',
       '.sidebar-mesh',
       '.mesh-workbench',
       '.mesh-gate-bar',
