@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { McpInjectionConfig } from '@multiops/contracts';
-import { isInjectableHttpMcpUrl, type ScopedMcpEndpoint } from '@multiops/stage2-spi';
+import { isInjectableHttpMcpUrl, type ScopedMcpEndpoint } from '@multiops/contracts';
 
 export interface AcpMcpServerSpec {
   name: string;

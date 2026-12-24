@@ -1,32 +1,22 @@
 import {
   SemanticAuditFindingsSchema,
+  SemanticAuditVerdictSchema,
   SemanticViolationRuleSchema,
   SemanticViolationSchema,
   type SemanticAuditFindings,
+  type SemanticAuditVerdict,
   type SemanticViolation,
   type SemanticViolationRule,
 } from '@multiops/contracts';
-import { z } from 'zod';
 
 export {
+  SemanticAuditVerdictSchema,
   SemanticViolationRuleSchema,
   SemanticViolationSchema,
+  type SemanticAuditVerdict,
   type SemanticViolation,
   type SemanticViolationRule,
 };
-
-/**
- * Structured output schema returned by the independent read-only Stage 3
- * semantic verification agent (Agent3).
- */
-export const SemanticAuditVerdictSchema = z.object({
-  verdict: z.enum(['pass', 'reject']),
-  violations: z.array(SemanticViolationSchema),
-  summary: z.string().min(1),
-  checkedFiles: z.array(z.string().min(1)).optional(),
-});
-
-export type SemanticAuditVerdict = z.infer<typeof SemanticAuditVerdictSchema>;
 
 function extractJsonCandidate(rawText: string): string {
   const trimmed = rawText.trim();

@@ -15,7 +15,7 @@ import type {
   AgentSessionHandle,
   AgentTaskEnvelope,
   HarnessCapabilities,
-} from '@multiops/stage2-spi';
+} from '@multiops/contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import {
@@ -666,20 +666,28 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
       providerSessionId: 'sess-coordinator-1',
     });
 
-    // Legacy workflow mode is preserved and does not seed mesh members.
-    const legacy = await createTask(client, 'legacy-wf', 'workflow');
-    expect(legacy.meta.config.executionMode).toBe('workflow');
-    const legacyRoster = await client.call<{ members: ProjectMember[] }>(RPC_METHODS.MESH_ROSTER, {
-      projectId: 'legacy-wf',
+    // The daemon is pure Agent Mesh: a legacy `executionMode: 'workflow'` request is coerced.
+    const forced = await createTask(client, 'forced-mesh', 'workflow');
+    expect(forced.meta.config.executionMode).toBe('mesh');
+    const forcedRoster = await client.call<{ members: ProjectMember[] }>(RPC_METHODS.MESH_ROSTER, {
+      projectId: 'forced-mesh',
     });
-    expect(legacyRoster.members).toEqual([]);
-    const legacySnapshot = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
-      projectId: 'legacy-wf',
+    expect(forcedRoster.members.map((member) => member.agentId).sort()).toEqual([
+      'coder-1',
+      'coordinator',
+      'spec',
+      'verifier',
+    ]);
+    const forcedSnapshot = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
+      projectId: 'forced-mesh',
     });
-    expect(legacySnapshot.routerState.paused).toBe(false);
-    expect(legacySnapshot.messages).toEqual([]);
-    await sleep(20);
-    expect(meshEvents(client, 'legacy-wf')).toEqual([]);
+    expect(forcedSnapshot.templateId).toBe('standard-operator');
+    expect(forcedSnapshot.routerState.paused).toBe(false);
+    expect(forcedSnapshot.messages).toEqual([]);
+    await waitFor(
+      () =>
+        meshEvents(client, 'forced-mesh').filter((event) => event.kind === 'member.added').length >= 4,
+    );
 
     const missing = await expectRpcError(
       client.call(RPC_METHODS.MESH_SNAPSHOT, { projectId: 'missing-project' }),

@@ -28,9 +28,17 @@ import {
   type InlineDiffSpan,
   type SplitDiffCell,
 } from '../lib/code-engine';
-import type { Stage2SingleFileDiff } from '../lib/rpc-client';
 
 export type CodeTabViewMode = 'source' | 'unified' | 'split';
+
+export interface CodeWorkbenchDiffData {
+  path: string;
+  patch: string;
+  originalContent: string;
+  modifiedContent: string;
+  isBinary: boolean;
+  truncated: boolean;
+}
 
 export interface DiffContextSpec {
   mode: 'refs' | 'worktree';
@@ -60,7 +68,7 @@ export interface CodeWorkbenchTab {
   truncated?: boolean;
   isBinary?: boolean;
   diffContext?: DiffContextSpec;
-  diffData?: Stage2SingleFileDiff;
+  diffData?: CodeWorkbenchDiffData;
 }
 
 export interface InlineReviewComment {

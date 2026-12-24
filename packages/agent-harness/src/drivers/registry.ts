@@ -8,7 +8,7 @@ import type {
   AgentHarnessInstance,
   AgentHarnessRegistry,
   HarnessProtocolDriver,
-} from '@multiops/stage2-spi';
+} from '@multiops/contracts';
 import { resolveRuntimeProfile } from '../presets.js';
 import { AcpProtocolDriver } from './acp-driver.js';
 import { AppServerProtocolDriver } from './app-server-driver.js';

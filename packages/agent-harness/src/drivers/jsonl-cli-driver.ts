@@ -11,7 +11,7 @@ import type {
   AgentTaskEnvelope,
   AgentUsageMetrics,
   HarnessProtocolDriver,
-} from '@multiops/stage2-spi';
+} from '@multiops/contracts';
 import { prepareBriefDelivery } from '../brief-delivery.js';
 import { getDialectHook } from '../dialects.js';
 import { prepareMcpInjection } from '../mcp-config.js';

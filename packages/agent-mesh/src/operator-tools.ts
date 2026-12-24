@@ -37,8 +37,14 @@ import {
 } from '@multiops/workspace-manager';
 import {
   buildCaseManifest,
+  CorrectnessMonitor,
   detectSourceForwardingAntiCheat,
+  evaluateVerificationEvidence,
+  VERIFICATION_REPORT_FILENAME,
   type AscendToolchainPort,
+  type CorrectnessMonitorStatus,
+  type CorrectnessObserver,
+  type CorrectnessProfile,
   type NpuDeviceLeaseManager,
   type ProfileRequest,
   type ProfileResult,
@@ -50,14 +56,6 @@ import {
   hasKernelLanguage,
   validateKernelLanguageOptions,
 } from '@multiops/kernel-language';
-import {
-  CorrectnessMonitor,
-  VERIFICATION_REPORT_FILENAME,
-  evaluateVerificationEvidence,
-  type CorrectnessMonitorStatus,
-  type CorrectnessObserver,
-  type CorrectnessProfile,
-} from '@multiops/stage3-verify';
 import type {
   LocalHybridRagEngine,
   LlmMechanismReviewer,

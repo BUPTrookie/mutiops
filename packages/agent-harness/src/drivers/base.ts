@@ -4,7 +4,7 @@ import type {
   HarnessCapabilities,
   RuntimeProfile,
 } from '@multiops/contracts';
-import type { AgentHarnessHealthCheckResult } from '@multiops/stage2-spi';
+import type { AgentHarnessHealthCheckResult } from '@multiops/contracts';
 import {
   defaultProcessTransportFactory,
   resolveCommandForSpawn,

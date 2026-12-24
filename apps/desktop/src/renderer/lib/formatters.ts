@@ -70,15 +70,3 @@ export function parseCandidateMetrics(raw: unknown): CandidateMetrics | undefine
   }
   return obj as unknown as CandidateMetrics;
 }
-
-export function formatStrategyShort(strategyId: string): string {
-  if (strategyId === 'forge-ascend-loop') return 'Forge-Ascend DAG';
-  if (strategyId === 'leader-subagent-dual-loop') return 'Dual-Loop';
-  return strategyId;
-}
-
-export function formatStrategyDisplayName(strategyId: string, fallbackName?: string): string {
-  if (strategyId === 'forge-ascend-loop') return 'Forge-Ascend DAG 双层优化';
-  if (strategyId === 'leader-subagent-dual-loop') return 'Leader-Subagent 双循环演化';
-  return fallbackName ?? strategyId;
-}

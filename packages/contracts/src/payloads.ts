@@ -366,6 +366,15 @@ export const SemanticAuditFindingsSchema = z.object({
 
 export type SemanticAuditFindings = z.infer<typeof SemanticAuditFindingsSchema>;
 
+export const SemanticAuditVerdictSchema = z.object({
+  verdict: z.enum(['pass', 'reject']),
+  violations: z.array(SemanticViolationSchema),
+  summary: z.string().min(1),
+  checkedFiles: z.array(z.string().min(1)).optional(),
+});
+
+export type SemanticAuditVerdict = z.infer<typeof SemanticAuditVerdictSchema>;
+
 export const DeterministicFindingsSchema = z.object({
   buildErrorSummary: z.string().optional(),
   failedTestCaseIds: z.array(z.string()).optional(),

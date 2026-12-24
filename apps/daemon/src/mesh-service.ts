@@ -17,7 +17,7 @@ import type {
   StandardAgentEvent,
   TaskMeta,
 } from '@multiops/contracts';
-import type { AgentHarnessInstance, AgentHarnessRegistry } from '@multiops/stage2-spi';
+import type { AgentHarnessInstance, AgentHarnessRegistry } from '@multiops/contracts';
 import type { HttpMcpRelayServer } from '@multiops/ascend-toolchain';
 import {
   MeshNotFoundError,
@@ -480,6 +480,18 @@ export class DaemonMeshService {
     } catch (err) {
       const mappedError = mapMeshHttpError(err);
       sendTeamJson(res, mappedError.status, { ok: false, error: mappedError.message });
+    }
+  }
+
+  async deleteMesh(projectId: string): Promise<void> {
+    const pending = this.meshes.get(projectId);
+    if (!pending) return;
+    this.meshes.delete(projectId);
+    try {
+      const mesh = await pending;
+      mesh.close();
+    } catch {
+      // Ignore meshes that failed to load.
     }
   }
 

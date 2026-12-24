@@ -11,7 +11,7 @@ import type {
   AgentSessionHandle,
   AgentTaskEnvelope,
   HarnessProtocolDriver,
-} from '@multiops/stage2-spi';
+} from '@multiops/contracts';
 import { AsyncEventQueue, createCombinedAbort, validateStructuredOutput } from '../utils.js';
 
 export interface ScriptedTurn<TOutput = unknown> {

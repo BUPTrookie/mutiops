@@ -1,5 +1,5 @@
 import type { AgentErrorCode, RuntimeProfile } from '@multiops/contracts';
-import type { AgentPermissionMode } from '@multiops/stage2-spi';
+import type { AgentPermissionMode } from '@multiops/contracts';
 import type { ZodTypeAny } from 'zod';
 
 /**

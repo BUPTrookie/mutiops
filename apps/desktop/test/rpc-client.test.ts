@@ -1,20 +1,34 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { MultiOpsDaemonServer } from '@multiops/daemon';
+import type {
+  AgentHarnessInstance,
+  AgentHarnessRegistry,
+  EventSessionNotificationParams,
+} from '@multiops/contracts';
+import { ScriptedHarnessInstance, type ScriptedTurn } from '@multiops/agent-harness';
+import {
+  MultiOpsDaemonServer,
+  startDaemonServer,
+  type DaemonListenAddress,
+} from '@multiops/daemon';
 import { makeWritableRecursive } from '@multiops/workspace-manager';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createScriptedTestHarnessRegistry } from '../../daemon/test/helpers/scripted-harness-stub.js';
 import WebSocket from 'ws';
 import {
   MultiOpsRpcClient,
   NOTIFICATION_METHODS,
   RpcClientError,
   type DaemonNotification,
+  type EventMeshNotification,
+  type MeshSnapshotResult,
+  type MultiOpsRpcClientOptions,
   type SessionStreamNotification,
+  type TaskCreateParams,
   type WebSocketConstructor,
-  type WorkflowEventEnvelope,
 } from '../src/renderer/lib/rpc-client.js';
+
+type MeshEvent = EventMeshNotification['params']['event'];
 
 async function unlockFrozenDirsUnder(homeDir: string): Promise<void> {
   const tasksDir = path.join(homeDir, 'tasks');
@@ -32,27 +46,110 @@ async function unlockFrozenDirsUnder(homeDir: string): Promise<void> {
   }
 }
 
-function waitForNotification(
-  client: MultiOpsRpcClient,
-  predicate: (notif: DaemonNotification) => boolean,
+async function waitForCondition(
+  predicate: () => boolean | Promise<boolean>,
+  label: string,
   timeoutMs = 20_000,
-): Promise<DaemonNotification> {
-  return new Promise<DaemonNotification>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      unsub();
-      reject(new Error(`Timed out after ${timeoutMs}ms waiting for notification`));
-    }, timeoutMs);
-    const unsub = client.onNotification((notif) => {
-      if (predicate(notif)) {
-        clearTimeout(timer);
-        unsub();
-        resolve(notif);
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    if (await predicate()) return;
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+}
+
+function registryFor(harness: AgentHarnessInstance): AgentHarnessRegistry {
+  const match = (id: string): AgentHarnessInstance | undefined =>
+    id === harness.instanceId || id === harness.presetId ? harness : undefined;
+  return {
+    resolveForRole: () => harness,
+    get: (id) => match(id),
+    require: (id) => {
+      const found = match(id);
+      if (!found) throw new Error(`No harness "${id}"`);
+      return found;
+    },
+    list: () => [harness],
+  };
+}
+
+function createMeshHarness(options: { slow?: boolean } = {}): ScriptedHarnessInstance {
+  let richTurnIssued = false;
+  return new ScriptedHarnessInstance({
+    instanceId: 'desktop-e2e-harness',
+    presetId: 'claude-code',
+    turns: (envelope): ScriptedTurn => {
+      if (options.slow) {
+        return {
+          delayMs: 5_000,
+          result: {
+            status: 'completed',
+            outputText: 'slow turn',
+            providerSessionId: 'prov-slow',
+          },
+        };
       }
-    });
+      const agentId = envelope.envOverrides?.MULTIOPS_AGENT_ID ?? 'unknown';
+      if (agentId === 'coordinator' && !richTurnIssued) {
+        richTurnIssued = true;
+        return {
+          events: [
+            { type: 'session.started', providerSessionId: 'prov-coordinator-1' },
+            { type: 'thinking.delta', text: 'Planning the RmsNorm mesh run.' },
+            {
+              type: 'tool.started',
+              callId: 'call-1',
+              toolName: 'team_roster',
+              argsSummary: '{}',
+            },
+            {
+              type: 'tool.finished',
+              callId: 'call-1',
+              ok: true,
+              resultSummary: 'roster ok',
+              durationMs: 5,
+            },
+            { type: 'text.delta', text: 'Mesh coordinator finished the turn.' },
+            { type: 'usage.updated', inputTokens: 120, outputTokens: 30, cachedTokens: 10 },
+          ],
+          result: {
+            status: 'completed',
+            outputText: 'coordinator turn completed',
+            providerSessionId: 'prov-coordinator-1',
+          },
+        };
+      }
+      return {
+        result: {
+          status: 'completed',
+          outputText: `${agentId} turn completed`,
+          providerSessionId: `prov-${agentId}`,
+        },
+      };
+    },
   });
 }
 
-describe('@multiops/desktop MultiOpsRpcClient E2E', () => {
+function startServerForTest(
+  homeDir: string,
+  harness: AgentHarnessInstance,
+): Promise<{ server: MultiOpsDaemonServer; address: DaemonListenAddress }> {
+  return startDaemonServer({
+    config: {
+      homeDir,
+      host: '127.0.0.1',
+      port: 0,
+      toolchainMode: 'mock',
+      npuDeviceIds: [0],
+    },
+    harnessRegistry: registryFor(harness),
+  });
+}
+
+describe('@multiops/desktop MultiOpsRpcClient pure mesh E2E', () => {
   const cleanupDirs: string[] = [];
   const servers: MultiOpsDaemonServer[] = [];
   const clients: MultiOpsRpcClient[] = [];
@@ -66,336 +163,487 @@ describe('@multiops/desktop MultiOpsRpcClient E2E', () => {
     }
     for (const dir of cleanupDirs.splice(0)) {
       await unlockFrozenDirsUnder(path.join(dir, '.multiops'));
-      await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      await fs
+        .rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+        .catch(() => undefined);
     }
   });
 
-  it('drives full Stage 1 -> Stage 2 -> Stage 3 -> Delivery & Session handoff over WS RPC', async () => {
-    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-desktop-e2e-'));
+  async function makeHome(prefix: string): Promise<{ tmpRoot: string; homeDir: string }> {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
     cleanupDirs.push(tmpRoot);
-    const homeDir = path.join(tmpRoot, '.multiops');
-    const exportDir = path.join(tmpRoot, 'exported-op');
+    return { tmpRoot, homeDir: path.join(tmpRoot, '.multiops') };
+  }
 
-    const server = new MultiOpsDaemonServer({
-      config: {
-        homeDir,
-        host: '127.0.0.1',
-        port: 0,
-        toolchainMode: 'mock',
-        npuDeviceIds: [0],
-      },
-      harnessRegistry: createScriptedTestHarnessRegistry(),
-    });
-    servers.push(server);
-    const address = await server.start({ host: '127.0.0.1', port: 0 });
-
+  function makeClient(
+    address: DaemonListenAddress,
+    overrides: Partial<MultiOpsRpcClientOptions> = {},
+  ): MultiOpsRpcClient {
     const client = new MultiOpsRpcClient({
       baseUrl: address.httpUrl,
       WebSocketCtor: WebSocket as unknown as WebSocketConstructor,
       heartbeatIntervalMs: 0,
+      ...overrides,
     });
     clients.push(client);
+    return client;
+  }
 
-    const receivedEvents: WorkflowEventEnvelope[] = [];
-    const receivedStreams: SessionStreamNotification['params'][] = [];
+  it('drives the pure Agent Mesh surface over WS RPC: system, task, fs, mesh, session stream and token usage', async () => {
+    const { homeDir } = await makeHome('multiops-desktop-mesh-e2e-');
+    const harness = createMeshHarness();
+    const { server, address } = await startServerForTest(homeDir, harness);
+    servers.push(server);
+    const client = makeClient(address);
+
+    const meshEvents: MeshEvent[] = [];
+    const sessionStreams: SessionStreamNotification['params'][] = [];
+    const sessionEvents: EventSessionNotificationParams[] = [];
+    let notifications: DaemonNotification[] = [];
     client.onNotification((notif) => {
-      if (notif.method === NOTIFICATION_METHODS.EVENT_WORKFLOW) {
-        receivedEvents.push(notif.params.envelope);
+      notifications = [...notifications, notif];
+      if (notif.method === NOTIFICATION_METHODS.EVENT_MESH) {
+        meshEvents.push(notif.params.event);
       } else if (notif.method === NOTIFICATION_METHODS.SESSION_STREAM) {
-        receivedStreams.push(notif.params);
+        sessionStreams.push(notif.params);
+      } else if (notif.method === NOTIFICATION_METHODS.EVENT_SESSION) {
+        sessionEvents.push(notif.params);
       }
     });
 
     await client.connect();
     expect(client.getConnectionState()).toBe('connected');
 
-    // 1. systemInfo
     const sysInfo = await client.systemInfo();
+    expect(sysInfo).not.toHaveProperty('stage2Strategies');
+    expect(sysInfo).not.toHaveProperty('stageSkills');
     expect(sysInfo).not.toHaveProperty('demoMode');
-    expect(sysInfo.harnessPresets.length).toBeGreaterThanOrEqual(16);
-    expect(sysInfo.stage2Strategies.some((s) => s.id === 'leader-subagent-dual-loop')).toBe(true);
-    expect(sysInfo.stageSkills.map((s) => s.id)).toEqual(
-      expect.arrayContaining(['ascend-stage1-spec', 'ascend-stage2-kernel', 'ascend-stage3-audit']),
+    expect(sysInfo.harnessPresets.length).toBeGreaterThan(0);
+    expect(sysInfo.kernelLanguages.map((item) => item.id)).toEqual(
+      expect.arrayContaining(['ascendc', 'tilelang']),
     );
+    expect(sysInfo.defaultRoleBindings.length).toBeGreaterThan(0);
+    expect(sysInfo.ragStats).toBeDefined();
 
-    // 2. createTask
+    const taskId = 'task-desktop-mesh-e2e';
     const created = await client.createTask({
-      taskId: 'task-desktop-rmsnorm',
+      taskId,
       operatorName: 'RmsNorm',
-      requirementPrompt: 'Implement FP16 RmsNorm with tail handling.',
-      stagnationWindowW: 2,
+      requirementPrompt: 'Implement FP16 RmsNorm with tail handling in Agent Mesh.',
+      meshTemplate: 'standard-operator',
+      kernelLanguage: 'ascendc',
     });
-    expect(created.taskId).toBe('task-desktop-rmsnorm');
+    expect(created.taskId).toBe(taskId);
+    expect(created.meta.config.executionMode).toBe('mesh');
+    expect(created.meta.config.meshTemplate).toBe('standard-operator');
+    expect(created.meta.config.kernelLanguage).toBe('ascendc');
     expect(created.checkpoint.state).toBe('S1_SPEC_DESIGNING');
-    const defaultTask = await client.getTask('task-desktop-rmsnorm');
-    expect(defaultTask.meta.config.enableStageSkills).toBe(true);
 
+    // Legacy clients may still post workflow-era fields; daemon forces mesh and tolerates them.
+    const legacyTaskId = 'task-desktop-legacy-tolerance';
     await client.createTask({
-      taskId: 'task-desktop-skills-off',
+      taskId: legacyTaskId,
       operatorName: 'VectorAdd',
-      requirementPrompt: 'Add two vectors without stage skills.',
-      enableStageSkills: false,
-      stageSkills: { stage1: [] },
-      skillLibraryDir: path.join(tmpRoot, 'task-skills'),
+      requirementPrompt: 'Add two vectors.',
+      executionMode: 'workflow',
+      stage2StrategyId: 'leader-subagent-dual-loop',
+      stagnationWindowW: 2,
+      enableStageSkills: true,
+    } as unknown as TaskCreateParams);
+    const legacyTask = await client.getTask(legacyTaskId);
+    expect(legacyTask.meta.config.executionMode).toBe('mesh');
+    expect(legacyTask.meta.config.meshTemplate).toBe('standard-operator');
+    expect(legacyTask.tokenUsage).toEqual({
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedTokens: 0,
+      totalTokens: 0,
     });
-    const offTask = await client.getTask('task-desktop-skills-off');
-    expect(offTask.meta.config.enableStageSkills).toBe(false);
-    expect(offTask.meta.config.stageSkills?.stage1).toEqual([]);
 
-    // 3. subscribeTask(afterSeq: 0)
-    const waitCreated = waitForNotification(
-      client,
-      (n) =>
-        n.method === NOTIFICATION_METHODS.EVENT_WORKFLOW &&
-        n.params.envelope.type === 'task.created',
+    const listed = await client.listTasks();
+    expect(listed.tasks.map((task) => task.taskId)).toEqual(
+      expect.arrayContaining([taskId, legacyTaskId]),
     );
-    const subAck = await client.subscribeTask(created.taskId, 0);
-    expect(subAck.subscribed).toBe(true);
-    await waitCreated;
+    const deletedLegacy = await client.deleteTask(legacyTaskId);
+    expect(deletedLegacy).toEqual({ taskId: legacyTaskId, deleted: true });
+    await expect(client.getTask(legacyTaskId)).rejects.toThrow(RpcClientError);
 
-    // 4. runStage1 & freezeStage1
-    const stage1Res = await client.runStage1({ taskId: created.taskId });
-    expect(stage1Res.draft.specContract.operatorName).toBe('RmsNorm');
+    const subscribed = await client.subscribeTask(taskId, 0);
+    expect(subscribed.subscribed).toBe(true);
 
-    const freezeRes = await client.freezeStage1({ taskId: created.taskId });
-    expect(freezeRes.checkpoint.state).toBe('S2_SPEC_FROZEN');
-    expect(freezeRes.manifestSha256).toHaveLength(64);
+    const initialSnapshot = await client.meshSnapshot(taskId);
+    expect(initialSnapshot.projectId).toBe(taskId);
+    expect(initialSnapshot.templateId).toBe('standard-operator');
+    expect(initialSnapshot.routerState.paused).toBe(false);
+    expect(initialSnapshot.members.map((member) => member.agentId).sort()).toEqual([
+      'coder-1',
+      'coordinator',
+      'spec',
+      'verifier',
+    ]);
+    const initialRoster = await client.meshRoster(taskId);
+    expect(initialRoster.members).toHaveLength(4);
 
-    // 5. runTask and receive live notifications up to S7_DELIVERED
-    const waitDelivered = waitForNotification(
-      client,
-      (n) =>
-        n.method === NOTIFICATION_METHODS.EVENT_WORKFLOW &&
-        n.params.envelope.type === 'state.transitioned' &&
-        (n.params.envelope.payload as { to?: string }).to === 'S7_DELIVERED',
-      20_000,
+    const posted = await client.meshPost({
+      projectId: taskId,
+      channel: 'board',
+      subject: '启动',
+      body: '@coordinator 开始 RmsNorm Mesh 任务',
+    });
+    expect(posted.message.channel).toBe('board');
+    expect(posted.message.fromAgentId).toBe('user');
+    expect(posted.message.mentions).toContain('coordinator');
+
+    await waitForCondition(
+      () =>
+        meshEvents.some(
+          (event) =>
+            event.kind === 'router.wakeup_completed' &&
+            event.agentId === 'coordinator' &&
+            event.outcome === 'completed',
+        ),
+      'coordinator mesh wakeup completion',
     );
-    const runRes = await client.runTask({ taskId: created.taskId });
-    expect(runRes.started).toBe(true);
-    await waitDelivered;
+    await waitForCondition(
+      () => sessionStreams.some((stream) => stream.taskId === taskId && stream.entry.kind === 'usage'),
+      'coordinator usage stream entry',
+    );
+    await waitForCondition(
+      () =>
+        sessionEvents.some(
+          (event) => event.session.taskId === taskId && event.action === 'registered',
+        ),
+      'coordinator session registration',
+    );
+    expect(notifications.length).toBeGreaterThan(0);
 
-    // Verify monotonic gap-free events
-    expect(receivedEvents.length).toBeGreaterThan(5);
-    for (let i = 1; i < receivedEvents.length; i += 1) {
-      expect(receivedEvents[i]!.seq).toBe(receivedEvents[i - 1]!.seq + 1);
+    const streamKinds = new Set(
+      sessionStreams.filter((stream) => stream.taskId === taskId).map((stream) => stream.entry.kind),
+    );
+    for (const expected of [
+      'user_message',
+      'thinking',
+      'tool_started',
+      'tool_finished',
+      'assistant_text',
+      'usage',
+    ]) {
+      expect(streamKinds.has(expected as never)).toBe(true);
     }
-    expect(client.getTaskLastSeq(created.taskId)).toBe(
-      receivedEvents[receivedEvents.length - 1]!.seq,
-    );
 
-    // 6. listBranches + diffCandidates
-    const branchesRes = await client.listBranches(created.taskId);
-    const arch0 = branchesRes.branches.find((b) => b.branchId === 'arch-0');
-    const arch1 = branchesRes.branches.find((b) => b.branchId === 'arch-1');
-    expect(arch0).toBeDefined();
-    expect(arch1).toBeDefined();
-    expect(arch0!.candidates.length).toBeGreaterThanOrEqual(1);
-    expect(arch1!.candidates.length).toBeGreaterThanOrEqual(1);
+    const sessions = await client.listSessions(taskId);
+    const coordinatorSession = sessions.sessions.find((session) => session.taskId === taskId);
+    expect(coordinatorSession).toBeDefined();
+    expect(coordinatorSession!.ownershipState).toBe('managed_idle');
 
-    const diffRes = await client.diffCandidates(
-      created.taskId,
-      arch0!.candidates[0]!.candidateRef,
-      arch1!.candidates[arch1!.candidates.length - 1]!.candidateRef,
-    );
-    expect(diffRes.insertions).toBeGreaterThan(0);
-    expect(diffRes.patch.length).toBeGreaterThan(0);
-
-    // Inspect & export delivery
-    const inspectRes = await client.inspectDelivery(created.taskId);
-    expect(inspectRes.exists).toBe(true);
-    expect(inspectRes.report?.semanticAudit.verdict).toBe('pass');
-    const exportRes = await client.exportDelivery({
-      taskId: created.taskId,
-      targetDir: exportDir,
-      overwrite: true,
-    });
-    expect(exportRes.fileCount).toBeGreaterThan(0);
-
-    // 7. listSessions + handoffSessionToUser + reclaimSessionFromUser
-    const sessList = await client.listSessions(created.taskId);
-    const qoderSess = sessList.sessions.find(
-      (s) => s.presetId === 'qoder' && Boolean(s.nativeResumeCommand),
-    );
-    expect(qoderSess).toBeDefined();
-
-    const handoff = await client.handoffSessionToUser(qoderSess!.dispatchId);
-    expect(handoff.session.ownershipState).toBe('handed_off_to_user');
-    expect(handoff.nativeResumeCommand).toContain('--resume');
-
-    const reclaimed = await client.reclaimSessionFromUser(qoderSess!.dispatchId);
-    expect(reclaimed.session.ownershipState).toBe('managed_idle');
-
-    // 7b. getSessionTranscript + live event.session_stream + sendSessionMessage follow-up
-    expect(receivedStreams.length).toBeGreaterThan(0);
-    expect(receivedStreams.some((s) => s.entry.kind === 'assistant_text')).toBe(true);
-
-    const transcriptRes = await client.getSessionTranscript({
-      taskId: created.taskId,
-      dispatchId: qoderSess!.dispatchId,
+    const transcript = await client.getSessionTranscript({
+      taskId,
+      dispatchId: coordinatorSession!.dispatchId,
       afterIndex: 0,
     });
-    expect(transcriptRes.session.dispatchId).toBe(qoderSess!.dispatchId);
-    expect(transcriptRes.entries.length).toBeGreaterThanOrEqual(4);
-    const initialTranscriptCount = transcriptRes.entries.length;
-
-    const followupText = '请总结本轮 UB 双缓冲与 32B 尾块对齐策略';
-    const waitFollowupAssistant = waitForNotification(
-      client,
-      (n) =>
-        n.method === NOTIFICATION_METHODS.SESSION_STREAM &&
-        n.params.dispatchId === qoderSess!.dispatchId &&
-        n.params.entry.kind === 'assistant_text' &&
-        (n.params.entry.content ?? '').includes(followupText),
-      15_000,
-    );
-    const sendMsgRes = await client.sendSessionMessage({
-      taskId: created.taskId,
-      dispatchId: qoderSess!.dispatchId,
-      message: followupText,
-    });
-    expect(sendMsgRes.accepted).toBe(true);
-    expect(sendMsgRes.mode).toBe('resumed_turn');
-    await waitFollowupAssistant;
-
-    const deltaTranscript = await client.getSessionTranscript({
-      taskId: created.taskId,
-      dispatchId: qoderSess!.dispatchId,
-      afterIndex: initialTranscriptCount,
-    });
+    expect(transcript.session.dispatchId).toBe(coordinatorSession!.dispatchId);
+    expect(transcript.entries.length).toBeGreaterThanOrEqual(6);
     expect(
-      deltaTranscript.entries.some(
-        (e) => e.kind === 'user_message' && e.content === followupText,
+      transcript.entries.some(
+        (entry) => entry.kind === 'user_message' && entry.content?.includes('开始 RmsNorm Mesh 任务'),
       ),
     ).toBe(true);
-    expect(deltaTranscript.entries.some((e) => e.kind === 'assistant_text')).toBe(true);
-
-    // 8. Coordinator briefings & Q&A
-    const initialBriefings = await client.listCoordinatorBriefings(created.taskId);
-    expect(initialBriefings.briefings.length).toBeGreaterThanOrEqual(1);
-
-    const waitBriefingNotif = waitForNotification(
-      client,
-      (n) =>
-        n.method === NOTIFICATION_METHODS.COORDINATOR_BRIEFING &&
-        n.params.taskId === created.taskId &&
-        n.params.briefing.kind === 'user_qa_reply',
-    );
-    const qaRes = await client.requestCoordinatorBriefing(
-      created.taskId,
-      '总结当前算子性能加速比与交付门禁状态',
-    );
-    expect(qaRes.briefing.kind).toBe('user_qa_reply');
-    expect(qaRes.briefing.userQuestion).toBe('总结当前算子性能加速比与交付门禁状态');
-    expect(qaRes.briefing.headline.length).toBeGreaterThan(0);
-
-    const notif = await waitBriefingNotif;
-    if (notif.method === NOTIFICATION_METHODS.COORDINATOR_BRIEFING) {
-      expect(notif.params.briefing.briefingId).toBe(qaRes.briefing.briefingId);
-    }
-
-    const updatedBriefings = await client.listCoordinatorBriefings(created.taskId);
-    expect(updatedBriefings.briefings.length).toBeGreaterThan(initialBriefings.briefings.length);
     expect(
-      updatedBriefings.briefings.some((b) => b.briefingId === qaRes.briefing.briefingId),
+      transcript.entries.some(
+        (entry) =>
+          entry.kind === 'assistant_text' &&
+          entry.content?.includes('Mesh coordinator finished the turn.'),
+      ),
     ).toBe(true);
 
-    // 9. task.fs.* (listDir, searchFiles, readFile, writeFile) & task.stage2.fileDiff (refs & worktree)
-    const rootListing = await client.listTaskDir(created.taskId, '');
-    expect(rootListing.entries.some((e) => e.name === 'frozen' && e.kind === 'dir' && e.readOnly)).toBe(true);
-    expect(rootListing.entries.some((e) => e.name === 'delivery' && e.kind === 'dir' && e.readOnly)).toBe(true);
+    const afterTurn = await client.getTask(taskId);
+    expect(afterTurn.tokenUsage).toEqual({
+      inputTokens: 120,
+      outputTokens: 30,
+      cachedTokens: 10,
+      totalTokens: 150,
+    });
+
+    const snapshotAfterTurn = await client.meshSnapshot(taskId);
+    expect(snapshotAfterTurn.messages.some((message) => message.messageId === posted.message.messageId)).toBe(
+      true,
+    );
+
+    // Mesh dynamic control: spawn, move config while idle, stop.
+    const spawned = await client.meshSpawnMember({
+      projectId: taskId,
+      agentId: 'coder-2',
+      displayName: '第二实现',
+      roleSummary: '并行算子实现',
+      brief: '补充双缓冲实现与尾块处理',
+      harnessPresetId: 'qoder',
+      model: 'qwen',
+      reasoningEffort: 'medium',
+    });
+    expect(spawned.member).toMatchObject({
+      agentId: 'coder-2',
+      displayName: '第二实现',
+      roleSummary: '并行算子实现',
+      harnessPresetId: 'qoder',
+      model: 'qwen',
+      reasoningEffort: 'medium',
+      branchId: `mesh/${taskId}/coder-2`,
+      state: 'waiting',
+    });
+    expect(spawned.message).toMatchObject({
+      channel: 'direct',
+      fromAgentId: 'user',
+      toAgentIds: ['coder-2'],
+      subject: '任务简报',
+      body: '补充双缓冲实现与尾块处理',
+    });
+    await waitForCondition(
+      () =>
+        meshEvents.some(
+          (event) =>
+            event.kind === 'router.wakeup_completed' &&
+            event.agentId === 'coder-2' &&
+            event.outcome === 'completed',
+        ),
+      'coder-2 wakeup completion',
+    );
+    await waitForCondition(async () => {
+      const snapshot = await client.meshSnapshot(taskId);
+      const member = snapshot.members.find((item) => item.agentId === 'coder-2');
+      return member?.state === 'waiting' && member.unreadCount === 0;
+    }, 'coder-2 idle state');
+
+    const updated = await client.meshUpdateMember({
+      projectId: taskId,
+      agentId: 'coder-2',
+      model: 'qwen-max',
+      reasoningEffort: 'high',
+    });
+    expect(updated.member).toMatchObject({
+      agentId: 'coder-2',
+      harnessPresetId: 'qoder',
+      model: 'qwen-max',
+      reasoningEffort: 'high',
+    });
+    const snapshotAfterUpdate = await client.meshSnapshot(taskId);
+    expect(snapshotAfterUpdate.members.find((member) => member.agentId === 'coder-2')).toMatchObject({
+      model: 'qwen-max',
+      reasoningEffort: 'high',
+    });
+
+    const stopped = await client.meshStopMember({
+      projectId: taskId,
+      agentId: 'coder-2',
+      reason: '桌面端停止验证',
+    });
+    expect(stopped.member).toMatchObject({
+      agentId: 'coder-2',
+      state: 'stopped',
+      statusLine: '桌面端停止验证',
+    });
+    const rosterAfterStop = await client.meshRoster(taskId);
+    expect(rosterAfterStop.members.find((member) => member.agentId === 'coder-2')?.state).toBe(
+      'stopped',
+    );
+
+    // Pause blocks wakes; extendRouter resumes and extends the hop budget; explicit pause/resume works.
+    const paused = await client.meshPause(taskId, '桌面端暂停验证');
+    expect(paused.projectId).toBe(taskId);
+    expect(paused.routerState).toEqual({
+      paused: true,
+      maxConcurrentAgents: 4,
+      maxAutoHops: 16,
+    });
+    await client.meshPost({
+      projectId: taskId,
+      channel: 'board',
+      body: '@spec 暂停后待处理消息：补充规格约束',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const pausedSnapshot = await client.meshSnapshot(taskId);
+    expect(pausedSnapshot.routerState.paused).toBe(true);
+    expect(
+      pausedSnapshot.members.find((member) => member.agentId === 'spec')?.unreadCount,
+    ).toBeGreaterThanOrEqual(1);
+
+    const extended = await client.meshExtendRouter({
+      projectId: taskId,
+      additionalHops: 8,
+      reason: '桌面端继续 +8 跳',
+    });
+    expect(extended.projectId).toBe(taskId);
+    expect(extended.routerState).toEqual({
+      paused: false,
+      maxConcurrentAgents: 4,
+      maxAutoHops: 24,
+    });
+    expect(extended.awakenedAgentIds).toContain('spec');
+    await waitForCondition(
+      () =>
+        meshEvents.some(
+          (event) =>
+            event.kind === 'router.wakeup_completed' &&
+            event.agentId === 'spec' &&
+            event.outcome === 'completed',
+        ),
+      'spec wakeup completion after extendRouter',
+    );
+
+    const pausedAgain = await client.meshPause(taskId, '再次暂停');
+    expect(pausedAgain.routerState.paused).toBe(true);
+    const resumed = await client.meshResume(taskId);
+    expect(resumed.routerState.paused).toBe(false);
+
+    // Sandboxed workspace files RPCs used by the desktop file explorer / code workbench.
+    const layout = server.workspaceManager.getLayout(taskId);
+    await fs.mkdir(layout.frozenDir, { recursive: true });
+    await fs.writeFile(
+      path.join(layout.frozenDir, 'spec_contract.json'),
+      JSON.stringify({ operatorName: 'RmsNorm', kernelLanguage: 'ascendc' }),
+      'utf8',
+    );
+
+    const rootListing = await client.listTaskDir(taskId, '');
+    expect(rootListing.entries.find((entry) => entry.name === 'frozen')).toMatchObject({
+      kind: 'dir',
+      readOnly: true,
+      category: 'frozen',
+    });
+    expect(rootListing.entries.find((entry) => entry.name === 'delivery')).toMatchObject({
+      kind: 'dir',
+      readOnly: true,
+      category: 'delivery',
+    });
+    await expect(client.listTaskDir(taskId, '../outside')).rejects.toBeInstanceOf(RpcClientError);
 
     const frozenSearch = await client.searchTaskFiles({
-      taskId: created.taskId,
-      query: 'spec',
+      taskId,
+      query: 'spec_contract',
       scope: 'frozen',
     });
-    expect(frozenSearch.files.length).toBeGreaterThan(0);
-    const frozenSpecPath = frozenSearch.files[0]!.relPath;
-    expect(frozenSpecPath.startsWith('frozen/')).toBe(true);
+    expect(frozenSearch.files.some((file) => file.relPath === 'frozen/spec_contract.json')).toBe(
+      true,
+    );
+    expect(frozenSearch.files.every((file) => file.readOnly && file.category === 'frozen')).toBe(
+      true,
+    );
 
-    const frozenSpecFile = await client.readTaskFile({
-      taskId: created.taskId,
-      relPath: frozenSpecPath,
+    const readFrozen = await client.readTaskFile({
+      taskId,
+      relPath: 'frozen/spec_contract.json',
     });
-    expect(frozenSpecFile.readOnly).toBe(true);
-    expect(frozenSpecFile.language).toBe('json');
-    expect(frozenSpecFile.content).toContain('RmsNorm');
-
-    // Reject writes to frozen/
+    expect(readFrozen.readOnly).toBe(true);
+    expect(readFrozen.language).toBe('json');
+    expect(readFrozen.content).toContain('RmsNorm');
     await expect(
       client.writeTaskFile({
-        taskId: created.taskId,
-        relPath: frozenSpecPath,
+        taskId,
+        relPath: 'frozen/spec_contract.json',
         content: '{"tampered": true}',
       }),
-    ).rejects.toThrow(RpcClientError);
+    ).rejects.toBeInstanceOf(RpcClientError);
 
-    // Dual-ref fileDiff
-    const baseRef = arch0!.candidates[0]!.candidateRef;
-    const targetRef = arch1!.candidates[arch1!.candidates.length - 1]!.candidateRef;
-    const refsListDiff = await client.getStage2FileDiff({
-      taskId: created.taskId,
-      baseRef,
-      targetRef,
+    const kernelRel = 'stage2/branches/arch-0/kernel.cpp';
+    const writeKernel = await client.writeTaskFile({
+      taskId,
+      relPath: kernelRel,
+      content: '// initial kernel\n',
     });
-    expect(refsListDiff.mode).toBe('refs');
-    expect(refsListDiff.files.length).toBeGreaterThan(0);
+    expect(writeKernel.relPath).toBe(kernelRel);
+    expect(writeKernel.sizeBytes).toBe(Buffer.byteLength('// initial kernel\n', 'utf8'));
+    expect(writeKernel.lineCount).toBeGreaterThan(0);
 
-    const firstChangedPath = refsListDiff.files[0]!.path;
-    const singleRefDiff = await client.getStage2FileDiff({
-      taskId: created.taskId,
-      baseRef,
-      targetRef,
-      filePath: firstChangedPath,
+    const readKernel = await client.readTaskFile({ taskId, relPath: kernelRel });
+    expect(readKernel.isBinary).toBe(false);
+    expect(readKernel.truncated).toBe(false);
+    expect(readKernel.readOnly).toBe(false);
+    expect(readKernel.language).toBe('cpp');
+    expect(readKernel.content).toBe('// initial kernel\n');
+
+    const edited = `${readKernel.content}// USER_EDIT: desktop workbench review edit\n`;
+    const writeEdited = await client.writeTaskFile({
+      taskId,
+      relPath: kernelRel,
+      content: edited,
     });
-    expect(singleRefDiff.fileDiff).toBeDefined();
-    expect(singleRefDiff.fileDiff!.path).toBe(firstChangedPath);
-    expect(singleRefDiff.fileDiff!.patch.length).toBeGreaterThan(0);
+    expect(writeEdited.sizeBytes).toBe(Buffer.byteLength(edited, 'utf8'));
+    const readEdited = await client.readTaskFile({ taskId, relPath: kernelRel });
+    expect(readEdited.content).toContain('// USER_EDIT: desktop workbench review edit');
 
-    // Read & write a Stage 2 branch file, then verify worktree fileDiff detects it
-    const branchRelPath = `stage2/branches/arch-0/${firstChangedPath}`;
-    const branchFile = await client.readTaskFile({
-      taskId: created.taskId,
-      relPath: branchRelPath,
+    const stage2Search = await client.searchTaskFiles({
+      taskId,
+      query: 'kernel',
+      scope: 'stage2',
     });
-    expect(branchFile.readOnly).toBe(false);
+    expect(
+      stage2Search.files.some(
+        (file) => file.relPath === kernelRel && !file.readOnly && file.category === 'stage2',
+      ),
+    ).toBe(true);
+  }, 60_000);
 
-    const editedContent = `${branchFile.content}\n// desktop workbench review edit\n`;
-    const writeRes = await client.writeTaskFile({
-      taskId: created.taskId,
-      relPath: branchRelPath,
-      content: editedContent,
-    });
-    expect(writeRes.relPath).toBe(branchRelPath);
-    expect(writeRes.sizeBytes).toBeGreaterThan(branchFile.totalBytes);
-
-    const worktreeDiff = await client.getStage2FileDiff({
-      taskId: created.taskId,
-      branchId: 'arch-0',
-      filePath: firstChangedPath,
-    });
-    expect(worktreeDiff.mode).toBe('worktree');
-    expect(worktreeDiff.files.some((f) => f.path === firstChangedPath)).toBe(true);
-    expect(worktreeDiff.fileDiff?.modifiedContent).toContain('// desktop workbench review edit');
-  });
-
-  it('reconnects automatically and performs gap-free incremental sync via afterSeq', async () => {
-    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-desktop-reconn-'));
-    cleanupDirs.push(tmpRoot);
-    const homeDir = path.join(tmpRoot, '.multiops');
-
-    const server = new MultiOpsDaemonServer({
-      config: {
-        homeDir,
-        host: '127.0.0.1',
-        port: 0,
-        toolchainMode: 'mock',
-        npuDeviceIds: [0],
-      },
-      harnessRegistry: createScriptedTestHarnessRegistry({ stepDelayMs: 35 }),
-    });
+  it('aborts a running mesh session from the desktop client and records an aborted transcript entry', async () => {
+    const { homeDir } = await makeHome('multiops-desktop-abort-');
+    const harness = createMeshHarness({ slow: true });
+    const { server, address } = await startServerForTest(homeDir, harness);
     servers.push(server);
-    const address = await server.start({ host: '127.0.0.1', port: 0 });
+    const client = makeClient(address);
+
+    const sessionEvents: EventSessionNotificationParams[] = [];
+    client.onNotification((notif) => {
+      if (notif.method === NOTIFICATION_METHODS.EVENT_SESSION) {
+        sessionEvents.push(notif.params);
+      }
+    });
+    await client.connect();
+
+    const taskId = 'task-desktop-abort';
+    await client.createTask({
+      taskId,
+      operatorName: 'RmsNorm',
+      requirementPrompt: 'Test desktop session abort on a slow mesh turn.',
+    });
+    await client.meshPost({
+      projectId: taskId,
+      subject: '启动',
+      body: '@coordinator start slow mesh turn',
+    });
+    await waitForCondition(
+      () =>
+        sessionEvents.some(
+          (event) =>
+            event.action === 'registered' && event.session.taskId === taskId,
+        ),
+      'slow session registration',
+    );
+    const registered = sessionEvents.find(
+      (event) => event.action === 'registered' && event.session.taskId === taskId,
+    );
+    expect(registered).toBeDefined();
+    const dispatchId = registered!.session.dispatchId;
+
+    const abortRes = await client.abortSession({
+      dispatchId,
+      reason: 'Cancelled from desktop workbench',
+    });
+    expect(abortRes.aborted).toBe(true);
+    expect(abortRes.dispatchId).toBe(dispatchId);
+    expect(abortRes.session.ownershipState).toBe('managed_idle');
+
+    const transcript = await client.getSessionTranscript({ taskId, dispatchId });
+    expect(
+      transcript.entries.some(
+        (entry) =>
+          entry.kind === 'status' && entry.content?.includes('Cancelled from desktop workbench'),
+      ),
+    ).toBe(true);
+  }, 30_000);
+
+  it('reconnects automatically, restores tracked subscriptions and receives mesh events after reconnect', async () => {
+    const { homeDir } = await makeHome('multiops-desktop-reconnect-');
+    const harness = createMeshHarness();
+    const { server, address } = await startServerForTest(homeDir, harness);
+    servers.push(server);
 
     const createdSockets: WebSocket[] = [];
     const TrackingWsCtor = class extends WebSocket {
@@ -405,71 +653,58 @@ describe('@multiops/desktop MultiOpsRpcClient E2E', () => {
       }
     } as unknown as WebSocketConstructor;
 
-    const client = new MultiOpsRpcClient({
-      baseUrl: address.httpUrl,
+    const client = makeClient(address, {
       WebSocketCtor: TrackingWsCtor,
-      heartbeatIntervalMs: 0,
       reconnectBaseDelayMs: 40,
       reconnectMaxDelayMs: 120,
     });
-    clients.push(client);
 
-    const streamedSeqs: number[] = [];
-    let sawReconnect = false;
+    const meshEvents: MeshEvent[] = [];
+    let sawReconnecting = false;
     client.onConnectionStateChange((state) => {
-      if (state === 'reconnecting') {
-        sawReconnect = true;
-      }
+      if (state === 'reconnecting') sawReconnecting = true;
     });
     client.onNotification((notif) => {
-      if (notif.method === NOTIFICATION_METHODS.EVENT_WORKFLOW) {
-        streamedSeqs.push(notif.params.envelope.seq);
+      if (notif.method === NOTIFICATION_METHODS.EVENT_MESH) {
+        meshEvents.push(notif.params.event);
       }
     });
 
     await client.connect();
-
-    const created = await client.createTask({
-      taskId: 'task-reconnect-sync',
+    const taskId = 'task-desktop-reconnect';
+    await client.createTask({
+      taskId,
       operatorName: 'RmsNorm',
-      requirementPrompt: 'Verify gap-free WS reconnect afterSeq replay.',
-      stagnationWindowW: 2,
+      requirementPrompt: 'Verify pure mesh reconnect behavior.',
     });
-    await client.subscribeTask(created.taskId, 0);
-    await client.runStage1({ taskId: created.taskId });
-    await client.freezeStage1({ taskId: created.taskId });
+    await client.subscribeTask(taskId, 0);
+    expect(client.getTrackedSubscriptions().get(taskId)).toBe(0);
+    expect(createdSockets).toHaveLength(1);
 
-    // Start execution and wait until some Stage 2 events arrive
-    const waitFirstDomain = waitForNotification(
-      client,
-      (n) =>
-        n.method === NOTIFICATION_METHODS.EVENT_WORKFLOW &&
-        n.params.envelope.type === 'stage2.domain',
-      15_000,
-    );
-    await client.runTask({ taskId: created.taskId });
-    await waitFirstDomain;
-
-    // Simulate abrupt network socket drop mid-run
-    expect(createdSockets.length).toBe(1);
-    const seqBeforeDrop = client.getTaskLastSeq(created.taskId);
-    expect(seqBeforeDrop).toBeGreaterThan(0);
     createdSockets[0]!.terminate();
-
-    // Wait for automatic reconnect and delivery completion
-    await waitForNotification(
-      client,
-      (n) =>
-        n.method === NOTIFICATION_METHODS.EVENT_WORKFLOW &&
-        n.params.envelope.type === 'state.transitioned' &&
-        (n.params.envelope.payload as { to?: string }).to === 'S7_DELIVERED',
-      25_000,
+    await waitForCondition(
+      () => client.getConnectionState() === 'connected' && createdSockets.length >= 2,
+      'automatic WS reconnect',
     );
+    expect(sawReconnecting).toBe(true);
 
-    expect(sawReconnect).toBe(true);
-    expect(createdSockets.length).toBeGreaterThanOrEqual(2);
-
-    const authoritative = await client.getTaskEvents(created.taskId, 0);
-    expect(streamedSeqs).toEqual(authoritative.events.map((e) => e.seq));
-  });
+    const snapshot = await client.meshSnapshot(taskId);
+    expect(snapshot.projectId).toBe(taskId);
+    await client.meshPost({
+      projectId: taskId,
+      subject: '重连后启动',
+      body: '@coordinator 重连后继续 Mesh 任务',
+    });
+    await waitForCondition(
+      () =>
+        meshEvents.some(
+          (event) =>
+            event.kind === 'router.wakeup_completed' &&
+            event.agentId === 'coordinator' &&
+            event.outcome === 'completed',
+        ),
+      'mesh event after reconnect',
+    );
+    expect(client.getTrackedSubscriptions().has(taskId)).toBe(true);
+  }, 30_000);
 });

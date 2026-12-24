@@ -12,7 +12,7 @@ import type {
   AgentUsageMetrics,
   HarnessProtocolDriver,
   ScopedMcpEndpoint,
-} from '@multiops/stage2-spi';
+} from '@multiops/contracts';
 import {
   AsyncEventQueue,
   appendReadIsolationPolicy,

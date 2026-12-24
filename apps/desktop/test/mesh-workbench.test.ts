@@ -626,172 +626,142 @@ describe('@multiops/desktop mesh transcript grouping', () => {
   });
 });
 
-describe('@multiops/desktop buildTaskCreateParams mesh/workflow modes', () => {
+describe('@multiops/desktop buildTaskCreateParams pure mesh payload', () => {
   const role = { presetId: 'claude-code', model: '', reasoningEffort: '' };
   const baseInput: TaskCreatePayloadInput = {
     operatorName: 'Add',
     requirementPrompt: 'Implement Add kernel',
     workspaceDir: '/tmp/add-workspace',
-    stage2StrategyId: 'leader-subagent-dual-loop',
+    meshTemplate: 'standard-operator',
+    kernelLanguage: 'ascendc',
     roleConfig: {
       coordinator: role,
       stage1_design: role,
-      stage2_leader: { presetId: 'codex-exec', model: '', reasoningEffort: '' },
-      stage2_subagent: { presetId: 'claude-code', model: 'sonnet', reasoningEffort: 'high' },
-      stage3_verify: role,
+      stage2_subagent: { presetId: 'codex-exec', model: 'gpt-5-mini', reasoningEffort: 'high' },
+      stage3_verify: { presetId: 'qoder', model: 'qwen3-coder-plus', reasoningEffort: '' },
     },
     presets: [
       { profileId: 'claude-code', protocolDriver: 'stream-json' },
       { profileId: 'codex-exec', protocolDriver: 'jsonl-cli' },
+      { profileId: 'qoder', protocolDriver: 'acp' },
     ],
-    enableOuterLoop: true,
-    enableRag: true,
-    enableStageSkills: false,
-    stagnationWindowW: 2,
-    parallelBranches: 3,
-    enableMultiFidelity: true,
-    enableFailureTriage: true,
-    enableCrossBranchCrossover: true,
-    supportsParallelBranches: true,
-    supportsMultiFidelity: true,
-    referenceMode: 'source',
-    generationStartMode: 'clean-slate',
-    maxGenerations: 3,
-    enableM0HardFreeze: false,
-    enableM0AuditOnGreen: false,
-    enableCompanionPackageExemption: false,
-    maxBranchesK: 4,
-    deliveryKind: 'budget_optimal',
-    targetSpeedup: 0,
-    targetLatencyUs: '',
   };
 
-  it('builds mesh payloads with executionMode, template, language and only the 4 mesh role bindings', () => {
+  it('builds a pure mesh task.create payload with template, language, workspace and only the 4 mesh role bindings', () => {
     const params = buildTaskCreateParams({
       ...baseInput,
-      executionMode: 'mesh',
       meshTemplate: 'standard-operator',
       kernelLanguage: 'tilelang',
-      stage2StrategyId: 'forge-ascend-loop',
-      referenceMode: 'blackbox',
     });
-    expect(params.executionMode).toBe('mesh');
+    expect(params).not.toHaveProperty('executionMode');
+    expect(params).not.toHaveProperty('stage2StrategyId');
+    expect(params).not.toHaveProperty('strategyOptions');
+    expect(params).not.toHaveProperty('budgetLimit');
+    expect(params.operatorName).toBe('Add');
+    expect(params.requirementPrompt).toBe('Implement Add kernel');
+    expect(params.workspaceDir).toBe('/tmp/add-workspace');
     expect(params.meshTemplate).toBe('standard-operator');
     expect(params.kernelLanguage).toBe('tilelang');
-    expect(params.stage2StrategyId).toBe('leader-subagent-dual-loop');
     expect(params.roleBindings.map((binding) => binding.role)).toEqual([
       'coordinator',
       'stage1_design',
       'stage2_subagent',
       'stage3_verify',
     ]);
+    expect(params.roleBindings.find((binding) => binding.role === 'coordinator')).toMatchObject({
+      instanceId: 'coordinator-claude-code',
+      presetId: 'claude-code',
+      protocolDriver: 'stream-json',
+    });
+    expect(params.roleBindings.find((binding) => binding.role === 'coordinator')).not.toHaveProperty(
+      'model',
+    );
     expect(
       params.roleBindings.find((binding) => binding.role === 'stage2_subagent'),
     ).toMatchObject({
-      presetId: 'claude-code',
-      protocolDriver: 'stream-json',
-      model: 'sonnet',
+      instanceId: 'stage2_subagent-codex-exec',
+      presetId: 'codex-exec',
+      protocolDriver: 'jsonl-cli',
+      model: 'gpt-5-mini',
       reasoningEffort: 'high',
     });
+    expect(params.roleBindings.find((binding) => binding.role === 'stage3_verify')).toMatchObject({
+      instanceId: 'stage3_verify-qoder',
+      presetId: 'qoder',
+      protocolDriver: 'acp',
+      model: 'qwen3-coder-plus',
+    });
     expect(params.roleBindings.find((binding) => binding.role === 'stage2_leader')).toBeUndefined();
-    const strategyOptions = params.strategyOptions as Record<string, unknown>;
-    expect(strategyOptions.maxBranchesK).toBe(4);
-    expect(strategyOptions).not.toHaveProperty('referenceMode');
-    expect(strategyOptions).not.toHaveProperty('maxGenerations');
   });
 
-  it('maps forgekernel-blackbox mesh to forge-ascend-loop with reference mode and clamped generations', () => {
-    const params = buildTaskCreateParams({
+  it('passes referenceMode through strategyOptions only for ForgeKernel templates', () => {
+    const blackbox = buildTaskCreateParams({
       ...baseInput,
-      executionMode: 'mesh',
       meshTemplate: 'forgekernel-blackbox',
-      kernelLanguage: 'ascendc',
-      referenceMode: 'blackbox',
-      maxGenerations: 99,
-      enableM0HardFreeze: true,
     });
-    expect(params.executionMode).toBe('mesh');
-    expect(params.meshTemplate).toBe('forgekernel-blackbox');
-    expect(params.stage2StrategyId).toBe('forge-ascend-loop');
-    expect(params.strategyOptions).toMatchObject({
-      referenceMode: 'blackbox',
-      generationStartMode: 'clean-slate',
-      maxGenerations: 6,
-      enableM0HardFreeze: true,
-      enableM0AuditOnGreen: false,
-      enableCompanionPackageExemption: false,
-      maxBranchesK: 4,
-    });
-    expect(params.enableM0AuditOnGreen).toBe(false);
-    expect(params.enableCompanionPackageExemption).toBe(false);
-  });
+    expect(blackbox.meshTemplate).toBe('forgekernel-blackbox');
+    expect(blackbox.strategyOptions).toEqual({ referenceMode: 'blackbox' });
+    expect(blackbox).not.toHaveProperty('executionMode');
+    expect(blackbox).not.toHaveProperty('stage2StrategyId');
 
-  it('maps forgekernel-whitebox mesh to forge-ascend-loop with source reference mode', () => {
-    const params = buildTaskCreateParams({
+    const whitebox = buildTaskCreateParams({
       ...baseInput,
-      executionMode: 'mesh',
       meshTemplate: 'forgekernel-whitebox',
-      kernelLanguage: 'ascendc',
-      referenceMode: 'blackbox',
-      maxGenerations: 99,
-      enableM0HardFreeze: true,
-      enableM0AuditOnGreen: true,
-      enableCompanionPackageExemption: true,
     });
-    expect(params.executionMode).toBe('mesh');
-    expect(params.meshTemplate).toBe('forgekernel-whitebox');
-    expect(params.stage2StrategyId).toBe('forge-ascend-loop');
-    expect(params.strategyOptions).toMatchObject({
-      referenceMode: 'source',
-      generationStartMode: 'clean-slate',
-      maxGenerations: 6,
-      enableM0HardFreeze: true,
-      enableM0AuditOnGreen: true,
-      enableCompanionPackageExemption: true,
-      maxBranchesK: 4,
-    });
-    expect(params.enableM0AuditOnGreen).toBe(true);
-    expect(params.enableCompanionPackageExemption).toBe(true);
+    expect(whitebox.meshTemplate).toBe('forgekernel-whitebox');
+    expect(whitebox.strategyOptions).toEqual({ referenceMode: 'source' });
+
+    const standard = buildTaskCreateParams(baseInput);
+    expect(standard).not.toHaveProperty('strategyOptions');
   });
 
-  it('keeps forgekernel-blackbox mesh reference mode pinned to blackbox', () => {
+  it('trims form fields, applies defaults and omits blank optional values', () => {
     const params = buildTaskCreateParams({
       ...baseInput,
-      executionMode: 'mesh',
-      meshTemplate: 'forgekernel-blackbox',
-      referenceMode: 'source',
+      operatorName: '  RmsNorm  ',
+      requirementPrompt: '  Implement tail handling  ',
+      workspaceDir: '   ',
+      meshTemplate: undefined,
+      kernelLanguage: '   ',
+      roleConfig: {
+        coordinator: { presetId: 'claude-code', model: '   ', reasoningEffort: '  ' },
+        stage1_design: { presetId: 'claude-code', model: '', reasoningEffort: '' },
+        stage2_subagent: { presetId: 'codex-exec', model: ' gpt-5 ', reasoningEffort: ' high ' },
+        stage3_verify: {
+          presetId: 'unknown-preset',
+          model: 'custom-model',
+          reasoningEffort: 'max',
+        },
+      },
     });
-    expect(params.stage2StrategyId).toBe('forge-ascend-loop');
-    expect(params.strategyOptions).toMatchObject({ referenceMode: 'blackbox' });
-  });
-
-  it('keeps legacy workflow payloads backward compatible', () => {
-    const params = buildTaskCreateParams(baseInput);
-    expect(params.executionMode).toBe('workflow');
+    expect(params.operatorName).toBe('RmsNorm');
+    expect(params.requirementPrompt).toBe('Implement tail handling');
+    expect(params).not.toHaveProperty('workspaceDir');
     expect(params.meshTemplate).toBe('standard-operator');
     expect(params.kernelLanguage).toBe('ascendc');
-    expect(params.stage2StrategyId).toBe('leader-subagent-dual-loop');
-    expect(params.roleBindings.map((binding) => binding.role)).toEqual([
-      'coordinator',
-      'stage1_design',
-      'stage2_leader',
-      'stage2_subagent',
-      'stage3_verify',
-    ]);
-    expect(params.strategyOptions as Record<string, unknown>).not.toHaveProperty('referenceMode');
+    const coordinator = params.roleBindings.find((binding) => binding.role === 'coordinator');
+    expect(coordinator).not.toHaveProperty('model');
+    expect(coordinator).not.toHaveProperty('reasoningEffort');
+    expect(
+      params.roleBindings.find((binding) => binding.role === 'stage2_subagent'),
+    ).toMatchObject({ model: 'gpt-5', reasoningEffort: 'high' });
+    expect(
+      params.roleBindings.find((binding) => binding.role === 'stage3_verify'),
+    ).toMatchObject({
+      presetId: 'unknown-preset',
+      model: 'custom-model',
+      reasoningEffort: 'max',
+    });
+    expect(
+      params.roleBindings.find((binding) => binding.role === 'stage3_verify'),
+    ).not.toHaveProperty('protocolDriver');
+  });
 
-    const forge = buildTaskCreateParams({
+  it('defaults the requirement prompt to an empty string when omitted', () => {
+    const params = buildTaskCreateParams({
       ...baseInput,
-      stage2StrategyId: 'forge-ascend-loop',
-      referenceMode: 'source',
-      maxGenerations: 2,
+      requirementPrompt: undefined,
     });
-    expect(forge.executionMode).toBe('workflow');
-    expect(forge.stage2StrategyId).toBe('forge-ascend-loop');
-    expect(forge.strategyOptions).toMatchObject({
-      referenceMode: 'source',
-      generationStartMode: 'clean-slate',
-      maxGenerations: 2,
-    });
+    expect(params.requirementPrompt).toBe('');
   });
 });

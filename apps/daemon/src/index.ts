@@ -1,6 +1,4 @@
 export * from './config.js';
-export * from './coordinator-reporter.js';
-export * from './collaboration-service.js';
 export * from './session-store.js';
 export * from './rpc-protocol.js';
 export * from './task-fs.js';
@@ -8,5 +6,4 @@ export * from './session-tracking-harness.js';
 export * from './mesh-service.js';
 export * from './server.js';
 export * from './native-folder-picker.js';
-export * from './benchmark-runner.js';
 export { runCli, runTeamCommand } from './cli.js';

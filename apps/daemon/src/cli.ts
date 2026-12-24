@@ -2,10 +2,7 @@
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { formatBenchmarkMarkdownReport, runBenchmarkSuite } from './benchmark-runner.js';
 import {
-  DEFAULT_BUDGET_LIMIT,
-  expandHomePath,
   loadDaemonConfig,
   type DaemonConfigInput,
   type LanguageRuntimeConfig,
@@ -15,11 +12,10 @@ import {
 import { startDaemonServer } from './server.js';
 
 function printUsage(): void {
-  const usage = `multiopsd - MultiOps Headless Daemon & Batch Experiment Runner
+  const usage = `multiopsd - MultiOps Agent Mesh Daemon & Team CLI
 
 Usage:
   multiopsd serve [options]
-  multiopsd benchmark --suite <file.json> --out <report.json> [options]
   multiopsd team <roster|post|send|read|status|ask-human|spawn|stop> [options]
 
 Team Options (Agent Mesh CLI fallback; reads MULTIOPS_DAEMON_URL / MULTIOPS_PROJECT_ID /
@@ -52,29 +48,6 @@ Serve Options:
   --language-runtime-path <id>=<dir>      Append to sys.path for that runtime (repeatable)
   --npu-devices <ids>                     Comma-separated NPU device IDs (default: 0)
 
-Benchmark Options:
-  --suite <file.json>                     Path to benchmark suite JSON file
-  --out <report.json>                     Output JSON report path (also writes .md sibling)
-  --md-out <report.md>                    Explicit Markdown report path
-  --home <dir>                            Workspace home directory for benchmark artifacts
-  --strategy <id>                         Stage 2 strategy (leader-subagent-dual-loop | forge-ascend-loop)
-  --no-outer-loop                         Disable Stage 2 outer-loop refactoring
-  --no-rag                                Disable local hybrid RAG retrieval
-  --toolchain <mock|real-cann|ssh-cann>   Toolchain backend (default: mock)
-  --ssh-target <user@host>                SSH target for ssh-cann
-  --ssh-remote-root <dir>                 Remote work root for ssh-cann
-  --cann-env <path>                       Remote CANN set_env.sh path for ssh-cann
-  --npu-arch <arch>                       Remote NPU architecture (default: dav-3510)
-  --soc-version <soc>                     Target SoC version (default: Ascend950DT_9582)
-  --cann-version <ver>                    Remote CANN version label for ssh-cann (default: 9.3.0)
-  --python-bin <path>                     Remote Python binary for ssh-cann
-  --language-runtime <id>=<pythonBin>     Per-kernel-language python runtime (repeatable)
-  --language-runtime-env <id>=<script>    Source-this script before that runtime's workers
-  --language-runtime-path <id>=<dir>      Append to sys.path for that runtime (repeatable)
-  --npu-devices <ids>                     Comma-separated NPU device IDs (default: 0)
-  --concurrency <n>                       Max concurrent benchmark tasks (default: 1)
-  --max-evals <n>                         Override budget maxEvals
-  --max-branches <k>                      Override budget maxBranchesK
   -h, --help                              Show this help message
 `;
   process.stdout.write(usage);
@@ -279,91 +252,6 @@ async function runServeCommand(args: string[]): Promise<void> {
   process.on('SIGTERM', () => {
     void shutdown('SIGTERM');
   });
-}
-
-async function runBenchmarkCommand(args: string[]): Promise<void> {
-  const parsed = parseArgs({
-    args,
-    options: {
-      suite: { type: 'string' },
-      out: { type: 'string' },
-      'md-out': { type: 'string' },
-      home: { type: 'string' },
-      strategy: { type: 'string' },
-      'no-outer-loop': { type: 'boolean', default: false },
-      'no-rag': { type: 'boolean', default: false },
-      toolchain: { type: 'string' },
-      'ssh-target': { type: 'string' },
-      'ssh-remote-root': { type: 'string' },
-      'cann-env': { type: 'string' },
-      'npu-arch': { type: 'string' },
-      'soc-version': { type: 'string' },
-      'cann-version': { type: 'string' },
-      'python-bin': { type: 'string' },
-      'language-runtime': { type: 'string', multiple: true },
-      'language-runtime-env': { type: 'string', multiple: true },
-      'language-runtime-path': { type: 'string', multiple: true },
-      'npu-devices': { type: 'string' },
-      concurrency: { type: 'string' },
-      'max-evals': { type: 'string' },
-      'max-branches': { type: 'string' },
-      help: { type: 'boolean', short: 'h', default: false },
-    },
-    allowPositionals: false,
-  });
-
-  if (parsed.values.help) {
-    printUsage();
-    return;
-  }
-
-  if (!parsed.values.suite) {
-    throw new Error('benchmark subcommand requires --suite <file.json>');
-  }
-
-  const toolchainMode = parseToolchainMode(parsed.values.toolchain) ?? 'mock';
-  const sshCannOptions = buildSshCannOptionsFromFlags(parsed.values);
-  const npuDeviceIds = parseNpuDevices(parsed.values['npu-devices']) ?? [0];
-  const concurrency = parsed.values.concurrency ? Number(parsed.values.concurrency) : 1;
-  if (!Number.isInteger(concurrency) || concurrency < 1) {
-    throw new Error(`Invalid --concurrency value "${parsed.values.concurrency}"`);
-  }
-
-  const maxEvals = parsed.values['max-evals']
-    ? Number(parsed.values['max-evals'])
-    : DEFAULT_BUDGET_LIMIT.maxEvals;
-  const maxBranchesK = parsed.values['max-branches']
-    ? Number(parsed.values['max-branches'])
-    : DEFAULT_BUDGET_LIMIT.maxBranchesK;
-
-  const report = await runBenchmarkSuite({
-    suitePath: parsed.values.suite,
-    outPath: parsed.values.out,
-    markdownOutPath: parsed.values['md-out'],
-    homeDir: parsed.values.home ? expandHomePath(parsed.values.home) : undefined,
-    strategyId: parsed.values.strategy ?? 'leader-subagent-dual-loop',
-    // Only explicit CLI switches become global overrides; omitted flags stay undefined
-    // so each suite task's strategyOptions can supply the value.
-    ...(parsed.values['no-outer-loop'] ? { enableOuterLoop: false } : {}),
-    ...(parsed.values['no-rag'] ? { enableRag: false } : {}),
-    toolchainMode,
-    ...(sshCannOptions ? { sshCannOptions } : {}),
-    npuDeviceIds,
-    concurrency,
-    budgetLimit: {
-      ...DEFAULT_BUDGET_LIMIT,
-      maxEvals,
-      maxBranchesK,
-    },
-  });
-
-  process.stdout.write(`${formatBenchmarkMarkdownReport(report)}\n`);
-  if (report.jsonReportPath) {
-    process.stdout.write(`JSON report written to: ${report.jsonReportPath}\n`);
-  }
-  if (report.markdownReportPath) {
-    process.stdout.write(`Markdown report written to: ${report.markdownReportPath}\n`);
-  }
 }
 
 export interface TeamCliContext {
@@ -912,11 +800,6 @@ export async function runCli(
 
   if (subcommand === 'serve') {
     await runServeCommand(rest);
-    return;
-  }
-
-  if (subcommand === 'benchmark') {
-    await runBenchmarkCommand(rest);
     return;
   }
 

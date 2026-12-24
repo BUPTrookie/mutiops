@@ -17,3 +17,5 @@ export * from './real-cann-runner.js';
 export * from './generic-a5-harness.js';
 export * from './ssh-cann-runner.js';
 export * from './http-mcp-relay.js';
+export * from './correctness-monitor.js';
+export * from './evidence-gate.js';

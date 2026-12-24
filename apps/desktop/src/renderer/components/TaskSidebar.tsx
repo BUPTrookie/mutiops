@@ -1,6 +1,6 @@
 import { Pause, Play, Plus } from 'lucide-react';
 import type { ProjectMember, ProjectMemberState } from '@multiops/contracts';
-import { formatLatencyUs, formatStrategyShort, TASK_STATE_META } from '../lib/formatters';
+import { formatLatencyUs, TASK_STATE_META } from '../lib/formatters';
 import {
   filterMeshMessages,
   formatMemberState,
@@ -128,7 +128,6 @@ export function TaskSidebar({
             const secondMetric = task.bestCandidate
               ? formatLatencyUs(task.bestCandidate.metrics.medianLatencyUs)
               : stateMeta.concise;
-            const isMesh = task.executionMode === 'mesh';
             return (
               <button
                 key={task.taskId}
@@ -144,11 +143,7 @@ export function TaskSidebar({
                   />
                 </div>
                 <div className="task-row-sub">
-                  {isMesh ? (
-                    <span className="task-mode-badge mesh">Mesh</span>
-                  ) : (
-                    <span>{formatStrategyShort(task.stage2StrategyId)}</span>
-                  )}
+                  <span className="task-mode-badge mesh">Mesh</span>
                   <span className="mono">{secondMetric}</span>
                 </div>
               </button>

@@ -1,15 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { CleanBuildVerifyResult } from '@multiops/ascend-toolchain';
 import {
-  AccuracyResultSchema,
-  DeliveryModeSchema,
+  VERIFICATION_REPORT_FILENAME,
+  VerificationReportSchema,
+  type CleanBuildVerifyResult,
+  type VerificationReport,
+} from '@multiops/ascend-toolchain';
+import {
   EnvironmentFingerprintSchema,
-  ProfilingBottleneckSummarySchema,
-  RooflineMetricsSchema,
-  SanitizerResultSchema,
-  TimingEvidenceSchema,
-  VerificationEvidenceSchema,
   type EnvironmentFingerprint,
   type FrozenSpecContract,
 } from '@multiops/contracts';
@@ -19,45 +17,10 @@ import {
   writeFileAtomic,
   writeJsonAtomic,
 } from '@multiops/workspace-manager';
-import { z } from 'zod';
-import { SemanticAuditVerdictSchema, type SemanticAuditVerdict } from './audit-schema.js';
+import type { SemanticAuditVerdict } from './audit-schema.js';
 
-export const VERIFICATION_REPORT_FILENAME = 'verification_report.json';
-
-export const VerificationReportSchema = z.object({
-  schemaVersion: z.literal('1.0'),
-  taskId: z.string().min(1),
-  operatorName: z.string().min(1),
-  attempt: z.number().int().positive(),
-  candidateRef: z.string().min(1),
-  verifiedAt: z.string().datetime(),
-  manifestSha256: z.string().min(1),
-  deliveryMode: DeliveryModeSchema,
-  perfTargetMet: z.boolean(),
-  environment: EnvironmentFingerprintSchema,
-  cleanBuild: z.object({
-    passed: z.boolean(),
-    durationMs: z.number().nonnegative(),
-    artifactRelPath: z.string().optional(),
-    diagnosticsCount: z.number().int().nonnegative(),
-  }),
-  accuracy: AccuracyResultSchema,
-  sanitizer: SanitizerResultSchema,
-  streamTiming: z.object({
-    warmupRuns: z.number().int().nonnegative(),
-    repeatRuns: z.number().int().positive(),
-    samplesUs: z.array(z.number().positive()),
-    medianLatencyUs: z.number().positive(),
-  }),
-  profiling: ProfilingBottleneckSummarySchema,
-  roofline: RooflineMetricsSchema,
-  timing: TimingEvidenceSchema.optional(),
-  semanticAudit: SemanticAuditVerdictSchema,
-  verificationEvidence: VerificationEvidenceSchema.optional(),
-  deliveredFiles: z.array(z.string().min(1)),
-});
-
-export type VerificationReport = z.infer<typeof VerificationReportSchema>;
+export { VERIFICATION_REPORT_FILENAME, VerificationReportSchema };
+export type { VerificationReport };
 
 export interface PackageDeliveryBundleInput {
   deliveryDir: string;

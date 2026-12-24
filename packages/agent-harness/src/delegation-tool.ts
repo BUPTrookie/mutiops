@@ -10,7 +10,7 @@ import type {
   ScopedMcpEndpoint,
   ScopedMcpToolCall,
   ScopedMcpToolResult,
-} from '@multiops/stage2-spi';
+} from '@multiops/contracts';
 import { z, type ZodTypeAny } from 'zod';
 import { HarnessSessionRegistry } from './session-registry.js';
 

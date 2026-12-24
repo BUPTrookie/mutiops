@@ -29,7 +29,7 @@ import {
   type MeshStore,
   type PostMessageResult,
 } from '@multiops/workspace-manager';
-import type { AgentHarnessInstance } from '@multiops/stage2-spi';
+import type { AgentHarnessInstance } from '@multiops/contracts';
 import { ReactiveAgentRouter } from './router.js';
 import { TeamMcpToolset } from './tools.js';
 import { resolveMeshTemplate, type ResolvedMeshTemplate } from './templates.js';

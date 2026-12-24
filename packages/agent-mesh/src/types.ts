@@ -8,7 +8,7 @@ import type {
   ProjectMemberPermissions,
 } from '@multiops/contracts';
 import type { MeshMemberConfigPatch } from '@multiops/workspace-manager';
-import type { ScopedMcpEndpoint } from '@multiops/stage2-spi';
+import type { ScopedMcpEndpoint } from '@multiops/contracts';
 
 export type TeamReadScope = 'board' | 'inbox' | 'all';
 

@@ -12,7 +12,7 @@ import type {
   AgentSessionHandle,
   AgentTaskEnvelope,
   ScopedMcpEndpoint,
-} from '@multiops/stage2-spi';
+} from '@multiops/contracts';
 import { resolveMemberCapabilities } from './defaults.js';
 
 export interface ExtendHopsOptions {

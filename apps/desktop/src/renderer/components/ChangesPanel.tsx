@@ -1,28 +1,34 @@
-import { FileDiff, GitBranch, GitCompare, RefreshCw } from 'lucide-react';
+import { FileCode, Lock, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
-  Stage2BranchSummary,
-  Stage2FileDiffEntry,
-  TaskStage2FileDiffParams,
-  TaskStage2FileDiffResult,
+  TaskFsSearchFileEntry,
+  TaskFsSearchFilesParams,
+  TaskFsSearchFilesResult,
 } from '../lib/rpc-client';
-
-export interface OpenDiffFileRequest {
-  filePath: string;
-  mode: 'refs' | 'worktree';
-  branchId?: string;
-  baseRef: string;
-  targetRef?: string;
-}
 
 export interface ChangesPanelProps {
   taskId?: string;
-  branches: Stage2BranchSummary[];
-  activeDiffFilePath?: string;
+  activeFilePath?: string;
   refreshToken?: number;
-  onGetFileDiff: (params: TaskStage2FileDiffParams) => Promise<TaskStage2FileDiffResult>;
-  onOpenDiffFile: (req: OpenDiffFileRequest) => void;
+  onSearchFiles: (params: TaskFsSearchFilesParams) => Promise<TaskFsSearchFilesResult>;
+  onOpenFile: (relPath: string) => void;
 }
+
+type ChangeFilter = 'all' | 'editable' | 'frozen';
+
+const FILTER_LABELS: Record<ChangeFilter, string> = {
+  all: '全部文件',
+  editable: '可编辑产物',
+  frozen: '冻结 / 交付',
+};
+
+const CATEGORY_LABELS: Record<TaskFsSearchFileEntry['category'], string> = {
+  frozen: 'frozen',
+  stage2: 'stage2',
+  delivery: 'delivery',
+  meta: 'meta',
+  other: 'other',
+};
 
 function splitPathParts(filePath: string): { name: string; dir: string } {
   const idx = filePath.lastIndexOf('/');
@@ -30,248 +36,115 @@ function splitPathParts(filePath: string): { name: string; dir: string } {
   return { name: filePath.slice(idx + 1), dir: filePath.slice(0, idx) };
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export function ChangesPanel({
   taskId,
-  branches,
-  activeDiffFilePath,
+  activeFilePath,
   refreshToken = 0,
-  onGetFileDiff,
-  onOpenDiffFile,
+  onSearchFiles,
+  onOpenFile,
 }: ChangesPanelProps) {
-  const dedupedBranches = useMemo<Stage2BranchSummary[]>(() => {
-    const map = new Map<string, Stage2BranchSummary>();
-    for (const b of branches) {
-      const existing = map.get(b.branchId);
-      const candMap = new Map<string, Stage2BranchSummary['candidates'][number]>();
-      if (existing) {
-        for (const c of existing.candidates) candMap.set(c.candidateRef, c);
-      }
-      for (const c of b.candidates) candMap.set(c.candidateRef, c);
-      map.set(b.branchId, { ...b, candidates: Array.from(candMap.values()) });
-    }
-    return Array.from(map.values());
-  }, [branches]);
-
-  const allCandidates = useMemo(() => {
-    const seen = new Set<string>();
-    const list: Array<{ branchId: string; candidateId: string; candidateRef: string }> = [];
-    for (const b of dedupedBranches) {
-      for (const c of b.candidates) {
-        if (seen.has(c.candidateRef)) continue;
-        seen.add(c.candidateRef);
-        list.push({ branchId: b.branchId, candidateId: c.candidateId, candidateRef: c.candidateRef });
-      }
-    }
-    return list;
-  }, [dedupedBranches]);
-
-  const [mode, setMode] = useState<'refs' | 'worktree'>('refs');
-  const [selectedBranchId, setSelectedBranchId] = useState('');
-  const [baseRef, setBaseRef] = useState('');
-  const [targetRef, setTargetRef] = useState('');
-  const [files, setFiles] = useState<Stage2FileDiffEntry[]>([]);
-  const [resolvedBaseRef, setResolvedBaseRef] = useState('');
+  const [filter, setFilter] = useState<ChangeFilter>('all');
+  const [files, setFiles] = useState<TaskFsSearchFileEntry[]>([]);
+  const [truncated, setTruncated] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  // Sync default branch selection
-  useEffect(() => {
-    if (dedupedBranches.length === 0) {
-      setSelectedBranchId('');
-      return;
-    }
-    if (!selectedBranchId || !dedupedBranches.some((b) => b.branchId === selectedBranchId)) {
-      setSelectedBranchId(dedupedBranches[dedupedBranches.length - 1]!.branchId);
-    }
-  }, [dedupedBranches, selectedBranchId]);
-
-  // Sync default base/target refs: prefer current branch latest vs first candidate
-  useEffect(() => {
-    if (allCandidates.length < 2) {
-      if (allCandidates.length === 1) {
-        setBaseRef(allCandidates[0]!.candidateRef);
-        setTargetRef(allCandidates[0]!.candidateRef);
-      } else {
-        setBaseRef('');
-        setTargetRef('');
-      }
-      return;
-    }
-
-    const branchCands = dedupedBranches.find((b) => b.branchId === selectedBranchId)?.candidates ?? [];
-    const pool = branchCands.length >= 2 ? branchCands : allCandidates;
-    if (!baseRef || !allCandidates.some((c) => c.candidateRef === baseRef)) {
-      setBaseRef(pool[0]!.candidateRef);
-    }
-    if (!targetRef || !allCandidates.some((c) => c.candidateRef === targetRef)) {
-      setTargetRef(pool[pool.length - 1]!.candidateRef);
-    }
-  }, [allCandidates, baseRef, dedupedBranches, selectedBranchId, targetRef]);
 
   const fetchChanges = useCallback(async () => {
     if (!taskId) {
       setFiles([]);
+      setTruncated(false);
       return;
     }
-    if (mode === 'refs') {
-      if (!baseRef || !targetRef) {
-        setFiles([]);
-        return;
-      }
-    } else if (!selectedBranchId) {
-      setFiles([]);
-      return;
-    }
-
     setLoading(true);
     setError(null);
     try {
-      const res = await onGetFileDiff(
-        mode === 'refs'
-          ? { taskId, baseRef, targetRef }
-          : { taskId, branchId: selectedBranchId },
-      );
+      const res = await onSearchFiles({
+        taskId,
+        query: '',
+        scope: 'all',
+        limit: 1000,
+      });
       setFiles(res.files);
-      setResolvedBaseRef(res.baseRef);
+      setTruncated(res.truncated);
     } catch (err) {
       setFiles([]);
+      setTruncated(false);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [baseRef, mode, onGetFileDiff, selectedBranchId, targetRef, taskId]);
+  }, [onSearchFiles, taskId]);
 
   useEffect(() => {
     void fetchChanges();
   }, [fetchChanges, refreshToken]);
 
-  const totals = useMemo(() => {
-    let ins = 0;
-    let del = 0;
-    for (const f of files) {
-      ins += f.insertions;
-      del += f.deletions;
+  const visibleFiles = useMemo(() => {
+    if (filter === 'editable') return files.filter((file) => !file.readOnly);
+    if (filter === 'frozen') {
+      return files.filter(
+        (file) => file.category === 'frozen' || file.category === 'delivery',
+      );
     }
-    return { ins, del };
-  }, [files]);
+    return files;
+  }, [files, filter]);
+
+  const editableCount = useMemo(
+    () => files.filter((file) => !file.readOnly).length,
+    [files],
+  );
 
   if (!taskId) {
-    return <div className="drawer-empty">选择左侧任务后，可审查 Stage 2 候选变更与未提交改动。</div>;
+    return (
+      <div className="drawer-empty">
+        选择左侧任务后，可浏览该任务的工作区产物与冻结文件。
+      </div>
+    );
   }
 
   return (
     <div className="chg-root">
       <div className="chg-controls">
         <div className="chg-mode-row">
-          <div className="chg-mode-pills" role="tablist" aria-label="变更对比模式">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'refs'}
-              className={`chg-mode-pill ${mode === 'refs' ? 'active' : ''}`}
-              onClick={() => setMode('refs')}
-            >
-              <GitCompare size={11} />
-              候选对比
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'worktree'}
-              className={`chg-mode-pill ${mode === 'worktree' ? 'active' : ''}`}
-              onClick={() => setMode('worktree')}
-            >
-              <GitBranch size={11} />
-              工作区未提交
-            </button>
+          <div className="chg-mode-pills" role="tablist" aria-label="文件类别筛选">
+            {(Object.keys(FILTER_LABELS) as ChangeFilter[]).map((item) => (
+              <button
+                key={item}
+                type="button"
+                role="tab"
+                aria-selected={filter === item}
+                className={`chg-mode-pill ${filter === item ? 'active' : ''}`}
+                onClick={() => setFilter(item)}
+              >
+                {FILTER_LABELS[item]}
+              </button>
+            ))}
           </div>
           <button
             type="button"
             className="ghost-btn"
-            title="刷新变更列表"
-            aria-label="刷新变更列表"
+            title="刷新工作区文件列表"
+            aria-label="刷新工作区文件列表"
             onClick={() => void fetchChanges()}
           >
             <RefreshCw size={12} />
           </button>
         </div>
-
-        {dedupedBranches.length > 0 && (
-          <div className="chg-select-row">
-            <span className="chg-label">分支</span>
-            <select
-              className="select mono chg-select"
-              aria-label="选择分支"
-              value={selectedBranchId}
-              onChange={(e) => {
-                const nextBranchId = e.target.value;
-                setSelectedBranchId(nextBranchId);
-                if (mode === 'refs') {
-                  const br = dedupedBranches.find((b) => b.branchId === nextBranchId);
-                  if (br && br.candidates.length >= 2) {
-                    setBaseRef(br.candidates[0]!.candidateRef);
-                    setTargetRef(br.candidates[br.candidates.length - 1]!.candidateRef);
-                  }
-                }
-              }}
-            >
-              {dedupedBranches.map((b) => (
-                <option key={b.branchId} value={b.branchId}>
-                  {b.branchId} ({b.candidates.length})
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-
-        {mode === 'refs' && (
-          <div className="chg-refs-grid">
-            <div>
-              <span className="chg-label">Base Ref</span>
-              <select
-                className="select mono chg-select"
-                aria-label="Base Ref"
-                value={baseRef}
-                onChange={(e) => setBaseRef(e.target.value)}
-              >
-                <option value="">选择 Base...</option>
-                {allCandidates.map((c) => (
-                  <option key={`base-${c.candidateRef}`} value={c.candidateRef}>
-                    {c.branchId} / {c.candidateId}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <span className="chg-label">Target Ref</span>
-              <select
-                className="select mono chg-select"
-                aria-label="Target Ref"
-                value={targetRef}
-                onChange={(e) => setTargetRef(e.target.value)}
-              >
-                <option value="">选择 Target...</option>
-                {allCandidates.map((c) => (
-                  <option key={`target-${c.candidateRef}`} value={c.candidateRef}>
-                    {c.branchId} / {c.candidateId}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-        )}
       </div>
 
       <div className="chg-summary-bar">
         <span className="text-secondary">
-          {loading ? '正在计算变更...' : `${files.length} 个变更文件`}
+          {loading
+            ? '正在扫描工作区...'
+            : `${visibleFiles.length} 个文件 · ${editableCount} 个可编辑`}
         </span>
-        {files.length > 0 && (
-          <span className="mono chg-stats">
-            <span className="chg-ins">+{totals.ins}</span>
-            <span className="chg-del">-{totals.del}</span>
-          </span>
-        )}
+        {truncated && <span className="mono chg-bin-tag">已截断</span>}
       </div>
 
       <div className="chg-list-scroll">
@@ -279,48 +152,35 @@ export function ChangesPanel({
           <div className="fe-empty-note" style={{ color: '#b91c1c' }}>
             {error}
           </div>
-        ) : dedupedBranches.length === 0 ? (
-          <div className="fe-empty-note">尚无 Stage 2 分支或候选记录</div>
-        ) : mode === 'refs' && allCandidates.length === 0 ? (
-          <div className="fe-empty-note">尚无可对比的候选快照，可切换至「工作区未提交」模式</div>
-        ) : files.length === 0 && !loading ? (
+        ) : visibleFiles.length === 0 && !loading ? (
           <div className="fe-empty-note">
-            {mode === 'worktree' ? '当前工作区干净，无未提交改动' : '所选两个 Ref 之间无文件差异'}
+            {filter === 'all' ? '当前工作区暂无文件产物' : '该筛选条件下暂无文件'}
           </div>
         ) : (
-          files.map((file) => {
-            const { name, dir } = splitPathParts(file.path);
-            const active = activeDiffFilePath === file.path;
+          visibleFiles.map((file) => {
+            const { name, dir } = splitPathParts(file.relPath);
+            const active = activeFilePath === file.relPath;
             return (
               <button
-                key={file.path}
+                key={file.relPath}
                 type="button"
                 className={`chg-file-row ${active ? 'active' : ''}`}
-                onClick={() =>
-                  onOpenDiffFile({
-                    filePath: file.path,
-                    mode,
-                    ...(mode === 'worktree' || selectedBranchId ? { branchId: selectedBranchId } : {}),
-                    baseRef: mode === 'refs' ? baseRef : resolvedBaseRef || 'HEAD',
-                    ...(mode === 'refs' ? { targetRef } : {}),
-                  })
-                }
-                title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}
+                onClick={() => onOpenFile(file.relPath)}
+                title={file.relPath}
               >
-                <span className={`chg-status-badge status-${file.status}`}>{file.status}</span>
-                <FileDiff size={12} className="chg-file-icon" />
+                <span className={`chg-status-badge status-${file.category}`}>
+                  {CATEGORY_LABELS[file.category]}
+                </span>
+                {file.readOnly ? (
+                  <Lock size={12} className="chg-file-icon" />
+                ) : (
+                  <FileCode size={12} className="chg-file-icon" />
+                )}
                 <span className="chg-file-meta">
                   <span className="chg-file-name mono">{name}</span>
                   {dir && <span className="chg-file-dir mono">{dir}</span>}
                 </span>
-                {file.isBinary ? (
-                  <span className="chg-bin-tag mono">BIN</span>
-                ) : (
-                  <span className="chg-file-counts mono">
-                    {file.insertions > 0 && <span className="chg-ins">+{file.insertions}</span>}
-                    {file.deletions > 0 && <span className="chg-del">-{file.deletions}</span>}
-                  </span>
-                )}
+                <span className="chg-file-counts mono">{formatBytes(file.sizeBytes)}</span>
               </button>
             );
           })

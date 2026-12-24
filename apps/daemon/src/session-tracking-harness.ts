@@ -15,7 +15,7 @@ import type {
   AgentHarnessRegistry,
   AgentSessionHandle,
   AgentTaskEnvelope,
-} from '@multiops/stage2-spi';
+} from '@multiops/contracts';
 
 export type SessionNotificationAction =
   | 'registered'
