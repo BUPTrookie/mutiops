@@ -232,6 +232,7 @@ export const TaskSummarySchema = z.object({
   budgetUsage: BudgetUsageSchema,
   budgetLimit: BudgetLimitSchema,
   bestCandidate: BestCandidatePointerSchema.optional(),
+  workspaceDir: z.string().min(1).optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -596,6 +597,26 @@ export const MeshSnapshotParamsSchema = MeshProjectParamsSchema.extend({
   afterSeq: z.number().int().nonnegative().optional(),
   limit: z.number().int().positive().max(500).optional(),
 });
+export const MeshSpecDetailSchema = z.object({
+  mathSpec: z.string().optional(),
+  inputs: z.array(
+    z.object({
+      name: z.string(),
+      dtype: z.string(),
+      targetShapes: z.array(z.array(z.number())),
+    }),
+  ),
+  outputs: z.array(
+    z.object({
+      name: z.string(),
+      dtype: z.string(),
+      targetShapes: z.array(z.array(z.number())),
+    }),
+  ),
+  testShapes: z.array(z.string()).default([]),
+});
+export type MeshSpecDetail = z.infer<typeof MeshSpecDetailSchema>;
+
 export const MeshSnapshotResultSchema = z.object({
   projectId: z.string().min(1),
   routerState: MeshRouterConfigSchema,
@@ -608,6 +629,7 @@ export const MeshSnapshotResultSchema = z.object({
   bestCandidate: MeshCandidateRecordSchema.optional(),
   stagnation: MeshStagnationSummarySchema.optional(),
   recentRagEvents: z.array(MeshRecentRagEventSchema).optional(),
+  specDetail: MeshSpecDetailSchema.optional(),
 });
 
 export const MeshRosterParamsSchema = MeshProjectParamsSchema;

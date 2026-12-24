@@ -64,10 +64,8 @@ export function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | undefined>();
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [drawerOpen, setDrawerOpen] = useState<boolean>(() =>
-    typeof window === 'undefined' ? true : window.innerWidth >= 1100,
-  );
-  const [drawerTab, setDrawerTab] = useState<RightDrawerTab>('files');
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(true);
+  const [drawerTab, setDrawerTab] = useState<RightDrawerTab>('overview');
   const [drawerWidth, setDrawerWidth] = useState<number>(() => {
     if (typeof window === 'undefined') return DEFAULT_DRAWER_WIDTH;
     const raw = Number(window.localStorage.getItem('multiops.drawerWidth'));
@@ -101,7 +99,10 @@ export function App() {
 
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [meshSnapshot, setMeshSnapshot] = useState<MeshSnapshotResult | undefined>();
-  const [meshView, setMeshView] = useState<MeshWorkbenchView>({ kind: 'board' });
+  const [meshView, setMeshView] = useState<MeshWorkbenchView>({
+    kind: 'member',
+    agentId: 'coordinator',
+  });
   const [meshSpawnModalOpen, setMeshSpawnModalOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -346,7 +347,7 @@ export function App() {
     }
     taskLoadTokenRef.current += 1;
     setMeshSnapshot(undefined);
-    setMeshView({ kind: 'board' });
+    setMeshView({ kind: 'member', agentId: 'coordinator' });
     setMeshSpawnModalOpen(false);
     loadedTranscriptsRef.current.clear();
     setTranscriptsByDispatch({});
@@ -546,13 +547,6 @@ export function App() {
     const client = clientRef.current!;
     await withBusy('mesh:resume', () => client.meshResume(projectId));
     await refreshMeshSnapshot(projectId).catch(() => undefined);
-  };
-
-  const handleMeshRefresh = () => {
-    if (!selectedTaskId) return;
-    void refreshMeshSnapshot(selectedTaskId).catch((err) => {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
-    });
   };
 
   const handleChangeDrawerWidth = useCallback((nextWidth: number) => {
@@ -798,12 +792,7 @@ export function App() {
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         drawerOpen={drawerOpen}
-        drawerTab={drawerTab}
         onToggleDrawer={() => setDrawerOpen((v) => !v)}
-        onSelectDrawerTab={(tab) => {
-          setDrawerTab(tab);
-          setDrawerOpen(true);
-        }}
         onChangeDaemonUrl={handleChangeDaemonUrl}
         onRefresh={() => {
           void refreshGlobalState();
@@ -815,7 +804,7 @@ export function App() {
       <div
         className={`workspace-body ${drawerOpen ? 'with-drawer' : ''}`}
         style={{
-          gridTemplateColumns: `${sidebarOpen ? '184px ' : ''}minmax(0, 1fr)${drawerOpen ? ` ${drawerWidth}px` : ''}`,
+          gridTemplateColumns: `${sidebarOpen ? '240px ' : ''}minmax(0, 1fr)${drawerOpen ? ` ${drawerWidth}px` : ''}`,
         }}
       >
         {sidebarOpen && (
@@ -830,8 +819,6 @@ export function App() {
             meshView={meshView}
             onSelectMeshView={setMeshView}
             onOpenSpawnModal={() => setMeshSpawnModalOpen(true)}
-            onPauseMesh={handleMeshPause}
-            onResumeMesh={handleMeshResume}
             meshBusy={busyAction?.startsWith('mesh:') ?? false}
           />
         )}
@@ -853,8 +840,7 @@ export function App() {
           {!selectedTask ? (
             <div className="empty-workbench">
               <div className="empty-workbench-inner">
-                <h2>MultiOps Agent Mesh 工作台</h2>
-                <p>选择左侧已有任务，或新建任务启动多 Agent 自由协作与权威门禁。</p>
+                <h2>MultiOps</h2>
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -889,10 +875,10 @@ export function App() {
                   onStopMember={handleMeshStop}
                   onPause={handleMeshPause}
                   onResume={handleMeshResume}
-                  onRefresh={handleMeshRefresh}
                   systemInfo={systemInfo}
                   onUpdateMember={handleMeshUpdateMember}
                   onExtendRouter={handleMeshExtendRouter}
+                  onOpenSpawnModal={() => setMeshSpawnModalOpen(true)}
                   busy={busyAction?.startsWith('mesh:') ?? false}
                 />
               </div>
@@ -971,6 +957,10 @@ export function App() {
             width={drawerWidth}
             onChangeWidth={handleChangeDrawerWidth}
             onCloseDrawer={() => setDrawerOpen(false)}
+            overviewProps={{
+              task: selectedTask,
+              snapshot: meshSnapshot,
+            }}
             fileExplorerProps={{
               taskId: selectedTaskId,
               activeFilePath: isCodePaneVisible ? activeCodeTab?.relPath : undefined,

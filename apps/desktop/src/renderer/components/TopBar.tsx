@@ -1,13 +1,19 @@
-import { Cpu, FolderTree, GitCompare, PanelLeftClose, PanelLeftOpen, Plug, RefreshCw } from 'lucide-react';
+import {
+  Cpu,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  Plug,
+  RefreshCw,
+} from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { formatLatencyUs, formatTokenCount, TASK_STATE_META } from '../lib/formatters';
 import type {
   ConnectionState,
   SystemHealthResult,
   SystemInfoResult,
   TaskGetResult,
 } from '../lib/rpc-client';
-import type { RightDrawerTab } from './RightWorkbenchDrawer';
 
 export interface TopBarProps {
   daemonUrl: string;
@@ -18,9 +24,7 @@ export interface TopBarProps {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   drawerOpen: boolean;
-  drawerTab: RightDrawerTab;
   onToggleDrawer: () => void;
-  onSelectDrawerTab: (tab: RightDrawerTab) => void;
   onChangeDaemonUrl: (url: string) => void;
   onRefresh: () => void;
 }
@@ -41,9 +45,7 @@ export function TopBar({
   sidebarOpen,
   onToggleSidebar,
   drawerOpen,
-  drawerTab,
   onToggleDrawer,
-  onSelectDrawerTab,
   onChangeDaemonUrl,
   onRefresh,
 }: TopBarProps) {
@@ -88,17 +90,6 @@ export function TopBar({
       : 'No NPU'
     : undefined;
 
-  const stateMeta = selectedTask ? TASK_STATE_META[selectedTask.checkpoint.state] : undefined;
-  const bestLatency = selectedTask?.checkpoint.bestCandidate?.metrics.medianLatencyUs;
-  const coreSummary = bestLatency !== undefined ? formatLatencyUs(bestLatency) : undefined;
-  const tokenUsage = selectedTask?.tokenUsage;
-  const tokenSummary = tokenUsage
-    ? `${formatTokenCount(tokenUsage.totalTokens)} tokens`
-    : undefined;
-  const tokenTitle = tokenUsage
-    ? `Token 消耗：输入 ${tokenUsage.inputTokens.toLocaleString()} · 输出 ${tokenUsage.outputTokens.toLocaleString()} · 缓存 ${tokenUsage.cachedTokens.toLocaleString()}`
-    : undefined;
-
   const toolchainLabel =
     systemHealth?.toolchainMode === 'ssh-cann'
       ? 'SSH A5 CANN'
@@ -108,87 +99,53 @@ export function TopBar({
 
   return (
     <header className="topbar">
-      {/* Left: Minimal Brand + Sidebar Toggle */}
       <div className="topbar-brand">
         <button
           type="button"
           className="topbar-icon-btn"
           onClick={onToggleSidebar}
           aria-pressed={sidebarOpen}
-          title={sidebarOpen ? '折叠任务列表' : '展开任务列表'}
-          aria-label={sidebarOpen ? '折叠任务列表' : '展开任务列表'}
+          title={sidebarOpen ? '折叠侧栏' : '展开侧栏'}
+          aria-label={sidebarOpen ? '折叠侧栏' : '展开侧栏'}
         >
-          {sidebarOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
+          {sidebarOpen ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}
         </button>
         <div className="brand-mark">
-          <Cpu size={14} />
+          <Cpu size={13} />
         </div>
         <span className="brand-title">MultiOps</span>
       </div>
 
-      {/* Center: Selected Operator + Single Status Pill + Single Core Metric */}
       <div className="topbar-center">
-        {selectedTask && stateMeta && (
-          <>
-            <span className="topbar-op-name">{selectedTask.meta.operatorName}</span>
-            <span className={`status-pill tone-${stateMeta.tone}`}>
-              <span className={`status-dot ${selectedTask.isActive ? 'live' : ''}`} />
-              <span>{stateMeta.concise}</span>
-            </span>
-            {coreSummary && <span className="topbar-metric mono">{coreSummary}</span>}
-            {tokenSummary && (
-              <span className="topbar-metric mono" title={tokenTitle}>
-                {tokenSummary}
-              </span>
-            )}
-          </>
+        {selectedTask && (
+          <span className="topbar-op-name" title={selectedTask.meta.operatorName}>
+            {selectedTask.meta.operatorName}
+          </span>
         )}
       </div>
 
-      {/* Right: Connection Pill + Minimal Files / Changes Toggle Buttons */}
       <div className="topbar-actions" ref={popoverWrapRef}>
         <button
           type="button"
-          className={`conn-pill ${popoverOpen ? 'active' : ''}`}
+          className={`conn-status-btn ${connectionState} ${popoverOpen ? 'active' : ''}`}
           onClick={() => setPopoverOpen((v) => !v)}
           aria-expanded={popoverOpen}
-          title="连接配置与运行环境"
+          title={`${CONNECTION_SHORT[connectionState]}${npuTag ? ` · ${npuTag}` : ''}`}
+          aria-label={`连接状态：${CONNECTION_SHORT[connectionState]}`}
         >
           <span className={`conn-dot ${connectionState}`} />
-          <span>
-            {CONNECTION_SHORT[connectionState]}
-            {npuTag ? ` · ${npuTag}` : ''}
-          </span>
         </button>
 
-        <div className="topbar-drawer-group" role="group" aria-label="右侧文件与变更面板开关">
-          <button
-            type="button"
-            className={`topbar-drawer-tab ${drawerOpen && drawerTab === 'files' ? 'active' : ''}`}
-            aria-pressed={drawerOpen && drawerTab === 'files'}
-            onClick={() => {
-              if (drawerOpen && drawerTab === 'files') onToggleDrawer();
-              else onSelectDrawerTab('files');
-            }}
-            title="文件管理器"
-          >
-            <FolderTree size={12} />
-            <span>文件</span>
-          </button>
-          <button
-            type="button"
-            className={`topbar-drawer-tab ${drawerOpen && drawerTab === 'changes' ? 'active' : ''}`}
-            aria-pressed={drawerOpen && drawerTab === 'changes'}
-            onClick={() => {
-              if (drawerOpen && drawerTab === 'changes') onToggleDrawer();
-              else onSelectDrawerTab('changes');
-            }}
-            title="变更列表"
-          >
-            <GitCompare size={12} />
-            <span>变更</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          className="topbar-icon-btn"
+          onClick={onToggleDrawer}
+          aria-pressed={drawerOpen}
+          title={drawerOpen ? '收起右侧栏' : '展开右侧栏'}
+          aria-label={drawerOpen ? '收起右侧栏' : '展开右侧栏'}
+        >
+          {drawerOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+        </button>
 
         {popoverOpen && (
           <div className="env-popover" role="dialog" aria-label="连接与运行环境">

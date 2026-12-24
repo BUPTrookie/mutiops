@@ -140,8 +140,11 @@ describe('@multiops/desktop pure Agent Mesh App layout', () => {
       'onStopMember={handleMeshStop}',
       'onUpdateMember={handleMeshUpdateMember}',
       'onExtendRouter={handleMeshExtendRouter}',
-      'onRefresh={handleMeshRefresh}',
       'isMeshSession(session)',
+      "useState<RightDrawerTab>('overview')",
+      "setMeshView({ kind: 'member', agentId: 'coordinator' })",
+      'overviewProps={{',
+      'snapshot: meshSnapshot',
       'getSessionTranscript',
       'entry.kind === \'usage\'',
       'totalTokens: inputTokens + outputTokens',
@@ -195,18 +198,33 @@ describe('@multiops/desktop pure Agent Mesh App layout', () => {
     }
   });
 
-  it('keeps TopBar token telemetry and Escape handling', async () => {
+  it('keeps TopBar minimal single-line: sidebar toggle, brand, operator, connection dot and drawer toggle', async () => {
     const topbar = await readRenderer('components/TopBar.tsx');
     for (const token of [
-      'formatTokenCount',
-      'tokens',
-      'Token 消耗',
+      'brand-title">MultiOps',
+      'topbar-op-name',
+      'PanelLeftClose',
+      'PanelRightClose',
+      'conn-status-btn',
+      'conn-dot',
+      'onToggleSidebar',
+      'onToggleDrawer',
       'e.key === \'Escape\'',
       'e.preventDefault();',
-      'onSelectDrawerTab',
-      'drawerTab',
+      'onChangeDaemonUrl',
     ]) {
       expect(topbar, token).toContain(token);
+    }
+    for (const legacy of [
+      'formatTokenCount',
+      'formatLatencyUs',
+      'Token 消耗',
+      'onSelectDrawerTab',
+      'drawerTab',
+      'topbar-drawer-group',
+      'topbar-metric',
+    ]) {
+      expect(topbar, legacy).not.toContain(legacy);
     }
   });
 });
@@ -308,35 +326,52 @@ describe('@multiops/desktop simplified CreateTaskModal', () => {
 });
 
 describe('@multiops/desktop pure task sidebar and workspace drawer', () => {
-  it('renders an unconditional Mesh badge and Mesh roster controls in TaskSidebar', async () => {
+  it('renders a three-level project / operator task / agent tree in TaskSidebar', async () => {
     const sidebar = await readRenderer('components/TaskSidebar.tsx');
     for (const token of [
-      'task-mode-badge mesh',
-      '>Mesh<',
-      '# 公共留言板',
-      'getPendingHumanQuestions',
+      'groupTasksByProject',
+      'orca-tree',
+      'orca-project',
+      'orca-project-row',
+      'orca-project-name',
+      'orca-project-count',
+      'orca-task-row',
+      'orca-task-toggle',
+      'orca-task-name',
+      'orca-agent-list',
+      'orca-agent-row',
+      'orca-agent-dot',
+      'orca-agent-name',
+      'orca-add-member',
       'formatMemberState',
       'mesh-unread-badge',
       'statusLine',
       '添加成员',
-      '暂停全部',
-      '恢复全部',
-      'mesh-member-state',
-      'member.roleProfile',
-      'member.workspaceMode',
-      'sidebar-mesh',
-      'mesh-member-badge',
       'Trash2',
       'onDeleteTask',
       'task-row-delete',
       'stopPropagation',
       'window.confirm',
       '删除任务',
-      'mesh-member-id',
+      'onOpenSpawnModal',
+      'meshView',
     ]) {
       expect(sidebar, token).toContain(token);
     }
-    for (const legacy of ['formatStrategyShort', 'stage2StrategyId', 'task.executionMode', 'workflow']) {
+    for (const legacy of [
+      'formatStrategyShort',
+      'stage2StrategyId',
+      'task.executionMode',
+      'workflow',
+      'task-mode-badge',
+      '# 公共留言板',
+      'sidebar-mesh',
+      'mesh-member-badge',
+      '暂停全部',
+      '恢复全部',
+      'mesh-member-state',
+      'getPendingHumanQuestions',
+    ]) {
       expect(sidebar, legacy).not.toContain(legacy);
     }
   });
@@ -344,7 +379,7 @@ describe('@multiops/desktop pure task sidebar and workspace drawer', () => {
   it('wires hover task deletion confirmation and selection refresh through TaskSidebar and App', async () => {
     const sidebar = await readRenderer('components/TaskSidebar.tsx');
     for (const token of [
-      "import { Pause, Play, Plus, Trash2 } from 'lucide-react'",
+      "import { ChevronDown, ChevronRight, Folder, FolderOpen, Plus, Trash2 } from 'lucide-react'",
       'onDeleteTask?: (taskId: string) => Promise<void> | void',
       'className="task-row-delete"',
       'aria-label={`删除任务 ${task.operatorName}`}',
@@ -422,21 +457,26 @@ describe('@multiops/desktop pure task sidebar and workspace drawer', () => {
 
     const drawer = await readRenderer('components/RightWorkbenchDrawer.tsx');
     for (const token of [
-      "export type RightDrawerTab = 'files' | 'changes'",
+      "export type RightDrawerTab = 'overview' | 'files' | 'changes'",
       'MIN_DRAWER_WIDTH',
       'MAX_DRAWER_WIDTH',
       'DEFAULT_DRAWER_WIDTH',
-      '右侧文件与变更管理器',
+      '右侧概览、文件与变更管理器',
       'drawer-resize-handle',
+      '概览',
       '文件',
       '变更',
+      'OverviewPanel',
+      'overviewProps',
       'FileExplorerPanel',
       'ChangesPanel',
       'onCloseDrawer',
+      'drawer-close-btn',
       'aria-label="收起右侧栏"',
     ]) {
       expect(drawer, token).toContain(token);
     }
+    expect(drawer).not.toContain('右侧文件与变更管理器');
   });
 
   it('decouples CodeWorkbenchOverlay from strategy diff types while keeping Esc and review comments', async () => {
@@ -474,72 +514,90 @@ describe('@multiops/desktop pure task sidebar and workspace drawer', () => {
 });
 
 describe('@multiops/desktop Agent Mesh workbench, spawn modal and protocol wiring', () => {
-  it('renders the three-column Mesh workbench, iteration status, hop-fuse recovery and member config strip', async () => {
+  it('renders Orca browser-style agent tabs, folded tool groups, pending questions and minimal composer', async () => {
     const workbench = await readRenderer('components/MeshWorkbench.tsx');
     for (const token of [
-      'mesh-gate-bar',
-      'mesh-candidates',
-      'mesh-question-banner',
-      'buildHumanQuestionReplyPayload',
-      'mesh-composer-reply',
-      '公共留言板',
-      'mesh-composer',
-      'mesh-mention-chip',
-      '实时执行流',
-      '停止成员',
-      'groupMeshTranscriptsByAgent',
-      "const QUICK_MENTIONS = ['coordinator', 'spec', 'leader', 'executor', 'verifier', 'all']",
-      'const insertMention = (mention: string) => {',
-      'return `${prefix}@${mention} `;',
-      'mesh-member-id-big',
-      'leader: \'优化主控\'',
-      'mesh-mention-chip',
-      'Esc 暂停',
-      'event.defaultPrevented',
-      'mesh-ref-badge',
-      '权威门禁',
-      "templateId === 'forgekernel-whitebox'",
-      'ForgeKernel 明盒',
-      '明盒基线（源码可读）',
-      'mesh-iteration-bar',
-      '自迭代状态',
-      '连续无进展',
-      'recommendedActionLabel',
-      '外层循环重构',
-      '封存并推进交付',
-      'iterationLayerLabel',
-      'M0 架构',
-      'M1 调优',
-      'fidelityTierLabel',
-      'parentCandidateId',
-      'hypothesis',
-      'bottleneckType',
-      'dead_end',
-      'RAG 经验沉淀',
-      'mesh-rag-events',
-      'recentRagEvents',
-      'stagnation',
-      'hasActiveHopFuseAlert',
-      'mesh-fuse-banner',
+      'orca-workbench',
+      'orca-tabs-bar',
+      'orca-tab ',
+      'orca-tab-dot',
+      'orca-tab-name',
+      'orca-tab-unread',
+      'orca-tab-actions',
+      'orca-icon-btn',
+      'orca-fuse-pill',
       '继续 +8 跳',
       '恢复中…',
-      'handleExtendRouter',
-      'handleSaveMemberConfig',
-      'onExtendRouter(8)',
-      'mesh-member-config-strip',
-      '保存切换',
-      '保存中…',
+      'DEFAULT_AGENT_IDS',
+      'buildOrcaAgentTimeline',
+      '<details',
+      'className={`orca-tool-group status-${item.status}`}',
+      'orca-tool-summary-row',
+      'orca-tool-summary-text',
+      'orca-tool-duration',
+      'orca-tool-steps',
+      'orca-tool-step',
+      'orca-msg-user',
+      'orca-msg-agent',
+      'orca-msg-head',
+      'orca-msg-sender',
+      'orca-msg-body',
+      'orca-reply',
+      'orca-msg-refs',
+      'mesh-ref-badge',
+      'mesh-mention',
+      'orca-question-bar',
+      'orca-question-text',
+      'orca-question-option',
+      'buildHumanQuestionReplyPayload',
+      'getPendingHumanQuestions',
+      'orca-composer',
+      'orca-composer-box',
+      'orca-composer-input',
+      'orca-composer-bar',
+      'orca-config-strip',
+      'orca-config-select',
       '切换 Harness',
       '切换模型',
       '切换思考强度',
-      '成员工作中，请等待当前轮次结束或先停止成员',
-      '成员工作中，请等待当前轮次结束后再切换配置',
-      "member?.state === 'working'",
-      'roleProfile: {member.roleProfile',
-      'workspaceMode: {member.workspaceMode',
-      'branchId: {member.branchId}',
+      'saveMemberConfig',
+      'orca-stop-btn',
+      '停止',
+      'orca-send-btn',
+      'groupMeshTranscriptsByAgent',
+      'hasActiveHopFuseAlert',
+      "event.key !== 'Escape'",
+      'event.defaultPrevented',
+      'onExtendRouter(8)',
+      "activeAgentId === 'coordinator'",
+      "{ kind: 'board' }",
+      "{ kind: 'member', agentId: activeAgentId }",
+      'memberConfigLocked',
     ]) {
       expect(workbench, token).toContain(token);
+    }
+    for (const legacy of [
+      'mesh-gate-bar',
+      'mesh-iteration-bar',
+      'mesh-candidates',
+      'mesh-member-header',
+      'mesh-rail',
+      'mesh-rag-events',
+      'mesh-member-config-strip',
+      'mesh-member-id-big',
+      'mesh-fuse-banner',
+      'mesh-question-banner',
+      'QUICK_MENTIONS',
+      'insertMention',
+      '保存切换',
+      '保存中…',
+      '停止成员',
+      '公共留言板',
+      '实时执行流',
+      'RAG 经验沉淀',
+      'mesh-transcript',
+    ]) {
+      expect(workbench, legacy).not.toContain(legacy);
     }
 
     const helpers = await readRenderer('lib/mesh-workbench.ts');
@@ -551,8 +609,41 @@ describe('@multiops/desktop Agent Mesh workbench, spawn modal and protocol wirin
       'export function isMeshSession',
       'export function applyMeshEvent',
       'export function groupMeshTranscriptsByAgent',
+      'export function groupTasksByProject',
+      'export function buildOrcaAgentTimeline',
+      'export function computeOperatorProgress',
     ]) {
       expect(helpers, token).toContain(token);
+    }
+
+    const overview = await readRenderer('components/OverviewPanel.tsx');
+    for (const token of [
+      'computeOperatorProgress',
+      'overview-panel',
+      'overview-card',
+      '进度',
+      '算子定义与测试 Shape',
+      '候选排行',
+      '经验沉淀',
+      'recentRagEvents.length > 0',
+      'overview-progress-step',
+      'overview-step-dot',
+      'overview-op-name',
+      'overview-tag',
+      'overview-math',
+      '待冻结',
+      'overview-tensor-row',
+      'overview-shape-tag',
+      'overview-test-shapes',
+      'overview-leader-row',
+      'overview-seal-badge',
+      'specDetail',
+      'Ascend C',
+      'TileLang',
+      '明盒',
+      '黑盒',
+    ]) {
+      expect(overview, token).toContain(token);
     }
   });
 
@@ -760,23 +851,37 @@ describe('@multiops/desktop responsive layout and removed legacy files', () => {
       '.right-workbench-drawer',
       '.drawer-resize-handle',
       '.drawer-seg-btn',
+      '.drawer-close-btn',
+      '.orca-tree',
+      '.orca-project-row',
+      '.orca-task-row',
+      '.orca-agent-row',
+      '.orca-tabs-bar',
+      '.orca-tab',
+      '.orca-tab-unread',
+      '.orca-fuse-pill',
+      '.orca-chat-scroll',
+      '.orca-tool-group',
+      '.orca-msg-user',
+      '.orca-question-bar',
+      '.orca-composer',
+      '.orca-config-strip',
+      '.orca-stop-btn',
+      '.overview-panel',
+      '.overview-card',
+      '.overview-progress-step',
+      '.overview-shape-tag',
+      '.overview-leader-row',
+      '.overview-seal-badge',
       '.chg-mode-pill',
       '.chg-file-row',
       '.cw-overlay',
       '.cw-tabs-header',
       '.cw-diff-table',
-      '.sidebar-mesh',
       '.mesh-workbench',
-      '.mesh-gate-bar',
-      '.mesh-question-banner',
-      '.mesh-composer',
-      '.mesh-transcript',
       '.mesh-mention',
       '.mesh-spawn-role-row',
       '.mesh-spawn-perm-item',
-      '.mesh-fuse-banner',
-      '.mesh-member-config-strip',
-      '.mesh-template-badge.whitebox',
     ]) {
       expect(css, token).toContain(token);
     }
@@ -793,8 +898,8 @@ describe('@multiops/desktop responsive layout and removed legacy files', () => {
       'text-rendering: optimizeLegibility;',
       '-webkit-font-smoothing: antialiased;',
       '-moz-osx-font-smoothing: grayscale;',
-      '.mesh-member-id {',
-      '.mesh-member-id-big {',
+      '.orca-msg-body {',
+      '.overview-card {',
       'font-weight: 600;',
     ]) {
       expect(css, token).toContain(token);

@@ -3,10 +3,13 @@ import {
   applyMeshEvent,
   buildHumanQuestionReplyPayload,
   buildMeshComposerPayload,
+  buildOrcaAgentTimeline,
+  computeOperatorProgress,
   filterMeshMessages,
   formatMemberState,
   getPendingHumanQuestions,
   groupMeshTranscriptsByAgent,
+  groupTasksByProject,
   hasActiveHopFuseAlert,
   isMeshSession,
   transcriptAgentId,
@@ -23,6 +26,7 @@ import type {
   MeshSpecVersionSummary,
   ProjectMember,
   SessionTranscriptEntry,
+  TaskSummary,
 } from '../src/renderer/lib/rpc-client.js';
 
 const PROJECT_ID = 'proj-mesh-1';
@@ -772,5 +776,311 @@ describe('@multiops/desktop buildTaskCreateParams pure mesh payload', () => {
       requirementPrompt: undefined,
     });
     expect(params.requirementPrompt).toBe('');
+  });
+});
+
+
+function makeTaskSummary(
+  taskId: string,
+  operatorName: string,
+  workspaceDir?: string,
+): TaskSummary {
+  return {
+    taskId,
+    operatorName,
+    state: 'S1_SPEC_DESIGNING',
+    stageRevision: 0,
+    executionMode: 'mesh',
+    meshTemplate: 'standard-operator',
+    kernelLanguage: 'ascendc',
+    isActive: false,
+    budgetUsage: { evalsUsed: 0, wallClockElapsedMs: 0, branchesCreated: 0 },
+    budgetLimit: { maxEvals: 4, maxWallClockMs: 60_000, maxBranchesK: 1 },
+    ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+    createdAt: CREATED_AT,
+    updatedAt: CREATED_AT,
+  };
+}
+
+describe('@multiops/desktop Orca project grouping', () => {
+  it('groups tasks by normalized workspaceDir and falls back to the default project', () => {
+    const tasks = [
+      makeTaskSummary('t1', 'RmsNorm', '/work\\ProjA\\'),
+      makeTaskSummary('t2', 'Softmax'),
+      makeTaskSummary('t3', 'LayerNorm', '/work/ProjA'),
+      makeTaskSummary('t4', 'MatMul', '/work/ProjB'),
+      makeTaskSummary('t5', 'Silu', '   '),
+    ];
+    const groups = groupTasksByProject(tasks);
+    expect(groups.map((group) => group.projectName)).toEqual(['ProjA', '默认项目', 'ProjB']);
+    expect(groups.map((group) => group.tasks.map((task) => task.taskId))).toEqual([
+      ['t1', 't3'],
+      ['t2', 't5'],
+      ['t4'],
+    ]);
+    expect(groups[0]?.projectKey).toBe('/work/ProjA');
+    expect(groups[0]?.workspaceDir).toBe('/work\\ProjA\\');
+    expect(groups[1]?.projectKey).toBe('__default__');
+    expect(groups[1]?.workspaceDir).toBeUndefined();
+  });
+
+  it('keeps first-seen project order and returns an empty list for no tasks', () => {
+    expect(groupTasksByProject([])).toEqual([]);
+    const groups = groupTasksByProject([
+      makeTaskSummary('a1', 'A', '/home/dev/alpha/'),
+      makeTaskSummary('b1', 'B', '/home/dev/beta'),
+      makeTaskSummary('a2', 'A2', '/home/dev/alpha'),
+    ]);
+    expect(groups.map((group) => group.projectKey)).toEqual([
+      '/home/dev/alpha',
+      '/home/dev/beta',
+    ]);
+    expect(groups[0]?.tasks).toHaveLength(2);
+  });
+});
+
+describe('@multiops/desktop Orca agent timeline folding', () => {
+  function transcriptEntry(
+    index: number,
+    overrides: Partial<SessionTranscriptEntry> = {},
+  ): SessionTranscriptEntry {
+    return {
+      index,
+      dispatchId: 'dispatch-1',
+      taskId: PROJECT_ID,
+      role: 'mesh:executor',
+      timestamp: `2026-12-16T00:00:${String(index).padStart(2, '0')}.000Z`,
+      kind: 'thinking',
+      content: `chunk-${index}`,
+      ...overrides,
+    };
+  }
+
+  it('folds all same-dispatch thinking/tool/status/runtime entries into one tool group and keeps the reply', () => {
+    const entries: SessionTranscriptEntry[] = [
+      transcriptEntry(1, { kind: 'thinking', content: '先分析算子瓶颈' }),
+      transcriptEntry(2, { kind: 'thinking', content: '，然后编译' }),
+      transcriptEntry(3, {
+        kind: 'tool_started',
+        content: 'op_spec_get',
+        meta: { toolName: 'op_spec_get', callId: 'c1' },
+      }),
+      transcriptEntry(4, { kind: 'tool_finished', content: 'ok', meta: { ok: true, durationMs: 120 } }),
+      transcriptEntry(5, {
+        kind: 'tool_started',
+        content: 'ascend_verify',
+        meta: { toolName: 'ascend_verify', callId: 'c2' },
+      }),
+      transcriptEntry(6, { kind: 'tool_finished', content: 'ok', meta: { ok: true, durationMs: 380 } }),
+      transcriptEntry(7, { kind: 'runtime_request', meta: { requestKind: 'npu_lease' } }),
+      transcriptEntry(8, { kind: 'status', content: 'turn 完成', meta: { eventType: 'turn.terminal', status: 'completed' } }),
+      transcriptEntry(9, { kind: 'assistant_text', content: '已完成验证，' }),
+      transcriptEntry(10, { kind: 'assistant_text', content: '中位延迟 42.5 μs。' }),
+      transcriptEntry(11, { kind: 'assistant_text', content: '   ' }),
+      transcriptEntry(12, { kind: 'usage', meta: { inputTokens: 10 } }),
+    ];
+
+    const timeline = buildOrcaAgentTimeline('executor', [], entries);
+    expect(timeline).toHaveLength(2);
+    const [group, reply] = timeline;
+    expect(group?.kind).toBe('tool_group');
+    if (!group || group.kind !== 'tool_group') throw new Error('expected tool group');
+    expect(group.dispatchId).toBe('dispatch-1');
+    expect(group.status).toBe('done');
+    expect(group.toolCount).toBe(2);
+    expect(group.toolNames).toEqual(['op_spec_get', 'ascend_verify']);
+    expect(group.durationMs).toBe(500);
+    expect(group.steps.map((step) => step.kind)).toEqual([
+      'thinking',
+      'tool_started',
+      'tool_finished',
+      'tool_started',
+      'tool_finished',
+      'runtime_request',
+      'status',
+    ]);
+    expect(group.steps[0]?.content).toBe('先分析算子瓶颈，然后编译');
+    expect(group.steps.some((step) => step.label === '调用 op_spec_get')).toBe(true);
+    expect(group.steps.some((step) => step.label === '运行时请求 · npu_lease')).toBe(true);
+    expect(group.steps.some((step) => step.label === 'turn 完成')).toBe(true);
+    expect(reply?.kind).toBe('assistant_reply');
+    if (!reply || reply.kind !== 'assistant_reply') throw new Error('expected reply');
+    expect(reply.content).toBe('已完成验证，中位延迟 42.5 μs。');
+  });
+
+  it('marks in-flight tool groups as running and failed tools as error', () => {
+    const running = buildOrcaAgentTimeline('executor', [], [
+      transcriptEntry(1, {
+        kind: 'tool_started',
+        dispatchId: 'dispatch-run',
+        meta: { toolName: 'ascend_verify' },
+      }),
+    ]);
+    expect(running).toHaveLength(1);
+    expect(running[0]).toMatchObject({
+      kind: 'tool_group',
+      status: 'running',
+      toolCount: 1,
+      toolNames: ['ascend_verify'],
+    });
+
+    const failed = buildOrcaAgentTimeline('executor', [], [
+      transcriptEntry(1, {
+        kind: 'tool_started',
+        dispatchId: 'dispatch-err',
+        meta: { toolName: 'ascend_build' },
+      }),
+      transcriptEntry(2, {
+        kind: 'tool_finished',
+        dispatchId: 'dispatch-err',
+        meta: { ok: false, durationMs: 90 },
+        content: 'compile error',
+      }),
+      transcriptEntry(3, {
+        kind: 'status',
+        dispatchId: 'dispatch-err',
+        content: 'failed',
+        meta: { eventType: 'turn.terminal', status: 'failed' },
+      }),
+    ]);
+    expect(failed[0]).toMatchObject({ kind: 'tool_group', status: 'error' });
+  });
+
+  it('filters messages by agent visibility and surfaces user board posts on the coordinator tab', () => {
+    const messages: MeshMessage[] = [
+      makeMessage({
+        messageId: 'u1',
+        seq: 1,
+        channel: 'board',
+        fromAgentId: 'user',
+        body: '请优先优化 Softmax',
+        createdAt: '2026-12-16T00:00:01.000Z',
+      }),
+      makeMessage({
+        messageId: 'd1',
+        seq: 2,
+        channel: 'direct',
+        fromAgentId: 'user',
+        toAgentIds: ['executor'],
+        body: '直接指令',
+        createdAt: '2026-12-16T00:00:02.000Z',
+      }),
+      makeMessage({
+        messageId: 'm1',
+        seq: 3,
+        fromAgentId: 'spec',
+        mentions: ['executor'],
+        body: '@executor 规格已冻结',
+        createdAt: '2026-12-16T00:00:03.000Z',
+      }),
+      makeMessage({
+        messageId: 'x1',
+        seq: 4,
+        fromAgentId: 'leader',
+        toAgentIds: ['verifier'],
+        body: '仅发给 verifier',
+        createdAt: '2026-12-16T00:00:04.000Z',
+      }),
+    ];
+
+    const coordinatorKeys = buildOrcaAgentTimeline('coordinator', messages, [])
+      .filter((item) => item.kind === 'message')
+      .map((item) => item.key);
+    expect(coordinatorKeys).toEqual(['msg:u1']);
+
+    const executorKeys = buildOrcaAgentTimeline('executor', messages, [])
+      .filter((item) => item.kind === 'message')
+      .map((item) => item.key);
+    expect(executorKeys).toEqual(['msg:d1', 'msg:m1']);
+
+    const verifierKeys = buildOrcaAgentTimeline('verifier', messages, [])
+      .filter((item) => item.kind === 'message')
+      .map((item) => item.key);
+    expect(verifierKeys).toEqual(['msg:x1']);
+  });
+
+  it('drops a streamed assistant reply already sent as a message in the same turn', () => {
+    const messages: MeshMessage[] = [
+      makeMessage({
+        messageId: 'reply-msg',
+        seq: 1,
+        fromAgentId: 'executor',
+        body: '已完成验证，中位延迟 42.5 μs。',
+        createdAt: '2026-12-16T00:00:10.000Z',
+      }),
+    ];
+    const entries: SessionTranscriptEntry[] = [
+      transcriptEntry(1, { kind: 'thinking', content: '整理结论' }),
+      transcriptEntry(2, { kind: 'assistant_text', content: '已完成验证，' }),
+      transcriptEntry(3, { kind: 'assistant_text', content: '中位延迟 42.5 μs。' }),
+    ];
+    const timeline = buildOrcaAgentTimeline('executor', messages, entries);
+    expect(timeline.map((item) => item.kind)).toEqual(['tool_group', 'message']);
+  });
+});
+
+describe('@multiops/desktop operator progress computation', () => {
+  it('returns five stages with the first unfinished stage active', () => {
+    const empty = computeOperatorProgress();
+    expect(empty.map((step) => step.label)).toEqual([
+      '规格冻结',
+      'Roofline',
+      '实现编译',
+      '验证剖析',
+      '最终交付',
+    ]);
+    expect(empty.map((step) => step.status)).toEqual([
+      'active',
+      'pending',
+      'pending',
+      'pending',
+      'pending',
+    ]);
+
+    const snapshot = makeSnapshot({
+      messages: [makeMessage({ messageId: 'm1', seq: 1, body: 'Roofline 估算 MBU 72%' })],
+    });
+    expect(computeOperatorProgress(snapshot).map((step) => step.status)).toEqual([
+      'active',
+      'done',
+      'pending',
+      'pending',
+      'pending',
+    ]);
+  });
+
+  it('completes stages from candidates and delivery markers', () => {
+    const partial = makeSnapshot({
+      latestSpecVersion: makeSpec(1),
+      candidates: [makeCandidate('c1', { verifyOk: false, medianLatencyUs: undefined })],
+    });
+    expect(computeOperatorProgress(partial).map((step) => step.status)).toEqual([
+      'done',
+      'done',
+      'done',
+      'active',
+      'pending',
+    ]);
+
+    const delivered = makeSnapshot({
+      latestSpecVersion: makeSpec(1),
+      candidates: [
+        makeCandidate('c2', { verifyOk: true, medianLatencyUs: 42.5, statusTag: 'delivered' }),
+      ],
+    });
+    expect(computeOperatorProgress(delivered).map((step) => step.status)).toEqual([
+      'done',
+      'done',
+      'done',
+      'done',
+      'done',
+    ]);
+
+    const deliveredByMessage = makeSnapshot({
+      latestSpecVersion: makeSpec(1),
+      candidates: [makeCandidate('c3', { verifyOk: true, medianLatencyUs: 50 })],
+      messages: [makeMessage({ messageId: 'm2', seq: 2, body: '权威交付完成' })],
+    });
+    expect(computeOperatorProgress(deliveredByMessage).at(-1)?.status).toBe('done');
   });
 });

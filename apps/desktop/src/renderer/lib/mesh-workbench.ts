@@ -5,7 +5,7 @@ import type {
   ProjectMember,
   ProjectMemberState,
 } from '@multiops/contracts';
-import type { MeshSnapshotResult, SessionTranscriptEntry } from './rpc-client';
+import type { MeshSnapshotResult, SessionTranscriptEntry, TaskSummary } from './rpc-client';
 
 export interface MeshBoardView {
   kind: 'board';
@@ -350,4 +350,407 @@ export function groupMeshTranscriptsByAgent(
     });
   }
   return grouped;
+}
+
+
+const DEFAULT_PROJECT_KEY = '__default__';
+const DEFAULT_PROJECT_NAME = '默认项目';
+
+function normalizeWorkspaceDir(raw: string): string {
+  let normalized = raw.trim().replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+  if (/^[A-Za-z]:/.test(normalized)) {
+    normalized = normalized[0]!.toLowerCase() + normalized.slice(1);
+  }
+  normalized = normalized.replace(/\/+$/, '');
+  return normalized;
+}
+
+function projectNameFromDir(normalizedDir: string): string {
+  const parts = normalizedDir.split('/').filter((part) => part.length > 0);
+  return parts[parts.length - 1] ?? normalizedDir;
+}
+
+export interface ProjectTaskGroup {
+  projectKey: string;
+  projectName: string;
+  workspaceDir?: string;
+  tasks: TaskSummary[];
+}
+
+/** Group tasks into collapsible project folders by normalized `workspaceDir`. */
+export function groupTasksByProject(tasks: readonly TaskSummary[]): ProjectTaskGroup[] {
+  const groups = new Map<string, ProjectTaskGroup>();
+  for (const task of tasks) {
+    const rawDir = task.workspaceDir?.trim();
+    const key = rawDir ? normalizeWorkspaceDir(rawDir) : DEFAULT_PROJECT_KEY;
+    let group = groups.get(key);
+    if (!group) {
+      group = rawDir
+        ? {
+            projectKey: key,
+            projectName: projectNameFromDir(key),
+            workspaceDir: rawDir,
+            tasks: [],
+          }
+        : { projectKey: DEFAULT_PROJECT_KEY, projectName: DEFAULT_PROJECT_NAME, tasks: [] };
+      groups.set(key, group);
+    }
+    group.tasks.push(task);
+  }
+  return [...groups.values()];
+}
+
+export interface OrcaTimelineMessageItem {
+  kind: 'message';
+  key: string;
+  fromAgentId: string;
+  isUser: boolean;
+  channel: MeshMessage['channel'];
+  toAgentIds: string[];
+  body: string;
+  subject?: string;
+  createdAt: string;
+  refs: MeshMessage['refs'];
+}
+
+export interface OrcaTimelineToolStep {
+  kind: SessionTranscriptEntry['kind'];
+  label: string;
+  content?: string;
+  ok?: boolean;
+  timestamp: string;
+}
+
+export interface OrcaTimelineToolGroupItem {
+  kind: 'tool_group';
+  key: string;
+  dispatchId: string;
+  status: 'running' | 'done' | 'error';
+  toolCount: number;
+  toolNames: string[];
+  durationMs?: number;
+  startedAt: string;
+  endedAt?: string;
+  steps: OrcaTimelineToolStep[];
+}
+
+export interface OrcaTimelineAssistantReplyItem {
+  kind: 'assistant_reply';
+  key: string;
+  dispatchId: string;
+  content: string;
+  timestamp: string;
+}
+
+export type OrcaTimelineItem =
+  | OrcaTimelineMessageItem
+  | OrcaTimelineToolGroupItem
+  | OrcaTimelineAssistantReplyItem;
+
+function parseTimelineTime(iso: string): number {
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function normalizeReplyText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function messageVisibleInAgentTimeline(message: MeshMessage, agentId: string): boolean {
+  if (message.fromAgentId === agentId) return true;
+  if (message.toAgentIds.includes(agentId)) return true;
+  if (message.mentions.includes(agentId)) return true;
+  if (agentId === 'coordinator' && message.channel === 'board' && message.fromAgentId === 'user') {
+    return true;
+  }
+  return false;
+}
+
+function isAgentTranscriptEntry(entry: SessionTranscriptEntry, agentId: string): boolean {
+  const entryAgentId = transcriptAgentId(entry);
+  return entryAgentId === undefined || entryAgentId === agentId;
+}
+
+function buildToolGroup(
+  dispatchId: string,
+  entries: SessionTranscriptEntry[],
+  allEntries: SessionTranscriptEntry[],
+): OrcaTimelineToolGroupItem {
+  const steps: OrcaTimelineToolStep[] = [];
+  const toolNames: string[] = [];
+  let startedCount = 0;
+  let finishedCount = 0;
+  let durationMs: number | undefined;
+  for (const entry of entries) {
+    if (entry.kind === 'thinking') {
+      const last = steps[steps.length - 1];
+      if (last && last.kind === 'thinking') {
+        last.content = `${last.content ?? ''}${entry.content ?? ''}`;
+        last.timestamp = entry.timestamp;
+      } else {
+        steps.push({
+          kind: 'thinking',
+          label: '思考',
+          ...(entry.content !== undefined ? { content: entry.content } : {}),
+          timestamp: entry.timestamp,
+        });
+      }
+      continue;
+    }
+    if (entry.kind === 'tool_started') {
+      const toolName =
+        typeof entry.meta?.toolName === 'string' && entry.meta.toolName.length > 0
+          ? entry.meta.toolName
+          : undefined;
+      startedCount += 1;
+      if (toolName && !toolNames.includes(toolName)) toolNames.push(toolName);
+      steps.push({
+        kind: 'tool_started',
+        label: toolName ? `调用 ${toolName}` : '调用工具',
+        ...(entry.content !== undefined ? { content: entry.content } : {}),
+        timestamp: entry.timestamp,
+      });
+      continue;
+    }
+    if (entry.kind === 'tool_finished') {
+      const ok = entry.meta?.ok !== false;
+      finishedCount += 1;
+      if (typeof entry.meta?.durationMs === 'number' && Number.isFinite(entry.meta.durationMs)) {
+        durationMs = (durationMs ?? 0) + (entry.meta.durationMs as number);
+      }
+      steps.push({
+        kind: 'tool_finished',
+        label: ok ? '工具完成' : '工具失败',
+        ...(entry.content !== undefined ? { content: entry.content } : {}),
+        ok,
+        timestamp: entry.timestamp,
+      });
+      continue;
+    }
+    if (entry.kind === 'status') {
+      const label = entry.content?.trim() ? entry.content.trim() : '状态';
+      steps.push({
+        kind: 'status',
+        label,
+        ...(entry.content !== undefined ? { content: entry.content } : {}),
+        timestamp: entry.timestamp,
+      });
+      continue;
+    }
+    if (entry.kind === 'runtime_request') {
+      const requestKind =
+        typeof entry.meta?.requestKind === 'string' && entry.meta.requestKind.length > 0
+          ? entry.meta.requestKind
+          : undefined;
+      steps.push({
+        kind: 'runtime_request',
+        label: requestKind ? `运行时请求 · ${requestKind}` : '运行时请求',
+        ...(entry.content !== undefined ? { content: entry.content } : {}),
+        timestamp: entry.timestamp,
+      });
+    }
+  }
+
+  const terminal = [...allEntries]
+    .reverse()
+    .find(
+      (entry) =>
+        entry.kind === 'status' &&
+        (entry.meta?.eventType === 'turn.terminal' || typeof entry.meta?.status === 'string'),
+    );
+  const terminalStatus = typeof terminal?.meta?.status === 'string' ? terminal.meta.status : '';
+  const terminalFailed = terminalStatus.length > 0 && /fail|error|abort|cancel/i.test(terminalStatus);
+  const toolFailed = steps.some((step) => step.kind === 'tool_finished' && step.ok === false);
+  const hasAssistantText = allEntries.some(
+    (entry) => entry.kind === 'assistant_text' && (entry.content ?? '').trim().length > 0,
+  );
+
+  let status: OrcaTimelineToolGroupItem['status'];
+  if (terminalFailed || toolFailed) status = 'error';
+  else if (terminalStatus.length > 0) status = 'done';
+  else if (startedCount > finishedCount) status = 'running';
+  else if (hasAssistantText) status = 'done';
+  else status = 'running';
+
+  const startedAt = entries[0]?.timestamp ?? allEntries[0]?.timestamp ?? '';
+  const endedAt = allEntries[allEntries.length - 1]?.timestamp ?? entries[entries.length - 1]?.timestamp;
+  if (durationMs === undefined && status !== 'running' && startedAt && endedAt) {
+    const diff = parseTimelineTime(endedAt) - parseTimelineTime(startedAt);
+    if (diff > 0) durationMs = diff;
+  }
+
+  const toolCount = startedCount > 0 ? startedCount : finishedCount;
+  return {
+    kind: 'tool_group',
+    key: `tools:${dispatchId}`,
+    dispatchId,
+    status,
+    toolCount,
+    toolNames,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    startedAt,
+    ...(endedAt ? { endedAt } : {}),
+    steps,
+  };
+}
+
+function buildAssistantReply(
+  dispatchId: string,
+  entries: SessionTranscriptEntry[],
+  sentBodies: ReadonlySet<string>,
+): OrcaTimelineAssistantReplyItem | undefined {
+  const blocks: string[] = [];
+  let lastWasAssistant = false;
+  let timestamp = '';
+  for (const entry of entries) {
+    if (entry.kind !== 'assistant_text') {
+      lastWasAssistant = false;
+      continue;
+    }
+    const chunk = entry.content ?? '';
+    if (chunk.length === 0) continue;
+    if (lastWasAssistant && blocks.length > 0) {
+      blocks[blocks.length - 1] += chunk;
+    } else {
+      blocks.push(chunk);
+      lastWasAssistant = true;
+    }
+    timestamp = entry.timestamp;
+  }
+  const content = blocks.join('\n\n').trim();
+  if (content.length === 0) return undefined;
+  if (sentBodies.has(normalizeReplyText(content))) return undefined;
+  return {
+    kind: 'assistant_reply',
+    key: `reply:${dispatchId}`,
+    dispatchId,
+    content,
+    timestamp: timestamp || entries[entries.length - 1]?.timestamp || '',
+  };
+}
+
+/**
+ * Fold one agent's mesh messages (sent, addressed, mentioned; plus user board posts for
+ * `coordinator`) and its live transcript stream into a clean Orca-style chat timeline.
+ * All thinking/tool/status/runtime entries of one dispatch collapse into a single tool group.
+ */
+export function buildOrcaAgentTimeline(
+  agentId: string,
+  messages: readonly MeshMessage[],
+  transcriptEntries: readonly SessionTranscriptEntry[],
+): OrcaTimelineItem[] {
+  type SortableItem = { ts: number; kindOrder: number; seq: number; key: string; item: OrcaTimelineItem };
+  const sortable: SortableItem[] = [];
+
+  for (const message of messages) {
+    if (!messageVisibleInAgentTimeline(message, agentId)) continue;
+    const item: OrcaTimelineMessageItem = {
+      kind: 'message',
+      key: `msg:${message.messageId}`,
+      fromAgentId: message.fromAgentId,
+      isUser: message.fromAgentId === 'user',
+      channel: message.channel,
+      toAgentIds: [...message.toAgentIds],
+      body: message.body,
+      ...(message.subject ? { subject: message.subject } : {}),
+      createdAt: message.createdAt,
+      refs: message.refs,
+    };
+    sortable.push({ ts: parseTimelineTime(message.createdAt), kindOrder: 0, seq: message.seq, key: item.key, item });
+  }
+
+  const sentBodies = new Set(
+    messages
+      .filter((message) => message.fromAgentId === agentId)
+      .map((message) => normalizeReplyText(message.body)),
+  );
+
+  const byDispatch = new Map<string, SessionTranscriptEntry[]>();
+  for (const entry of transcriptEntries) {
+    if (!isAgentTranscriptEntry(entry, agentId)) continue;
+    if (!['thinking', 'tool_started', 'tool_finished', 'status', 'runtime_request', 'assistant_text'].includes(entry.kind)) {
+      continue;
+    }
+    const bucket = byDispatch.get(entry.dispatchId) ?? [];
+    bucket.push(entry);
+    byDispatch.set(entry.dispatchId, bucket);
+  }
+
+  for (const [dispatchId, rawEntries] of byDispatch) {
+    const entries = rawEntries.slice().sort((a, b) => {
+      if (a.index !== b.index) return a.index - b.index;
+      return a.timestamp.localeCompare(b.timestamp);
+    });
+    const folded = entries.filter((entry) =>
+      ['thinking', 'tool_started', 'tool_finished', 'status', 'runtime_request'].includes(entry.kind),
+    );
+    if (folded.length > 0) {
+      const group = buildToolGroup(dispatchId, folded, entries);
+      sortable.push({
+        ts: parseTimelineTime(group.startedAt),
+        kindOrder: 1,
+        seq: entries[0]?.index ?? 0,
+        key: group.key,
+        item: group,
+      });
+    }
+    const reply = buildAssistantReply(dispatchId, entries, sentBodies);
+    if (reply) {
+      sortable.push({
+        ts: parseTimelineTime(reply.timestamp),
+        kindOrder: 2,
+        seq: entries[entries.length - 1]?.index ?? 0,
+        key: reply.key,
+        item: reply,
+      });
+    }
+  }
+
+  sortable.sort(
+    (a, b) =>
+      a.ts - b.ts ||
+      a.kindOrder - b.kindOrder ||
+      a.seq - b.seq ||
+      a.key.localeCompare(b.key),
+  );
+  return sortable.map((entry) => entry.item);
+}
+
+export type OperatorProgressStatus = 'done' | 'active' | 'pending';
+
+export interface OperatorProgressStep {
+  key: 'spec_frozen' | 'roofline' | 'build' | 'verify' | 'delivery';
+  label: string;
+  status: OperatorProgressStatus;
+}
+
+/** Compute the 5-stage operator progress checklist from the mesh snapshot projection. */
+export function computeOperatorProgress(snapshot?: MeshSnapshotResult): OperatorProgressStep[] {
+  const messages = snapshot?.messages ?? [];
+  const candidates = snapshot?.candidates ?? [];
+  const messageText = (message: MeshMessage): string => `${message.subject ?? ''}\n${message.body}`;
+  const doneFlags = [
+    snapshot?.latestSpecVersion !== undefined,
+    candidates.length > 0 || messages.some((message) => /roofline|mbu|mfu/i.test(messageText(message))),
+    candidates.some((candidate) => candidate.buildOk),
+    candidates.some((candidate) => candidate.verifyOk && candidate.medianLatencyUs !== undefined),
+    candidates.some((candidate) => candidate.statusTag === 'delivered') ||
+      messages.some((message) => messageText(message).includes('权威交付完成')),
+  ];
+  const stages: Array<{ key: OperatorProgressStep['key']; label: string }> = [
+    { key: 'spec_frozen', label: '规格冻结' },
+    { key: 'roofline', label: 'Roofline' },
+    { key: 'build', label: '实现编译' },
+    { key: 'verify', label: '验证剖析' },
+    { key: 'delivery', label: '最终交付' },
+  ];
+  let activeAssigned = false;
+  return stages.map((stage, index) => {
+    if (doneFlags[index]) return { ...stage, status: 'done' as const };
+    if (!activeAssigned) {
+      activeAssigned = true;
+      return { ...stage, status: 'active' as const };
+    }
+    return { ...stage, status: 'pending' as const };
+  });
 }

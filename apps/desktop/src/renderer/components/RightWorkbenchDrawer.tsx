@@ -1,9 +1,10 @@
-import { FolderTree, GitCompare, X } from 'lucide-react';
+import { FolderTree, GitCompare, LayoutDashboard, X } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { ChangesPanel, type ChangesPanelProps } from './ChangesPanel';
 import { FileExplorerPanel, type FileExplorerPanelProps } from './FileExplorerPanel';
+import { OverviewPanel, type OverviewPanelProps } from './OverviewPanel';
 
-export type RightDrawerTab = 'files' | 'changes';
+export type RightDrawerTab = 'overview' | 'files' | 'changes';
 
 export interface RightWorkbenchDrawerProps {
   activeTab: RightDrawerTab;
@@ -11,13 +12,14 @@ export interface RightWorkbenchDrawerProps {
   width: number;
   onChangeWidth: (width: number) => void;
   onCloseDrawer: () => void;
+  overviewProps: OverviewPanelProps;
   fileExplorerProps: FileExplorerPanelProps;
   changesProps: ChangesPanelProps;
 }
 
-export const MIN_DRAWER_WIDTH = 220;
-export const MAX_DRAWER_WIDTH = 480;
-export const DEFAULT_DRAWER_WIDTH = 256;
+export const MIN_DRAWER_WIDTH = 240;
+export const MAX_DRAWER_WIDTH = 520;
+export const DEFAULT_DRAWER_WIDTH = 320;
 
 export function RightWorkbenchDrawer({
   activeTab,
@@ -25,6 +27,7 @@ export function RightWorkbenchDrawer({
   width,
   onChangeWidth,
   onCloseDrawer,
+  overviewProps,
   fileExplorerProps,
   changesProps,
 }: RightWorkbenchDrawerProps) {
@@ -68,7 +71,7 @@ export function RightWorkbenchDrawer({
     <aside
       className="right-workbench-drawer"
       style={{ width }}
-      aria-label="右侧文件与变更管理器"
+      aria-label="右侧概览、文件与变更管理器"
     >
       <div
         className={`drawer-resize-handle ${dragging ? 'dragging' : ''}`}
@@ -79,7 +82,17 @@ export function RightWorkbenchDrawer({
       />
 
       <div className="drawer-seg-header">
-        <div className="drawer-seg-control" role="tablist" aria-label="文件与变更切换">
+        <div className="drawer-seg-control" role="tablist" aria-label="概览、文件与变更切换">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'overview'}
+            className={`drawer-seg-btn ${activeTab === 'overview' ? 'active' : ''}`}
+            onClick={() => onSelectTab('overview')}
+          >
+            <LayoutDashboard size={12} />
+            <span>概览</span>
+          </button>
           <button
             type="button"
             role="tab"
@@ -113,7 +126,8 @@ export function RightWorkbenchDrawer({
         </button>
       </div>
 
-      <div className="drawer-tab-body">
+      <div className={`drawer-tab-body drawer-tab-${activeTab}`}>
+        {activeTab === 'overview' && <OverviewPanel {...overviewProps} />}
         {activeTab === 'files' && <FileExplorerPanel {...fileExplorerProps} />}
         {activeTab === 'changes' && <ChangesPanel {...changesProps} />}
       </div>

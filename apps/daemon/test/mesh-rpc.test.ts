@@ -321,6 +321,12 @@ interface MeshSnapshotLike {
     verifyOk: boolean;
     medianLatencyUs?: number;
   };
+  specDetail?: {
+    mathSpec?: string;
+    inputs: Array<{ name: string; dtype: string; targetShapes: number[][] }>;
+    outputs: Array<{ name: string; dtype: string; targetShapes: number[][] }>;
+    testShapes: string[];
+  };
 }
 
 function meshEvents(client: WsRpcClient, projectId: string): MeshEvent[] {
@@ -1382,6 +1388,7 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
     expect(initialSnapshot.latestSpecVersion).toBeUndefined();
     expect(initialSnapshot.candidates).toEqual([]);
     expect(initialSnapshot.bestCandidate).toBeUndefined();
+    expect(initialSnapshot.specDetail).toBeUndefined();
 
     const forbiddenFreeze = await callTeamApi(address, 'mesh-ops', {
       token: coderToken,
@@ -1435,6 +1442,15 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
       frozenByAgentId: 'spec',
     });
     expect(afterFreeze.candidates).toEqual([]);
+    expect(afterFreeze.specDetail).toEqual({
+      mathSpec: 'y = x / sqrt(mean(x^2) + eps) * gamma',
+      inputs: [
+        { name: 'x', dtype: 'FP16', targetShapes: [[1024]] },
+        { name: 'gamma', dtype: 'FP16', targetShapes: [[1024]] },
+      ],
+      outputs: [{ name: 'y', dtype: 'FP16', targetShapes: [[1024]] }],
+      testShapes: ['[1024]', '[33]'],
+    });
 
     const specGet = await callTeamApi(address, 'mesh-ops', {
       token: coderToken,
@@ -2049,5 +2065,32 @@ describe('mesh daemon: M5 flexibility and dynamic control', () => {
         (event) => event.kind === 'router.progress_reset' && event.reason === '继续任务',
       ),
     );
+  });
+});
+
+
+describe('mesh daemon: task summary workspaceDir projection', () => {
+  it('projects workspaceDir from task meta config into task.list and task.get', async () => {
+    const fixture = await setupDaemon();
+    const { client, home } = fixture;
+    const workspaceDir = path.join(home, 'demo-workspace');
+    await createTask(client, 'mesh-ws-summary', undefined, { workspaceDir });
+    await createTask(client, 'mesh-ws-default');
+
+    const listed = await client.call<{
+      tasks: Array<{ taskId: string; workspaceDir?: string }>;
+    }>(RPC_METHODS.TASK_LIST);
+    const byId = new Map(listed.tasks.map((task) => [task.taskId, task]));
+    const listedWorkspaceDir = byId.get('mesh-ws-summary')?.workspaceDir;
+    expect(listedWorkspaceDir).toBeDefined();
+    expect(listedWorkspaceDir?.endsWith('demo-workspace')).toBe(true);
+    expect(byId.get('mesh-ws-default')?.workspaceDir).toBeUndefined();
+
+    const detail = await client.call<{
+      taskId: string;
+      meta: { config: { workspaceDir?: string } };
+    }>(RPC_METHODS.TASK_GET, { taskId: 'mesh-ws-summary' });
+    expect(detail.taskId).toBe('mesh-ws-summary');
+    expect(detail.meta.config.workspaceDir).toBe(listedWorkspaceDir);
   });
 });

@@ -91,6 +91,7 @@ import {
   NOTIFICATION_METHODS,
   RPC_METHOD_SCHEMAS,
   RPC_METHODS,
+  type MeshSpecDetail,
   type RpcMethod,
   type TaskSummary,
 } from './rpc-protocol.js';
@@ -2291,10 +2292,12 @@ export class MultiOpsDaemonServer {
           (typeof RPC_METHOD_SCHEMAS)[typeof RPC_METHODS.MESH_SNAPSHOT]['params']['parse']
         >;
         const mesh = await this.meshService.getMesh(p.projectId);
-        return mesh.snapshot({
+        const snapshot = await mesh.snapshot({
           ...(p.afterSeq !== undefined ? { afterSeq: p.afterSeq } : {}),
           ...(p.limit !== undefined ? { limit: p.limit } : {}),
         });
+        const specDetail = await this.readSpecDetail(p.projectId);
+        return specDetail ? { ...snapshot, specDetail } : snapshot;
       }
 
       case RPC_METHODS.MESH_ROSTER: {
@@ -2750,6 +2753,7 @@ export class MultiOpsDaemonServer {
           },
           budgetLimit: meta.config.budgetLimit,
           ...(checkpoint?.bestCandidate ? { bestCandidate: checkpoint.bestCandidate } : {}),
+          ...(meta.config.workspaceDir ? { workspaceDir: meta.config.workspaceDir } : {}),
           createdAt,
           updatedAt,
         };
@@ -2763,6 +2767,50 @@ export class MultiOpsDaemonServer {
       }
     }
     return undefined;
+  }
+
+  /** Lightweight projection of frozen/spec_contract.json for the desktop overview panel. */
+  private async readSpecDetail(projectId: string): Promise<MeshSpecDetail | undefined> {
+    try {
+      const layout = this.workspaceManager.getLayout(projectId);
+      const contractRaw = await fs.readFile(path.join(layout.frozenDir, 'spec_contract.json'), 'utf8');
+      const contract = FrozenSpecContractSchema.parse(JSON.parse(contractRaw));
+      const testShapes: string[] = [];
+      try {
+        const casesRaw = await fs.readFile(
+          path.join(layout.frozenDir, contract.frozenFiles.testCasesRelPath),
+          'utf8',
+        );
+        const seen = new Set<string>();
+        for (const entry of buildCaseManifest(JSON.parse(casesRaw), contract).cases) {
+          const shape = entry.outputs[0]?.shape ?? entry.inputs[0]?.shape;
+          if (!shape || shape.length === 0) continue;
+          const label = `[${shape.join(', ')}]`;
+          if (!seen.has(label)) {
+            seen.add(label);
+            testShapes.push(label);
+          }
+        }
+      } catch {
+        // Test case shapes are optional detail; keep contract shapes when unreadable.
+      }
+      return {
+        mathSpec: contract.mathSpec,
+        inputs: contract.inputs.map((input) => ({
+          name: input.name,
+          dtype: input.dtype,
+          targetShapes: input.targetShapes.map((shape) => [...shape]),
+        })),
+        outputs: contract.outputs.map((output) => ({
+          name: output.name,
+          dtype: output.dtype,
+          targetShapes: output.targetShapes.map((shape) => [...shape]),
+        })),
+        testShapes,
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   private schedulePersistTaskSessions(taskId: string): void {
