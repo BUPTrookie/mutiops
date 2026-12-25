@@ -6,13 +6,17 @@ import {
   buildOrcaAgentTimeline,
   computeOperatorProgress,
   filterMeshMessages,
+  formatCompactToolName,
   formatMemberState,
   getPendingHumanQuestions,
   groupMeshTranscriptsByAgent,
   groupTasksByProject,
   hasActiveHopFuseAlert,
   isMeshSession,
+  LONG_USER_INPUT_CHARS,
+  LONG_USER_INPUT_LINES,
   transcriptAgentId,
+  type OrcaTimelineItem,
 } from '../src/renderer/lib/mesh-workbench.js';
 import {
   buildTaskCreateParams,
@@ -1016,6 +1020,347 @@ describe('@multiops/desktop Orca agent timeline folding', () => {
     ];
     const timeline = buildOrcaAgentTimeline('executor', messages, entries);
     expect(timeline.map((item) => item.kind)).toEqual(['tool_group', 'message']);
+  });
+
+  function itemByKey(timeline: OrcaTimelineItem[], key: string): OrcaTimelineItem {
+    const found = timeline.find((item) => item.key === key);
+    if (!found) throw new Error(`missing timeline item ${key}`);
+    return found;
+  }
+
+  it('strips MCP namespace prefixes from compact tool names and tool group labels', () => {
+    expect(formatCompactToolName('mcp__multiops_toolset_6f3a1c2b__team_send')).toBe('team_send');
+    expect(formatCompactToolName('mcp__other__ascend_profile')).toBe('ascend_profile');
+    expect(formatCompactToolName('mcp__any_server__op_deliver')).toBe('op_deliver');
+    expect(formatCompactToolName('op_spec_get')).toBe('op_spec_get');
+    expect(formatCompactToolName('ascend_verify')).toBe('ascend_verify');
+
+    const timeline = buildOrcaAgentTimeline('executor', [], [
+      transcriptEntry(1, {
+        kind: 'tool_started',
+        meta: { toolName: 'mcp__multiops_toolset_6f3a1c2b__team_send', callId: 'c1' },
+      }),
+      transcriptEntry(2, { kind: 'tool_finished', meta: { ok: true, durationMs: 20 } }),
+      transcriptEntry(3, {
+        kind: 'tool_started',
+        meta: { toolName: 'mcp__other__ascend_profile', callId: 'c2' },
+      }),
+    ]);
+    const group = timeline.find((item) => item.kind === 'tool_group');
+    if (!group || group.kind !== 'tool_group') throw new Error('expected tool group');
+    expect(group.toolNames).toEqual(['team_send', 'ascend_profile']);
+    expect(group.steps[0]?.label).toBe('调用 team_send');
+    expect(group.steps[2]?.label).toBe('调用 ascend_profile');
+  });
+
+  it('collapses agent comms, system notices and intermediate replies, expanding only the final report', () => {
+    const messages: MeshMessage[] = [
+      makeMessage({
+        messageId: 'u1',
+        seq: 1,
+        channel: 'board',
+        fromAgentId: 'user',
+        body: '请优化 Softmax',
+        createdAt: '2026-12-16T00:00:01.000Z',
+      }),
+      makeMessage({
+        messageId: 'sys1',
+        seq: 2,
+        channel: 'direct',
+        fromAgentId: 'system',
+        toAgentIds: ['coordinator'],
+        subject: '自动唤醒已恢复',
+        body: '已恢复自动唤醒，继续协作',
+        createdAt: '2026-12-16T00:00:02.000Z',
+      }),
+      makeMessage({
+        messageId: 'c1',
+        seq: 3,
+        fromAgentId: 'coordinator',
+        toAgentIds: ['executor'],
+        mentions: ['executor'],
+        body: '@executor 请先跑通基线',
+        createdAt: '2026-12-16T00:00:03.000Z',
+      }),
+      makeMessage({
+        messageId: 'c2',
+        seq: 4,
+        channel: 'board',
+        fromAgentId: 'coordinator',
+        toAgentIds: ['user'],
+        mentions: ['user'],
+        subject: '阶段汇报',
+        body: '@user 当前已完成验证',
+        createdAt: '2026-12-16T00:00:04.000Z',
+      }),
+      makeMessage({
+        messageId: 'c3',
+        seq: 5,
+        channel: 'board',
+        fromAgentId: 'coordinator',
+        toAgentIds: ['user'],
+        mentions: ['user'],
+        subject: '权威交付完成',
+        body: '@user 最终交付已完成，中位延迟 42.5 μs',
+        createdAt: '2026-12-16T00:00:05.000Z',
+      }),
+    ];
+    const entries: SessionTranscriptEntry[] = [
+      transcriptEntry(1, {
+        dispatchId: 'dispatch-1',
+        role: 'mesh:coordinator',
+        kind: 'assistant_text',
+        content: '第一阶段中间回复',
+      }),
+      transcriptEntry(2, {
+        dispatchId: 'dispatch-2',
+        role: 'mesh:coordinator',
+        kind: 'assistant_text',
+        content: '第二阶段中间回复',
+      }),
+    ];
+    const timeline = buildOrcaAgentTimeline('coordinator', messages, entries);
+
+    expect(itemByKey(timeline, 'msg:u1')).toMatchObject({
+      kind: 'message',
+      foldKind: 'user_input',
+      collapsedByDefault: false,
+      summaryPreview: '请优化 Softmax',
+    });
+    expect(itemByKey(timeline, 'msg:sys1')).toMatchObject({
+      kind: 'message',
+      foldKind: 'system_notice',
+      collapsedByDefault: true,
+    });
+    expect(itemByKey(timeline, 'msg:c1')).toMatchObject({
+      kind: 'message',
+      foldKind: 'agent_comm',
+      collapsedByDefault: true,
+    });
+    expect(itemByKey(timeline, 'msg:c2')).toMatchObject({
+      kind: 'message',
+      foldKind: 'agent_comm',
+      collapsedByDefault: true,
+    });
+    expect(itemByKey(timeline, 'msg:c3')).toMatchObject({
+      kind: 'message',
+      foldKind: 'final_report',
+      collapsedByDefault: false,
+    });
+    expect(itemByKey(timeline, 'reply:dispatch-1')).toMatchObject({
+      kind: 'assistant_reply',
+      foldKind: 'intermediate_reply',
+      collapsedByDefault: true,
+    });
+    expect(itemByKey(timeline, 'reply:dispatch-2')).toMatchObject({
+      kind: 'assistant_reply',
+      foldKind: 'intermediate_reply',
+      collapsedByDefault: true,
+    });
+
+    const expandedNonUser = timeline.filter(
+      (item) =>
+        item.kind !== 'tool_group' &&
+        !(item.kind === 'message' && item.isUser) &&
+        !item.collapsedByDefault,
+    );
+    expect(expandedNonUser.map((item) => item.key)).toEqual(['msg:c3']);
+  });
+
+  it('expands only the last assistant reply when the timeline has no user-facing final report', () => {
+    const messages: MeshMessage[] = [
+      makeMessage({
+        messageId: 'u1',
+        seq: 1,
+        channel: 'direct',
+        fromAgentId: 'user',
+        toAgentIds: ['executor'],
+        body: '请继续优化',
+        createdAt: '2026-12-16T00:00:01.000Z',
+      }),
+      makeMessage({
+        messageId: 's1',
+        seq: 2,
+        fromAgentId: 'spec',
+        toAgentIds: ['executor'],
+        mentions: ['executor'],
+        body: '@executor 规格已冻结',
+        createdAt: '2026-12-16T00:00:02.000Z',
+      }),
+      makeMessage({
+        messageId: 'e1',
+        seq: 3,
+        fromAgentId: 'executor',
+        toAgentIds: ['leader'],
+        mentions: ['leader'],
+        body: '@leader 已完成 r1 验证',
+        createdAt: '2026-12-16T00:00:03.000Z',
+      }),
+    ];
+    const entries: SessionTranscriptEntry[] = [
+      transcriptEntry(10, {
+        dispatchId: 'dispatch-a',
+        role: 'mesh:executor',
+        kind: 'assistant_text',
+        content: '中间回复 A',
+      }),
+      transcriptEntry(11, {
+        dispatchId: 'dispatch-b',
+        role: 'mesh:executor',
+        kind: 'assistant_text',
+        content: '最终回复 B',
+      }),
+    ];
+    const timeline = buildOrcaAgentTimeline('executor', messages, entries);
+
+    expect(itemByKey(timeline, 'msg:u1')).toMatchObject({
+      foldKind: 'user_input',
+      collapsedByDefault: false,
+    });
+    expect(itemByKey(timeline, 'msg:s1')).toMatchObject({
+      foldKind: 'agent_comm',
+      collapsedByDefault: true,
+    });
+    expect(itemByKey(timeline, 'msg:e1')).toMatchObject({
+      foldKind: 'agent_comm',
+      collapsedByDefault: true,
+    });
+    expect(itemByKey(timeline, 'reply:dispatch-a')).toMatchObject({
+      foldKind: 'intermediate_reply',
+      collapsedByDefault: true,
+    });
+    expect(itemByKey(timeline, 'reply:dispatch-b')).toMatchObject({
+      foldKind: 'final_report',
+      collapsedByDefault: false,
+    });
+  });
+
+  it('folds long user inputs by character count or line count and keeps short ones visible', () => {
+    const exactChars = 'a'.repeat(LONG_USER_INPUT_CHARS);
+    const overChars = 'a'.repeat(LONG_USER_INPUT_CHARS + 1);
+    const exactLines = Array.from({ length: LONG_USER_INPUT_LINES }, (_, i) => `line-${i + 1}`).join('\n');
+    const overLines = Array.from(
+      { length: LONG_USER_INPUT_LINES + 1 },
+      (_, i) => `line-${i + 1}`,
+    ).join('\n');
+    const messages: MeshMessage[] = [
+      makeMessage({
+        messageId: 'short',
+        seq: 1,
+        channel: 'board',
+        fromAgentId: 'user',
+        body: '简短提问',
+        createdAt: '2026-12-16T00:00:01.000Z',
+      }),
+      makeMessage({
+        messageId: 'chars-ok',
+        seq: 2,
+        channel: 'board',
+        fromAgentId: 'user',
+        body: exactChars,
+        createdAt: '2026-12-16T00:00:02.000Z',
+      }),
+      makeMessage({
+        messageId: 'chars-long',
+        seq: 3,
+        channel: 'board',
+        fromAgentId: 'user',
+        body: overChars,
+        createdAt: '2026-12-16T00:00:03.000Z',
+      }),
+      makeMessage({
+        messageId: 'lines-ok',
+        seq: 4,
+        channel: 'board',
+        fromAgentId: 'user',
+        body: exactLines,
+        createdAt: '2026-12-16T00:00:04.000Z',
+      }),
+      makeMessage({
+        messageId: 'lines-long',
+        seq: 5,
+        channel: 'board',
+        fromAgentId: 'user',
+        body: overLines,
+        createdAt: '2026-12-16T00:00:05.000Z',
+      }),
+    ];
+    const timeline = buildOrcaAgentTimeline('coordinator', messages, []);
+
+    expect(itemByKey(timeline, 'msg:short')).toMatchObject({
+      foldKind: 'user_input',
+      collapsedByDefault: false,
+    });
+    expect(itemByKey(timeline, 'msg:chars-ok')).toMatchObject({ collapsedByDefault: false });
+    expect(itemByKey(timeline, 'msg:lines-ok')).toMatchObject({ collapsedByDefault: false });
+
+    const charsLong = itemByKey(timeline, 'msg:chars-long');
+    expect(charsLong).toMatchObject({ foldKind: 'user_input', collapsedByDefault: true });
+    if (charsLong.kind === 'message') {
+      expect(charsLong.summaryPreview.length).toBeLessThanOrEqual(72);
+      expect(charsLong.summaryPreview.endsWith('…')).toBe(true);
+    }
+
+    const linesLong = itemByKey(timeline, 'msg:lines-long');
+    expect(linesLong).toMatchObject({ foldKind: 'user_input', collapsedByDefault: true });
+    if (linesLong.kind === 'message') {
+      expect(linesLong.summaryPreview).not.toContain('\n');
+      expect(linesLong.summaryPreview.startsWith('line-1 line-2')).toBe(true);
+    }
+  });
+
+  it('does not treat a closing mutual ack that incidentally mentions @user as the final report', () => {
+    const messages: MeshMessage[] = [
+      makeMessage({
+        messageId: 'ack',
+        seq: 1,
+        fromAgentId: 'executor',
+        toAgentIds: ['leader'],
+        mentions: ['leader', 'user'],
+        body: '@leader 收到，最终结果稍后发给 @user',
+        createdAt: '2026-12-16T00:00:10.000Z',
+      }),
+    ];
+    const entries: SessionTranscriptEntry[] = [
+      transcriptEntry(20, {
+        dispatchId: 'dispatch-final',
+        role: 'mesh:executor',
+        kind: 'assistant_text',
+        content: '本轮最终回复',
+        timestamp: '2026-12-16T00:00:20.000Z',
+      }),
+    ];
+    const timeline = buildOrcaAgentTimeline('executor', messages, entries);
+
+    expect(itemByKey(timeline, 'msg:ack')).toMatchObject({
+      foldKind: 'agent_comm',
+      collapsedByDefault: true,
+    });
+    expect(itemByKey(timeline, 'reply:dispatch-final')).toMatchObject({
+      foldKind: 'final_report',
+      collapsedByDefault: false,
+    });
+  });
+
+  it('treats a final-summary subject as the default expanded final report', () => {
+    const messages: MeshMessage[] = [
+      makeMessage({
+        messageId: 'summary',
+        seq: 1,
+        fromAgentId: 'coordinator',
+        toAgentIds: ['leader'],
+        mentions: ['leader'],
+        subject: '任务总结',
+        body: '本轮优化已收敛，最优延迟 42.5 μs',
+        createdAt: '2026-12-16T00:00:10.000Z',
+      }),
+    ];
+    const timeline = buildOrcaAgentTimeline('coordinator', messages, []);
+
+    expect(itemByKey(timeline, 'msg:summary')).toMatchObject({
+      foldKind: 'final_report',
+      collapsedByDefault: false,
+    });
   });
 });
 

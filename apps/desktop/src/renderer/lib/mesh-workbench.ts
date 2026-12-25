@@ -36,6 +36,14 @@ export function formatMemberState(state: ProjectMemberState): MeshMemberStateMet
   return MEMBER_STATE_META[state] ?? MEMBER_STATE_META.waiting;
 }
 
+/** Strip MCP namespace prefixes so `mcp__<server>__<tool>` displays as `<tool>`. */
+export function formatCompactToolName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed.startsWith('mcp__')) return trimmed;
+  const parts = trimmed.split('__').filter((part) => part.length > 0);
+  return parts.length >= 3 ? parts[parts.length - 1]! : trimmed;
+}
+
 function pickBestCandidate(
   candidates: readonly MeshCandidateRecord[],
   specVersion?: number,
@@ -400,6 +408,14 @@ export function groupTasksByProject(tasks: readonly TaskSummary[]): ProjectTaskG
   return [...groups.values()];
 }
 
+export type OrcaMessageFoldKind = 'final_report' | 'user_input' | 'agent_comm' | 'system_notice';
+export type OrcaReplyFoldKind = 'final_report' | 'intermediate_reply';
+export type OrcaFoldKind = OrcaMessageFoldKind | OrcaReplyFoldKind;
+
+export const LONG_USER_INPUT_CHARS = 160;
+export const LONG_USER_INPUT_LINES = 3;
+const SUMMARY_PREVIEW_CHARS = 72;
+
 export interface OrcaTimelineMessageItem {
   kind: 'message';
   key: string;
@@ -411,6 +427,9 @@ export interface OrcaTimelineMessageItem {
   subject?: string;
   createdAt: string;
   refs: MeshMessage['refs'];
+  collapsedByDefault: boolean;
+  foldKind: OrcaMessageFoldKind;
+  summaryPreview: string;
 }
 
 export interface OrcaTimelineToolStep {
@@ -440,6 +459,9 @@ export interface OrcaTimelineAssistantReplyItem {
   dispatchId: string;
   content: string;
   timestamp: string;
+  collapsedByDefault: boolean;
+  foldKind: OrcaReplyFoldKind;
+  summaryPreview: string;
 }
 
 export type OrcaTimelineItem =
@@ -454,6 +476,121 @@ function parseTimelineTime(iso: string): number {
 
 function normalizeReplyText(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
+}
+
+function formatTimelinePreview(raw: string): string {
+  const singleLine = normalizeReplyText(raw);
+  if (singleLine.length <= SUMMARY_PREVIEW_CHARS) return singleLine;
+  return `${singleLine.slice(0, SUMMARY_PREVIEW_CHARS - 1).trimEnd()}…`;
+}
+
+const FINAL_REPORT_SUBJECT_RE = /最终汇报|最终报告|交付完成|任务总结/;
+
+function isClosingMutualAckMessage(item: OrcaTimelineMessageItem): boolean {
+  const body = item.body.trim();
+  const ack = /^@([A-Za-z0-9_-]+)\s*收到/.exec(body);
+  if (!ack) return false;
+  const ackTarget = ack[1] ?? '';
+  if (ackTarget === 'user') return false;
+  return /@[A-Za-z0-9_-]+/.test(body);
+}
+
+/**
+ * Annotate timeline items with default folding metadata. At most one non-user item
+ * (the final report) is expanded by default; all agent comms, system notices,
+ * intermediate replies, tool groups and long user inputs stay collapsed.
+ */
+export function annotateOrcaTimelineFolding(
+  agentId: string,
+  items: readonly OrcaTimelineItem[],
+): OrcaTimelineItem[] {
+  const annotated: OrcaTimelineItem[] = items.map((item) => {
+    if (item.kind === 'message') {
+      const summaryPreview = formatTimelinePreview(item.body);
+      if (item.isUser) {
+        const trimmed = item.body.trim();
+        const collapsedByDefault =
+          trimmed.length > LONG_USER_INPUT_CHARS ||
+          trimmed.split(/\r?\n/).length > LONG_USER_INPUT_LINES;
+        return { ...item, foldKind: 'user_input' as const, collapsedByDefault, summaryPreview };
+      }
+      if (item.fromAgentId === 'system') {
+        return {
+          ...item,
+          foldKind: 'system_notice' as const,
+          collapsedByDefault: true,
+          summaryPreview,
+        };
+      }
+      return { ...item, foldKind: 'agent_comm' as const, collapsedByDefault: true, summaryPreview };
+    }
+    if (item.kind === 'assistant_reply') {
+      return {
+        ...item,
+        foldKind: 'intermediate_reply' as const,
+        collapsedByDefault: true,
+        summaryPreview: formatTimelinePreview(item.content),
+      };
+    }
+    return item;
+  });
+
+  const isAgentMessage = (item: OrcaTimelineItem | undefined): item is OrcaTimelineMessageItem =>
+    item?.kind === 'message' && !item.isUser && item.fromAgentId !== 'system';
+  const isStrongFinalReport = (item: OrcaTimelineMessageItem): boolean =>
+    item.toAgentIds.includes('user') || item.subject === '权威交付完成';
+  const isWeakFinalReport = (item: OrcaTimelineMessageItem): boolean =>
+    FINAL_REPORT_SUBJECT_RE.test(item.subject ?? '') || /@user\b/i.test(item.body);
+
+  let finalIndex = -1;
+  for (let i = annotated.length - 1; i >= 0; i -= 1) {
+    const item = annotated[i];
+    if (isAgentMessage(item) && isStrongFinalReport(item)) {
+      finalIndex = i;
+      break;
+    }
+  }
+  if (finalIndex < 0) {
+    for (let i = annotated.length - 1; i >= 0; i -= 1) {
+      const item = annotated[i];
+      if (!isAgentMessage(item) || !isWeakFinalReport(item)) continue;
+      if (isClosingMutualAckMessage(item)) continue;
+      finalIndex = i;
+      break;
+    }
+  }
+  if (finalIndex < 0) {
+    for (let i = annotated.length - 1; i >= 0; i -= 1) {
+      if (annotated[i]?.kind === 'assistant_reply') {
+        finalIndex = i;
+        break;
+      }
+    }
+  }
+  if (finalIndex < 0) {
+    for (let i = annotated.length - 1; i >= 0; i -= 1) {
+      const item = annotated[i];
+      if (
+        item?.kind === 'message' &&
+        !item.isUser &&
+        item.fromAgentId !== 'system' &&
+        item.fromAgentId === agentId
+      ) {
+        finalIndex = i;
+        break;
+      }
+    }
+  }
+
+  if (finalIndex >= 0) {
+    const chosen = annotated[finalIndex];
+    if (chosen?.kind === 'message') {
+      annotated[finalIndex] = { ...chosen, foldKind: 'final_report', collapsedByDefault: false };
+    } else if (chosen?.kind === 'assistant_reply') {
+      annotated[finalIndex] = { ...chosen, foldKind: 'final_report', collapsedByDefault: false };
+    }
+  }
+  return annotated;
 }
 
 function messageVisibleInAgentTimeline(message: MeshMessage, agentId: string): boolean {
@@ -498,10 +635,11 @@ function buildToolGroup(
       continue;
     }
     if (entry.kind === 'tool_started') {
-      const toolName =
+      const rawToolName =
         typeof entry.meta?.toolName === 'string' && entry.meta.toolName.length > 0
           ? entry.meta.toolName
           : undefined;
+      const toolName = rawToolName ? formatCompactToolName(rawToolName) : undefined;
       startedCount += 1;
       if (toolName && !toolNames.includes(toolName)) toolNames.push(toolName);
       steps.push({
@@ -626,6 +764,9 @@ function buildAssistantReply(
     dispatchId,
     content,
     timestamp: timestamp || entries[entries.length - 1]?.timestamp || '',
+    collapsedByDefault: true,
+    foldKind: 'intermediate_reply',
+    summaryPreview: formatTimelinePreview(content),
   };
 }
 
@@ -644,17 +785,25 @@ export function buildOrcaAgentTimeline(
 
   for (const message of messages) {
     if (!messageVisibleInAgentTimeline(message, agentId)) continue;
+    const isUser = message.fromAgentId === 'user';
     const item: OrcaTimelineMessageItem = {
       kind: 'message',
       key: `msg:${message.messageId}`,
       fromAgentId: message.fromAgentId,
-      isUser: message.fromAgentId === 'user',
+      isUser,
       channel: message.channel,
       toAgentIds: [...message.toAgentIds],
       body: message.body,
       ...(message.subject ? { subject: message.subject } : {}),
       createdAt: message.createdAt,
       refs: message.refs,
+      collapsedByDefault: true,
+      foldKind: isUser
+        ? 'user_input'
+        : message.fromAgentId === 'system'
+          ? 'system_notice'
+          : 'agent_comm',
+      summaryPreview: formatTimelinePreview(message.body),
     };
     sortable.push({ ts: parseTimelineTime(message.createdAt), kindOrder: 0, seq: message.seq, key: item.key, item });
   }
@@ -713,7 +862,10 @@ export function buildOrcaAgentTimeline(
       a.seq - b.seq ||
       a.key.localeCompare(b.key),
   );
-  return sortable.map((entry) => entry.item);
+  return annotateOrcaTimelineFolding(
+    agentId,
+    sortable.map((entry) => entry.item),
+  );
 }
 
 export type OperatorProgressStatus = 'done' | 'active' | 'pending';

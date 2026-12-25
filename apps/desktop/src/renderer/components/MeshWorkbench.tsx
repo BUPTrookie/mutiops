@@ -1,4 +1,4 @@
-import { Pause, Play, Plus, Send, Square } from 'lucide-react';
+import { ChevronDown, Pause, Play, Plus, Send, Square } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatTimeShort } from '../lib/formatters';
 import {
@@ -101,6 +101,19 @@ function senderLabel(agentId: string): string {
   return agentId;
 }
 
+function foldSenderLabel(item: OrcaTimelineMessageItem): string {
+  if (item.foldKind === 'user_input') return '用户';
+  if (item.foldKind === 'system_notice') return '系统';
+  const sender = senderLabel(item.fromAgentId);
+  if (item.foldKind === 'agent_comm') {
+    const recipients = item.toAgentIds
+      .filter((id) => id !== item.fromAgentId)
+      .slice(0, 3);
+    if (recipients.length > 0) return `${sender} → ${recipients.join(', ')}`;
+  }
+  return sender;
+}
+
 function formatDurationMs(durationMs: number): string {
   if (durationMs >= 60_000) return `${(durationMs / 60_000).toFixed(1)}m`;
   if (durationMs >= 1000) return `${(durationMs / 1000).toFixed(1)}s`;
@@ -138,6 +151,7 @@ export function MeshWorkbench({
   busy = false,
 }: MeshWorkbenchProps) {
   const [composerText, setComposerText] = useState('');
+  const [composerExpanded, setComposerExpanded] = useState(false);
   const [posting, setPosting] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [answeringQuestion, setAnsweringQuestion] = useState(false);
@@ -169,6 +183,8 @@ export function MeshWorkbench({
   const replyTarget = replyToQuestionId
     ? pendingQuestions.find((question) => question.messageId === replyToQuestionId)
     : undefined;
+  const composerCollapsed =
+    !composerExpanded && composerText.trim().length === 0 && !replyTarget;
 
   const activeMember = members.find((member) => member.agentId === activeAgentId);
   const paused = snapshot?.routerState.paused ?? false;
@@ -281,11 +297,26 @@ export function MeshWorkbench({
       await onPostMessage(payload);
       setComposerText('');
       setReplyToQuestionId(undefined);
+      setComposerExpanded(false);
     } catch {
       // The parent surfaces the error banner; keep the draft so it can be retried.
     } finally {
       setPosting(false);
     }
+  };
+
+  const handleComposerBlur = (event: React.FocusEvent<HTMLDivElement>) => {
+    const next = event.relatedTarget as Node | null;
+    if (next && event.currentTarget.contains(next)) return;
+    if (composerText.trim().length === 0 && !replyTarget) {
+      setComposerExpanded(false);
+    }
+  };
+
+  const collapseComposer = () => {
+    if (composerText.trim().length > 0 || replyTarget) return;
+    setComposerExpanded(false);
+    composerRef.current?.blur();
   };
 
   const handleComposerKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -333,32 +364,60 @@ export function MeshWorkbench({
     }
   };
 
-  const renderMessageItem = (item: OrcaTimelineMessageItem) => (
-    <div
-      key={item.key}
-      className={`orca-msg ${item.isUser ? 'orca-msg-user' : 'orca-msg-agent'}`}
-    >
-      <div className="orca-msg-head">
-        <span className="orca-msg-sender">{senderLabel(item.fromAgentId)}</span>
-        {item.subject && <span className="orca-msg-subject">{item.subject}</span>}
-        <span className="orca-msg-time mono">{formatTimeShort(item.createdAt)}</span>
+  const renderMessageRefs = (refs: OrcaTimelineMessageItem['refs']) => {
+    if (refs.length === 0) return null;
+    return (
+      <div className="orca-msg-refs">
+        {refs.map((ref, index) => (
+          <span
+            key={`${ref.kind}-${ref.id}-${index}`}
+            className={`mesh-ref-badge ref-${ref.kind}`}
+            title={`${REF_KIND_LABELS[ref.kind]}: ${ref.id}`}
+          >
+            {REF_KIND_LABELS[ref.kind]}: {ref.label ?? ref.id}
+          </span>
+        ))}
       </div>
-      <div className="orca-msg-body">{renderBodyWithMentions(item.body)}</div>
-      {item.refs.length > 0 && (
-        <div className="orca-msg-refs">
-          {item.refs.map((ref, index) => (
-            <span
-              key={`${ref.kind}-${ref.id}-${index}`}
-              className={`mesh-ref-badge ref-${ref.kind}`}
-              title={`${REF_KIND_LABELS[ref.kind]}: ${ref.id}`}
-            >
-              {REF_KIND_LABELS[ref.kind]}: {ref.label ?? ref.id}
+    );
+  };
+
+  const renderMessageItem = (item: OrcaTimelineMessageItem) => {
+    if (item.collapsedByDefault) {
+      return (
+        <details key={item.key} className={`orca-fold-item fold-${item.foldKind}`}>
+          <summary className="orca-fold-summary">
+            <span className="orca-fold-sender">{foldSenderLabel(item)}</span>
+            <span className="orca-fold-preview">
+              {item.subject ? `${item.subject} · ${item.summaryPreview}` : item.summaryPreview}
             </span>
-          ))}
+            {item.foldKind === 'user_input' && (
+              <span className="orca-fold-meta mono">{item.body.length} 字</span>
+            )}
+            <span className="orca-msg-time mono">{formatTimeShort(item.createdAt)}</span>
+          </summary>
+          <div className="orca-fold-body">
+            {renderBodyWithMentions(item.body)}
+            {renderMessageRefs(item.refs)}
+          </div>
+        </details>
+      );
+    }
+    const finalClass = item.foldKind === 'final_report' ? ' orca-final-report' : '';
+    return (
+      <div
+        key={item.key}
+        className={`orca-msg ${item.isUser ? 'orca-msg-user' : 'orca-msg-agent'}${finalClass}`}
+      >
+        <div className="orca-msg-head">
+          <span className="orca-msg-sender">{senderLabel(item.fromAgentId)}</span>
+          {item.subject && <span className="orca-msg-subject">{item.subject}</span>}
+          <span className="orca-msg-time mono">{formatTimeShort(item.createdAt)}</span>
         </div>
-      )}
-    </div>
-  );
+        <div className="orca-msg-body">{renderBodyWithMentions(item.body)}</div>
+        {renderMessageRefs(item.refs)}
+      </div>
+    );
+  };
 
   const renderToolGroupItem = (item: OrcaTimelineToolGroupItem) => (
     <details key={item.key} className={`orca-tool-group status-${item.status}`}>
@@ -385,15 +444,34 @@ export function MeshWorkbench({
     </details>
   );
 
-  const renderAssistantReplyItem = (item: OrcaTimelineAssistantReplyItem) => (
-    <div key={item.key} className="orca-msg orca-msg-agent orca-reply">
-      <div className="orca-msg-head">
-        <span className="orca-msg-sender">{activeAgentId}</span>
-        <span className="orca-msg-time mono">{formatTimeShort(item.timestamp)}</span>
+  const renderAssistantReplyItem = (item: OrcaTimelineAssistantReplyItem) => {
+    if (item.collapsedByDefault) {
+      return (
+        <details key={item.key} className="orca-fold-item fold-intermediate_reply">
+          <summary className="orca-fold-summary">
+            <span className="orca-fold-sender">{activeAgentId}</span>
+            <span className="orca-fold-preview">{item.summaryPreview}</span>
+            <span className="orca-msg-time mono">{formatTimeShort(item.timestamp)}</span>
+          </summary>
+          <div className="orca-fold-body">{renderBodyWithMentions(item.content)}</div>
+        </details>
+      );
+    }
+    return (
+      <div
+        key={item.key}
+        className={`orca-msg orca-msg-agent orca-reply${
+          item.foldKind === 'final_report' ? ' orca-final-report' : ''
+        }`}
+      >
+        <div className="orca-msg-head">
+          <span className="orca-msg-sender">{activeAgentId}</span>
+          <span className="orca-msg-time mono">{formatTimeShort(item.timestamp)}</span>
+        </div>
+        <div className="orca-msg-body">{renderBodyWithMentions(item.content)}</div>
       </div>
-      <div className="orca-msg-body">{renderBodyWithMentions(item.content)}</div>
-    </div>
-  );
+    );
+  };
 
   const renderTimelineItem = (item: OrcaTimelineItem) => {
     if (item.kind === 'message') return renderMessageItem(item);
@@ -510,6 +588,7 @@ export function MeshWorkbench({
                 className="orca-question-option"
                 onClick={() => {
                   setReplyToQuestionId(pendingQuestion.messageId);
+                  setComposerExpanded(true);
                   composerRef.current?.focus();
                 }}
               >
@@ -520,7 +599,10 @@ export function MeshWorkbench({
         </div>
       )}
 
-      <div className="orca-composer">
+      <div
+        className={`orca-composer${composerCollapsed ? ' is-collapsed' : ''}`}
+        onBlur={handleComposerBlur}
+      >
         {replyTarget && (
           <div className="orca-composer-reply">
             <span className="orca-reply-chip">回复 #{replyTarget.seq}</span>
@@ -535,19 +617,38 @@ export function MeshWorkbench({
           </div>
         )}
         <div className="orca-composer-box">
-          <textarea
-            ref={composerRef}
-            className="orca-composer-input"
-            rows={2}
-            value={composerText}
-            onChange={(e) => setComposerText(e.target.value)}
-            onKeyDown={handleComposerKeyDown}
-            placeholder={
-              activeAgentId === 'coordinator'
-                ? '发消息给 coordinator…'
-                : `发消息给 ${activeAgentId}…`
-            }
-          />
+          <div className="orca-composer-input-row">
+            <textarea
+              ref={composerRef}
+              className="orca-composer-input"
+              rows={composerCollapsed ? 1 : 2}
+              value={composerText}
+              onChange={(e) => {
+                setComposerExpanded(true);
+                setComposerText(e.target.value);
+              }}
+              onFocus={() => setComposerExpanded(true)}
+              onKeyDown={handleComposerKeyDown}
+              placeholder={
+                activeAgentId === 'coordinator'
+                  ? '发消息给 coordinator…'
+                  : `发消息给 ${activeAgentId}…`
+              }
+            />
+            {composerCollapsed && activeMember?.state === 'working' && (
+              <button
+                type="button"
+                className="orca-composer-compact-stop"
+                onClick={() => void handleStopMember()}
+                disabled={stopping}
+                title="停止当前 Agent"
+                aria-label="停止当前 Agent"
+              >
+                <Square size={11} />
+                <span>停止</span>
+              </button>
+            )}
+          </div>
           <div className="orca-composer-bar">
             <div className="orca-config-strip">
               <select
@@ -636,6 +737,16 @@ export function MeshWorkbench({
               </select>
             </div>
             <div className="orca-composer-actions">
+              <button
+                type="button"
+                className="orca-icon-btn orca-composer-collapse-btn"
+                onClick={collapseComposer}
+                disabled={composerText.trim().length > 0 || Boolean(replyTarget)}
+                title="收起输入框"
+                aria-label="收起输入框"
+              >
+                <ChevronDown size={13} />
+              </button>
               {activeMember?.state === 'working' && (
                 <button
                   type="button"
