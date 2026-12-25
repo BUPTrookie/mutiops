@@ -514,7 +514,7 @@ describe('@multiops/desktop pure task sidebar and workspace drawer', () => {
 });
 
 describe('@multiops/desktop Agent Mesh workbench, spawn modal and protocol wiring', () => {
-  it('renders Orca browser-style agent tabs, folded tool groups, pending questions and minimal composer', async () => {
+  it('renders Orca browser-style agent tabs, folded tool groups, pending questions and persistent composer', async () => {
     const workbench = await readRenderer('components/MeshWorkbench.tsx');
     for (const token of [
       'orca-workbench',
@@ -530,6 +530,10 @@ describe('@multiops/desktop Agent Mesh workbench, spawn modal and protocol wirin
       '恢复中…',
       'DEFAULT_AGENT_IDS',
       'buildOrcaAgentTimeline',
+      'MarkdownContent',
+      '<MarkdownContent content={item.body} />',
+      '<MarkdownContent content={item.content} />',
+      'rows={2}',
       '<details',
       'className={`orca-tool-group status-${item.status}`}',
       'orca-tool-summary-row',
@@ -544,13 +548,6 @@ describe('@multiops/desktop Agent Mesh workbench, spawn modal and protocol wirin
       'orca-fold-body',
       'orca-final-report',
       'foldSenderLabel',
-      'composerCollapsed',
-      'is-collapsed',
-      'orca-composer-input-row',
-      'orca-composer-compact-stop',
-      '收起输入框',
-      'handleComposerBlur',
-      'collapseComposer',
       'orca-msg-user',
       'orca-msg-agent',
       'orca-msg-head',
@@ -559,7 +556,6 @@ describe('@multiops/desktop Agent Mesh workbench, spawn modal and protocol wirin
       'orca-reply',
       'orca-msg-refs',
       'mesh-ref-badge',
-      'mesh-mention',
       'orca-question-bar',
       'orca-question-text',
       'orca-question-option',
@@ -610,9 +606,21 @@ describe('@multiops/desktop Agent Mesh workbench, spawn modal and protocol wirin
       '实时执行流',
       'RAG 经验沉淀',
       'mesh-transcript',
+      'composerCollapsed',
+      'is-collapsed',
+      '收起输入框',
+      'handleComposerBlur',
+      'collapseComposer',
+      'ChevronDown',
+      'orca-composer-collapse-btn',
+      'orca-composer-compact-stop',
+      'orca-composer-input-row',
     ]) {
       expect(workbench, legacy).not.toContain(legacy);
     }
+    expect(workbench).not.toContain('is-collapsed');
+    expect(workbench).toContain('className="orca-composer"');
+    expect(workbench).toContain('className="orca-composer-bar"');
 
     const helpers = await readRenderer('lib/mesh-workbench.ts');
     for (const token of [
@@ -665,6 +673,38 @@ describe('@multiops/desktop Agent Mesh workbench, spawn modal and protocol wirin
     ]) {
       expect(overview, token).toContain(token);
     }
+  });
+
+  it('renders markdown via MarkdownContent with safe React elements and typography classes', async () => {
+    const markdownComponent = await readRenderer('components/MarkdownContent.tsx');
+    for (const token of [
+      'parseMarkdownBlocks',
+      'parseMarkdownInlines',
+      'md-content',
+      'md-inline-code',
+      'md-code-block',
+      'md-code-lang',
+      'md-table-wrap',
+      'md-table',
+      'md-list',
+      'md-list ordered',
+      'md-quote',
+      'md-hr',
+      'md-p',
+      'md-h1',
+      'md-h2',
+      'md-h3',
+      'md-h4',
+      'md-link',
+      'mesh-mention',
+      'target="_blank"',
+      'rel="noreferrer noopener"',
+      '<strong',
+      '<em',
+    ]) {
+      expect(markdownComponent, token).toContain(token);
+    }
+    expect(markdownComponent).not.toContain('dangerouslySetInnerHTML');
   });
 
   it('exposes roleProfile/workspaceMode/permissions and harness/model/effort selection in MeshSpawnModal', async () => {
@@ -888,12 +928,25 @@ describe('@multiops/desktop responsive layout and removed legacy files', () => {
       '.orca-fold-preview',
       '.orca-fold-body',
       '.orca-final-report',
+      '.md-content',
+      '.md-content strong',
+      'font-weight: 700',
+      '.md-inline-code',
+      '.md-code-block',
+      '.md-table-wrap',
+      '.md-table',
+      '.md-list',
+      '.md-quote',
+      '.md-hr',
+      '.md-p',
+      '.md-h1',
+      '.md-link',
       '.orca-msg-user',
       '.orca-question-bar',
       '.orca-composer',
-      '.orca-composer.is-collapsed',
-      '.orca-composer-compact-stop',
-      '.orca-composer-input-row',
+      '.orca-composer-box',
+      '.orca-composer-input',
+      '.orca-composer-bar',
       '.orca-config-strip',
       '.orca-stop-btn',
       'max-width: 680px',
@@ -918,6 +971,10 @@ describe('@multiops/desktop responsive layout and removed legacy files', () => {
     ]) {
       expect(css, token).toContain(token);
     }
+    expect(css).not.toContain('.orca-composer.is-collapsed');
+    expect(css).not.toContain('.orca-composer-collapse-btn');
+    expect(css).not.toContain('.orca-composer-compact-stop');
+    expect(css).not.toContain('.orca-composer-input-row');
   });
 
   it('uses modern CJK-friendly sans and mono typography with readable defaults', async () => {

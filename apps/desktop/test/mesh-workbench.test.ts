@@ -1309,6 +1309,40 @@ describe('@multiops/desktop Orca agent timeline folding', () => {
     }
   });
 
+  it('strips markdown markers from timeline summary previews', () => {
+    const body = [
+      '## 最终汇报',
+      '',
+      '**交付已完成并核验**，核心指标见 `bench.ts`：',
+      '- 延迟：42.5 μs',
+      '- 加速比：2.1x',
+    ].join('\n');
+    const messages: MeshMessage[] = [
+      makeMessage({
+        messageId: 'md-final',
+        seq: 1,
+        channel: 'board',
+        fromAgentId: 'coordinator',
+        toAgentIds: ['user'],
+        mentions: ['user'],
+        subject: '权威交付完成',
+        body,
+        createdAt: '2026-12-16T00:00:01.000Z',
+      }),
+    ];
+    const timeline = buildOrcaAgentTimeline('coordinator', messages, []);
+    const item = itemByKey(timeline, 'msg:md-final');
+    expect(item).toMatchObject({ foldKind: 'final_report', collapsedByDefault: false });
+    if (item.kind === 'message') {
+      expect(item.summaryPreview).toBe(
+        '最终汇报 交付已完成并核验，核心指标见 bench.ts： 延迟：42.5 μs 加速比：2.1x',
+      );
+      for (const token of ['**', '`', '#', '|', '\n']) {
+        expect(item.summaryPreview).not.toContain(token);
+      }
+    }
+  });
+
   it('does not treat a closing mutual ack that incidentally mentions @user as the final report', () => {
     const messages: MeshMessage[] = [
       makeMessage({

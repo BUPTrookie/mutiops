@@ -1,6 +1,7 @@
-import { ChevronDown, Pause, Play, Plus, Send, Square } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Pause, Play, Plus, Send, Square } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { formatTimeShort } from '../lib/formatters';
+import { MarkdownContent } from './MarkdownContent';
 import {
   buildHumanQuestionReplyPayload,
   buildMeshComposerPayload,
@@ -72,29 +73,6 @@ function parseQuestionBody(body: string): { question: string; options: string[] 
   return { question, options };
 }
 
-function renderBodyWithMentions(body: string): ReactNode[] {
-  const nodes: ReactNode[] = [];
-  const mentionRe = /@([A-Za-z0-9_-]+)/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let key = 0;
-  while ((match = mentionRe.exec(body)) !== null) {
-    if (match.index > lastIndex) nodes.push(body.slice(lastIndex, match.index));
-    const name = match[1] ?? '';
-    nodes.push(
-      <span
-        key={`mention-${key++}`}
-        className={`mesh-mention${name === 'user' || name === 'all' ? ' special' : ''}`}
-      >
-        @{name}
-      </span>,
-    );
-    lastIndex = match.index + match[0].length;
-  }
-  if (lastIndex < body.length) nodes.push(body.slice(lastIndex));
-  return nodes;
-}
-
 function senderLabel(agentId: string): string {
   if (agentId === 'user') return '用户';
   if (agentId === 'system') return '系统';
@@ -151,7 +129,6 @@ export function MeshWorkbench({
   busy = false,
 }: MeshWorkbenchProps) {
   const [composerText, setComposerText] = useState('');
-  const [composerExpanded, setComposerExpanded] = useState(false);
   const [posting, setPosting] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [answeringQuestion, setAnsweringQuestion] = useState(false);
@@ -183,8 +160,6 @@ export function MeshWorkbench({
   const replyTarget = replyToQuestionId
     ? pendingQuestions.find((question) => question.messageId === replyToQuestionId)
     : undefined;
-  const composerCollapsed =
-    !composerExpanded && composerText.trim().length === 0 && !replyTarget;
 
   const activeMember = members.find((member) => member.agentId === activeAgentId);
   const paused = snapshot?.routerState.paused ?? false;
@@ -297,26 +272,11 @@ export function MeshWorkbench({
       await onPostMessage(payload);
       setComposerText('');
       setReplyToQuestionId(undefined);
-      setComposerExpanded(false);
     } catch {
       // The parent surfaces the error banner; keep the draft so it can be retried.
     } finally {
       setPosting(false);
     }
-  };
-
-  const handleComposerBlur = (event: React.FocusEvent<HTMLDivElement>) => {
-    const next = event.relatedTarget as Node | null;
-    if (next && event.currentTarget.contains(next)) return;
-    if (composerText.trim().length === 0 && !replyTarget) {
-      setComposerExpanded(false);
-    }
-  };
-
-  const collapseComposer = () => {
-    if (composerText.trim().length > 0 || replyTarget) return;
-    setComposerExpanded(false);
-    composerRef.current?.blur();
   };
 
   const handleComposerKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -396,7 +356,7 @@ export function MeshWorkbench({
             <span className="orca-msg-time mono">{formatTimeShort(item.createdAt)}</span>
           </summary>
           <div className="orca-fold-body">
-            {renderBodyWithMentions(item.body)}
+            <MarkdownContent content={item.body} />
             {renderMessageRefs(item.refs)}
           </div>
         </details>
@@ -413,7 +373,9 @@ export function MeshWorkbench({
           {item.subject && <span className="orca-msg-subject">{item.subject}</span>}
           <span className="orca-msg-time mono">{formatTimeShort(item.createdAt)}</span>
         </div>
-        <div className="orca-msg-body">{renderBodyWithMentions(item.body)}</div>
+        <div className="orca-msg-body">
+          <MarkdownContent content={item.body} />
+        </div>
         {renderMessageRefs(item.refs)}
       </div>
     );
@@ -453,7 +415,9 @@ export function MeshWorkbench({
             <span className="orca-fold-preview">{item.summaryPreview}</span>
             <span className="orca-msg-time mono">{formatTimeShort(item.timestamp)}</span>
           </summary>
-          <div className="orca-fold-body">{renderBodyWithMentions(item.content)}</div>
+          <div className="orca-fold-body">
+            <MarkdownContent content={item.content} />
+          </div>
         </details>
       );
     }
@@ -468,7 +432,9 @@ export function MeshWorkbench({
           <span className="orca-msg-sender">{activeAgentId}</span>
           <span className="orca-msg-time mono">{formatTimeShort(item.timestamp)}</span>
         </div>
-        <div className="orca-msg-body">{renderBodyWithMentions(item.content)}</div>
+        <div className="orca-msg-body">
+          <MarkdownContent content={item.content} />
+        </div>
       </div>
     );
   };
@@ -588,7 +554,6 @@ export function MeshWorkbench({
                 className="orca-question-option"
                 onClick={() => {
                   setReplyToQuestionId(pendingQuestion.messageId);
-                  setComposerExpanded(true);
                   composerRef.current?.focus();
                 }}
               >
@@ -599,10 +564,7 @@ export function MeshWorkbench({
         </div>
       )}
 
-      <div
-        className={`orca-composer${composerCollapsed ? ' is-collapsed' : ''}`}
-        onBlur={handleComposerBlur}
-      >
+      <div className="orca-composer">
         {replyTarget && (
           <div className="orca-composer-reply">
             <span className="orca-reply-chip">回复 #{replyTarget.seq}</span>
@@ -617,38 +579,19 @@ export function MeshWorkbench({
           </div>
         )}
         <div className="orca-composer-box">
-          <div className="orca-composer-input-row">
-            <textarea
-              ref={composerRef}
-              className="orca-composer-input"
-              rows={composerCollapsed ? 1 : 2}
-              value={composerText}
-              onChange={(e) => {
-                setComposerExpanded(true);
-                setComposerText(e.target.value);
-              }}
-              onFocus={() => setComposerExpanded(true)}
-              onKeyDown={handleComposerKeyDown}
-              placeholder={
-                activeAgentId === 'coordinator'
-                  ? '发消息给 coordinator…'
-                  : `发消息给 ${activeAgentId}…`
-              }
-            />
-            {composerCollapsed && activeMember?.state === 'working' && (
-              <button
-                type="button"
-                className="orca-composer-compact-stop"
-                onClick={() => void handleStopMember()}
-                disabled={stopping}
-                title="停止当前 Agent"
-                aria-label="停止当前 Agent"
-              >
-                <Square size={11} />
-                <span>停止</span>
-              </button>
-            )}
-          </div>
+          <textarea
+            ref={composerRef}
+            className="orca-composer-input"
+            rows={2}
+            value={composerText}
+            onChange={(e) => setComposerText(e.target.value)}
+            onKeyDown={handleComposerKeyDown}
+            placeholder={
+              activeAgentId === 'coordinator'
+                ? '发消息给 coordinator…'
+                : `发消息给 ${activeAgentId}…`
+            }
+          />
           <div className="orca-composer-bar">
             <div className="orca-config-strip">
               <select
@@ -737,16 +680,6 @@ export function MeshWorkbench({
               </select>
             </div>
             <div className="orca-composer-actions">
-              <button
-                type="button"
-                className="orca-icon-btn orca-composer-collapse-btn"
-                onClick={collapseComposer}
-                disabled={composerText.trim().length > 0 || Boolean(replyTarget)}
-                title="收起输入框"
-                aria-label="收起输入框"
-              >
-                <ChevronDown size={13} />
-              </button>
               {activeMember?.state === 'working' && (
                 <button
                   type="button"

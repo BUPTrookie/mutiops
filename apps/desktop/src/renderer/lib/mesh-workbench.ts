@@ -6,6 +6,7 @@ import type {
   ProjectMemberState,
 } from '@multiops/contracts';
 import type { MeshSnapshotResult, SessionTranscriptEntry, TaskSummary } from './rpc-client';
+import { stripMarkdownToPlainPreview } from './markdown';
 
 export interface MeshBoardView {
   kind: 'board';
@@ -479,7 +480,7 @@ function normalizeReplyText(text: string): string {
 }
 
 function formatTimelinePreview(raw: string): string {
-  const singleLine = normalizeReplyText(raw);
+  const singleLine = stripMarkdownToPlainPreview(raw);
   if (singleLine.length <= SUMMARY_PREVIEW_CHARS) return singleLine;
   return `${singleLine.slice(0, SUMMARY_PREVIEW_CHARS - 1).trimEnd()}…`;
 }
