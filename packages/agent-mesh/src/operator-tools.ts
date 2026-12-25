@@ -17,6 +17,7 @@ import {
   type PrimaryBottleneck,
   type ProjectMember,
   type SealedRef,
+  type TaskLifecycleState,
   type TaskMeta,
   type VerificationEvidence,
 } from '@multiops/contracts';
@@ -85,6 +86,13 @@ export interface OperatorRagEngine {
   recordAntiPattern?: LocalHybridRagEngine['recordAntiPattern'];
 }
 
+export interface OperatorLifecycleUpdate {
+  state: TaskLifecycleState;
+  frozenManifestSha256?: string;
+  bestCandidate?: MeshCandidateRecord;
+  updatedAt?: string;
+}
+
 export interface OperatorRuntimeOptions {
   taskMeta: TaskMeta;
   layout: TaskWorkspaceLayout;
@@ -100,6 +108,12 @@ export interface OperatorRuntimeOptions {
   hwLlmReviewer?: LlmMechanismReviewer;
   /** Called when a gate observes substantive progress; routers use it to reset auto-hop budgets. */
   onProgress?: (reason: string, agentId?: string) => void;
+  /** Called when a gate advances the task lifecycle state (checkpoint sync). */
+  onLifecycleChange?: (update: OperatorLifecycleUpdate) => void | Promise<void>;
+  /** Called after a spec version is frozen; clears the post-delivery quiet guard. */
+  onSpecFrozen?: (specVersion: number) => void;
+  /** Called after op_deliver succeeds; enables the post-delivery quiet guard. */
+  onDelivered?: (specVersion: number) => void;
   now?: () => string;
 }
 
@@ -151,6 +165,66 @@ function nonEmptyString(value: unknown): string | undefined {
 
 function positiveNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isFreezeAttributeScalar(value: unknown): boolean {
+  return (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'boolean' ||
+    isFiniteNumber(value)
+  );
+}
+
+function freezeAttributeError(scopeLabel: string, key: string): MeshValidationError {
+  return new MeshValidationError(
+    `Invalid arguments for op_spec_freeze: ${scopeLabel}.${key} must be a scalar (finite number/string/boolean/null) or flat primitive array, not an object descriptor; pass the concrete value directly (e.g. {"eps": 1e-6} instead of {"eps": {"type": "float32", "default": 1e-6}}).`,
+  );
+}
+
+export function validateFreezeAttributes(
+  attributes: Record<string, unknown>,
+  scopeLabel: string,
+): void {
+  for (const [key, value] of Object.entries(attributes)) {
+    if (isFreezeAttributeScalar(value)) continue;
+    if (Array.isArray(value)) {
+      const flatPrimitive = value.every(
+        (item) =>
+          item !== null &&
+          (isFiniteNumber(item) || typeof item === 'string' || typeof item === 'boolean'),
+      );
+      if (flatPrimitive) continue;
+      throw freezeAttributeError(scopeLabel, key);
+    }
+    throw freezeAttributeError(scopeLabel, key);
+  }
+}
+
+function validateTestCaseFreezeAttributes(testCases: unknown): void {
+  let cases: unknown[] | undefined;
+  if (Array.isArray(testCases)) {
+    cases = testCases;
+  } else if (isRecord(testCases) && Array.isArray(testCases.cases)) {
+    cases = testCases.cases;
+  }
+  if (!cases) return;
+  cases.forEach((testCase, index) => {
+    if (!isRecord(testCase)) return;
+    const rawAttributes = testCase.attributes;
+    if (rawAttributes === undefined) return;
+    const scopeLabel = `testCases[${index}].attributes`;
+    if (!isRecord(rawAttributes)) {
+      throw new MeshValidationError(
+        `Invalid arguments for op_spec_freeze: ${scopeLabel} must be an object of scalar attributes; pass the concrete value directly (e.g. {"eps": 1e-6} instead of {"eps": {"type": "float32", "default": 1e-6}}).`,
+      );
+    }
+    validateFreezeAttributes(rawAttributes, scopeLabel);
+  });
 }
 
 function positiveInt(value: unknown): number | undefined {
@@ -241,8 +315,17 @@ function normalizeRelativeSourcePath(raw: string): string | undefined {
   return segments.length > 0 ? segments.join('/') : undefined;
 }
 
+const MANAGED_HARNESS_FILES = new Set(['claude.md', 'agents.md', 'gemini.md']);
+const MANAGED_HARNESS_DIRS = new Set(['.claude', '.agents', '.qoder', '.codex']);
+
+function isManagedHarnessName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return MANAGED_HARNESS_DIRS.has(lower) || MANAGED_HARNESS_FILES.has(lower);
+}
+
 function isPromoteExcludedName(name: string): boolean {
   return (
+    isManagedHarnessName(name) ||
     name === '.git' ||
     name === 'node_modules' ||
     name === 'build' ||
@@ -460,7 +543,15 @@ async function copyCandidateSourceToDelivery(
     'mesh',
   ]);
   return copyTreeFiltered(candidateWorktree, destDir, {
-    excludeRel: (rel) => skip.has(rel.split('/')[0] ?? rel),
+    excludeRel: (rel, isDirectory) => {
+      const segments = rel.split('/');
+      if (segments.some((segment) => MANAGED_HARNESS_DIRS.has(segment.toLowerCase()))) {
+        return true;
+      }
+      const baseName = (segments[segments.length - 1] ?? '').toLowerCase();
+      if (!isDirectory && MANAGED_HARNESS_FILES.has(baseName)) return true;
+      return skip.has(segments[0] ?? rel);
+    },
   });
 }
 
@@ -545,7 +636,7 @@ const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
   {
     name: 'op_spec_freeze',
     description:
-      '校验并冻结/升级算子规格契约（写入 schemaVersion 1.1 与 executionPlan，归档旧版到 versions/vN，递增版本并播报）。需要 canFreezeSpec。',
+      '校验并冻结/升级算子规格契约（写入 schemaVersion 1.1 与 executionPlan，归档旧版到 versions/vN，递增版本并播报）。需要 canFreezeSpec。contract.attributes（及用例 attributes）必须传具体标量或一维基本类型数组（如 {"eps": 1e-6}），禁止传 {type, default, description} 描述对象。',
     inputSchema: {
       type: 'object',
       additionalProperties: true,
@@ -609,6 +700,11 @@ const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
       properties: {
         candidateId: { type: 'string' },
         compareSealed: { type: 'boolean' },
+        baselineLatencyUs: {
+          type: 'number',
+          description:
+            '可选：参考基线延迟（us），用于计算 speedupVsBase；省略时自动沿用同 Spec 首个已测基线候选或封存基线延迟。',
+        },
         warmupRuns: { type: 'number' },
         repeatRuns: { type: 'number' },
         timeoutMs: { type: 'number' },
@@ -973,6 +1069,14 @@ export class OperatorToolService implements OperatorToolProvider {
       this.runtime.onProgress?.(reason, agentId);
     } catch {
       // Progress signaling is best-effort and never affects gate outcomes.
+    }
+  }
+
+  private async notifyLifecycle(update: OperatorLifecycleUpdate): Promise<void> {
+    try {
+      await this.runtime.onLifecycleChange?.(update);
+    } catch {
+      // Lifecycle sync is best-effort and never affects gate outcomes.
     }
   }
 
@@ -1624,6 +1728,8 @@ export class OperatorToolService implements OperatorToolProvider {
         `Invalid arguments for op_spec_freeze: ${formatZodError(err)}`,
       );
     }
+    validateFreezeAttributes(parsed.attributes, 'contract.attributes');
+    validateTestCaseFreezeAttributes(testCasesForManifest);
     let caseCount: number;
     try {
       caseCount = buildCaseManifest(testCasesForManifest, parsed).cases.length;
@@ -1685,6 +1791,12 @@ export class OperatorToolService implements OperatorToolProvider {
       `规格冻结 v${version}`,
     );
     this.noteProgress(`spec_freeze:v${version}`, member.agentId);
+    await this.notifyLifecycle({
+      state: 'S2_SPEC_FROZEN',
+      frozenManifestSha256: freezeResult.manifestSha256,
+      updatedAt: frozenAt,
+    });
+    this.runtime.onSpecFrozen?.(version);
     return {
       ok: true,
       version,
@@ -1984,6 +2096,12 @@ export class OperatorToolService implements OperatorToolProvider {
       if (!hadVerifiedBefore) {
         this.noteProgress(`verify_first_valid:${candidateId}`, member.agentId);
       }
+      await this.notifyLifecycle({
+        state: 'S3_SELF_ITERATING',
+        frozenManifestSha256: manifestSha256,
+        bestCandidate: this.store.getBestCandidate(specVersion),
+        updatedAt: this.nowIso(),
+      });
     } else {
       this.postSystemBoard(
         `权威验证未通过：候选 ${candidateId}（成员 ${member.agentId}，规格 v${specVersion}，${kernelLanguage}，${buildOk ? '构建通过' : '构建失败'}）。`,
@@ -2171,6 +2289,12 @@ export class OperatorToolService implements OperatorToolProvider {
       args.compareSealed !== false &&
       latestSealed !== undefined &&
       typeof this.runtime.toolchain.benchmarkAgainstSealed === 'function';
+    const baselineLatencyUs = this.resolveBaselineLatencyUs(
+      args,
+      candidate,
+      specVersion,
+      latestSealed,
+    );
     const warmupRuns = positiveInt(args.warmupRuns);
     const repeatRuns = positiveInt(args.repeatRuns);
     const timeoutMs = positiveInt(args.timeoutMs);
@@ -2180,6 +2304,7 @@ export class OperatorToolService implements OperatorToolProvider {
       frozenDirPath: layout.frozenDir,
       pPeakOpsPerSec: this.runtime.taskMeta.environment.pPeakOpsPerSec,
       bPeakBytesPerSec: this.runtime.taskMeta.environment.bPeakBytesPerSec,
+      ...(baselineLatencyUs !== undefined ? { baselineLatencyUs } : {}),
       ...(warmupRuns !== undefined ? { warmupRuns } : {}),
       ...(repeatRuns !== undefined ? { repeatRuns } : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
@@ -2277,6 +2402,11 @@ export class OperatorToolService implements OperatorToolProvider {
       ragHints = hints;
       ragRecorded = recorded;
     }
+    await this.notifyLifecycle({
+      state: 'S3_SELF_ITERATING',
+      bestCandidate: this.store.getBestCandidate(specVersion) ?? updated,
+      updatedAt: this.nowIso(),
+    });
     return {
       ok: true,
       candidateId: updated.candidateId,
@@ -2298,6 +2428,42 @@ export class OperatorToolService implements OperatorToolProvider {
         : {}),
       rawLog: truncateText(profileResult.rawLog, 8000),
     };
+  }
+
+  private resolveBaselineLatencyUs(
+    args: Record<string, unknown>,
+    candidate: MeshCandidateRecord,
+    specVersion: number,
+    latestSealed: SealedRef | undefined,
+  ): number | undefined {
+    const explicit = positiveNumber(args.baselineLatencyUs);
+    if (explicit !== undefined) return explicit;
+    const earliest = this.store
+      .listCandidates({ specVersion })
+      .filter(
+        (entry) =>
+          entry.verifyOk &&
+          entry.antiCheatClean &&
+          entry.medianLatencyUs !== undefined &&
+          entry.medianLatencyUs > 0 &&
+          entry.candidateId !== candidate.candidateId,
+      )
+      .sort((a, b) => {
+        if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+        if (a.candidateId === b.candidateId) return 0;
+        return a.candidateId < b.candidateId ? -1 : 1;
+      })[0];
+    if (earliest?.medianLatencyUs !== undefined && earliest.medianLatencyUs > 0) {
+      return earliest.medianLatencyUs;
+    }
+    if (
+      latestSealed?.referenceLatencyUs !== undefined &&
+      latestSealed.referenceLatencyUs > 0 &&
+      latestSealed.sourceCandidateRef !== candidate.candidateId
+    ) {
+      return latestSealed.referenceLatencyUs;
+    }
+    return undefined;
   }
 
   // -------------------------------------------------------------------------
@@ -4020,6 +4186,17 @@ export class OperatorToolService implements OperatorToolProvider {
       `@user 交付完成：${contract.operatorName} 候选 ${candidate.candidateId}（规格 v${latestVersion.version}，${kernelLanguage}${latencyText}${speedupText}${ratioText}）已通过权威门禁并写入 delivery/。`,
       '权威交付完成',
     );
+    await this.notifyLifecycle({
+      state: 'S7_DELIVERED',
+      frozenManifestSha256: manifestSha256,
+      bestCandidate: finalCandidate,
+      updatedAt: deliveredAt,
+    });
+    try {
+      this.runtime.onDelivered?.(latestVersion.version);
+    } catch {
+      // Post-delivery signaling is best-effort and never affects gate outcomes.
+    }
     let ragRecorded: RecordedRagInfo | undefined;
     if (this.ragAvailable()) {
       ragRecorded = await this.recordRefactorForCandidate({

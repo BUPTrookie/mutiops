@@ -174,6 +174,8 @@ export class ProjectAgentMesh implements TeamMeshApi {
     this.template = options.template ?? options.operator?.template ?? resolveMeshTemplate({});
     if (options.operator) {
       const externalOnProgress = options.operator.onProgress;
+      const externalOnSpecFrozen = options.operator.onSpecFrozen;
+      const externalOnDelivered = options.operator.onDelivered;
       this.operatorToolService = new OperatorToolService({
         store: options.store,
         runtime: {
@@ -182,6 +184,14 @@ export class ProjectAgentMesh implements TeamMeshApi {
           onProgress: (reason, agentId) => {
             this.router.noteProgress(reason, agentId);
             externalOnProgress?.(reason, agentId);
+          },
+          onSpecFrozen: (specVersion) => {
+            this.router.clearDelivered();
+            externalOnSpecFrozen?.(specVersion);
+          },
+          onDelivered: (specVersion) => {
+            this.router.markDelivered();
+            externalOnDelivered?.(specVersion);
           },
         },
         template: this.template,

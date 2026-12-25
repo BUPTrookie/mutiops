@@ -85,6 +85,9 @@ export function buildMeshStaticBrief(
     `- 若 MCP 工具不可用，可在 shell 使用 \`${teamCommand} <roster|post|send|read|status|spawn|stop|ask-human> --json\`（环境变量 MULTIOPS_DAEMON_URL / MULTIOPS_PROJECT_ID / MULTIOPS_AGENT_ID / MULTIOPS_AGENT_TOKEN 已注入；等价于全局安装时的 \`multiops team ...\`）。`,
     `- 公共板发言用 team_post（正文中 @agentId / @all / @user 自动唤醒对应成员）；定向沟通用 team_send。`,
     `- 进展变化用 team_status 更新一句话状态；需要人类决策时用 team_ask_human。`,
+    `- **禁止纯确认/礼貌互回**：收到广播、状态同步或收尾通知时，若没有新的可执行交付物或明确动作需要对方处理，严禁 \`@\` 回对方（禁止发“收到/待命/明白/感谢配合/确认收尾”类回帖）；只需调用 \`team_status\` 更新一句话状态即可结束本轮。`,
+    `- **精准 \`@\` 唤醒**：禁止用 \`@all\` 做无行动项的群发报到或状态点名，只 \`@\` 当前需要立刻行动的具体成员。`,
+    `- **交付即静默**：\`op_deliver\` 完成并向 \`@user\` 汇报后任务即结束，严禁再 \`@\` 队友发收尾确认或致谢消息，直到 \`@user\` 发起新指令。`,
     `- 处理完本轮未读消息后直接输出简洁结论；如无需继续协作，不要空转等待。`,
   ];
   if (extraSection && extraSection.trim().length > 0) {
@@ -247,6 +250,7 @@ export class ReactiveAgentRouter {
   private readonly fuseMessageIds = new Set<string>();
   private readonly pendingProgressResetAgents = new Set<string>();
   private globalProgressReset = false;
+  private postDeliveryQuiet = false;
   private readonly idleWaiters: Array<() => void> = [];
   private disposed = false;
 
@@ -303,11 +307,33 @@ export class ReactiveAgentRouter {
     return this.hopContext.get(agentId);
   }
 
+  /** Enter post-delivery quiet mode: agent-to-agent messages no longer wake anyone or trip the fuse. */
+  markDelivered(): void {
+    this.postDeliveryQuiet = true;
+  }
+
+  /** Leave post-delivery quiet mode (new user instruction, new spec freeze, or manual resume). */
+  clearDelivered(): void {
+    this.postDeliveryQuiet = false;
+  }
+
+  isPostDeliveryQuiet(): boolean {
+    return this.postDeliveryQuiet;
+  }
+
   /** Handle a newly posted mesh message (called by `ProjectAgentMesh.postMessage`). */
   onMessagePosted(message: MeshMessage): void {
     if (this.disposed) return;
+    if (message.fromAgentId === 'user') {
+      this.clearDelivered();
+    }
     if (message.fromAgentId === 'system') {
       // System notices (e.g. hop-fuse alerts addressed to @user) never wake agents.
+      this.maybeResolveIdle();
+      return;
+    }
+    if (this.postDeliveryQuiet && message.fromAgentId !== 'user') {
+      // Messages are already persisted by store.postMessage; skip wakeups and hop fuse.
       this.maybeResolveIdle();
       return;
     }
@@ -442,6 +468,7 @@ export class ReactiveAgentRouter {
     if (unread.length === 0) return;
 
     const hasHumanMessage = unread.some((message) => message.fromAgentId === 'user');
+    if (this.postDeliveryQuiet && !hasHumanMessage) return;
     const agentMessages = unread.filter(
       (message) => message.fromAgentId !== 'user' && message.fromAgentId !== 'system',
     );
@@ -708,6 +735,7 @@ export class ReactiveAgentRouter {
 
   /** Unpause and rescan every member with unread messages to continue processing. */
   async resumeAll(): Promise<MeshRouterConfig> {
+    this.clearDelivered();
     this.store.setRouterPaused(false);
     const members = this.store.listMembers();
     for (const member of members) {
@@ -741,6 +769,7 @@ export class ReactiveAgentRouter {
     if (this.disposed) {
       return { routerState: this.store.getRouterState(), awakenedAgentIds: [] };
     }
+    this.clearDelivered();
     const rawAdditional = options.additionalHops;
     const additionalHops =
       typeof rawAdditional === 'number' && Number.isFinite(rawAdditional)

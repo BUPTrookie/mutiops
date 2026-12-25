@@ -31,8 +31,10 @@ import {
   type VerificationReport,
 } from '@multiops/ascend-toolchain';
 import {
+  BestCandidatePointerSchema,
   FrozenSpecContractSchema,
   TaskMetaSchema,
+  type BestCandidatePointer,
   type AgentHarnessInstance,
   type AgentHarnessRegistry,
   type AgentRole,
@@ -45,6 +47,7 @@ import {
   type TaskCheckpoint,
   type TaskMeta,
 } from '@multiops/contracts';
+import type { OperatorLifecycleUpdate } from '@multiops/agent-mesh';
 import {
   hasKernelLanguage,
   listKernelLanguages,
@@ -823,6 +826,7 @@ export class MultiOpsDaemonServer {
   private readonly dynamicHarnessRegistry?: DynamicTaskHarnessRegistry;
   private readonly activeSessionHandles = new Map<string, ActiveSessionStartInfo>();
   private readonly sessionPersistQueues = new Map<string, Promise<void>>();
+  private readonly checkpointSyncQueues = new Map<string, Promise<void>>();
   private readonly wsClients = new Set<WsClientContext>();
   private detectedHarnessesCache?: { at: number; result: DetectedHarnessInfo[] };
   private harnessWarmInFlight?: Promise<void>;
@@ -966,7 +970,7 @@ export class MultiOpsDaemonServer {
       onEvent: (projectId, event) => {
         this.broadcastNotification(NOTIFICATION_METHODS.EVENT_MESH, { projectId, event });
       },
-      operatorRuntimeFactory: ({ meta, layout, template, store }) => {
+      operatorRuntimeFactory: ({ projectId, meta, layout, template, store }) => {
         const hwLlmReviewer = createDaemonHwReviewer({
           resolveHarness: () => this.resolveMeshReviewerHarness(meta),
           layout,
@@ -1000,6 +1004,8 @@ export class MultiOpsDaemonServer {
           hwProbeRunner,
           correctnessObserver: fallbackCorrectnessObserver,
           correctnessObserverForCandidate,
+          onLifecycleChange: (update) =>
+            this.syncCheckpointFromMeshLifecycle(projectId, meta, update),
         };
       },
       resolveMemberHarness: ({ projectId, meta, member }) => {
@@ -1215,6 +1221,9 @@ export class MultiOpsDaemonServer {
     }
     if (this.sessionPersistQueues.size > 0) {
       await Promise.allSettled(Array.from(this.sessionPersistQueues.values()));
+    }
+    if (this.checkpointSyncQueues.size > 0) {
+      await Promise.allSettled(Array.from(this.checkpointSyncQueues.values()));
     }
 
     for (const client of Array.from(this.wsClients)) {
@@ -2737,10 +2746,20 @@ export class MultiOpsDaemonServer {
         }
         const createdAt = meta.createdAt;
         const updatedAt = checkpoint?.updatedAt ?? createdAt;
+        const deliveryProjection =
+          checkpoint?.state !== 'S7_DELIVERED'
+            ? await this.readDeliveryReportProjection(taskId)
+            : undefined;
+        const projectedState =
+          deliveryProjection !== undefined
+            ? 'S7_DELIVERED'
+            : (checkpoint?.state ?? 'S1_SPEC_DESIGNING');
+        const bestCandidate =
+          checkpoint?.bestCandidate ?? deliveryProjection?.bestCandidate;
         return {
           taskId: meta.taskId,
           operatorName: meta.operatorName,
-          state: checkpoint?.state ?? 'S1_SPEC_DESIGNING',
+          state: projectedState,
           stageRevision: checkpoint?.stageRevision ?? 0,
           executionMode: meta.config.executionMode,
           meshTemplate: meta.config.meshTemplate,
@@ -2752,7 +2771,7 @@ export class MultiOpsDaemonServer {
             branchesCreated: 0,
           },
           budgetLimit: meta.config.budgetLimit,
-          ...(checkpoint?.bestCandidate ? { bestCandidate: checkpoint.bestCandidate } : {}),
+          ...(bestCandidate ? { bestCandidate } : {}),
           ...(meta.config.workspaceDir ? { workspaceDir: meta.config.workspaceDir } : {}),
           createdAt,
           updatedAt,
@@ -2767,6 +2786,122 @@ export class MultiOpsDaemonServer {
       }
     }
     return undefined;
+  }
+
+  private async readDeliveryReportProjection(
+    taskId: string,
+  ): Promise<{ bestCandidate?: BestCandidatePointer } | undefined> {
+    try {
+      const layout = this.workspaceManager.getLayout(taskId);
+      const reportPath = path.join(layout.deliveryDir, VERIFICATION_REPORT_FILENAME);
+      const raw = await fs.readFile(reportPath, 'utf8');
+      const report = asPlainRecord(JSON.parse(raw));
+      if (!report) return undefined;
+      const candidateId =
+        typeof report.candidateId === 'string' && report.candidateId.trim().length > 0
+          ? report.candidateId.trim()
+          : undefined;
+      if (!candidateId) return undefined;
+      let bestCandidate: BestCandidatePointer | undefined;
+      const candidate = asPlainRecord(report.candidate);
+      if (candidate) {
+        const medianLatencyUs =
+          typeof candidate.medianLatencyUs === 'number' &&
+          Number.isFinite(candidate.medianLatencyUs) &&
+          candidate.medianLatencyUs > 0
+            ? candidate.medianLatencyUs
+            : undefined;
+        const speedupVsBase =
+          typeof candidate.speedupVsBase === 'number' &&
+          Number.isFinite(candidate.speedupVsBase) &&
+          candidate.speedupVsBase > 0
+            ? candidate.speedupVsBase
+            : undefined;
+        if (medianLatencyUs !== undefined) {
+          const branchId =
+            typeof candidate.branchId === 'string' && candidate.branchId.trim().length > 0
+              ? candidate.branchId
+              : candidateId;
+          const parsed = BestCandidatePointerSchema.safeParse({
+            candidateId,
+            branchId,
+            candidateRef: candidateId,
+            metrics: {
+              accuracyPassed: true,
+              sanitizerZeroError: true,
+              medianLatencyUs,
+              ...(speedupVsBase !== undefined ? { speedupVsBase } : {}),
+            },
+          });
+          if (parsed.success) bestCandidate = parsed.data;
+        }
+      }
+      return bestCandidate ? { bestCandidate } : {};
+    } catch {
+      return undefined;
+    }
+  }
+
+  private toBestCandidatePointer(
+    candidate: MeshCandidateRecord | undefined,
+  ): BestCandidatePointer | undefined {
+    if (!candidate) return undefined;
+    const medianLatencyUs = candidate.medianLatencyUs;
+    if (
+      medianLatencyUs === undefined ||
+      !Number.isFinite(medianLatencyUs) ||
+      medianLatencyUs <= 0
+    ) {
+      return undefined;
+    }
+    const speedupVsBase =
+      candidate.speedupVsBase !== undefined &&
+      Number.isFinite(candidate.speedupVsBase) &&
+      candidate.speedupVsBase > 0
+        ? candidate.speedupVsBase
+        : undefined;
+    const parsed = BestCandidatePointerSchema.safeParse({
+      candidateId: candidate.candidateId,
+      branchId: candidate.branchId,
+      candidateRef: candidate.candidateId,
+      metrics: {
+        accuracyPassed: candidate.verifyOk === true,
+        sanitizerZeroError: candidate.verifyOk === true,
+        medianLatencyUs,
+        ...(speedupVsBase !== undefined ? { speedupVsBase } : {}),
+      },
+    });
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  private syncCheckpointFromMeshLifecycle(
+    taskId: string,
+    meta: TaskMeta,
+    update: OperatorLifecycleUpdate,
+  ): Promise<void> {
+    const prev = this.checkpointSyncQueues.get(taskId) ?? Promise.resolve();
+    const next = prev
+      .then(async () => {
+        const current = await this.loadCheckpointTolerant(taskId, meta);
+        const nextState: TaskCheckpoint['state'] =
+          current.state === 'S7_DELIVERED' && update.state === 'S3_SELF_ITERATING'
+            ? 'S7_DELIVERED'
+            : update.state;
+        const pointer = this.toBestCandidatePointer(update.bestCandidate);
+        const nextCheckpoint: TaskCheckpoint = {
+          ...current,
+          state: nextState,
+          ...(update.frozenManifestSha256 !== undefined
+            ? { frozenManifestSha256: update.frozenManifestSha256 }
+            : {}),
+          ...(pointer ? { bestCandidate: pointer } : {}),
+          updatedAt: update.updatedAt ?? new Date().toISOString(),
+        };
+        await this.workspaceManager.saveCheckpoint(taskId, nextCheckpoint);
+      })
+      .catch(() => undefined);
+    this.checkpointSyncQueues.set(taskId, next);
+    return next;
   }
 
   /** Lightweight projection of frozen/spec_contract.json for the desktop overview panel. */

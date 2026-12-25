@@ -107,7 +107,7 @@ function roleSpecificLines(context: StrategyPlaybookContext): string[] {
   switch (role) {
     case 'coordinator':
       common.push(
-        '- Coordinator 职责：专注对外对接 `@user`、拆解全局目标并协调 `@spec`（冻结规格）→ `@leader`（核算 Roofline 与驱动优化迭代）→ `@verifier`（验收交付）的节奏，汇总进展并向 `@user` 汇报。',
+        '- Coordinator 职责：专注对外对接 `@user`、拆解全局目标并协调 `@spec`（冻结规格）→ `@leader`（核算 Roofline 与驱动优化迭代）→ `@verifier`（验收交付）的节奏，汇总进展并向 `@user` 汇报；按流水线精准 `@` 下一步责任人（如先仅 `@spec`，冻结后再 `@leader`），不要开局 `@all` 收集“收到待命”，也不要在交付后再次 `@` 成员。',
       );
       break;
     case 'leader':
@@ -122,7 +122,7 @@ function roleSpecificLines(context: StrategyPlaybookContext): string[] {
       break;
     case 'spec':
       common.push(
-        '- Spec 职责：冻结/升级规格前确认 `kernelLanguage`、用例与精度策略完整；规格冻结会自动重置自动唤醒跳数预算，为后续验证/调优提供新的协作窗口。',
+        '- Spec 职责：冻结/升级规格前确认 `kernelLanguage`、用例与精度策略完整；`contract.attributes`（及用例 `attributes`）必须传具体标量或一维基本类型数组（如 `{"eps": 1e-6}`），禁止传 `{type, default, description}` 描述对象；规格冻结会自动重置自动唤醒跳数预算，为后续验证/调优提供新的协作窗口。',
       );
       break;
     case 'coder':

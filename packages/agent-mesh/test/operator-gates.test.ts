@@ -11,6 +11,9 @@ import {
 import {
   MockAscendToolchainRunner,
   NpuDeviceLeaseManager,
+  type AscendToolchainPort,
+  type ProfileRequest,
+  type ProfileResult,
 } from '@multiops/ascend-toolchain';
 import type {
   AgentExecutionResult,
@@ -27,6 +30,7 @@ import {
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   ProjectAgentMesh,
+  buildStrategyPlaybook,
   createDefaultMeshMembers,
   resolveMeshTemplate,
   type OperatorRagEngine,
@@ -263,6 +267,7 @@ interface OperatorFixtureOptions {
   handler?: HarnessHandler;
   streamEvents?: readonly StandardAgentEvent[];
   ragEngine?: OperatorRagEngine;
+  toolchain?: AscendToolchainPort;
   withOperator?: boolean;
 }
 
@@ -277,7 +282,7 @@ interface OperatorFixture {
   harness: OperatorMockHarness;
   events: MeshEvent[];
   streamed: Array<{ agentId: string; dispatchId: string; event: StandardAgentEvent }>;
-  toolchain: MockAscendToolchainRunner;
+  toolchain: AscendToolchainPort;
 }
 
 async function createFixture(options: OperatorFixtureOptions = {}): Promise<OperatorFixture> {
@@ -317,7 +322,8 @@ async function createFixture(options: OperatorFixtureOptions = {}): Promise<Oper
   }
 
   const harness = new OperatorMockHarness(options.handler, options.streamEvents);
-  const toolchain = new MockAscendToolchainRunner();
+  const toolchain: AscendToolchainPort =
+    options.toolchain ?? new MockAscendToolchainRunner();
   const streamed: OperatorFixture['streamed'] = [];
   const operator: OperatorRuntimeOptions | undefined =
     options.withOperator === false
@@ -1120,5 +1126,317 @@ describe('operator gates: RAG query and hardware KB submission', () => {
     })) as Record<string, unknown>;
     expect(submitted).toMatchObject({ id: 'hw-mech-1', status: 'certified' });
     expect((submitted.entry as Record<string, unknown>).id).toBe('hw-mech-1');
+  });
+});
+
+class BaselineSpyToolchain extends MockAscendToolchainRunner {
+  readonly observedBaselines: Array<number | undefined> = [];
+
+  override async benchmarkAndProfile(req: ProfileRequest): Promise<ProfileResult> {
+    this.observedBaselines.push(req.baselineLatencyUs);
+    const result = await super.benchmarkAndProfile(req);
+    const base = req.baselineLatencyUs;
+    if (base === undefined) return result;
+    const median = result.profiling.medianLatencyUs * 0.5;
+    return {
+      ...result,
+      profiling: { ...result.profiling, medianLatencyUs: median },
+      roofline: { ...result.roofline, speedup: base / median },
+    };
+  }
+}
+
+async function initBuildVerifyProfileDeliver(
+  fixture: OperatorFixture,
+  projectId: string,
+  candidateId = 'cand-executor-v1',
+): Promise<void> {
+  const { mesh, layout } = fixture;
+  const init = (await mesh.invokeTool('executor', 'op_init_workspace', {})) as Record<string, unknown>;
+  expect(init.ok).toBe(true);
+  const build = (await mesh.invokeTool('executor', 'ascend_build', {})) as Record<string, unknown>;
+  expect(build.ok).toBe(true);
+  const verify = (await mesh.invokeTool('executor', 'ascend_verify', { candidateId })) as Record<
+    string,
+    unknown
+  >;
+  expect(verify).toMatchObject({ ok: true, verifyOk: true });
+  const profile = (await mesh.invokeTool('executor', 'ascend_profile', { candidateId })) as Record<
+    string,
+    unknown
+  >;
+  expect(profile.ok).toBe(true);
+  const delivered = (await mesh.invokeTool('verifier', 'op_deliver', { candidateId })) as Record<
+    string,
+    unknown
+  >;
+  expect(delivered).toMatchObject({ ok: true, delivered: true, candidateId });
+  expect(layout.deliveryDir).toBeTruthy();
+}
+
+describe('operator gates: freeze validation, profile baseline and managed harness filters', () => {
+  it('rejects object descriptor attributes in contract and test cases, and accepts scalar or flat arrays', async () => {
+    const fixture = await createFixture({ projectId: 'ops-freeze-attributes' });
+    const { mesh, projectId } = fixture;
+    const goldenScriptContent = 'import numpy as np\n\ndef golden(x, y):\n    return x + y\n';
+
+    await expect(
+      mesh.invokeTool('spec', 'op_spec_freeze', {
+        contract: {
+          ...makeContract(projectId),
+          attributes: { eps: { type: 'float32', default: 1e-6, description: 'epsilon' } },
+        },
+        goldenScriptContent,
+        testCasesContent: makeTestCases(),
+      }),
+    ).rejects.toThrow(/contract\.attributes\.eps must be a scalar .* not an object descriptor/);
+
+    await expect(
+      mesh.invokeTool('spec', 'op_spec_freeze', {
+        contract: { ...makeContract(projectId), attributes: { axes: [[-1]] } },
+        goldenScriptContent,
+        testCasesContent: makeTestCases(),
+      }),
+    ).rejects.toThrow(/contract\.attributes\.axes must be a scalar/);
+
+    await expect(
+      mesh.invokeTool('spec', 'op_spec_freeze', {
+        contract: { ...makeContract(projectId), attributes: { eps: Number.NaN } },
+        goldenScriptContent,
+        testCasesContent: makeTestCases(),
+      }),
+    ).rejects.toThrow(/contract\.attributes\.eps must be a scalar/);
+
+    const casesWithDescriptor = {
+      randomSeed: 2026,
+      cases: [
+        {
+          caseId: 'c0',
+          category: 'normal',
+          inputShapes: { x: [1024], y: [1024] },
+          attributes: { eps: { type: 'float32', default: 1e-6 } },
+        },
+      ],
+    };
+    await expect(
+      mesh.invokeTool('spec', 'op_spec_freeze', {
+        contract: makeContract(projectId),
+        goldenScriptContent,
+        testCasesContent: casesWithDescriptor,
+      }),
+    ).rejects.toThrow(/testCases\[0\]\.attributes\.eps must be a scalar/);
+
+    const casesWithNonObjectAttributes = {
+      randomSeed: 2026,
+      cases: [
+        {
+          caseId: 'c0',
+          category: 'normal',
+          inputShapes: { x: [1024], y: [1024] },
+          attributes: 'invalid',
+        },
+      ],
+    };
+    await expect(
+      mesh.invokeTool('spec', 'op_spec_freeze', {
+        contract: makeContract(projectId),
+        goldenScriptContent,
+        testCasesContent: casesWithNonObjectAttributes,
+      }),
+    ).rejects.toThrow(/testCases\[0\]\.attributes must be an object of scalar attributes/);
+
+    const accepted = (await mesh.invokeTool('spec', 'op_spec_freeze', {
+      contract: {
+        ...makeContract(projectId),
+        attributes: {
+          eps: 1e-6,
+          axes: [-1],
+          causal: false,
+          mode: 'exact',
+          optional: null,
+          strides: [1, 1],
+        },
+      },
+      goldenScriptContent,
+      testCasesContent: {
+        randomSeed: 2026,
+        cases: [
+          {
+            caseId: 'c0',
+            category: 'normal',
+            inputShapes: { x: [1024], y: [1024] },
+            attributes: { axes: [1, 2], flag: true, eps: 1e-5 },
+          },
+          {
+            caseId: 'c1',
+            category: 'tail',
+            inputShapes: { x: [33], y: [33] },
+          },
+        ],
+      },
+    })) as Record<string, unknown>;
+    expect(accepted).toMatchObject({ ok: true, version: 1, caseCount: 2 });
+  });
+
+  it('auto-derives ascend_profile baselineLatencyUs from the earliest measured candidate and honors explicit overrides', async () => {
+    const toolchain = new BaselineSpyToolchain();
+    const fixture = await createFixture({ projectId: 'ops-profile-baseline', toolchain });
+    const { mesh, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    await mesh.invokeTool('executor', 'op_init_workspace', {});
+    await mesh.invokeTool('executor', 'ascend_build', {});
+
+    const verifyFirst = (await mesh.invokeTool('executor', 'ascend_verify', {
+      candidateId: 'cand-first',
+    })) as Record<string, unknown>;
+    expect(verifyFirst).toMatchObject({ ok: true, verifyOk: true });
+    const profileFirst = (await mesh.invokeTool('executor', 'ascend_profile', {
+      candidateId: 'cand-first',
+    })) as Record<string, unknown>;
+    expect(profileFirst.ok).toBe(true);
+    expect(toolchain.observedBaselines[0]).toBeUndefined();
+    const firstMedian = profileFirst.medianLatencyUs as number;
+    expect(firstMedian).toBeGreaterThan(0);
+
+    const verifySecond = (await mesh.invokeTool('executor', 'ascend_verify', {
+      candidateId: 'cand-second',
+    })) as Record<string, unknown>;
+    expect(verifySecond).toMatchObject({ ok: true, verifyOk: true });
+    const profileSecond = (await mesh.invokeTool('executor', 'ascend_profile', {
+      candidateId: 'cand-second',
+    })) as Record<string, unknown>;
+    expect(profileSecond.ok).toBe(true);
+    expect(toolchain.observedBaselines[1]).toBe(firstMedian);
+    expect(profileSecond.speedupVsBase).toBeCloseTo(2, 5);
+    expect(profileSecond.speedupVsBase).not.toBe(1);
+
+    const explicit = (await mesh.invokeTool('executor', 'ascend_profile', {
+      candidateId: 'cand-second',
+      baselineLatencyUs: 4321,
+    })) as Record<string, unknown>;
+    expect(explicit.ok).toBe(true);
+    expect(toolchain.observedBaselines[2]).toBe(4321);
+    const secondMedian = explicit.medianLatencyUs as number;
+    expect(explicit.speedupVsBase).toBeCloseTo(4321 / secondMedian, 5);
+    expect(explicit.speedupVsBase).not.toBe(1);
+  });
+
+  it('excludes managed harness files and directories from delivery/source while preserving operator source', async () => {
+    const fixture = await createFixture({ projectId: 'ops-delivery-filter' });
+    const { mesh, store, layout, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    await mesh.invokeTool('executor', 'op_init_workspace', {});
+    const worktree = store.getMember('executor')!.worktreePath;
+    const managedFiles = [
+      'CLAUDE.md',
+      'AGENTS.md',
+      'Gemini.md',
+      '.claude/settings.json',
+      '.agents/notes.txt',
+      '.qoder/rules.md',
+      '.codex/config.toml',
+      'nested/.claude/nested.json',
+      'nested/CLAUDE.md',
+    ];
+    for (const rel of managedFiles) {
+      const abs = path.join(worktree, ...rel.split('/'));
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, 'managed harness file\n', 'utf8');
+    }
+    await fs.mkdir(path.join(worktree, 'nested'), { recursive: true });
+    await fs.writeFile(path.join(worktree, 'nested', 'keep.txt'), 'keep me\n', 'utf8');
+
+    await mesh.invokeTool('executor', 'ascend_build', {});
+    const verify = (await mesh.invokeTool('executor', 'ascend_verify', {})) as Record<string, unknown>;
+    expect(verify).toMatchObject({ ok: true, verifyOk: true });
+    const profile = (await mesh.invokeTool('executor', 'ascend_profile', {})) as Record<string, unknown>;
+    expect(profile.ok).toBe(true);
+    const delivered = (await mesh.invokeTool('verifier', 'op_deliver', {})) as Record<string, unknown>;
+    expect(delivered).toMatchObject({ ok: true, delivered: true });
+
+    await expect(
+      fs.stat(path.join(layout.deliveryDir, 'source', 'op_kernel', 'vector_add.cpp')),
+    ).resolves.toBeTruthy();
+    await expect(
+      fs.stat(path.join(layout.deliveryDir, 'source', 'nested', 'keep.txt')),
+    ).resolves.toBeTruthy();
+    for (const rel of managedFiles) {
+      await expect(
+        fs.stat(path.join(layout.deliveryDir, 'source', ...rel.split('/'))),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+  });
+
+  it('keeps post-delivery quiet until a user message or a new spec freeze clears it', async () => {
+    const fixture = await createFixture({ projectId: 'ops-delivery-quiet' });
+    const { mesh, store, harness, events, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    await initBuildVerifyProfileDeliver(fixture, projectId, 'cand-executor-v1');
+    expect(mesh.router.isPostDeliveryQuiet()).toBe(true);
+    store.updateRouterLimits({ maxAutoHops: 1, maxConcurrentAgents: 4 });
+
+    mesh.postMessage({
+      fromAgentId: 'verifier',
+      channel: 'board',
+      body: '@executor 感谢配合，确认收尾',
+    });
+    await mesh.waitForIdle(15_000);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(harness.callsByAgent.get('executor')).toBeUndefined();
+    expect(events.some((event) => event.kind === 'router.hop_limit_reached')).toBe(false);
+    expect(
+      store
+        .listMessages({ channel: 'board', limit: 100 })
+        .some((message) => message.body.includes('感谢配合，确认收尾')),
+    ).toBe(true);
+
+    mesh.postMessage({
+      fromAgentId: 'user',
+      channel: 'board',
+      body: '@executor 新指令：请检查下一轮需求',
+    });
+    await mesh.waitForIdle(15_000);
+    expect(mesh.router.isPostDeliveryQuiet()).toBe(false);
+    expect(harness.callsByAgent.get('executor')).toHaveLength(1);
+
+    mesh.router.markDelivered();
+    expect(mesh.router.isPostDeliveryQuiet()).toBe(true);
+    await freezeSpec(mesh, projectId, {
+      mathSpec: 'z[i] = x[i] + y[i]  # v2',
+      cases: makeTestCases(true),
+    });
+    expect(mesh.router.isPostDeliveryQuiet()).toBe(false);
+  });
+
+  it('injects anti-chatter and precise @ rules into the static brief and strategy playbooks', async () => {
+    const fixture = await createFixture({ projectId: 'ops-brief-rules' });
+    const { mesh, harness } = fixture;
+    mesh.postMessage({
+      fromAgentId: 'user',
+      channel: 'board',
+      body: '@executor 请确认协作规范',
+    });
+    await mesh.waitForIdle(15_000);
+    const brief = harness.callsByAgent.get('executor')?.[0]?.staticBriefMarkdown ?? '';
+    expect(brief).toContain('禁止纯确认/礼貌互回');
+    expect(brief).toContain('精准 `@` 唤醒');
+    expect(brief).toContain('交付即静默');
+    expect(brief).toContain('禁止用 `@all`');
+    expect(brief).toContain('无需继续协作，不要空转等待');
+
+    const coordinatorPlaybook = buildStrategyPlaybook({
+      templateId: 'standard-operator',
+      kernelLanguage: 'ascendc',
+      agentId: 'coordinator',
+    });
+    expect(coordinatorPlaybook).toContain('按流水线精准 `@` 下一步责任人');
+    expect(coordinatorPlaybook).toContain('不要开局 `@all` 收集“收到待命”');
+    expect(coordinatorPlaybook).toContain('也不要在交付后再次 `@` 成员');
+    const specPlaybook = buildStrategyPlaybook({
+      templateId: 'standard-operator',
+      kernelLanguage: 'ascendc',
+      agentId: 'spec',
+    });
+    expect(specPlaybook).toContain('禁止传 `{type, default, description}` 描述对象');
   });
 });

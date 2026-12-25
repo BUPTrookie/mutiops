@@ -1430,6 +1430,15 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
       kernelLanguage: 'ascendc',
       caseCount: 2,
     });
+    const checkpointAfterFreeze = await server.workspaceManager.loadCheckpoint('mesh-ops');
+    expect(checkpointAfterFreeze.state).toBe('S2_SPEC_FROZEN');
+    expect(checkpointAfterFreeze.frozenManifestSha256).toBeTruthy();
+    const listAfterFreeze = await client.call<{
+      tasks: Array<{ taskId: string; state: string }>;
+    }>(RPC_METHODS.TASK_LIST);
+    expect(listAfterFreeze.tasks.find((task) => task.taskId === 'mesh-ops')?.state).toBe(
+      'S2_SPEC_FROZEN',
+    );
 
     const afterFreeze = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
       projectId: 'mesh-ops',
@@ -1495,6 +1504,14 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
       candidateId: 'cand-executor-v1',
       specVersion: 1,
     });
+    const checkpointAfterVerify = await server.workspaceManager.loadCheckpoint('mesh-ops');
+    expect(checkpointAfterVerify.state).toBe('S3_SELF_ITERATING');
+    const listAfterVerify = await client.call<{
+      tasks: Array<{ taskId: string; state: string }>;
+    }>(RPC_METHODS.TASK_LIST);
+    expect(listAfterVerify.tasks.find((task) => task.taskId === 'mesh-ops')?.state).toBe(
+      'S3_SELF_ITERATING',
+    );
 
     const profile = await callTeamApi(address, 'mesh-ops', {
       token: coderToken,
@@ -1505,6 +1522,28 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
     expect(
       typeof (profile.json.result as { medianLatencyUs: unknown }).medianLatencyUs,
     ).toBe('number');
+    const checkpointAfterProfile = await server.workspaceManager.loadCheckpoint('mesh-ops');
+    expect(checkpointAfterProfile.state).toBe('S3_SELF_ITERATING');
+    expect(checkpointAfterProfile.bestCandidate).toMatchObject({
+      candidateId: 'cand-executor-v1',
+      candidateRef: 'cand-executor-v1',
+      metrics: {
+        accuracyPassed: true,
+        sanitizerZeroError: true,
+      },
+    });
+    expect(checkpointAfterProfile.bestCandidate?.metrics.medianLatencyUs).toBeGreaterThan(0);
+    const listAfterProfile = await client.call<{
+      tasks: Array<{
+        taskId: string;
+        state: string;
+        bestCandidate?: { candidateId: string; metrics: { medianLatencyUs?: number } };
+      }>;
+    }>(RPC_METHODS.TASK_LIST);
+    const profileSummary = listAfterProfile.tasks.find((task) => task.taskId === 'mesh-ops');
+    expect(profileSummary?.state).toBe('S3_SELF_ITERATING');
+    expect(profileSummary?.bestCandidate?.candidateId).toBe('cand-executor-v1');
+    expect(profileSummary?.bestCandidate?.metrics.medianLatencyUs).toBeGreaterThan(0);
 
     const afterProfile = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
       projectId: 'mesh-ops',
@@ -1541,6 +1580,30 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
     await expect(
       fs.stat(path.join(layout.deliveryDir, 'verification_report.json')),
     ).resolves.toBeTruthy();
+    const checkpointAfterDeliver = await server.workspaceManager.loadCheckpoint('mesh-ops');
+    expect(checkpointAfterDeliver.state).toBe('S7_DELIVERED');
+    expect(checkpointAfterDeliver.frozenManifestSha256).toBeTruthy();
+    expect(checkpointAfterDeliver.bestCandidate).toMatchObject({
+      candidateId: 'cand-executor-v1',
+      branchId: expect.any(String),
+      candidateRef: 'cand-executor-v1',
+      metrics: {
+        accuracyPassed: true,
+        sanitizerZeroError: true,
+      },
+    });
+    expect(checkpointAfterDeliver.bestCandidate?.metrics.medianLatencyUs).toBeGreaterThan(0);
+    const listAfterDeliver = await client.call<{
+      tasks: Array<{
+        taskId: string;
+        state: string;
+        bestCandidate?: { candidateId: string; metrics: { medianLatencyUs?: number } };
+      }>;
+    }>(RPC_METHODS.TASK_LIST);
+    const deliveredSummary = listAfterDeliver.tasks.find((task) => task.taskId === 'mesh-ops');
+    expect(deliveredSummary?.state).toBe('S7_DELIVERED');
+    expect(deliveredSummary?.bestCandidate?.candidateId).toBe('cand-executor-v1');
+    expect(deliveredSummary?.bestCandidate?.metrics.medianLatencyUs).toBeGreaterThan(0);
 
     await waitFor(() =>
       meshEvents(client, 'mesh-ops').some(
@@ -2092,5 +2155,77 @@ describe('mesh daemon: task summary workspaceDir projection', () => {
     }>(RPC_METHODS.TASK_GET, { taskId: 'mesh-ws-summary' });
     expect(detail.taskId).toBe('mesh-ws-summary');
     expect(detail.meta.config.workspaceDir).toBe(listedWorkspaceDir);
+  });
+});
+
+describe('mesh daemon: task summary lifecycle self-heal', () => {
+  it('projects a legacy S1 task with a delivery verification report as S7_DELIVERED', async () => {
+    const fixture = await setupDaemon();
+    const { client, server } = fixture;
+    await createTask(client, 'mesh-legacy-delivered');
+    await createTask(client, 'mesh-legacy-pending');
+
+    const legacyLayout = server.workspaceManager.getLayout('mesh-legacy-delivered');
+    await server.workspaceManager.saveCheckpoint('mesh-legacy-delivered', {
+      schemaVersion: '1.0',
+      taskId: 'mesh-legacy-delivered',
+      lastSeq: 0,
+      stageRevision: 0,
+      state: 'S1_SPEC_DESIGNING',
+      budgetUsage: { evalsUsed: 0, wallClockElapsedMs: 0, branchesCreated: 0 },
+      evalLedgerBaseUsed: 0,
+      reworkAttempt: 0,
+      updatedAt: new Date().toISOString(),
+    });
+    await fs.mkdir(legacyLayout.deliveryDir, { recursive: true });
+    await fs.writeFile(
+      path.join(legacyLayout.deliveryDir, 'verification_report.json'),
+      JSON.stringify({
+        schemaVersion: '1.0',
+        kind: 'mesh_delivery',
+        taskId: 'mesh-legacy-delivered',
+        candidateId: 'cand-legacy-1',
+        candidate: {
+          candidateId: 'cand-legacy-1',
+          branchId: 'mesh/mesh-legacy-delivered/executor',
+          medianLatencyUs: 123.4,
+          speedupVsBase: 2.5,
+        },
+      }),
+      'utf8',
+    );
+
+    const listed = await client.call<{
+      tasks: Array<{
+        taskId: string;
+        state: string;
+        bestCandidate?: {
+          candidateId: string;
+          branchId: string;
+          candidateRef: string;
+          metrics: { medianLatencyUs?: number; speedupVsBase?: number };
+        };
+      }>;
+    }>(RPC_METHODS.TASK_LIST);
+    const byId = new Map(listed.tasks.map((task) => [task.taskId, task]));
+    expect(byId.get('mesh-legacy-delivered')).toMatchObject({
+      state: 'S7_DELIVERED',
+      bestCandidate: {
+        candidateId: 'cand-legacy-1',
+        branchId: 'mesh/mesh-legacy-delivered/executor',
+        candidateRef: 'cand-legacy-1',
+        metrics: {
+          accuracyPassed: true,
+          sanitizerZeroError: true,
+          medianLatencyUs: 123.4,
+          speedupVsBase: 2.5,
+        },
+      },
+    });
+    expect(byId.get('mesh-legacy-pending')?.state).toBe('S1_SPEC_DESIGNING');
+    expect(byId.get('mesh-legacy-pending')?.bestCandidate).toBeUndefined();
+
+    const onDisk = await server.workspaceManager.loadCheckpoint('mesh-legacy-delivered');
+    expect(onDisk.state).toBe('S1_SPEC_DESIGNING');
   });
 });
