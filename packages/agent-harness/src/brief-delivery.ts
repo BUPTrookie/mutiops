@@ -48,16 +48,75 @@ function buildMarkerBlock(markerId: string, content: string): string {
   ].join('\n');
 }
 
-async function applyWorkspaceManagedBlock(
+interface ActiveWorkspaceBlock {
+  markerId: string;
+  brief: string;
+}
+
+interface WorkspaceFileState {
+  existedBefore: boolean;
+  originalContent: string;
+  activeBlocks: Map<string, ActiveWorkspaceBlock>;
+}
+
+const workspaceFileLocks = new Map<string, Promise<void>>();
+const workspaceFileStates = new Map<string, WorkspaceFileState>();
+
+function normalizeWorkspaceFilePath(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+async function withWorkspaceFileLock<T>(
   filePath: string,
-  markerId: string,
-  staticBriefMarkdown: string,
-): Promise<() => Promise<void>> {
-  let existedBefore = false;
-  let originalContent = '';
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = normalizeWorkspaceFilePath(filePath);
+  const previous = workspaceFileLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => current);
+  workspaceFileLocks.set(key, chained);
+  await previous;
   try {
-    originalContent = await fs.readFile(filePath, 'utf8');
-    existedBefore = true;
+    return await fn();
+  } finally {
+    release();
+    if (workspaceFileLocks.get(key) === chained) {
+      workspaceFileLocks.delete(key);
+    }
+  }
+}
+
+function buildBlockPattern(markerId: string): RegExp {
+  const startMarker = `<!-- MULTIOPS:BRIEF:START:${markerId} -->`;
+  const endMarker = `<!-- MULTIOPS:BRIEF:END:${markerId} -->`;
+  return new RegExp(
+    `\\n?${escapeRegExp(startMarker)}[\\s\\S]*?${escapeRegExp(endMarker)}\\n?`,
+    'g',
+  );
+}
+
+async function writeWorkspaceManagedBlock(
+  filePath: string,
+  state: WorkspaceFileState,
+): Promise<void> {
+  const blocks = Array.from(state.activeBlocks.values());
+  const latest = blocks[blocks.length - 1];
+  if (!latest) {
+    return;
+  }
+  const { markerId, brief } = latest;
+  const block = buildMarkerBlock(markerId, brief);
+  const startMarker = `<!-- MULTIOPS:BRIEF:START:${markerId} -->`;
+  const endMarker = `<!-- MULTIOPS:BRIEF:END:${markerId} -->`;
+  const blockPattern = buildBlockPattern(markerId);
+
+  let currentContent = '';
+  try {
+    currentContent = await fs.readFile(filePath, 'utf8');
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code !== 'ENOENT') {
@@ -65,34 +124,57 @@ async function applyWorkspaceManagedBlock(
     }
   }
 
-  const block = buildMarkerBlock(markerId, staticBriefMarkdown);
-  const startMarker = `<!-- MULTIOPS:BRIEF:START:${markerId} -->`;
-  const endMarker = `<!-- MULTIOPS:BRIEF:END:${markerId} -->`;
-  const blockPattern = new RegExp(
-    `\\n?${escapeRegExp(startMarker)}[\\s\\S]*?${escapeRegExp(endMarker)}\\n?`,
-    'g',
-  );
-
   let nextContent: string;
-  if (originalContent.includes(startMarker) && originalContent.includes(endMarker)) {
-    nextContent = originalContent.replace(blockPattern, (matched) => {
+  if (currentContent.includes(startMarker) && currentContent.includes(endMarker)) {
+    nextContent = currentContent.replace(blockPattern, (matched) => {
       const leadingNewline = matched.startsWith('\n') ? '\n' : '';
       const trailingNewline = matched.endsWith('\n') ? '\n' : '';
       return `${leadingNewline}${block}${trailingNewline}`;
     });
-  } else if (originalContent.trim().length > 0) {
-    const separator = originalContent.endsWith('\n\n')
+  } else if (currentContent.trim().length > 0) {
+    const separator = currentContent.endsWith('\n\n')
       ? ''
-      : originalContent.endsWith('\n')
+      : currentContent.endsWith('\n')
         ? '\n'
         : '\n\n';
-    nextContent = `${originalContent}${separator}${block}\n`;
+    nextContent = `${currentContent}${separator}${block}\n`;
   } else {
     nextContent = `${block}\n`;
   }
 
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   await fs.writeFile(filePath, nextContent, 'utf8');
+}
+
+async function applyWorkspaceManagedBlock(
+  filePath: string,
+  markerId: string,
+  staticBriefMarkdown: string,
+  dispatchId: string,
+): Promise<() => Promise<void>> {
+  const key = normalizeWorkspaceFilePath(filePath);
+
+  await withWorkspaceFileLock(filePath, async () => {
+    let state = workspaceFileStates.get(key);
+    if (!state) {
+      let existedBefore = false;
+      let originalContent = '';
+      try {
+        originalContent = await fs.readFile(filePath, 'utf8');
+        existedBefore = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT') {
+          throw err;
+        }
+      }
+      state = { existedBefore, originalContent, activeBlocks: new Map() };
+      workspaceFileStates.set(key, state);
+    }
+    state.activeBlocks.delete(dispatchId);
+    state.activeBlocks.set(dispatchId, { markerId, brief: staticBriefMarkdown });
+    await writeWorkspaceManagedBlock(filePath, state);
+  });
 
   let cleaned = false;
   return async (): Promise<void> => {
@@ -100,24 +182,30 @@ async function applyWorkspaceManagedBlock(
       return;
     }
     cleaned = true;
-    try {
-      const current = await fs.readFile(filePath, 'utf8');
-      const stripped = current.replace(blockPattern, '\n').replace(/\n{3,}/g, '\n\n').trim();
-      if (!existedBefore && stripped.length === 0) {
-        await fs.rm(filePath, { force: true });
+    await withWorkspaceFileLock(filePath, async () => {
+      const state = workspaceFileStates.get(key);
+      if (!state) {
         return;
       }
-      if (stripped.length === 0 && originalContent.trim().length === 0) {
-        await fs.writeFile(filePath, originalContent, 'utf8');
+      state.activeBlocks.delete(dispatchId);
+      if (state.activeBlocks.size > 0) {
+        await writeWorkspaceManagedBlock(filePath, state);
         return;
       }
-      const restored = stripped.length > 0 ? `${stripped}\n` : '';
-      await fs.writeFile(filePath, restored, 'utf8');
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw err;
+      workspaceFileStates.delete(key);
+      try {
+        if (!state.existedBefore) {
+          await fs.rm(filePath, { force: true });
+          return;
+        }
+        await fs.mkdir(path.dirname(filePath), { recursive: true });
+        await fs.writeFile(filePath, state.originalContent, 'utf8');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw err;
+        }
       }
-    }
+    });
   };
 }
 
@@ -152,7 +240,12 @@ export async function prepareBriefDelivery(
       const filename = options.config?.filename ?? 'AGENTS.md';
       const markerId = options.config?.markerId ?? DEFAULT_MARKER_ID;
       const targetPath = path.resolve(options.workingDirectory, filename);
-      const cleanup = await applyWorkspaceManagedBlock(targetPath, markerId, brief);
+      const cleanup = await applyWorkspaceManagedBlock(
+        targetPath,
+        markerId,
+        brief,
+        options.dispatchId,
+      );
       return {
         mode: 'workspace-file',
         cliArgs: [],
@@ -194,7 +287,12 @@ export async function prepareBriefDelivery(
     const filename = options.config?.filename ?? 'AGENTS.md';
     const markerId = options.config?.markerId ?? DEFAULT_MARKER_ID;
     const targetPath = path.resolve(options.workingDirectory, filename);
-    const cleanup = await applyWorkspaceManagedBlock(targetPath, markerId, brief);
+    const cleanup = await applyWorkspaceManagedBlock(
+      targetPath,
+      markerId,
+      brief,
+      options.dispatchId,
+    );
     return {
       mode: 'workspace-file',
       cliArgs: [],

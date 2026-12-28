@@ -312,6 +312,142 @@ describe('brief delivery & fail-closed MCP injection', () => {
     expect(acpBrief.acpMeta?.systemPrompt).toBe('ACP_SYS');
   });
 
+  it('delivers claude-code briefs via temp-file-flag without polluting the working directory', async () => {
+    const profile = getBuiltinPreset('claude-code')!;
+    expect(profile.briefDelivery).toEqual({
+      mode: 'temp-file-flag',
+      flag: '--append-system-prompt-file',
+    });
+
+    const workDir = await makeTempDir('multiops-claude-brief-work-');
+    const tempDir = await makeTempDir('multiops-claude-brief-temp-');
+    const multilineBrief = '## 身份锚定\n- 你是 @executor\n\n第一行约束\n第二行约束\n';
+
+    const [first, second] = await Promise.all([
+      prepareBriefDelivery({
+        config: profile.briefDelivery,
+        staticBriefMarkdown: `${multilineBrief}dispatch-A`,
+        perTurnPrompt: 'Turn A',
+        workingDirectory: workDir,
+        dispatchId: 'dispatch-A',
+        platform: 'win32',
+        avoidInlineNewlines: true,
+        tempDir,
+      }),
+      prepareBriefDelivery({
+        config: profile.briefDelivery,
+        staticBriefMarkdown: `${multilineBrief}dispatch-B`,
+        perTurnPrompt: 'Turn B',
+        workingDirectory: workDir,
+        dispatchId: 'dispatch-B',
+        platform: 'win32',
+        avoidInlineNewlines: true,
+        tempDir,
+      }),
+    ]);
+
+    expect(first.mode).toBe('temp-file-flag');
+    expect(second.mode).toBe('temp-file-flag');
+    expect(first.cliArgs[0]).toBe('--append-system-prompt-file');
+    expect(second.cliArgs[0]).toBe('--append-system-prompt-file');
+    expect(first.writtenFilePath).toBeDefined();
+    expect(second.writtenFilePath).toBeDefined();
+    expect(first.writtenFilePath).not.toBe(second.writtenFilePath);
+    expect(await fs.readFile(first.writtenFilePath!, 'utf8')).toContain('dispatch-A');
+    expect(await fs.readFile(second.writtenFilePath!, 'utf8')).toContain('dispatch-B');
+    await expect(fs.stat(path.join(workDir, 'CLAUDE.md'))).rejects.toThrow();
+
+    await first.cleanup();
+    await second.cleanup();
+    await expect(fs.stat(first.writtenFilePath!)).rejects.toThrow();
+    await expect(fs.stat(second.writtenFilePath!)).rejects.toThrow();
+  });
+
+  it('keeps workspace-file managed blocks intact under concurrent dispatches and restores on cleanup', async () => {
+    const workDir = await makeTempDir('multiops-brief-concurrent-');
+    const countMarkers = (content: string, kind: 'START' | 'END'): number =>
+      content.split(`<!-- MULTIOPS:BRIEF:${kind}:multiops-brief -->`).length - 1;
+    const config = {
+      mode: 'workspace-file' as const,
+      filename: 'AGENTS.md',
+      markerId: 'multiops-brief',
+    };
+
+    // Non-existent file: concurrent dispatches share one intact managed block and final cleanup removes it.
+    const agentsPath = path.join(workDir, 'AGENTS.md');
+    const [first, second] = await Promise.all([
+      prepareBriefDelivery({
+        config,
+        staticBriefMarkdown: 'Concurrent brief A',
+        perTurnPrompt: 'Turn A',
+        workingDirectory: workDir,
+        dispatchId: 'conc-a',
+      }),
+      prepareBriefDelivery({
+        config,
+        staticBriefMarkdown: 'Concurrent brief B',
+        perTurnPrompt: 'Turn B',
+        workingDirectory: workDir,
+        dispatchId: 'conc-b',
+      }),
+    ]);
+    const midContent = await fs.readFile(agentsPath, 'utf8');
+    expect(countMarkers(midContent, 'START')).toBe(1);
+    expect(countMarkers(midContent, 'END')).toBe(1);
+    expect(midContent).toMatch(/Concurrent brief [AB]/);
+
+    await first.cleanup();
+    const afterFirst = await fs.readFile(agentsPath, 'utf8');
+    expect(countMarkers(afterFirst, 'START')).toBe(1);
+    expect(countMarkers(afterFirst, 'END')).toBe(1);
+    expect(afterFirst).toContain('Concurrent brief B');
+    expect(afterFirst).not.toContain('Concurrent brief A');
+
+    await second.cleanup();
+    await expect(fs.stat(agentsPath)).rejects.toThrow();
+
+    // Pre-existing file: out-of-order cleanup restores the exact original content.
+    const claudePath = path.join(workDir, 'CLAUDE.md');
+    const original = '# User Rules\n\nKeep everything deterministic.\n';
+    await fs.writeFile(claudePath, original, 'utf8');
+    const claudeConfig = {
+      mode: 'workspace-file' as const,
+      filename: 'CLAUDE.md',
+      markerId: 'multiops-brief',
+    };
+    const [existingFirst, existingSecond] = await Promise.all([
+      prepareBriefDelivery({
+        config: claudeConfig,
+        staticBriefMarkdown: 'Existing A',
+        perTurnPrompt: 'Turn A',
+        workingDirectory: workDir,
+        dispatchId: 'exist-a',
+      }),
+      prepareBriefDelivery({
+        config: claudeConfig,
+        staticBriefMarkdown: 'Existing B',
+        perTurnPrompt: 'Turn B',
+        workingDirectory: workDir,
+        dispatchId: 'exist-b',
+      }),
+    ]);
+    const duringExisting = await fs.readFile(claudePath, 'utf8');
+    expect(duringExisting).toContain('# User Rules');
+    expect(countMarkers(duringExisting, 'START')).toBe(1);
+    expect(countMarkers(duringExisting, 'END')).toBe(1);
+
+    await existingSecond.cleanup();
+    const afterSecond = await fs.readFile(claudePath, 'utf8');
+    expect(afterSecond).toContain('# User Rules');
+    expect(afterSecond).toContain('Existing A');
+    expect(afterSecond).not.toContain('Existing B');
+    expect(countMarkers(afterSecond, 'START')).toBe(1);
+    expect(countMarkers(afterSecond, 'END')).toBe(1);
+
+    await existingFirst.cleanup();
+    expect(await fs.readFile(claudePath, 'utf8')).toBe(original);
+  });
+
   it('enforces fail-closed MCP injection and keeps CODEX_HOME un-isolated via -c', async () => {
     const tempDir = await makeTempDir('multiops-mcp-');
     const endpoint = createMockEndpoint();

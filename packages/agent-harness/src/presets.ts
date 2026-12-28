@@ -26,10 +26,8 @@ const RAW_BUILTIN_PRESETS: readonly RuntimeProfile[] = [
     modelFlag: '--model',
     reasoningEffortFlag: '--effort',
     briefDelivery: {
-      mode: 'inline-flag',
-      flag: '--append-system-prompt',
-      filename: 'CLAUDE.md',
-      markerId: 'multiops-brief',
+      mode: 'temp-file-flag',
+      flag: '--append-system-prompt-file',
     },
     mcpInjection: {
       mode: 'cli-json-file',

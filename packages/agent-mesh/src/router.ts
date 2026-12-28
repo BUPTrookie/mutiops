@@ -184,8 +184,16 @@ export function buildMeshPerTurnPrompt(
   roster: readonly ProjectMember[],
   messages: readonly MeshMessage[],
   store?: MeshStore,
+  currentMember?: Pick<ProjectMember, 'agentId' | 'displayName' | 'roleSummary'>,
 ): string {
   const lines: string[] = [];
+  if (currentMember) {
+    lines.push('## 当前会话身份');
+    lines.push(
+      `- 你是 @${currentMember.agentId}（${currentMember.displayName}，${currentMember.roleSummary || '项目成员'}）；请严格以 @${currentMember.agentId} 身份处理分配给你的任务，不要代入花名册中其他成员的角色。`,
+    );
+    lines.push('');
+  }
   if (store) {
     lines.push(...buildMeshLiveStatusSection(store));
     lines.push('');
@@ -566,7 +574,7 @@ export class ReactiveAgentRouter {
             this.briefBuilder ? this.briefBuilder(member) : this.briefSection,
             this.cliPath,
           ),
-          perTurnPrompt: buildMeshPerTurnPrompt(roster, unread, this.store),
+          perTurnPrompt: buildMeshPerTurnPrompt(roster, unread, this.store, member),
           mcpEndpoints: endpoint ? [endpoint] : [],
           envOverrides: env,
           abortSignal: run.abortController.signal,

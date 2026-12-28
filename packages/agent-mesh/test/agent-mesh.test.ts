@@ -14,6 +14,7 @@ import { MeshStore, TaskWorkspaceManager, type TaskWorkspaceLayout } from '@mult
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   ProjectAgentMesh,
+  buildMeshPerTurnPrompt,
   createDefaultMeshMembers,
   listTeamToolDescriptors,
 } from '../src/index.js';
@@ -994,5 +995,47 @@ describe('agent mesh: pause, restart and resume', () => {
           event.providerSessionId === 'sess-executor-resumed',
       ),
     ).toBe(true);
+  });
+});
+
+describe('agent mesh: per-turn identity anchoring', () => {
+  it('anchors the current member identity at the top of per-turn prompts while staying backward compatible', async () => {
+    const { mesh, store, harness } = await createFixture({
+      projectId: 'identity-anchor',
+      withRelay: false,
+    });
+    const roster = store.listMembers();
+    const executor = store.getMember('executor');
+    expect(executor).toBeDefined();
+
+    const anchored = buildMeshPerTurnPrompt(roster, [], store, executor!);
+    expect(anchored.startsWith('## 当前会话身份\n')).toBe(true);
+    expect(anchored).toContain('你是 @executor');
+    expect(anchored).toContain(executor!.displayName);
+    expect(anchored).toContain(executor!.roleSummary || '项目成员');
+    expect(anchored.indexOf('## 当前会话身份')).toBeLessThan(
+      anchored.indexOf('## 当前项目实时状态'),
+    );
+    expect(anchored.indexOf('## 当前会话身份')).toBeLessThan(
+      anchored.indexOf('## 最新成员花名册'),
+    );
+
+    const legacy = buildMeshPerTurnPrompt(roster, [], store);
+    expect(legacy.startsWith('## 当前项目实时状态')).toBe(true);
+    expect(legacy).not.toContain('## 当前会话身份');
+    expect(
+      buildMeshPerTurnPrompt(roster, [], undefined, executor!).startsWith('## 当前会话身份'),
+    ).toBe(true);
+
+    mesh.postMessage({
+      fromAgentId: 'user',
+      channel: 'direct',
+      to: ['executor'],
+      body: '请开始实现当前任务',
+    });
+    await mesh.waitForIdle(15_000);
+    const executorEnvelope = harness.callsByAgent.get('executor')?.[0];
+    expect(executorEnvelope?.perTurnPrompt.startsWith('## 当前会话身份\n')).toBe(true);
+    expect(executorEnvelope?.perTurnPrompt).toContain('你是 @executor');
   });
 });
