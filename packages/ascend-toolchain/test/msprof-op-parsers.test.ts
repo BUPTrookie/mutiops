@@ -252,7 +252,7 @@ describe('parseSimulatorOutputs', () => {
       instrExeCsv: buildInstrCsv(),
       codeExeCsv: buildCodeCsv(),
       traceJson: buildTrace(),
-      stdout: 'core0.0 duration_time(us) 12.5 running_time(us) 9.25\nTotal tick: 20000',
+      stdout: 'core0.0 duration_time(us) 200 running_time(us) 180\nTotal tick: 320000',
       socVersion: 'Ascend950DT_9582',
       coreId: 0,
       caseId: 'c0',
@@ -267,28 +267,28 @@ describe('parseSimulatorOutputs', () => {
     expect(result.caseId).toBe('c0');
     expect(result.simulatedShapeSummary).toBe('x[6,4096], weight[4096], y[6,4096]');
     expect(result.outerDimReduced).toBe(true);
-    expect(result.durationUs).toBe(12.5);
-    expect(result.runningUs).toBe(9.25);
-    expect(result.totalCycles).toBe(20000);
+    expect(result.durationUs).toBe(200);
+    expect(result.runningUs).toBe(180);
+    expect(result.totalCycles).toBe(320000);
 
     expect(result.pipes).toEqual([
-      { pipe: 'VECTOR', activeCycles: 120, activeRatio: 0.6, instrCount: 3 },
-      { pipe: 'MTE2', activeCycles: 60, activeRatio: 0.3, instrCount: 1 },
+      { pipe: 'VECTOR', activeCycles: 192000, activeRatio: 0.6, instrCount: 3 },
+      { pipe: 'MTE2', activeCycles: 96000, activeRatio: 0.3, instrCount: 1 },
     ]);
     expect(result.overlap).toEqual({
-      totalWallCycles: 200,
-      unionActiveCycles: 140,
-      sumPipeActiveCycles: 180,
+      totalWallCycles: 320000,
+      unionActiveCycles: 224000,
+      sumPipeActiveCycles: 288000,
       concurrencyRatio: 1.286,
-      bubbleCycles: 60,
+      bubbleCycles: 96000,
       bubbleRatio: 0.3,
-      theoreticalNoBubbleCycles: 140,
+      theoreticalNoBubbleCycles: 224000,
       potentialSpeedupRatio: 1.429,
     });
     expect(result.segments).toEqual({
-      prologueCycles: 40,
-      steadyStateCycles: 120,
-      epilogueCycles: 40,
+      prologueCycles: 64000,
+      steadyStateCycles: 192000,
+      epilogueCycles: 64000,
       steadyStateOverlapRatio: 1.333,
       steadyStateBubbleRatio: 0.5,
       steadyStatePipeShares: { VECTOR: 0.3333, MTE2: 0.3333 },
@@ -302,7 +302,7 @@ describe('parseSimulatorOutputs', () => {
       cycles: 250,
       cycleSharePct: 51.02,
       runningUs: 1.25,
-      detail: 'wait 0x* on flag',
+      detail: 'wait on flag',
     });
     expect(result.topInstructions?.[1]).toMatchObject({
       instr: 'VMUL',
@@ -311,7 +311,7 @@ describe('parseSimulatorOutputs', () => {
       cycles: 150,
       cycleSharePct: 30.61,
       runningUs: 0.3,
-      detail: 'vector 0x*',
+      detail: 'vector',
     });
 
     expect(result.debugSymbolsAvailable).toBe(true);
@@ -324,7 +324,7 @@ describe('parseSimulatorOutputs', () => {
     const timeline = result.asciiTimeline ?? '';
     const lines = timeline.split('\n');
     expect(lines[0]).toBe(
-      'Steady-State Pipe Timeline (40.0..160.0 ns | █>=65% ▓>=25% ░>0% ·=idle)',
+      'Steady-State Pipe Timeline (40.0..160.0 us | █>=65% ▓>=25% ░>0% ·=idle)',
     );
     expect(lines).toHaveLength(3);
     const parsedRows = lines.slice(1).map((line) => {
@@ -353,7 +353,7 @@ describe('parseSimulatorOutputs', () => {
     });
     expect(result.ok).toBe(true);
     expect(result.coreId).toBe(0);
-    expect(result.debugSymbolsAvailable).toBe(true);
+    expect(result.debugSymbolsAvailable).toBe(false);
     expect(result.pipes).toEqual([
       { pipe: 'SCALAR', activeCycles: 100, activeRatio: 1, instrCount: 2 },
     ]);
@@ -366,6 +366,70 @@ describe('parseSimulatorOutputs', () => {
     expect(result.topInstructions).toBeUndefined();
     expect(result.topSourceLines).toBeUndefined();
     expect(result.asciiTimeline).toContain('SCALAR');
+  });
+
+  it('merges register-only instruction variants into one semantic topInstructions entry', () => {
+    const instrCsv = [
+      'instr,pipe,call_count,cycles,running_time_us,detail',
+      'ST_XD_XN_IMM,VECTOR,2,100,0.2,PIPE:V XD:1 XN:2 XM:3 IMM:0x10 id:1',
+      'ST_XD_XN_IMM,VECTOR,3,150,0.3,PIPE:V XD:4 XN:5 XI:6 IMM:0x20 id:2',
+      'ST_XD_XN_IMM,VECTOR,1,50,0.1,PIPE:V XD:7 XN:8 XJ:9 0xabcd',
+      'ST_XD_XN_IMM,MTE2,1,40,0.05,PIPE:MTE2 XD:1 XN:2',
+    ].join('\n');
+    const result = parseSimulatorOutputs({ instrExeCsv: instrCsv });
+    expect(result.topInstructions).toHaveLength(2);
+    expect(result.topInstructions?.[0]).toMatchObject({
+      instr: 'ST_XD_XN_IMM',
+      pipe: 'VECTOR',
+      callCount: 6,
+      cycles: 300,
+      runningUs: 0.6,
+      detail: 'PIPE:V',
+    });
+    expect(result.topInstructions?.[0]?.cycleSharePct).toBeCloseTo(88.24, 2);
+    expect(result.topInstructions?.[0]?.detail).not.toContain('XD:');
+    expect(result.topInstructions?.[0]?.detail).not.toContain('IMM:');
+    expect(result.topInstructions?.[1]).toMatchObject({
+      instr: 'ST_XD_XN_IMM',
+      pipe: 'MTE2',
+      callCount: 1,
+      cycles: 40,
+      detail: 'PIPE:MTE2',
+    });
+  });
+
+  it('parses composite code_exe.csv locations and running time, and rejects empty source line data', () => {
+    const stdout = 'core0.0 duration_time(us) 12.5 running_time(us) 9.25\nTotal tick: 20000';
+    const composite = parseSimulatorOutputs({
+      stdout,
+      codeExeCsv: [
+        'code,running_time(us),call_count',
+        '/sandbox/sim-work/op_kernel/rmsnorm_kernel.cpp:142,1.5,3',
+        'rmsnorm_kernel.cpp:142,0.5,1',
+        'op_kernel/tile.cpp:7,0.25,1',
+      ].join('\n'),
+    });
+    expect(composite.debugSymbolsAvailable).toBe(true);
+    expect(composite.topSourceLines).toEqual([
+      { file: 'rmsnorm_kernel.cpp', line: 142, cycles: 3200, cycleSharePct: 88.89 },
+      { file: 'tile.cpp', line: 7, cycles: 400, cycleSharePct: 11.11 },
+    ]);
+
+    const sourceColumn = parseSimulatorOutputs({
+      stdout,
+      codeExeCsv: 'source,cycles\nrmsnorm_kernel.cpp:142,800\n',
+    });
+    expect(sourceColumn.topSourceLines).toEqual([
+      { file: 'rmsnorm_kernel.cpp', line: 142, cycles: 800, cycleSharePct: 100 },
+    ]);
+
+    const noLines = parseSimulatorOutputs({
+      stdout,
+      codeExeCsv: 'file,line,cycles\nrmsnorm_kernel.cpp,NA,100\n',
+      debugSymbolsAvailable: true,
+    });
+    expect(noLines.debugSymbolsAvailable).toBe(false);
+    expect(noLines.topSourceLines).toBeUndefined();
   });
 });
 

@@ -3591,7 +3591,7 @@ ${sanCombined}`;
         if (synced) {
           const debugScript = [
             this.simulationPrelude(`${simDir}/src`),
-            `cmake -S . -B build -DSOC_VERSION=${shellQuote(socVersion)} -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS=-g -DCMAKE_ASC_FLAGS=-g`,
+            `cmake -S . -B build -DSOC_VERSION=${shellQuote(socVersion)} -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS=${shellQuote('-O2 -g')} -DCMAKE_ASC_FLAGS=${shellQuote('-O2 -g')}`,
             'cmake --build build -j',
             `test -f ${shellQuote(debugSo)} && test -x ${shellQuote(debugBench)}`,
           ].join(' && ');
@@ -3710,6 +3710,7 @@ ${sanCombined}`;
 
   private async collectMsprofOpHardwareDetails(params: {
     remoteRoot: string;
+    localWorkDir: string;
     benchRel: string;
     remoteSo: string;
     primaryCaseId: string;
@@ -3751,7 +3752,7 @@ ${sanCombined}`;
       'exit $HW_RC',
     ].join('\n');
     const result = await this.runDeviceJob(params.deviceId, script, {
-      cwd: params.remoteRoot,
+      cwd: params.localWorkDir,
       timeoutMs: params.timeoutMs,
       signal: params.signal,
       isolate: true,
@@ -3764,9 +3765,6 @@ ${sanCombined}`;
     ]
       .filter((line) => line.length > 0)
       .join('\n');
-    if (result.exitCode !== 0) {
-      return { log: rawLog, exitCode: result.exitCode };
-    }
     const block = (begin: string, end: string): string | undefined => {
       const text = extractMarkedBlock(result.stdout, begin, end);
       return text.length > 0 ? text : undefined;
@@ -3785,8 +3783,9 @@ ${sanCombined}`;
         : {}),
       minBytes: params.minBytes,
     });
+    const hasDiagnostics = Object.keys(details).some((key) => key !== 'hostEventMedianUs');
     return {
-      ...(Object.keys(details).length > 0 ? { details } : {}),
+      ...(hasDiagnostics ? { details } : {}),
       log: rawLog,
       exitCode: result.exitCode,
     };
@@ -4144,6 +4143,7 @@ ${sanCombined}`;
       try {
         const hardware = await this.collectMsprofOpHardwareDetails({
           remoteRoot,
+          localWorkDir: req.workDir,
           benchRel: layout.benchRel,
           remoteSo,
           primaryCaseId: manifest.primaryCaseId,

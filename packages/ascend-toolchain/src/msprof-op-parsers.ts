@@ -667,6 +667,7 @@ function renderAsciiGantt(
   segLo: number,
   segHi: number,
   cols = 48,
+  unitLabel = 'cycles',
 ): string {
   const span = segHi - segLo;
   if (span <= 0 || pipeIntervals.size === 0) {
@@ -692,7 +693,7 @@ function renderAsciiGantt(
   }
   const bucketWidth = span / cols;
   const lines = [
-    `Steady-State Pipe Timeline (${segLo.toFixed(1)}..${segHi.toFixed(1)} ns | █>=65% ▓>=25% ░>0% ·=idle)`,
+    `Steady-State Pipe Timeline (${segLo.toFixed(1)}..${segHi.toFixed(1)} ${unitLabel} | █>=65% ▓>=25% ░>0% ·=idle)`,
   ];
   for (const pipe of rows) {
     const clipped = mergeIntervals(clipIntervals(pipeIntervals.get(pipe) ?? [], segLo, segHi));
@@ -709,6 +710,63 @@ function renderAsciiGantt(
     lines.push(`${pipe.padEnd(10, ' ')} |${chars}|`);
   }
   return lines.join('\n');
+}
+
+const SEMANTIC_DETAIL_LABELS: Record<string, string> = {
+  pipe: 'PIPE',
+  triggerpipe: 'TRIGGERPIPE',
+  flagid: 'FLAGID',
+  src: 'Src',
+  dst: 'Dst',
+  dtype: 'dtype',
+};
+
+function normalizeInstrDetail(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  const semantic: string[] = [];
+  const semanticPattern = /\b(PIPE|TRIGGERPIPE|FLAGID|Src|Dst|dtype)\s*:\s*([^\s,;|]+)/gi;
+  for (const match of trimmed.matchAll(semanticPattern)) {
+    const rawLabel = match[1] ?? '';
+    const canonical = SEMANTIC_DETAIL_LABELS[rawLabel.toLowerCase()] ?? rawLabel;
+    const value = (match[2] ?? '')
+      .replace(/\b(?:XD|XN|XM|XI|XJ|IMM|id)\s*:\s*[^\s,;|]+/gi, '')
+      .replace(/[)\]}]+$/g, '');
+    semantic.push(value.length > 0 ? `${canonical}:${value}` : canonical);
+  }
+  if (semantic.length > 0) {
+    return semantic.join(' ').slice(0, 72);
+  }
+  return trimmed
+    .replace(/\b(?:XD|XN|XM|XI|XJ|IMM|id)\s*:\s*(?:0x[0-9a-fA-F]+|[^\s,;|]+)/gi, ' ')
+    .replace(/\b0x[0-9a-fA-F]+\b/gi, ' ')
+    .replace(/[|;,]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 72);
+}
+
+function parseCompositeLocation(value: string): { file: string; line?: number } {
+  const trimmed = value.trim();
+  const colonMatch = /^(.*?):(\d+)(?::\d+)?$/.exec(trimmed);
+  if (colonMatch !== null) {
+    const file = (colonMatch[1] ?? '').trim();
+    const line = parseFiniteNumber(colonMatch[2]);
+    if (file.length > 0 && line !== undefined) {
+      return { file, line: Math.trunc(line) };
+    }
+  }
+  const parenMatch = /^(.*)\((\d+)\)$/.exec(trimmed);
+  if (parenMatch !== null) {
+    const file = (parenMatch[1] ?? '').trim();
+    const line = parseFiniteNumber(parenMatch[2]);
+    if (file.length > 0 && line !== undefined) {
+      return { file, line: Math.trunc(line) };
+    }
+  }
+  return { file: trimmed };
 }
 
 export interface SimulatorOutputsInput {
@@ -792,8 +850,7 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
     const cycles = parseFiniteNumber(row['cycles']) ?? 0;
     const calls = Math.trunc(parseFiniteNumber(row['call_count']) ?? 0);
     const runUs = parseFiniteNumber(row['running_time_us']) ?? 0;
-    const detailRaw = row['detail'] ?? '';
-    const detailClean = detailRaw.replace(/0x[0-9a-fA-F]+/g, '0x*').slice(0, 72);
+    const detailClean = normalizeInstrDetail(row['detail'] ?? '');
     totalInstrCycles += cycles;
     const key = `${instr}\u0000${pipe}\u0000${detailClean}`;
     const entry = aggInstr.get(key) ?? {
@@ -831,10 +888,43 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
   }
   const aggCode = new Map<string, CodeAgg>();
   let totalCodeCycles = 0;
+  const codeCyclesPerUs =
+    out.durationUs !== undefined &&
+    out.durationUs > 0 &&
+    out.totalCycles !== undefined &&
+    out.totalCycles > 0
+      ? out.totalCycles / out.durationUs
+      : input.freqMhz !== undefined && input.freqMhz > 0
+        ? input.freqMhz
+        : 1800;
   for (const row of codeRows) {
-    const fileRaw = pickString(row, ['file', 'file_name', 'source_file', 'code_file']);
-    const lineNum = pickNumber(row, ['line', 'line_no', 'line_num']);
-    const cycles = pickNumber(row, ['cycles', 'cycle']);
+    let fileRaw = pickString(row, ['file', 'file_name', 'source_file', 'code_file']);
+    let lineNum = pickNumber(row, ['line', 'line_no', 'line_num']);
+    if (fileRaw === undefined || lineNum === undefined) {
+      const compositeRaw =
+        pickString(row, ['code', 'source', 'location']) ??
+        (fileRaw !== undefined && fileRaw.includes(':') ? fileRaw : undefined);
+      if (compositeRaw !== undefined) {
+        const parsed = parseCompositeLocation(compositeRaw);
+        if (fileRaw === undefined) {
+          fileRaw = parsed.file;
+        }
+        if (lineNum === undefined && parsed.line !== undefined) {
+          lineNum = parsed.line;
+        }
+      }
+    }
+    const cycleValue = pickNumber(row, ['cycles', 'cycle']);
+    const runningUs = pickNumber(row, ['running_time_us', 'running_time', 'time_us']);
+    const callCount = pickNumber(row, ['call_count', 'calls']);
+    const cycles =
+      cycleValue !== undefined && cycleValue > 0
+        ? cycleValue
+        : runningUs !== undefined && runningUs > 0
+          ? runningUs * codeCyclesPerUs
+          : callCount !== undefined && callCount > 0
+            ? callCount
+            : undefined;
     if (
       fileRaw === undefined ||
       lineNum === undefined ||
@@ -853,7 +943,7 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
     entry.cycles += cycles;
     aggCode.set(key, entry);
   }
-  out.debugSymbolsAvailable = aggCode.size > 0 ? true : (input.debugSymbolsAvailable ?? false);
+  out.debugSymbolsAvailable = aggCode.size > 0;
   if (aggCode.size > 0) {
     const denom = totalCodeCycles > 0 ? totalCodeCycles : 1;
     const sorted = [...aggCode.values()].sort((a, b) => b.cycles - a.cycles).slice(0, 10);
@@ -926,6 +1016,25 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
     if (allIntervals.length > 0 && maxEnd > minTs) {
       const wall = maxEnd - minTs;
       const unionActive = intervalLength(allIntervals);
+      const traceInUs =
+        (out.durationUs !== undefined &&
+          out.durationUs > 0 &&
+          Math.abs(wall - out.durationUs) / out.durationUs < 0.6) ||
+        (wall < 10_000 &&
+          out.totalCycles !== undefined &&
+          out.totalCycles > wall * 10);
+      const cyclesPerUnit = traceInUs
+        ? out.durationUs !== undefined &&
+          out.durationUs > 0 &&
+          out.totalCycles !== undefined &&
+          out.totalCycles > 0
+          ? out.totalCycles / out.durationUs
+          : input.freqMhz !== undefined && input.freqMhz > 0
+            ? input.freqMhz
+            : 1800
+        : 1;
+      const scaleCycle = (value: number): number =>
+        traceInUs ? Math.round(value * cyclesPerUnit) : roundTo(value, 2);
       const pipesSummary: NonNullable<SimulatorProfileResult['pipes']> = [];
       let sumPipeActive = 0;
       for (const pipe of [...pipeIntervals.keys()].sort()) {
@@ -933,23 +1042,31 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
         sumPipeActive += act;
         pipesSummary.push({
           pipe,
-          activeCycles: roundTo(act, 2),
+          activeCycles: scaleCycle(act),
           activeRatio: roundTo(act / wall, 4),
           instrCount: pipeCounts.get(pipe) ?? 0,
         });
       }
       pipesSummary.sort((a, b) => b.activeCycles - a.activeCycles);
+      const totalWallCycles = scaleCycle(wall);
+      const unionActiveCycles = scaleCycle(unionActive);
       const bubble = Math.max(0, wall - unionActive);
+      const sumPipeActiveCycles = traceInUs
+        ? pipesSummary.reduce((sum, entry) => sum + entry.activeCycles, 0)
+        : roundTo(sumPipeActive, 2);
+      const bubbleCycles = traceInUs
+        ? Math.max(0, totalWallCycles - unionActiveCycles)
+        : roundTo(bubble, 2);
       out.pipes = pipesSummary;
       out.overlap = {
-        totalWallCycles: roundTo(wall, 2),
-        unionActiveCycles: roundTo(unionActive, 2),
-        sumPipeActiveCycles: roundTo(sumPipeActive, 2),
+        totalWallCycles,
+        unionActiveCycles,
+        sumPipeActiveCycles,
         concurrencyRatio:
           unionActive > 0 ? roundTo(sumPipeActive / Math.max(1, unionActive), 3) : 0,
-        bubbleCycles: roundTo(bubble, 2),
+        bubbleCycles,
         bubbleRatio: roundTo(bubble / wall, 4),
-        theoreticalNoBubbleCycles: roundTo(unionActive, 2),
+        theoreticalNoBubbleCycles: unionActiveCycles,
         potentialSpeedupRatio:
           unionActive > 0 ? roundTo(wall / Math.max(1, unionActive), 3) : 1,
       };
@@ -968,15 +1085,21 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
         }
       }
       out.segments = {
-        prologueCycles: roundTo(0.2 * wall, 2),
-        steadyStateCycles: roundTo(sSpan, 2),
-        epilogueCycles: roundTo(0.2 * wall, 2),
+        prologueCycles: scaleCycle(0.2 * wall),
+        steadyStateCycles: scaleCycle(sSpan),
+        epilogueCycles: scaleCycle(0.2 * wall),
         steadyStateOverlapRatio: sUnion > 0 ? roundTo(sSum / sUnion, 3) : 0,
         steadyStateBubbleRatio:
           sSpan > 0 ? roundTo(Math.max(0, sSpan - sUnion) / sSpan, 4) : 0,
         steadyStatePipeShares: sShares,
       };
-      out.asciiTimeline = renderAsciiGantt(pipeIntervals, sLo, sHi, 48);
+      out.asciiTimeline = renderAsciiGantt(
+        pipeIntervals,
+        sLo,
+        sHi,
+        48,
+        traceInUs ? 'us' : 'cycles',
+      );
     }
   }
 

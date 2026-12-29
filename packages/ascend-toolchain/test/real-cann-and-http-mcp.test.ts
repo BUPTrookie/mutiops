@@ -1097,6 +1097,13 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     );
     expect(hardwareCommand).toContain("--case-ids 'c0'");
     expect(hardwareCommand).toContain('--artifact-path');
+    const hardwareRequest = sshCalls.find((call) =>
+      (call.args.at(-1) ?? '').includes('opprof_detail'),
+    );
+    expect(hardwareRequest).toBeDefined();
+    expect(hardwareRequest?.cwd).toBe(cleanDir);
+    expect(hardwareRequest?.cwd).not.toBe(runner.remoteWorkRoot);
+    expect(hardwareRequest?.cwd.startsWith(runner.remoteWorkRoot)).toBe(false);
     const remoteTmp = `${runner.remoteWorkRoot}/.tmp`;
     const envCommands = decodedCommands.filter((cmd) =>
       cmd.includes('ASCEND_RT_VISIBLE_DEVICES'),
@@ -1175,7 +1182,7 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
         simPayloads.push(req.stdin);
         return { exitCode: 0, stdout: '', stderr: '', durationMs: 1 };
       }
-      if (remoteCmd.includes('CMAKE_BUILD_TYPE=Debug')) {
+      if (remoteCmd.includes('CMAKE_BUILD_TYPE=RelWithDebInfo')) {
         if (debugBuildSucceeds) {
           return { exitCode: 0, stdout: 'debug build ok', stderr: '', durationMs: 2 };
         }
@@ -1186,8 +1193,8 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
           traceEvents: [
             { ph: 'M', name: 'process_name', pid: 1, args: { name: 'SCALAR' } },
             { ph: 'M', name: 'process_name', pid: 2, args: { name: 'VECTOR' } },
-            { ph: 'X', pid: 1, ts: 0, dur: 80 },
-            { ph: 'X', pid: 2, ts: 40, dur: 80 },
+            { ph: 'X', pid: 1, ts: 0, dur: 8 },
+            { ph: 'X', pid: 2, ts: 4, dur: 8.5 },
           ],
         });
         const instrCsv = [
@@ -1195,6 +1202,9 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
           'WAIT_FLAG,SCALAR,2,100,0.5,wait flag',
           'VMUL,VECTOR,56,100,0.2,vector compute',
         ].join('\n');
+        const codeCsv = debugBuildSucceeds
+          ? ['code,cycles,pipe', 'rmsnorm_kernel.cpp:142,800,VECTOR'].join('\n')
+          : '';
         const stdout = [
           'core0.0 duration_time(us) 12.5 running_time(us) 9.25',
           'Total tick: 20000',
@@ -1202,7 +1212,7 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
           instrCsv,
           '__MULTIOPS_SIM_INSTR_END__',
           '__MULTIOPS_SIM_CODE_BEGIN__',
-          '',
+          codeCsv,
           '__MULTIOPS_SIM_CODE_END__',
           '__MULTIOPS_SIM_TRACE_BEGIN__',
           trace,
@@ -1249,18 +1259,19 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     expect(result.asciiTimeline).toContain('SCALAR');
     expect(result.asciiTimeline).toContain('VECTOR');
     expect(result.overlap).toMatchObject({
-      totalWallCycles: 120,
-      unionActiveCycles: 120,
-      sumPipeActiveCycles: 160,
-      concurrencyRatio: 1.333,
+      totalWallCycles: 20000,
+      unionActiveCycles: 20000,
+      sumPipeActiveCycles: 26400,
+      concurrencyRatio: 1.32,
       bubbleCycles: 0,
       bubbleRatio: 0,
     });
     expect(result.segments).toMatchObject({
-      prologueCycles: 24,
-      steadyStateCycles: 72,
-      epilogueCycles: 24,
+      prologueCycles: 4000,
+      steadyStateCycles: 12000,
+      epilogueCycles: 4000,
     });
+    expect(result.asciiTimeline).toContain('2.5..10.0 us');
 
     expect(simPayloads).toHaveLength(1);
     const reducedPayload = JSON.parse(simPayloads[0]!) as {
@@ -1293,9 +1304,11 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
       expect(cmd).not.toContain('ASCEND_RT_VISIBLE_DEVICES');
       expect(cmd).not.toContain('flock');
     }
-    const debugCommand = decoded.find((cmd) => cmd.includes('CMAKE_BUILD_TYPE=Debug'));
-    expect(debugCommand).toContain('DCMAKE_CXX_FLAGS=-g');
-    expect(debugCommand).toContain('DCMAKE_ASC_FLAGS=-g');
+    const debugCommand = decoded.find((cmd) => cmd.includes('CMAKE_BUILD_TYPE=RelWithDebInfo'));
+    expect(debugCommand).toBeDefined();
+    expect(debugCommand).toContain('-DCMAKE_BUILD_TYPE=RelWithDebInfo');
+    expect(debugCommand).toContain('-O2 -g');
+    expect(debugCommand).not.toContain('-DCMAKE_BUILD_TYPE=Debug');
     const simCommand = decoded.find((cmd) => cmd.includes('msprof op simulator'));
     expect(simCommand).toBeDefined();
     expect(simCommand).toContain('--output=./sim_out');
@@ -1326,6 +1339,9 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     });
     expect(debugResult.ok).toBe(true);
     expect(debugResult.debugSymbolsAvailable).toBe(true);
+    expect(debugResult.topSourceLines).toEqual([
+      { file: 'rmsnorm_kernel.cpp', line: 142, cycles: 800, cycleSharePct: 100 },
+    ]);
     expect(debugResult.outerDimReduced).toBe(true);
     const secondSimCommand = recorded
       .filter((c) => c.command === 'ssh')

@@ -494,6 +494,8 @@ describe('operator gates: standard-operator authoritative loop', () => {
     expect(typeof profile1.medianLatencyUs).toBe('number');
     expect(typeof profile1.speedupVsBase).toBe('number');
     expect(profile1.ratioVsSealedRef).toBeUndefined();
+    expect(profile1.rawLog).toBeUndefined();
+    expect('rawLog' in profile1).toBe(false);
     const hw1 = profile1.hardwareDetails as Record<string, unknown>;
     expect(hw1).toMatchObject({
       opName: 'vector_add_kernel',
@@ -553,6 +555,8 @@ describe('operator gates: standard-operator authoritative loop', () => {
     expect(profile2.ok).toBe(true);
     expect(typeof profile2.medianLatencyUs).toBe('number');
     expect(profile2.hardwareDetails).toBeDefined();
+    expect(profile2.rawLog).toBeUndefined();
+    expect('rawLog' in profile2).toBe(false);
 
     const delivered = (await mesh.invokeTool('verifier', 'op_deliver', {
       candidateId: 'cand-executor-v2',

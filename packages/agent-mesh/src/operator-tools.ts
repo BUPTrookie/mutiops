@@ -2366,7 +2366,7 @@ export class OperatorToolService implements OperatorToolProvider {
         candidateId: candidate.candidateId,
         ...(profileResult.toolFailure ? { toolFailure: profileResult.toolFailure } : {}),
         ...(profileResult.failureSource ? { failureSource: profileResult.failureSource } : {}),
-        rawLog: truncateText(profileResult.rawLog, 8000),
+        rawLog: truncateText(profileResult.rawLog, 4000),
       };
     }
 
@@ -2453,7 +2453,6 @@ export class OperatorToolService implements OperatorToolProvider {
       ...(profileResult.verificationEvidence
         ? { verificationEvidence: profileResult.verificationEvidence }
         : {}),
-      rawLog: truncateText(profileResult.rawLog, 8000),
     };
   }
 
