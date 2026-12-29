@@ -426,6 +426,7 @@ describe('mesh daemon: MCP toolset mounting', () => {
     expect(tools.map((tool) => tool.name).sort()).toEqual([
       'ascend_build',
       'ascend_profile',
+      'ascend_sim_profile',
       'ascend_verify',
       'op_candidate_diff',
       'op_deliver',

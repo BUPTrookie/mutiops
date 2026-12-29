@@ -1278,7 +1278,7 @@ describe('SSH handshake budgets', () => {
       frozenDirPath: fx.frozenDir,
     });
     expect(profile.ok).toBe(true);
-    expect(fx.sshCommands).toHaveLength(5); // 3 + one msprof per two frozen cases
+    expect(fx.sshCommands).toHaveLength(6); // 3 + one msprof per two frozen cases + one best-effort hardware detail call
     fx.sshCommands.length = 0;
 
     const cold = await setupFixture();
@@ -1299,7 +1299,7 @@ describe('SSH handshake budgets', () => {
       frozenDirPath: coldProfileFx.frozenDir,
     });
     expect(coldProfile.ok).toBe(true);
-    expect(coldProfileFx.sshCommands).toHaveLength(10); // cold profile: 8 + one msprof per two cases
+    expect(coldProfileFx.sshCommands).toHaveLength(11); // cold profile: 8 + one msprof per two cases + one best-effort hardware detail call
   });
 });
 

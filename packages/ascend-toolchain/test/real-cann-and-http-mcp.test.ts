@@ -820,6 +820,7 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     });
 
     const recorded: SshExecRequest[] = [];
+    let hardwareDetailMode: 'ok' | 'fail' = 'ok';
     const fakeExec: SshCommandExecutor = async (req) => {
       recorded.push(req);
       if (req.command === 'tar') {
@@ -910,6 +911,59 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
           durationMs: 5,
         };
       }
+      if (remoteCmd.includes('opprof_detail')) {
+        if (hardwareDetailMode === 'fail') {
+          return { exitCode: 7, stdout: '', stderr: 'simulated msprof op detail failure', durationMs: 2 };
+        }
+        const block = (name: string, body: string): string =>
+          `__MULTIOPS_HW_${name}_BEGIN__\n${body}\n__MULTIOPS_HW_${name}_END__`;
+        const opBasic = [
+          'Op Name,Op Type,Task Duration(us),Block Dim,Current Freq(MHz),Rated Freq(MHz)',
+          'rms_norm_kernel,AI_VECTOR_CORE,6.0,32,1650,1800',
+        ].join('\n');
+        const pipe = [
+          'block_id,aiv_time_us,aiv_mte2_active_bw(GB/s),aiv_scalar_wait_time(us)',
+          '0,6.0,120,1.2',
+          '1,7.5,140,1.8',
+        ].join('\n');
+        const resource = [
+          'block_id,aiv_vec_bank_cflt_ratio,aiv_vec_bankgroup_cflt_ratio,aiv_vec_wait_ratio',
+          '0,0.08,0.09,0.12',
+        ].join('\n');
+        const memoryUb = [
+          'block_id,aiv_ub_read_bw_vector(GB/s)',
+          '0,150',
+        ].join('\n');
+        const l2 = [
+          'block_id,aiv_read_hit_rate,aiv_write_hit_rate,aiv_total_hit_rate',
+          '0,82,61,72',
+        ].join('\n');
+        const memory = [
+          'block_id,gm_read_bytes,gm_write_bytes',
+          '0,8388608,4194304',
+        ].join('\n');
+        const arithmetic = [
+          'block_id,aiv_vec_fp16_ratio',
+          '0,0.55',
+        ].join('\n');
+        const stdout = [
+          `multiops_bench ok (1 cases: c0) abi=2 artifact=${extractArtifactPath(remoteCmd)}`,
+          'RoofLine Summary Report:',
+          '  Memory Bandwidth: 55%',
+          '[INFO] done',
+          'Performance Summary Report:',
+          '1) Reduce GM traffic.',
+          '[INFO] end',
+          block('OP_BASIC', opBasic),
+          block('PIPE', pipe),
+          block('RESOURCE', resource),
+          block('MEMORY_UB', memoryUb),
+          block('L2', l2),
+          block('MEMORY', memory),
+          block('ARITHMETIC', arithmetic),
+        ].join('\n');
+        return { exitCode: 0, stdout, stderr: '', durationMs: 5 };
+      }
       if (remoteCmd.includes('msprof')) {
         const csv = [
           'Op Name,Task Type,Task Duration(us),aicore_time(us),aiv_time(us),aiv_vec_ratio,aiv_scalar_ratio,aiv_mte2_ratio,aiv_mte3_ratio',
@@ -975,6 +1029,52 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     // Device-event median (7.0 us) wins over the CSV diagnostic value (6.309 us).
     expect(cleanRes.profile?.profiling.medianLatencyUs).toBeCloseTo(7.0, 4);
     expect(cleanRes.profile?.profiling.mteRatio).toBeCloseTo(0.354, 4);
+    // Hardware details from `msprof op` are attached and memory amplification is synced.
+    expect(cleanRes.profile?.hardwareDetails).toMatchObject({
+      opName: 'rms_norm_kernel',
+      opType: 'AI_VECTOR_CORE',
+      blockDim: 32,
+      deviceTaskDurationUs: 6,
+      hostEventMedianUs: 7,
+      launchOverheadUs: 1,
+      coreImbalance: {
+        activeBlocks: 2,
+        imbalanceRatio: 1.25,
+        slowestBlockId: 1,
+      },
+      resourceConflict: {
+        vecBankConflictRatio: 0.08,
+        vecBankgroupConflictRatio: 0.09,
+        vecWaitRatio: 0.12,
+      },
+      pipeDetails: {
+        mte2ActiveBwGBs: 130,
+        scalarWaitUs: 1.5,
+      },
+      memoryDetails: {
+        l2ReadHitRatePct: 82,
+        actualGmTotalBytes: 12_582_912,
+        memoryAmplification: 2,
+      },
+      arithmeticDetails: { vecFp16Ratio: 0.55 },
+      performanceAdvice: ['Reduce GM traffic.'],
+    });
+    expect(cleanRes.profile?.hardwareDetails?.rooflineSummary).toContain('Memory Bandwidth: 55%');
+    expect(cleanRes.profile?.profiling.memoryAmplification).toBeCloseTo(2, 4);
+    expect(cleanRes.profile?.rawLog).toContain('[ssh-msprof-op-detail NPU=0 exit=0]');
+
+    // Best-effort hardware detail failure must not break the authoritative main profile.
+    hardwareDetailMode = 'fail';
+    const degradedProfile = await runner.benchmarkAndProfile({
+      workDir: cleanDir,
+      contract,
+      frozenDirPath: frozenDir,
+      deviceEnv: { ASCEND_RT_VISIBLE_DEVICES: '0' },
+    });
+    expect(degradedProfile.ok).toBe(true);
+    expect(degradedProfile.profiling.medianLatencyUs).toBeCloseTo(7.0, 4);
+    expect(degradedProfile.hardwareDetails).toBeUndefined();
+    expect(degradedProfile.rawLog).toContain('[ssh-msprof-op-detail NPU=0 exit=7]');
 
     const sshCalls = recorded.filter((c) => c.command === 'ssh');
     expect(sshCalls.some((c) => (c.args.at(-1) ?? '').includes('ASCEND_RT_VISIBLE_DEVICES'))).toBe(true);
@@ -989,10 +1089,18 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
       }
       return current;
     };
+    const decodedCommands = sshCalls.map((c) => decodeQuoteEscapes(c.args.at(-1) ?? ''));
+    const hardwareCommand = decodedCommands.find((cmd) => cmd.includes('opprof_detail'));
+    expect(hardwareCommand).toBeDefined();
+    expect(hardwareCommand).toContain(
+      'msprof op --output=./opprof_detail --aic-metrics=PipeUtilization,MemoryUB,ResourceConflictRatio,L2Cache,Roofline --launch-count=1 --warm-up=2',
+    );
+    expect(hardwareCommand).toContain("--case-ids 'c0'");
+    expect(hardwareCommand).toContain('--artifact-path');
     const remoteTmp = `${runner.remoteWorkRoot}/.tmp`;
-    const envCommands = sshCalls
-      .map((c) => decodeQuoteEscapes(c.args.at(-1) ?? ''))
-      .filter((cmd) => cmd.includes('ASCEND_RT_VISIBLE_DEVICES'));
+    const envCommands = decodedCommands.filter((cmd) =>
+      cmd.includes('ASCEND_RT_VISIBLE_DEVICES'),
+    );
     expect(envCommands.length).toBeGreaterThan(0);
     for (const cmd of envCommands) {
       expect(cmd).toContain(`mkdir -p '${remoteTmp}'`);
@@ -1000,6 +1108,273 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
         `export TMPDIR='${remoteTmp}' TEMP='${remoteTmp}' TMP='${remoteTmp}'`,
       );
     }
+  });
+
+  it('runs ascend_sim_profile on CPU without device locks and falls back when the debug build fails', async () => {
+    const workDir = await createTempDir('multiops-ssh-sim-work-');
+    const frozenDir = await createTempDir('multiops-ssh-sim-frozen-');
+    await fs.writeFile(path.join(frozenDir, 'manifest.sha256'), 'abc123\n', 'utf8');
+    await fs.writeFile(
+      path.join(frozenDir, 'golden_reference.py'),
+      'def golden(x, w): return x\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(frozenDir, 'test_cases.json'),
+      JSON.stringify({
+        randomSeed: 11,
+        cases: [
+          {
+            caseId: 'c0',
+            category: 'normal',
+            inputShapes: { x: [8192, 4096], weight: [4096] },
+          },
+          {
+            caseId: 'c1',
+            category: 'tail',
+            inputShapes: { x: [33, 4099], weight: [4099] },
+          },
+        ],
+      }),
+      'utf8',
+    );
+    await fs.mkdir(path.join(workDir, 'op_kernel'), { recursive: true });
+    await fs.writeFile(path.join(workDir, 'CMakeLists.txt'), 'project(multiops)\n', 'utf8');
+    await fs.writeFile(path.join(workDir, 'op_kernel', 'vector_add.cpp'), '// kernel\n', 'utf8');
+
+    const contract = makeSampleContract({
+      operatorName: 'VectorAdd',
+      inputs: [
+        { name: 'x', dtype: 'FP16', format: 'ND', targetShapes: [[8192, 4096]] },
+        { name: 'weight', dtype: 'FP16', format: 'ND', targetShapes: [[4096]] },
+      ],
+      outputs: [{ name: 'y', dtype: 'FP16', format: 'ND', targetShapes: [[8192, 4096]] }],
+      attributes: {},
+    });
+
+    const recorded: SshExecRequest[] = [];
+    const simPayloads: string[] = [];
+    let debugBuildSucceeds = false;
+    const fakeExec: SshCommandExecutor = async (req) => {
+      recorded.push(req);
+      if (req.command === 'tar') {
+        return {
+          exitCode: 0,
+          stdout: 'TAR_BYTES',
+          stderr: '',
+          stdoutBuffer: Buffer.from('TAR_BYTES'),
+          durationMs: 2,
+        };
+      }
+      const remoteCmd = req.args[req.args.length - 1] ?? '';
+      if (
+        typeof req.stdin === 'string' &&
+        remoteCmd.includes('sim_cases.json') &&
+        remoteCmd.includes('cat >')
+      ) {
+        simPayloads.push(req.stdin);
+        return { exitCode: 0, stdout: '', stderr: '', durationMs: 1 };
+      }
+      if (remoteCmd.includes('CMAKE_BUILD_TYPE=Debug')) {
+        if (debugBuildSucceeds) {
+          return { exitCode: 0, stdout: 'debug build ok', stderr: '', durationMs: 2 };
+        }
+        return { exitCode: 1, stdout: '', stderr: 'simulated debug build failure', durationMs: 2 };
+      }
+      if (remoteCmd.includes('msprof op simulator')) {
+        const trace = JSON.stringify({
+          traceEvents: [
+            { ph: 'M', name: 'process_name', pid: 1, args: { name: 'SCALAR' } },
+            { ph: 'M', name: 'process_name', pid: 2, args: { name: 'VECTOR' } },
+            { ph: 'X', pid: 1, ts: 0, dur: 80 },
+            { ph: 'X', pid: 2, ts: 40, dur: 80 },
+          ],
+        });
+        const instrCsv = [
+          'instr,pipe,call_count,cycles,running_time_us,detail',
+          'WAIT_FLAG,SCALAR,2,100,0.5,wait flag',
+          'VMUL,VECTOR,56,100,0.2,vector compute',
+        ].join('\n');
+        const stdout = [
+          'core0.0 duration_time(us) 12.5 running_time(us) 9.25',
+          'Total tick: 20000',
+          '__MULTIOPS_SIM_INSTR_BEGIN__',
+          instrCsv,
+          '__MULTIOPS_SIM_INSTR_END__',
+          '__MULTIOPS_SIM_CODE_BEGIN__',
+          '',
+          '__MULTIOPS_SIM_CODE_END__',
+          '__MULTIOPS_SIM_TRACE_BEGIN__',
+          trace,
+          '__MULTIOPS_SIM_TRACE_END__',
+        ].join('\n');
+        return { exitCode: 0, stdout, stderr: '', durationMs: 5 };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 2 };
+    };
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@ascend-host.example',
+      commandExecutor: fakeExec,
+    });
+
+    const result = await runner.simulateProfile({
+      workDir,
+      contract,
+      frozenDirPath: frozenDir,
+      maxOuterRows: 6,
+      withDebugSymbols: true,
+    });
+    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({
+      socVersion: 'Ascend950DT_9582',
+      coreId: 0,
+      caseId: 'c0',
+      simulatedShapeSummary: 'x[6,4096], weight[4096], y[6,4096]',
+      outerDimReduced: true,
+      debugSymbolsAvailable: false,
+      durationUs: 12.5,
+      runningUs: 9.25,
+      totalCycles: 20000,
+    });
+    expect(result.topInstructions).toHaveLength(2);
+    expect(result.topInstructions?.[0]).toMatchObject({
+      instr: 'WAIT_FLAG',
+      pipe: 'SCALAR',
+      callCount: 2,
+      cycles: 100,
+      cycleSharePct: 50,
+    });
+    expect(result.topSourceLines).toBeUndefined();
+    expect(result.asciiTimeline).toContain('Steady-State Pipe Timeline (');
+    expect(result.asciiTimeline).toContain('SCALAR');
+    expect(result.asciiTimeline).toContain('VECTOR');
+    expect(result.overlap).toMatchObject({
+      totalWallCycles: 120,
+      unionActiveCycles: 120,
+      sumPipeActiveCycles: 160,
+      concurrencyRatio: 1.333,
+      bubbleCycles: 0,
+      bubbleRatio: 0,
+    });
+    expect(result.segments).toMatchObject({
+      prologueCycles: 24,
+      steadyStateCycles: 72,
+      epilogueCycles: 24,
+    });
+
+    expect(simPayloads).toHaveLength(1);
+    const reducedPayload = JSON.parse(simPayloads[0]!) as {
+      primaryCaseId: string;
+      cases: Array<{
+        caseId: string;
+        inputs: Array<{ name: string; shape: number[] }>;
+        outputs: Array<{ name: string; shape: number[] }>;
+      }>;
+    };
+    expect(reducedPayload.primaryCaseId).toBe('c0');
+    expect(reducedPayload.cases[0]?.inputs).toMatchObject([
+      { name: 'x', shape: [6, 4096] },
+      { name: 'weight', shape: [4096] },
+    ]);
+    expect(reducedPayload.cases[0]?.outputs).toMatchObject([{ name: 'y', shape: [6, 4096] }]);
+
+    const decodeQuoteEscapes = (command: string): string => {
+      let current = command;
+      for (let depth = 0; depth < 10; depth += 1) {
+        const next = current.replace(/'\\''/g, "'");
+        if (next === current) break;
+        current = next;
+      }
+      return current;
+    };
+    const sshCalls = recorded.filter((c) => c.command === 'ssh');
+    const decoded = sshCalls.map((c) => decodeQuoteEscapes(c.args.at(-1) ?? ''));
+    for (const cmd of decoded) {
+      expect(cmd).not.toContain('ASCEND_RT_VISIBLE_DEVICES');
+      expect(cmd).not.toContain('flock');
+    }
+    const debugCommand = decoded.find((cmd) => cmd.includes('CMAKE_BUILD_TYPE=Debug'));
+    expect(debugCommand).toContain('DCMAKE_CXX_FLAGS=-g');
+    expect(debugCommand).toContain('DCMAKE_ASC_FLAGS=-g');
+    const simCommand = decoded.find((cmd) => cmd.includes('msprof op simulator'));
+    expect(simCommand).toBeDefined();
+    expect(simCommand).toContain('--output=./sim_out');
+    expect(simCommand).toContain("--soc-version='Ascend950DT_9582'");
+    expect(simCommand).toContain('--aic-metrics=PipeUtilization,ResourceConflictRatio');
+    expect(simCommand).toContain('--core-id=0');
+    expect(simCommand).toContain('--launch-count=1');
+    expect(simCommand).toContain("--cases-file 'sim_cases.json'");
+    expect(simCommand).toContain("--case-ids 'c0'");
+    expect(simCommand).not.toMatch(/--cases\s/);
+    expect(simCommand).toContain('/build/multiops_bench');
+    expect(simCommand).toContain('/build/libmultiops_op.so');
+    expect(simCommand).not.toContain('/src/build/multiops_bench');
+    const cleanupCommand = decoded.find(
+      (cmd) => cmd.includes('rm -rf') && cmd.includes(`${runner.remoteWorkRoot}/.sim/`),
+    );
+    expect(cleanupCommand).toBeDefined();
+    expect(recorded.some((c) => c.command === 'tar')).toBe(true);
+
+    // Debug build success uses the isolated debug artifacts.
+    debugBuildSucceeds = true;
+    const debugResult = await runner.simulateProfile({
+      workDir,
+      contract,
+      frozenDirPath: frozenDir,
+      maxOuterRows: 4,
+      withDebugSymbols: true,
+    });
+    expect(debugResult.ok).toBe(true);
+    expect(debugResult.debugSymbolsAvailable).toBe(true);
+    expect(debugResult.outerDimReduced).toBe(true);
+    const secondSimCommand = recorded
+      .filter((c) => c.command === 'ssh')
+      .map((c) => decodeQuoteEscapes(c.args.at(-1) ?? ''))
+      .filter((cmd) => cmd.includes('msprof op simulator'))
+      .at(-1);
+    expect(secondSimCommand).toBeDefined();
+    expect(secondSimCommand).toContain('/src/build/multiops_bench');
+    expect(secondSimCommand).toContain('/src/build/libmultiops_op.so');
+  });
+
+  it('returns the abi-so hint for python-callable contracts without issuing SSH commands', async () => {
+    let calls = 0;
+    const runner = new SshRemoteCannToolchainRunner({
+      sshTarget: 'user@ascend-host.example',
+      commandExecutor: async () => {
+        calls += 1;
+        return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 };
+      },
+    });
+    const workDir = await createTempDir('multiops-ssh-sim-unsupported-');
+    const contract = makeSampleContract({
+      executionPlan: {
+        planVersion: 1,
+        language: { id: 'tilelang', revision: '0.1.4' },
+        invocation: {
+          adapter: 'python-callable',
+          protocolVersion: 1,
+          entryPoint: 'vector_add',
+        },
+        sanitizer: {
+          mode: 'unavailable',
+          capabilityRevision: 'none',
+          reason: 'no sanitizer adapter',
+        },
+        sealing: { mode: 'source-bundle' },
+      } as NonNullable<FrozenSpecContract['executionPlan']>,
+    });
+    const result = await runner.simulateProfile({
+      workDir,
+      contract,
+      withDebugSymbols: true,
+    });
+    expect(result).toEqual({
+      ok: false,
+      reason:
+        'ascend_sim_profile 仅支持编译型 abi-so 内核（如 ascendc）；python-callable 内核请使用真机 ascend_profile。',
+    });
+    expect(calls).toBe(0);
   });
 });
 

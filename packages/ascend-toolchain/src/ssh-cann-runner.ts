@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -12,10 +12,12 @@ import {
   type BinaryInspectionResult,
   type FidelityRung,
   type FrozenSpecContract,
+  type HardwareDiagnosticDetails,
   type PairedBenchmarkResult,
   type SanitizerResult,
   type SealedBuildResult,
   type SealedRef,
+  type SimulatorProfileResult,
   type VerificationEvidence,
 } from '@multiops/contracts';
 import {
@@ -47,6 +49,11 @@ import {
   parseMsSanitizerReport,
 } from './cann-parsers.js';
 import { buildCaseManifest, diffExecutedCaseIds, selectSanitizerCaseIds, type CaseManifest } from './case-manifest.js';
+import {
+  buildReducedSimCasesPayload,
+  parseMsprofOpDeviceDiagnostics,
+  parseSimulatorOutputs,
+} from './msprof-op-parsers.js';
 import {
   buildWaivedBinaryInspection,
   parseAscendSassDisassembly,
@@ -87,6 +94,7 @@ import type {
   ProfileRequest,
   ProfileResult,
   RuntimeBaselineSpec,
+  SimulateProfileRequest,
   VerifyRequest,
   VerifyResult,
 } from './ports.js';
@@ -175,6 +183,29 @@ const OPERATION_DEADLINE = new AsyncLocalStorage<number>();
 
 const PROF_BEGIN_MARKER = '__MULTIOPS_PROF_BEGIN__';
 const PROF_END_MARKER = '__MULTIOPS_PROF_END__';
+const HW_OP_BASIC_BEGIN_MARKER = '__MULTIOPS_HW_OP_BASIC_BEGIN__';
+const HW_OP_BASIC_END_MARKER = '__MULTIOPS_HW_OP_BASIC_END__';
+const HW_PIPE_BEGIN_MARKER = '__MULTIOPS_HW_PIPE_BEGIN__';
+const HW_PIPE_END_MARKER = '__MULTIOPS_HW_PIPE_END__';
+const HW_RESOURCE_BEGIN_MARKER = '__MULTIOPS_HW_RESOURCE_BEGIN__';
+const HW_RESOURCE_END_MARKER = '__MULTIOPS_HW_RESOURCE_END__';
+const HW_MEMORY_UB_BEGIN_MARKER = '__MULTIOPS_HW_MEMORY_UB_BEGIN__';
+const HW_MEMORY_UB_END_MARKER = '__MULTIOPS_HW_MEMORY_UB_END__';
+const HW_L2_BEGIN_MARKER = '__MULTIOPS_HW_L2_BEGIN__';
+const HW_L2_END_MARKER = '__MULTIOPS_HW_L2_END__';
+const HW_MEMORY_BEGIN_MARKER = '__MULTIOPS_HW_MEMORY_BEGIN__';
+const HW_MEMORY_END_MARKER = '__MULTIOPS_HW_MEMORY_END__';
+const HW_ARITHMETIC_BEGIN_MARKER = '__MULTIOPS_HW_ARITHMETIC_BEGIN__';
+const HW_ARITHMETIC_END_MARKER = '__MULTIOPS_HW_ARITHMETIC_END__';
+const SIM_INSTR_BEGIN_MARKER = '__MULTIOPS_SIM_INSTR_BEGIN__';
+const SIM_INSTR_END_MARKER = '__MULTIOPS_SIM_INSTR_END__';
+const SIM_CODE_BEGIN_MARKER = '__MULTIOPS_SIM_CODE_BEGIN__';
+const SIM_CODE_END_MARKER = '__MULTIOPS_SIM_CODE_END__';
+const SIM_TRACE_BEGIN_MARKER = '__MULTIOPS_SIM_TRACE_BEGIN__';
+const SIM_TRACE_END_MARKER = '__MULTIOPS_SIM_TRACE_END__';
+const SIM_TRACE_MAX_BYTES = 8 * 1024 * 1024;
+const SIM_UNSUPPORTED_REASON =
+  'ascend_sim_profile 仅支持编译型 abi-so 内核（如 ascendc）；python-callable 内核请使用真机 ascend_profile。';
 
 export interface SshExecRequest {
   command: string;
@@ -3429,6 +3460,338 @@ ${sanCombined}`;
     };
   }
 
+  private simulationPrelude(remoteDir: string): string {
+    const remoteTmp = this.remoteTmpDir();
+    return [
+      `source ${shellQuote(this.cannEnvScript)}`,
+      `mkdir -p ${shellQuote(remoteTmp)}`,
+      `export TMPDIR=${shellQuote(remoteTmp)} TEMP=${shellQuote(remoteTmp)} TMP=${shellQuote(remoteTmp)}`,
+      `cd ${shellQuote(remoteDir)} || exit $?`,
+    ].join(' && ');
+  }
+
+  async simulateProfile(req: SimulateProfileRequest): Promise<SimulatorProfileResult> {
+    throwIfAborted(req.signal);
+    const adapter = req.contract.executionPlan?.invocation.adapter;
+    const languageId = (req.contract.executionPlan?.language.id ?? 'ascendc').trim().toLowerCase();
+    const supported =
+      !isPythonCallableContract(req.contract) &&
+      (adapter !== undefined ? adapter === 'abi-so' : languageId === 'ascendc');
+    if (!supported) {
+      return { ok: false, reason: SIM_UNSUPPORTED_REASON };
+    }
+    return this.withOperationDeadline(req.timeoutMs, () => this.simulateProfileUnlocked(req));
+  }
+
+  private async simulateProfileUnlocked(
+    req: SimulateProfileRequest,
+  ): Promise<SimulatorProfileResult> {
+    const localFrozen = req.frozenDirPath ?? path.join(req.workDir, 'frozen');
+    let rawCases: unknown;
+    let rawFound = false;
+    let rawError = '';
+    const testCasesRelPath = req.contract.frozenFiles.testCasesRelPath;
+    const testCaseCandidates = [
+      path.join(localFrozen, testCasesRelPath),
+      path.join(localFrozen, 'test_cases.json'),
+      path.join(req.workDir, 'frozen', testCasesRelPath),
+      path.join(req.workDir, 'frozen', 'test_cases.json'),
+    ];
+    for (const candidate of new Set(testCaseCandidates)) {
+      try {
+        rawCases = JSON.parse(await fs.readFile(candidate, 'utf8')) as unknown;
+        rawFound = true;
+        break;
+      } catch (err) {
+        rawError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    if (!rawFound) {
+      const loaded = await this.loadFrozenManifest(
+        localFrozen,
+        req.workDir,
+        req.contract,
+        req.frozenDirPath !== undefined,
+      );
+      if (loaded.ok) {
+        rawCases = loaded.manifest;
+        rawFound = true;
+      } else {
+        return {
+          ok: false,
+          reason: `ascend_sim_profile 无法读取冻结用例 test_cases.json：${rawError || loaded.reason}`,
+        };
+      }
+    }
+
+    let payload: ReturnType<typeof buildReducedSimCasesPayload>;
+    try {
+      payload = buildReducedSimCasesPayload(rawCases, req.contract, {
+        ...(req.caseId !== undefined ? { caseId: req.caseId } : {}),
+        ...(req.maxOuterRows !== undefined ? { maxOuterRows: req.maxOuterRows } : {}),
+        ...(req.reduceOuterDim !== undefined ? { reduceOuterDim: req.reduceOuterDim } : {}),
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        reason: `ascend_sim_profile 无法缩减仿真用例：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    const coreId = Math.max(0, Math.trunc(req.coreId ?? 0));
+    const socVersion = req.socVersion ?? this.socVersion;
+    const remoteDir = this.getRemoteWorkDir(req.workDir);
+    const worktreeKey = createHash('sha256')
+      .update(path.resolve(req.workDir))
+      .digest('hex')
+      .slice(0, 12);
+    const simDir = `${this.remoteWorkRoot}/.sim/${worktreeKey}-${randomBytes(4).toString('hex')}`;
+    const simCasesPath = `${simDir}/sim_cases.json`;
+    const debugBench = `${simDir}/src/build/multiops_bench`;
+    const debugSo = `${simDir}/src/build/libmultiops_op.so`;
+    const fallbackBench = `${remoteDir}/build/multiops_bench`;
+    const fallbackSo = `${remoteDir}/build/libmultiops_op.so`;
+    let debugBuildAvailable = false;
+    let traceTooLarge = false;
+    try {
+      const writeRes = await this.runRemoteBashSafe(
+        `mkdir -p ${shellQuote(simDir)} && cat > ${shellQuote(simCasesPath)}`,
+        {
+          cwd: req.workDir,
+          stdin: payload.reducedTestCasesJson,
+          timeoutMs: req.timeoutMs,
+          signal: req.signal,
+        },
+      );
+      if (writeRes.exitCode !== 0) {
+        return {
+          ok: false,
+          reason: `ascend_sim_profile 无法写入缩减用例：${writeRes.stderr.trim() || `exit ${writeRes.exitCode}`}`,
+          socVersion,
+          coreId,
+          caseId: payload.caseId,
+          simulatedShapeSummary: payload.simulatedShapeSummary,
+          outerDimReduced: payload.outerDimReduced,
+        };
+      }
+
+      if (req.withDebugSymbols !== false) {
+        let synced = false;
+        try {
+          await this.syncDirectoryToRemote(req.workDir, `${simDir}/src`, {
+            cleanRemote: true,
+            timeoutMs: req.timeoutMs,
+            signal: req.signal,
+          });
+          synced = true;
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') throw err;
+          if (req.signal?.aborted) throw createAbortError(req.signal.reason);
+        }
+        if (synced) {
+          const debugScript = [
+            this.simulationPrelude(`${simDir}/src`),
+            `cmake -S . -B build -DSOC_VERSION=${shellQuote(socVersion)} -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS=-g -DCMAKE_ASC_FLAGS=-g`,
+            'cmake --build build -j',
+            `test -f ${shellQuote(debugSo)} && test -x ${shellQuote(debugBench)}`,
+          ].join(' && ');
+          const debugRes = await this.runRemoteBashSafe(debugScript, {
+            cwd: req.workDir,
+            timeoutMs: req.timeoutMs,
+            signal: req.signal,
+            isolate: true,
+          });
+          debugBuildAvailable = debugRes.exitCode === 0;
+        }
+      }
+
+      const benchPath = debugBuildAvailable ? debugBench : fallbackBench;
+      const soPath = debugBuildAvailable ? debugSo : fallbackSo;
+      const simInstrPattern = `*core${coreId}*_instr_exe.csv`;
+      const simCodePattern = `*core${coreId}*_code_exe.csv`;
+      const simTracePattern = `*core${coreId}*/trace.json`;
+      const simScript = [
+        this.simulationPrelude(simDir),
+        `rm -rf ./sim_out && mkdir -p ./sim_out`,
+        `msprof op simulator --output=./sim_out --soc-version=${shellQuote(socVersion)} --aic-metrics=PipeUtilization,ResourceConflictRatio --core-id=${coreId} --launch-count=1 ${shellQuote(benchPath)} --warmup 1 --repeat 1 --cases-file ${shellQuote('sim_cases.json')} --case-ids ${shellQuote(payload.caseId)} --artifact-path ${shellQuote(soPath)}`,
+        'SIM_RC=$?',
+        `INSTR_CSV=$(find ./sim_out -type f -name '${simInstrPattern}' 2>/dev/null | sort | head -n 1)`,
+        `if [ -z "$INSTR_CSV" ]; then INSTR_CSV=$(find ./sim_out -type f -name '*_instr_exe.csv' 2>/dev/null | sort | head -n 1); fi`,
+        `CODE_CSV=$(find ./sim_out -type f -name '${simCodePattern}' 2>/dev/null | sort | head -n 1)`,
+        `if [ -z "$CODE_CSV" ]; then CODE_CSV=$(find ./sim_out -type f -name '*_code_exe.csv' 2>/dev/null | sort | head -n 1); fi`,
+        `TRACE_JSON=$(find ./sim_out -type f -path '${simTracePattern}' 2>/dev/null | sort | head -n 1)`,
+        `if [ -z "$TRACE_JSON" ]; then TRACE_JSON=$(find ./sim_out -type f -name 'trace.json' 2>/dev/null | sort | head -n 1); fi`,
+        `echo ${shellQuote(SIM_INSTR_BEGIN_MARKER)}`,
+        `if [ -n "$INSTR_CSV" ] && [ -f "$INSTR_CSV" ]; then cat "$INSTR_CSV"; fi`,
+        `echo ""`,
+        `echo ${shellQuote(SIM_INSTR_END_MARKER)}`,
+        `echo ${shellQuote(SIM_CODE_BEGIN_MARKER)}`,
+        `if [ -n "$CODE_CSV" ] && [ -f "$CODE_CSV" ]; then cat "$CODE_CSV"; fi`,
+        `echo ""`,
+        `echo ${shellQuote(SIM_CODE_END_MARKER)}`,
+        `echo ${shellQuote(SIM_TRACE_BEGIN_MARKER)}`,
+        `if [ -n "$TRACE_JSON" ] && [ -f "$TRACE_JSON" ]; then`,
+        `  TRACE_SIZE=$(stat -c%s "$TRACE_JSON" 2>/dev/null || wc -c < "$TRACE_JSON")`,
+        `  if [ "\${TRACE_SIZE:-0}" -le ${SIM_TRACE_MAX_BYTES} ]; then cat "$TRACE_JSON"; else echo '__MULTIOPS_SIM_TRACE_TOO_LARGE__'; fi`,
+        `fi`,
+        `echo ""`,
+        `echo ${shellQuote(SIM_TRACE_END_MARKER)}`,
+        'exit $SIM_RC',
+      ].join('\n');
+      const simRes = await this.runRemoteBashSafe(simScript, {
+        cwd: req.workDir,
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+        isolate: true,
+      });
+      if (simRes.exitCode !== 0) {
+        const reasonDetail = simRes.stderr.trim() || simRes.stdout.trim();
+        return {
+          ok: false,
+          reason: `msprof op simulator 执行失败（exit=${simRes.exitCode}）${reasonDetail ? `：${reasonDetail.slice(0, 400)}` : ''}`,
+          socVersion,
+          coreId,
+          caseId: payload.caseId,
+          simulatedShapeSummary: payload.simulatedShapeSummary,
+          outerDimReduced: payload.outerDimReduced,
+          debugSymbolsAvailable: debugBuildAvailable,
+        };
+      }
+      const instrCsv = extractMarkedBlock(
+        simRes.stdout,
+        SIM_INSTR_BEGIN_MARKER,
+        SIM_INSTR_END_MARKER,
+      );
+      const codeCsv = extractMarkedBlock(
+        simRes.stdout,
+        SIM_CODE_BEGIN_MARKER,
+        SIM_CODE_END_MARKER,
+      );
+      let traceJson = extractMarkedBlock(
+        simRes.stdout,
+        SIM_TRACE_BEGIN_MARKER,
+        SIM_TRACE_END_MARKER,
+      );
+      if (traceJson.includes('__MULTIOPS_SIM_TRACE_TOO_LARGE__')) {
+        traceTooLarge = true;
+        traceJson = '';
+      }
+      if (Buffer.byteLength(traceJson, 'utf8') > SIM_TRACE_MAX_BYTES) {
+        traceTooLarge = true;
+        traceJson = '';
+      }
+      const parsed = parseSimulatorOutputs({
+        ...(instrCsv.length > 0 ? { instrExeCsv: instrCsv } : {}),
+        ...(codeCsv.length > 0 ? { codeExeCsv: codeCsv } : {}),
+        ...(traceJson.length > 0 ? { traceJson } : {}),
+        stdout: simRes.stdout,
+        socVersion,
+        coreId,
+        caseId: payload.caseId,
+        simulatedShapeSummary: payload.simulatedShapeSummary,
+        outerDimReduced: payload.outerDimReduced,
+        debugSymbolsAvailable: debugBuildAvailable,
+      });
+      if (traceTooLarge) {
+        const warning = 'trace.json 超过 8 MB，已跳过时间线解析，仅保留指令/源码宽表统计。';
+        return {
+          ...parsed,
+          warning: parsed.warning ? `${parsed.warning}; ${warning}` : warning,
+        };
+      }
+      return parsed;
+    } finally {
+      await this.runRemoteBashSafe(`rm -rf ${shellQuote(simDir)}`, {
+        cwd: req.workDir,
+        timeoutMs: 30_000,
+      }).catch(() => undefined);
+    }
+  }
+
+  private async collectMsprofOpHardwareDetails(params: {
+    remoteRoot: string;
+    benchRel: string;
+    remoteSo: string;
+    primaryCaseId: string;
+    deviceId: string;
+    hostEventMedianUs?: number;
+    minBytes: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<{ details?: HardwareDiagnosticDetails; log: string; exitCode: number }> {
+    const msprofOpCmd =
+      `msprof op --output=./opprof_detail --aic-metrics=PipeUtilization,MemoryUB,ResourceConflictRatio,L2Cache,Roofline --launch-count=1 --warm-up=2 ${params.benchRel} --warmup 1 --repeat 1 --case-ids ${shellQuote(params.primaryCaseId)} --artifact-path ${shellQuote(params.remoteSo)}`;
+    const findCsv = (pattern: string): string =>
+      `$(find ./opprof_detail -type f -name '${pattern}' 2>/dev/null | sort | head -n 1)`;
+    const markerBlock = (begin: string, end: string, variable: string): string[] => [
+      `echo ${shellQuote(begin)}`,
+      `if [ -n "$${variable}" ] && [ -f "$${variable}" ]; then cat "$${variable}"; fi`,
+      `echo ""`,
+      `echo ${shellQuote(end)}`,
+    ];
+    const script = [
+      this.remotePrelude(params.remoteRoot, params.deviceId),
+      'rm -rf ./opprof_detail && mkdir -p ./opprof_detail',
+      msprofOpCmd,
+      'HW_RC=$?',
+      `OP_BASIC_CSV=${findCsv('OpBasicInfo*.csv')}`,
+      `PIPE_CSV=${findCsv('PipeUtilization*.csv')}`,
+      `RESOURCE_CSV=${findCsv('ResourceConflictRatio*.csv')}`,
+      `MEMORY_UB_CSV=${findCsv('MemoryUB*.csv')}`,
+      `L2_CSV=${findCsv('L2Cache*.csv')}`,
+      `MEMORY_CSV=${findCsv('Memory*.csv')}`,
+      `ARITHMETIC_CSV=${findCsv('ArithmeticUtilization*.csv')}`,
+      ...markerBlock(HW_OP_BASIC_BEGIN_MARKER, HW_OP_BASIC_END_MARKER, 'OP_BASIC_CSV'),
+      ...markerBlock(HW_PIPE_BEGIN_MARKER, HW_PIPE_END_MARKER, 'PIPE_CSV'),
+      ...markerBlock(HW_RESOURCE_BEGIN_MARKER, HW_RESOURCE_END_MARKER, 'RESOURCE_CSV'),
+      ...markerBlock(HW_MEMORY_UB_BEGIN_MARKER, HW_MEMORY_UB_END_MARKER, 'MEMORY_UB_CSV'),
+      ...markerBlock(HW_L2_BEGIN_MARKER, HW_L2_END_MARKER, 'L2_CSV'),
+      ...markerBlock(HW_MEMORY_BEGIN_MARKER, HW_MEMORY_END_MARKER, 'MEMORY_CSV'),
+      ...markerBlock(HW_ARITHMETIC_BEGIN_MARKER, HW_ARITHMETIC_END_MARKER, 'ARITHMETIC_CSV'),
+      'exit $HW_RC',
+    ].join('\n');
+    const result = await this.runDeviceJob(params.deviceId, script, {
+      cwd: params.remoteRoot,
+      timeoutMs: params.timeoutMs,
+      signal: params.signal,
+      isolate: true,
+      remoteDir: params.remoteRoot,
+    });
+    const rawLog = [
+      `[ssh-msprof-op-detail NPU=${params.deviceId} exit=${result.exitCode}]`,
+      result.stdout,
+      result.stderr,
+    ]
+      .filter((line) => line.length > 0)
+      .join('\n');
+    if (result.exitCode !== 0) {
+      return { log: rawLog, exitCode: result.exitCode };
+    }
+    const block = (begin: string, end: string): string | undefined => {
+      const text = extractMarkedBlock(result.stdout, begin, end);
+      return text.length > 0 ? text : undefined;
+    };
+    const details = parseMsprofOpDeviceDiagnostics({
+      opBasicInfoCsv: block(HW_OP_BASIC_BEGIN_MARKER, HW_OP_BASIC_END_MARKER),
+      pipeUtilizationCsv: block(HW_PIPE_BEGIN_MARKER, HW_PIPE_END_MARKER),
+      resourceConflictCsv: block(HW_RESOURCE_BEGIN_MARKER, HW_RESOURCE_END_MARKER),
+      memoryUbCsv: block(HW_MEMORY_UB_BEGIN_MARKER, HW_MEMORY_UB_END_MARKER),
+      l2CacheCsv: block(HW_L2_BEGIN_MARKER, HW_L2_END_MARKER),
+      memoryCsv: block(HW_MEMORY_BEGIN_MARKER, HW_MEMORY_END_MARKER),
+      arithmeticCsv: block(HW_ARITHMETIC_BEGIN_MARKER, HW_ARITHMETIC_END_MARKER),
+      stdout: result.stdout,
+      ...(params.hostEventMedianUs !== undefined
+        ? { hostEventMedianUs: params.hostEventMedianUs }
+        : {}),
+      minBytes: params.minBytes,
+    });
+    return {
+      ...(Object.keys(details).length > 0 ? { details } : {}),
+      log: rawLog,
+      exitCode: result.exitCode,
+    };
+  }
+
   async benchmarkAndProfile(req: ProfileRequest): Promise<ProfileResult> {
     throwIfAborted(req.signal);
     return this.withOperationDeadline(req.timeoutMs, () =>
@@ -3775,6 +4138,37 @@ ${sanCombined}`;
       msprofFailureReason === undefined &&
       benchParsed !== undefined;
     const failureReason = benchFailureReason ?? msprofFailureReason;
+    let hardwareDetails: HardwareDiagnosticDetails | undefined;
+    let hardwareLog = '';
+    if (benchFailureReason === undefined && req.collectDetailedHardware !== false) {
+      try {
+        const hardware = await this.collectMsprofOpHardwareDetails({
+          remoteRoot,
+          benchRel: layout.benchRel,
+          remoteSo,
+          primaryCaseId: manifest.primaryCaseId,
+          deviceId,
+          hostEventMedianUs: devicePrimaryUs,
+          minBytes: req.contract.theoreticalCost.minBytes,
+          timeoutMs: req.timeoutMs,
+          signal: req.signal,
+        });
+        hardwareLog = hardware.log;
+        if (hardware.details !== undefined) {
+          hardwareDetails = hardware.details;
+          if (hardware.details.memoryDetails?.memoryAmplification !== undefined) {
+            profiling = {
+              ...profiling,
+              memoryAmplification: hardware.details.memoryDetails.memoryAmplification,
+            };
+          }
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+        if (req.signal?.aborted) throw createAbortError(req.signal.reason);
+        hardwareLog = `[ssh-msprof-op-detail error] ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
     let baselineBenchmarks: BaselineBenchmarkResult[] | undefined;
     if ((req.competitorBaselines?.length ?? 0) > 0) {
       baselineBenchmarks = await this.measureCompetitorBaselines({
@@ -3799,6 +4193,7 @@ ${sanCombined}`;
       benchRes.stderr,
       `[ssh-msprof NPU=${deviceId} exit=${profExitCode}]`,
       rawProfCsv,
+      hardwareLog,
     ]
       .filter((s) => s.length > 0)
       .join('\n');
@@ -3832,6 +4227,7 @@ ${sanCombined}`;
       repeatRuns: benchParsed?.repeatRuns ?? repeatRuns,
       durationMs: Math.max(1, this.now() - startedMs),
       rawLog,
+      ...(hardwareDetails !== undefined ? { hardwareDetails } : {}),
       ...(baselineBenchmarks !== undefined ? { baselineBenchmarks } : {}),
       failureSource: ok ? undefined : 'tool',
       verificationEvidence: {

@@ -17,6 +17,7 @@ import {
   type PrimaryBottleneck,
   type ProjectMember,
   type SealedRef,
+  type SimulatorProfileResult,
   type TaskLifecycleState,
   type TaskMeta,
   type VerificationEvidence,
@@ -49,6 +50,7 @@ import {
   type NpuDeviceLeaseManager,
   type ProfileRequest,
   type ProfileResult,
+  type SimulateProfileRequest,
   type VerifyResult,
 } from '@multiops/ascend-toolchain';
 import {
@@ -719,6 +721,25 @@ const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
     },
   },
   {
+    name: 'ascend_sim_profile',
+    description:
+      '纯 CPU 周期精确仿真（msprof op simulator，不占 NPU 租约）：自动缩减外层行维并保持内层 tile/1D 参数不变，返回 Pipe 真实重叠率、Prologue/稳态/Epilogue 拆解、48 列 ASCII 稳态流水甘特图、Top Stall 指令与源码行热点；仅支持编译型 abi-so 内核（如 ascendc）。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        candidateId: { type: 'string' },
+        caseId: { type: 'string' },
+        maxOuterRows: { type: 'number' },
+        reduceOuterDim: { type: 'boolean' },
+        coreId: { type: 'number' },
+        socVersion: { type: 'string' },
+        withDebugSymbols: { type: 'boolean' },
+        timeoutMs: { type: 'number' },
+      },
+    },
+  },
+  {
     name: 'op_seal_baseline',
     description:
       '将已验证候选封存为不可变基线（buildSealedRelease + inspectArtifact 去源码 SASS 画像 + SealedArtifactStore），并归档当前工作区核心源码快照到 sealed/<genId>/src/（forgekernel-whitebox 可读），在公共板播报指令画像。coordinator/verifier 可用。',
@@ -933,6 +954,8 @@ export class OperatorToolService implements OperatorToolProvider {
         return this.verify(member, input);
       case 'ascend_profile':
         return this.profile(member, input);
+      case 'ascend_sim_profile':
+        return this.simulateProfile(member, input);
       case 'op_seal_baseline':
         return this.sealBaseline(member, input);
       case 'op_sealed_source_read':
@@ -980,6 +1003,7 @@ export class OperatorToolService implements OperatorToolProvider {
       case 'ascend_build':
       case 'ascend_verify':
       case 'ascend_profile':
+      case 'ascend_sim_profile':
         return capabilities.canBuildVerify;
       case 'op_seal_baseline':
         return capabilities.canSealBaseline || capabilities.canDeliver;
@@ -2418,6 +2442,9 @@ export class OperatorToolService implements OperatorToolProvider {
       ...(ragHints ? { ragHints } : {}),
       ...(ragRecorded ? { ragRecorded } : {}),
       ...(profileResult.paired ? { paired: profileResult.paired } : {}),
+      ...(profileResult.hardwareDetails
+        ? { hardwareDetails: profileResult.hardwareDetails }
+        : {}),
       ...(latestSealed ? { sealedRefGenId: latestSealed.genId } : {}),
       profiling: profileResult.profiling,
       roofline: profileResult.roofline,
@@ -2427,6 +2454,96 @@ export class OperatorToolService implements OperatorToolProvider {
         ? { verificationEvidence: profileResult.verificationEvidence }
         : {}),
       rawLog: truncateText(profileResult.rawLog, 8000),
+    };
+  }
+
+  private async simulateProfile(member: ProjectMember, args: Record<string, unknown>): Promise<unknown> {
+    const toolchain = this.runtime.toolchain;
+    if (typeof toolchain.simulateProfile !== 'function') {
+      return { ok: false, reason: '当前工具链不支持 ascend_sim_profile' };
+    }
+    const { contract, summary } = await this.loadEffectiveContract();
+    const specVersion = this.specVersionOf(summary);
+    const explicitCandidateId = nonEmptyString(args.candidateId);
+    let candidate: MeshCandidateRecord | undefined;
+    if (explicitCandidateId) {
+      candidate = this.store.getCandidate(explicitCandidateId);
+      if (!candidate) {
+        throw new MeshValidationError(
+          `ascend_sim_profile rejected: candidate "${explicitCandidateId}" not found`,
+        );
+      }
+      if (candidate.specVersion !== specVersion) {
+        throw new MeshValidationError(
+          `ascend_sim_profile rejected: candidate "${candidate.candidateId}" targets spec v${candidate.specVersion}, but latest frozen spec is v${specVersion}`,
+        );
+      }
+    } else {
+      const verifiedForSpec = this.store
+        .listCandidates({ specVersion })
+        .filter((entry) => entry.verifyOk);
+      candidate =
+        verifiedForSpec.filter((entry) => entry.agentId === member.agentId).at(-1) ??
+        verifiedForSpec.at(-1) ??
+        this.store.getBestCandidate(specVersion);
+    }
+    const ownerMember = candidate ? this.store.getMember(candidate.agentId) : undefined;
+    const workDir = ownerMember?.worktreePath ?? member.worktreePath;
+    const layout = this.runtime.layout;
+    const languageOptions = this.kernelLanguageOptions();
+    const caseId = nonEmptyString(args.caseId);
+    const maxOuterRows = positiveInt(args.maxOuterRows);
+    const timeoutMs = positiveInt(args.timeoutMs);
+    const socVersion = nonEmptyString(args.socVersion);
+    let coreId: number | undefined;
+    if (args.coreId !== undefined) {
+      if (!isFiniteNumber(args.coreId) || args.coreId < 0) {
+        throw new MeshValidationError(
+          'Invalid arguments for ascend_sim_profile: coreId must be a non-negative finite number',
+        );
+      }
+      coreId = Math.trunc(args.coreId);
+    }
+    const request: SimulateProfileRequest = {
+      workDir,
+      contract,
+      frozenDirPath: layout.frozenDir,
+      ...(caseId !== undefined ? { caseId } : {}),
+      ...(maxOuterRows !== undefined ? { maxOuterRows } : {}),
+      ...(typeof args.reduceOuterDim === 'boolean' ? { reduceOuterDim: args.reduceOuterDim } : {}),
+      ...(coreId !== undefined ? { coreId } : {}),
+      ...(socVersion !== undefined ? { socVersion } : {}),
+      ...(typeof args.withDebugSymbols === 'boolean'
+        ? { withDebugSymbols: args.withDebugSymbols }
+        : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(languageOptions !== undefined ? { languageOptions } : {}),
+    };
+    let result: SimulatorProfileResult;
+    try {
+      result = await toolchain.simulateProfile(request);
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err instanceof Error ? err.message : String(err),
+        ...(candidate ? { candidateId: candidate.candidateId } : {}),
+      };
+    }
+    const sanitized =
+      this.template.id === 'forgekernel-blackbox' &&
+      isIsolatedWorkerAgent(member) &&
+      Array.isArray(result.topSourceLines)
+        ? {
+            ...result,
+            topSourceLines: result.topSourceLines.map((entry) => ({
+              ...entry,
+              file: path.posix.basename(entry.file.replace(/\\/g, '/')),
+            })),
+          }
+        : result;
+    return {
+      ...sanitized,
+      ...(candidate ? { candidateId: candidate.candidateId } : {}),
     };
   }
 

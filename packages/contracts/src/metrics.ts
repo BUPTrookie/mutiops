@@ -427,6 +427,161 @@ export const ProfilingBottleneckSummarySchema = z.object({
 
 export type ProfilingBottleneckSummary = z.infer<typeof ProfilingBottleneckSummarySchema>;
 
+/**
+ * Fine-grained hardware diagnostics parsed from `msprof op` tables (real device)
+ * or related profiling output. All fields are optional because CANN versions vary
+ * in which tables they emit.
+ */
+export const HardwareDiagnosticDetailsSchema = z.object({
+  opName: z.string().optional(),
+  opType: z.string().optional(),
+  blockDim: z.number().int().nonnegative().optional(),
+  currentFreqMhz: z.number().nonnegative().optional(),
+  ratedFreqMhz: z.number().nonnegative().optional(),
+  deviceTaskDurationUs: z.number().nonnegative().optional(),
+  hostEventMedianUs: z.number().nonnegative().optional(),
+  launchOverheadUs: z.number().nonnegative().optional(),
+  coreImbalance: z
+    .object({
+      activeBlocks: z.number().int().nonnegative(),
+      minCoreTimeUs: z.number().nonnegative(),
+      medianCoreTimeUs: z.number().nonnegative(),
+      maxCoreTimeUs: z.number().nonnegative(),
+      imbalanceRatio: z.number().nonnegative(),
+      slowestBlockId: z.number().int().nonnegative().optional(),
+    })
+    .optional(),
+  resourceConflict: z
+    .object({
+      vecTotalConflictRatio: z.number().nonnegative().optional(),
+      vecBankgroupConflictRatio: z.number().nonnegative().optional(),
+      vecBankConflictRatio: z.number().nonnegative().optional(),
+      vecRescConflictRatio: z.number().nonnegative().optional(),
+      vecMteConflictRatio: z.number().nonnegative().optional(),
+      vecWaitRatio: z.number().nonnegative().optional(),
+      mte2WaitRatio: z.number().nonnegative().optional(),
+      mte3WaitRatio: z.number().nonnegative().optional(),
+      cubeWaitRatio: z.number().nonnegative().optional(),
+      mte1WaitRatio: z.number().nonnegative().optional(),
+    })
+    .optional(),
+  pipeDetails: z
+    .object({
+      mte2ActiveBwGBs: z.number().nonnegative().optional(),
+      mte3ActiveBwGBs: z.number().nonnegative().optional(),
+      scalarMte2StallUs: z.number().nonnegative().optional(),
+      scalarMte3StallUs: z.number().nonnegative().optional(),
+      scalarUbStallUs: z.number().nonnegative().optional(),
+      scalarVectorStallUs: z.number().nonnegative().optional(),
+      scalarWaitUs: z.number().nonnegative().optional(),
+    })
+    .optional(),
+  memoryDetails: z
+    .object({
+      ubReadBwVectorGBs: z.number().nonnegative().optional(),
+      ubWriteBwVectorGBs: z.number().nonnegative().optional(),
+      ubReadBwScalarGBs: z.number().nonnegative().optional(),
+      ubWriteBwScalarGBs: z.number().nonnegative().optional(),
+      l2ReadHitRatePct: z.number().nonnegative().optional(),
+      l2WriteHitRatePct: z.number().nonnegative().optional(),
+      l2TotalHitRatePct: z.number().nonnegative().optional(),
+      actualGmReadBytes: z.number().nonnegative().optional(),
+      actualGmWriteBytes: z.number().nonnegative().optional(),
+      actualGmTotalBytes: z.number().nonnegative().optional(),
+      memoryAmplification: z.number().nonnegative().optional(),
+    })
+    .optional(),
+  arithmeticDetails: z
+    .object({
+      cubeMacRatio: z.number().nonnegative().optional(),
+      vecFp16Ratio: z.number().nonnegative().optional(),
+      vecFp32Ratio: z.number().nonnegative().optional(),
+      vecInt32Ratio: z.number().nonnegative().optional(),
+    })
+    .optional(),
+  rooflineSummary: z.string().optional(),
+  performanceAdvice: z.array(z.string()).optional(),
+});
+
+export type HardwareDiagnosticDetails = z.infer<typeof HardwareDiagnosticDetailsSchema>;
+
+/**
+ * Compact structured output of CPU cycle-accurate simulation (`msprof op simulator`).
+ */
+export const SimulatorProfileResultSchema = z.object({
+  ok: z.boolean(),
+  socVersion: z.string().optional(),
+  coreId: z.number().int().nonnegative().optional(),
+  caseId: z.string().optional(),
+  simulatedShapeSummary: z.string().optional(),
+  outerDimReduced: z.boolean().optional(),
+  debugSymbolsAvailable: z.boolean().optional(),
+  durationUs: z.number().nonnegative().optional(),
+  runningUs: z.number().nonnegative().optional(),
+  totalCycles: z.number().nonnegative().optional(),
+  pipes: z
+    .array(
+      z.object({
+        pipe: z.string(),
+        activeCycles: z.number().nonnegative(),
+        activeRatio: z.number().nonnegative(),
+        instrCount: z.number().nonnegative(),
+      }),
+    )
+    .optional(),
+  overlap: z
+    .object({
+      totalWallCycles: z.number().nonnegative(),
+      unionActiveCycles: z.number().nonnegative(),
+      sumPipeActiveCycles: z.number().nonnegative(),
+      concurrencyRatio: z.number().nonnegative(),
+      bubbleCycles: z.number().nonnegative(),
+      bubbleRatio: z.number().nonnegative(),
+      theoreticalNoBubbleCycles: z.number().nonnegative(),
+      potentialSpeedupRatio: z.number().nonnegative(),
+    })
+    .optional(),
+  segments: z
+    .object({
+      prologueCycles: z.number().nonnegative(),
+      steadyStateCycles: z.number().nonnegative(),
+      epilogueCycles: z.number().nonnegative(),
+      steadyStateOverlapRatio: z.number().nonnegative(),
+      steadyStateBubbleRatio: z.number().nonnegative(),
+      steadyStatePipeShares: z.record(z.number().nonnegative()),
+    })
+    .optional(),
+  topInstructions: z
+    .array(
+      z.object({
+        instr: z.string(),
+        pipe: z.string(),
+        callCount: z.number().nonnegative(),
+        cycles: z.number().nonnegative(),
+        cycleSharePct: z.number().nonnegative(),
+        runningUs: z.number().nonnegative().optional(),
+        detail: z.string().optional(),
+      }),
+    )
+    .optional(),
+  topSourceLines: z
+    .array(
+      z.object({
+        file: z.string(),
+        line: z.number().int().nonnegative(),
+        cycles: z.number().nonnegative(),
+        cycleSharePct: z.number().nonnegative(),
+        pipe: z.string().optional(),
+      }),
+    )
+    .optional(),
+  asciiTimeline: z.string().optional(),
+  warning: z.string().optional(),
+  reason: z.string().optional(),
+});
+
+export type SimulatorProfileResult = z.infer<typeof SimulatorProfileResultSchema>;
+
 export const RooflineMetricsSchema = z.object({
   speedup: z.number().positive(),
   gainOpt: z.number().positive(),

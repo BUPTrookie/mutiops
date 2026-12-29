@@ -5,6 +5,7 @@ import {
   TaskMetaSchema,
   type FrozenSpecContract,
   type MeshEvent,
+  type SimulatorProfileResult,
   type StandardAgentEvent,
   type TaskMeta,
 } from '@multiops/contracts';
@@ -14,6 +15,7 @@ import {
   type AscendToolchainPort,
   type ProfileRequest,
   type ProfileResult,
+  type SimulateProfileRequest,
 } from '@multiops/ascend-toolchain';
 import type {
   AgentExecutionResult,
@@ -27,7 +29,7 @@ import {
   TaskWorkspaceManager,
   type TaskWorkspaceLayout,
 } from '@multiops/workspace-manager';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ProjectAgentMesh,
   buildStrategyPlaybook,
@@ -492,6 +494,32 @@ describe('operator gates: standard-operator authoritative loop', () => {
     expect(typeof profile1.medianLatencyUs).toBe('number');
     expect(typeof profile1.speedupVsBase).toBe('number');
     expect(profile1.ratioVsSealedRef).toBeUndefined();
+    const hw1 = profile1.hardwareDetails as Record<string, unknown>;
+    expect(hw1).toMatchObject({
+      opName: 'vector_add_kernel',
+      opType: 'AI_VECTOR_CORE',
+      blockDim: 32,
+      currentFreqMhz: 1650,
+      ratedFreqMhz: 1800,
+    });
+    expect(typeof hw1.deviceTaskDurationUs).toBe('number');
+    expect(typeof hw1.hostEventMedianUs).toBe('number');
+    expect(hw1.launchOverheadUs as number).toBeGreaterThanOrEqual(0);
+    expect(hw1.coreImbalance).toMatchObject({ activeBlocks: 32, slowestBlockId: 31 });
+    expect(typeof (hw1.coreImbalance as Record<string, unknown>).imbalanceRatio).toBe('number');
+    expect(typeof (hw1.resourceConflict as Record<string, unknown>).vecBankConflictRatio).toBe(
+      'number',
+    );
+    expect(typeof (hw1.resourceConflict as Record<string, unknown>).vecWaitRatio).toBe('number');
+    expect(typeof (hw1.pipeDetails as Record<string, unknown>).mte2ActiveBwGBs).toBe('number');
+    expect(typeof (hw1.pipeDetails as Record<string, unknown>).scalarWaitUs).toBe('number');
+    expect(typeof (hw1.memoryDetails as Record<string, unknown>).l2ReadHitRatePct).toBe('number');
+    expect(typeof (hw1.memoryDetails as Record<string, unknown>).memoryAmplification).toBe(
+      'number',
+    );
+    expect(typeof (hw1.arithmeticDetails as Record<string, unknown>).vecFp16Ratio).toBe('number');
+    expect(typeof hw1.rooflineSummary).toBe('string');
+    expect(Array.isArray(hw1.performanceAdvice)).toBe(true);
 
     // Upgrade v2: old v1 candidate must be rejected for delivery.
     const frozen2 = await freezeSpec(mesh, projectId, {
@@ -524,6 +552,7 @@ describe('operator gates: standard-operator authoritative loop', () => {
     >;
     expect(profile2.ok).toBe(true);
     expect(typeof profile2.medianLatencyUs).toBe('number');
+    expect(profile2.hardwareDetails).toBeDefined();
 
     const delivered = (await mesh.invokeTool('verifier', 'op_deliver', {
       candidateId: 'cand-executor-v2',
@@ -1441,5 +1470,195 @@ describe('operator gates: freeze validation, profile baseline and managed harnes
       agentId: 'spec',
     });
     expect(specPlaybook).toContain('禁止传 `{type, default, description}` 描述对象');
+
+    const leaderPlaybook = buildStrategyPlaybook({
+      templateId: 'standard-operator',
+      kernelLanguage: 'ascendc',
+      agentId: 'leader',
+    });
+    expect(leaderPlaybook).toContain('ascend_sim_profile');
+    expect(leaderPlaybook).toContain('hardwareDetails');
+    expect(leaderPlaybook).toContain('imbalanceRatio > 1.15');
+    expect(leaderPlaybook).toContain('memoryAmplification > 1.2');
+    expect(leaderPlaybook).toContain('vecWaitRatio > 0.1');
+    expect(leaderPlaybook).toContain('scalarWaitUs');
+    expect(leaderPlaybook).toContain('asciiTimeline');
+
+    const profilerPlaybook = buildStrategyPlaybook({
+      templateId: 'standard-operator',
+      kernelLanguage: 'ascendc',
+      agentId: 'profiler',
+      roleProfile: 'profiler',
+    });
+    expect(profilerPlaybook).toContain('ascend_sim_profile');
+    expect(profilerPlaybook).toContain('hardwareDetails');
+    expect(profilerPlaybook).toContain('imbalanceRatio > 1.15');
+    expect(profilerPlaybook).toContain('memoryAmplification > 1.2');
+    expect(profilerPlaybook).toContain('vecWaitRatio > 0.1');
+    expect(profilerPlaybook).toContain('topInstructions');
+    expect(profilerPlaybook).toContain('topSourceLines');
+
+    const coderPlaybook = buildStrategyPlaybook({
+      templateId: 'standard-operator',
+      kernelLanguage: 'ascendc',
+      agentId: 'executor',
+      roleProfile: 'coder',
+    });
+    expect(coderPlaybook).toContain('ascend_sim_profile');
+    expect(coderPlaybook).toContain('hardwareDetails');
+    expect(coderPlaybook).toContain('memoryAmplification');
+    expect(coderPlaybook).toContain('vecWaitRatio > 0.1');
+    expect(coderPlaybook).toContain('scalarWaitUs');
+  });
+
+  it('exposes ascend_sim_profile to profiling-capable roles and runs simulation without an NPU lease', async () => {
+    const fixture = await createFixture({ projectId: 'ops-sim-profile' });
+    const { mesh, store, projectId, projectDir } = fixture;
+    const leader = store.getMember('leader');
+    expect(leader).toBeDefined();
+    const profilerWorktree = path.join(projectDir, 'worktrees', 'profiler');
+    await fs.mkdir(profilerWorktree, { recursive: true });
+    store.upsertMember({
+      ...leader!,
+      agentId: 'profiler',
+      displayName: '性能剖析',
+      roleProfile: 'profiler',
+      roleSummary: '性能剖析与 Roofline 解读',
+      worktreePath: profilerWorktree,
+    });
+
+    for (const agentId of ['coordinator', 'leader', 'executor', 'verifier', 'profiler']) {
+      expect(toolNames(mesh, agentId)).toContain('ascend_sim_profile');
+    }
+    expect(toolNames(mesh, 'spec')).not.toContain('ascend_sim_profile');
+
+    await freezeSpec(mesh, projectId);
+    await expect(
+      mesh.invokeTool('spec', 'ascend_sim_profile', {}),
+    ).rejects.toThrow(
+      /FORBIDDEN: member "@spec" lacks permission for tool ascend_sim_profile/,
+    );
+
+    const withLeaseSpy = vi.spyOn(NpuDeviceLeaseManager.prototype, 'withLease');
+    try {
+      const sim = (await mesh.invokeTool('executor', 'ascend_sim_profile', {
+        maxOuterRows: 4,
+        withDebugSymbols: true,
+      })) as Record<string, unknown>;
+      expect(sim.ok).toBe(true);
+      expect(typeof sim.simulatedShapeSummary).toBe('string');
+      expect(sim.outerDimReduced).toBe(false);
+      expect(sim.debugSymbolsAvailable).toBe(true);
+      expect(Array.isArray(sim.pipes)).toBe(true);
+      expect((sim.pipes as unknown[]).length).toBeGreaterThan(0);
+      expect(sim.overlap).toBeDefined();
+      expect(sim.segments).toBeDefined();
+      expect(Array.isArray(sim.topInstructions)).toBe(true);
+      expect((sim.topInstructions as unknown[]).length).toBeGreaterThan(0);
+      expect(Array.isArray(sim.topSourceLines)).toBe(true);
+      for (const entry of sim.topSourceLines as Array<{ file: string }>) {
+        expect(entry.file).not.toMatch(/^[A-Za-z]:[\\/]/);
+        expect(entry.file.startsWith('/')).toBe(false);
+      }
+      const timeline = String(sim.asciiTimeline);
+      expect(timeline).toContain('Steady-State Pipe Timeline (');
+      const rows = timeline
+        .split('\n')
+        .filter((line) => /^[A-Z0-9]+\s+\|/.test(line));
+      expect(rows.length).toBeGreaterThan(0);
+      for (const row of rows) {
+        const cells = row.slice(row.indexOf('|') + 1, -1);
+        expect(cells).toHaveLength(48);
+        expect(/^[█▓░·]+$/.test(cells)).toBe(true);
+      }
+
+      const leaderSim = (await mesh.invokeTool('leader', 'ascend_sim_profile', {})) as Record<
+        string,
+        unknown
+      >;
+      expect(leaderSim.ok).toBe(true);
+      const profilerSim = (await mesh.invokeTool('profiler', 'ascend_sim_profile', {})) as Record<
+        string,
+        unknown
+      >;
+      expect(profilerSim.ok).toBe(true);
+      expect(withLeaseSpy).not.toHaveBeenCalled();
+    } finally {
+      withLeaseSpy.mockRestore();
+    }
+  });
+
+  it('sanitizes topSourceLines paths to basenames for isolated members in forgekernel-blackbox', async () => {
+    class SimProfileSpyToolchain extends MockAscendToolchainRunner {
+      readonly simulateRequests: SimulateProfileRequest[] = [];
+
+      override async simulateProfile(
+        req: SimulateProfileRequest,
+      ): Promise<SimulatorProfileResult> {
+        this.simulateRequests.push(req);
+        const base = await super.simulateProfile(req);
+        if (!base.ok) return base;
+        return {
+          ...base,
+          topSourceLines: [
+            {
+              file: '/sandbox/isolated-worktree/op_kernel/vector_add.cpp',
+              line: 42,
+              cycles: 100,
+              cycleSharePct: 50,
+              pipe: 'VECTOR',
+            },
+            {
+              file: 'Z:\\sandbox\\isolated-worktree\\op_kernel\\tile.cpp',
+              line: 17,
+              cycles: 50,
+              cycleSharePct: 25,
+              pipe: 'MTE2',
+            },
+          ],
+        };
+      }
+    }
+
+    const toolchain = new SimProfileSpyToolchain();
+    const fixture = await createFixture({
+      projectId: 'ops-blackbox-sim',
+      templateId: 'forgekernel-blackbox',
+      referenceMode: 'blackbox',
+      toolchain,
+    });
+    const { mesh, projectDir, layout, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    const result = (await mesh.invokeTool('executor', 'ascend_sim_profile', {
+      maxOuterRows: 4,
+    })) as Record<string, unknown>;
+
+    expect(result.ok).toBe(true);
+    expect(result.topSourceLines).toEqual([
+      {
+        file: 'vector_add.cpp',
+        line: 42,
+        cycles: 100,
+        cycleSharePct: 50,
+        pipe: 'VECTOR',
+      },
+      {
+        file: 'tile.cpp',
+        line: 17,
+        cycles: 50,
+        cycleSharePct: 25,
+        pipe: 'MTE2',
+      },
+    ]);
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain('isolated-worktree');
+    expect(serialized).not.toContain('/sandbox/');
+    expect(serialized).not.toContain('Z:');
+    expect(toolchain.simulateRequests).toHaveLength(1);
+    expect(toolchain.simulateRequests[0]?.workDir).toBe(
+      path.join(projectDir, 'worktrees', 'executor'),
+    );
+    expect(toolchain.simulateRequests[0]?.frozenDirPath).toBe(layout.frozenDir);
+    expect(toolchain.simulateRequests[0]?.maxOuterRows).toBe(4);
   });
 });

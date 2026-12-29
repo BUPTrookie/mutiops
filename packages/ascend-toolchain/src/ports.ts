@@ -5,6 +5,7 @@ import type {
   BinaryInspectionResult,
   FidelityRung,
   FrozenSpecContract,
+  HardwareDiagnosticDetails,
   KernelInvocationAdapter,
   PairedBenchmarkResult,
   ProfilingBottleneckSummary,
@@ -12,6 +13,7 @@ import type {
   SanitizerResult,
   SealedBuildResult,
   SealedRef,
+  SimulatorProfileResult,
   VerificationEvidence,
 } from '@multiops/contracts';
 
@@ -157,6 +159,8 @@ export interface ProfileRequest {
   validateBaselineAccuracy?: boolean;
   /** Reuse prior validated accuracy verdicts keyed by revisionId. */
   baselineAccuracyCache?: Readonly<Record<string, { status: 'verified' | 'failed'; note?: string }>>;
+  /** Best-effort collect fine-grained `msprof op` hardware diagnostics (default true). */
+  collectDetailedHardware?: boolean;
   signal?: AbortSignal;
 }
 
@@ -175,6 +179,8 @@ export interface ProfileResult {
   durationMs: number;
   rawLog: string;
   verificationEvidence?: VerificationEvidence;
+  /** Fine-grained hardware diagnostics from `msprof op` when available. */
+  hardwareDetails?: HardwareDiagnosticDetails;
   /** Competitor comparison results measured (or recorded) during profiling. */
   baselineBenchmarks?: BaselineBenchmarkResult[];
   /** Set when profiling tooling failed or produced no usable measurement. */
@@ -183,6 +189,21 @@ export interface ProfileResult {
   failurePhase?: 'compile' | 'build' | 'verify' | 'profile';
   failureExitCode?: number;
   compileDiagnostics?: BuildDiagnostic[];
+}
+
+export interface SimulateProfileRequest {
+  workDir: string;
+  contract: FrozenSpecContract;
+  frozenDirPath?: string;
+  caseId?: string;
+  maxOuterRows?: number;
+  reduceOuterDim?: boolean;
+  coreId?: number;
+  socVersion?: string;
+  withDebugSymbols?: boolean;
+  timeoutMs?: number;
+  languageOptions?: Readonly<Record<string, unknown>>;
+  signal?: AbortSignal;
 }
 
 export type CleanBuildGate =
@@ -268,5 +289,6 @@ export interface AscendToolchainPort {
   ): Promise<ProfileResult & { paired: PairedBenchmarkResult }>;
   verifyAccuracyAndMemory(req: VerifyRequest): Promise<VerifyResult>;
   benchmarkAndProfile(req: ProfileRequest): Promise<ProfileResult>;
+  simulateProfile?(req: SimulateProfileRequest): Promise<SimulatorProfileResult>;
   runCleanBuildVerification(req: CleanBuildVerifyRequest): Promise<CleanBuildVerifyResult>;
 }

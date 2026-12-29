@@ -1,4 +1,5 @@
 export * from './ports.js';
+export * from './msprof-op-parsers.js';
 export * from './case-manifest.js';
 export * from './admission.js';
 export * from './runner-driver.js';

@@ -14,6 +14,7 @@ import {
   type BinaryInspectionResult,
   type FidelityRung,
   type FrozenSpecContract,
+  type HardwareDiagnosticDetails,
   type PairedBenchmarkResult,
   type PrimaryBottleneck,
   type ProfilingBottleneckSummary,
@@ -22,6 +23,7 @@ import {
   type SanitizerResult,
   type SealedBuildResult,
   type SealedRef,
+  type SimulatorProfileResult,
   type VerificationEvidence,
 } from '@multiops/contracts';
 import {
@@ -35,6 +37,7 @@ import {
   isPythonCallableContract,
   resolvePythonEntryPoint,
 } from './python-invocation.js';
+import { buildReducedSimCasesPayload } from './msprof-op-parsers.js';
 import { computeSourceSetSha256 } from './runner-driver.js';
 import type {
   AscendToolchainPort,
@@ -49,6 +52,7 @@ import type {
   ProfileRequest,
   ProfileResult,
   RuntimeBaselineSpec,
+  SimulateProfileRequest,
   VerifyRequest,
   VerifyResult,
 } from './ports.js';
@@ -581,6 +585,112 @@ function clampUnit(value: number): number {
 }
 function round3(value: number): number {
   return Math.round(value * 1000) / 1000;
+}
+function round4(value: number): number {
+  return Math.round(value * 10000) / 10000;
+}
+
+const MOCK_SIM_UNSUPPORTED_REASON =
+  'ascend_sim_profile 仅支持编译型 abi-so 内核（如 ascendc）；python-callable 内核请使用真机 ascend_profile。';
+
+function computeMockHardwareDetails(
+  profiling: ProfilingBottleneckSummary,
+  contract: FrozenSpecContract,
+): HardwareDiagnosticDetails {
+  const median = profiling.medianLatencyUs;
+  const deviceDuration = Math.max(0.1, round4(median * 0.82));
+  const hostMedian = round4(median);
+  const isCube = contract.theoreticalCost.dominantUnit === 'cube';
+  const slowest = round4(deviceDuration * (1 + 0.1 + profiling.bubbleRatio * 0.25));
+  const minCore = round4(deviceDuration * 0.76);
+  const medianCore = round4(deviceDuration * 0.94);
+  const imbalanceRatio = round4(slowest / Math.max(minCore, 0.0001));
+  const vecWait = round4(Math.min(1, profiling.bubbleRatio * 0.8));
+  const mteWait = round4(Math.min(1, profiling.mteRatio * 0.45 + profiling.bubbleRatio * 0.25));
+  const bankConflict = round4(Math.min(0.5, profiling.bubbleRatio * 0.12));
+  const l2ReadHit = round4(Math.min(100, 68 + (1 - profiling.memoryAmplification / 3) * 24));
+  const l2WriteHit = round4(Math.min(100, 52 + (1 - profiling.memoryAmplification / 3) * 18));
+  const minBytes = Math.max(1, contract.theoreticalCost.minBytes);
+  const totalBytes = Math.round(minBytes * profiling.memoryAmplification);
+  const readBytes = Math.round(totalBytes * 0.58);
+  const writeBytes = Math.max(0, totalBytes - readBytes);
+  return {
+    opName: `${toSnakeCase(contract.operatorName)}_kernel`,
+    opType: isCube ? 'AI_CORE' : 'AI_VECTOR_CORE',
+    blockDim: 32,
+    currentFreqMhz: 1650,
+    ratedFreqMhz: 1800,
+    deviceTaskDurationUs: deviceDuration,
+    hostEventMedianUs: hostMedian,
+    launchOverheadUs: round4(Math.max(0, hostMedian - deviceDuration)),
+    coreImbalance: {
+      activeBlocks: 32,
+      minCoreTimeUs: minCore,
+      medianCoreTimeUs: medianCore,
+      maxCoreTimeUs: slowest,
+      imbalanceRatio,
+      slowestBlockId: 31,
+    },
+    resourceConflict: {
+      vecTotalConflictRatio: round4(bankConflict + 0.01),
+      vecBankgroupConflictRatio: bankConflict,
+      vecBankConflictRatio: round4(bankConflict * 0.6),
+      vecRescConflictRatio: round4(bankConflict * 0.25),
+      vecMteConflictRatio: round4(bankConflict * 0.15),
+      vecWaitRatio: vecWait,
+      mte2WaitRatio: mteWait,
+      mte3WaitRatio: round4(mteWait * 0.6),
+      cubeWaitRatio: isCube ? round4(mteWait * 0.8) : 0.02,
+      mte1WaitRatio: isCube ? round4(mteWait * 0.35) : 0.01,
+    },
+    pipeDetails: {
+      mte2ActiveBwGBs: round3(42 + profiling.mteRatio * 120),
+      mte3ActiveBwGBs: round3(28 + profiling.mteRatio * 70),
+      scalarMte2StallUs: round4(deviceDuration * vecWait * 0.35),
+      scalarMte3StallUs: round4(deviceDuration * vecWait * 0.2),
+      scalarUbStallUs: round4(deviceDuration * bankConflict * 0.4),
+      scalarVectorStallUs: round4(deviceDuration * vecWait * 0.3),
+      scalarWaitUs: round4(deviceDuration * profiling.scalarRatio * 0.5),
+    },
+    memoryDetails: {
+      ubReadBwVectorGBs: round3(86 + profiling.vectorUtil * 190),
+      ubWriteBwVectorGBs: round3(64 + profiling.vectorUtil * 140),
+      ubReadBwScalarGBs: 12.5,
+      ubWriteBwScalarGBs: 8.25,
+      l2ReadHitRatePct: l2ReadHit,
+      l2WriteHitRatePct: l2WriteHit,
+      l2TotalHitRatePct: round4((l2ReadHit + l2WriteHit) / 2),
+      actualGmReadBytes: readBytes,
+      actualGmWriteBytes: writeBytes,
+      actualGmTotalBytes: totalBytes,
+      memoryAmplification: profiling.memoryAmplification,
+    },
+    arithmeticDetails: {
+      cubeMacRatio: isCube ? round3(profiling.cubeUtil * 0.9) : 0.02,
+      vecFp16Ratio: isCube ? 0.03 : round3(profiling.vectorUtil * 0.62),
+      vecFp32Ratio: isCube ? 0.01 : round3(profiling.vectorUtil * 0.28),
+      vecInt32Ratio: isCube ? 0.0 : round3(profiling.vectorUtil * 0.1),
+    },
+    rooflineSummary: `AI bottleneck=${profiling.primaryBottleneck}; MBU=${round3(profiling.mteRatio * 100)}%; MemoryAmp=${profiling.memoryAmplification}x`,
+    performanceAdvice: [
+      profiling.mteRatio >= 0.48
+        ? '优先优化 GM/UB 搬运与内存放大，合并重复 pass。'
+        : '优先优化核内流水重叠与同步空泡。',
+      imbalanceRatio > 1.15
+        ? '多核存在尾核长尾，检查 blockDim 与分块均衡。'
+        : '多核负载较均衡，可聚焦单核内流水排布。',
+    ],
+  };
+}
+
+function mockGanttRow(pipe: string, spans: ReadonlyArray<readonly [number, number, string]>): string {
+  const cells = Array.from({ length: 48 }, () => '·');
+  for (const [start, end, glyph] of spans) {
+    for (let i = Math.max(0, start); i < Math.min(48, end); i += 1) {
+      cells[i] = glyph;
+    }
+  }
+  return `${pipe.padEnd(10, ' ')} |${cells.join('')}|`;
 }
 
 interface OptimizationSignals {
@@ -1617,6 +1727,9 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
       repeatRuns,
       durationMs: Math.max(1, this.now() - startedMs),
       rawLog,
+      ...(req.collectDetailedHardware !== false
+        ? { hardwareDetails: computeMockHardwareDetails(profiling, req.contract) }
+        : {}),
       ...(baselineBenchmarks !== undefined ? { baselineBenchmarks } : {}),
       verificationEvidence: {
         schemaVersion: '1.0',
@@ -1633,6 +1746,186 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
           measuredCaseIds: expectedCaseIds,
         },
       },
+    };
+  }
+
+  async simulateProfile(req: SimulateProfileRequest): Promise<SimulatorProfileResult> {
+    throwIfAborted(req.signal);
+    const adapter = req.contract.executionPlan?.invocation.adapter;
+    const languageId = (req.contract.executionPlan?.language.id ?? 'ascendc').trim().toLowerCase();
+    const supported =
+      !isPythonCallableContract(req.contract) &&
+      (adapter !== undefined ? adapter === 'abi-so' : languageId === 'ascendc');
+    if (!supported) {
+      return { ok: false, reason: MOCK_SIM_UNSUPPORTED_REASON };
+    }
+    const frozenDir = req.frozenDirPath ?? path.join(req.workDir, 'frozen');
+    let caseId = req.caseId ?? 'case_0';
+    let simulatedShapeSummary = [
+      ...req.contract.inputs.map(
+        (input) => `${input.name}[${(input.targetShapes[0] ?? []).join(',')}]`,
+      ),
+      ...req.contract.outputs.map(
+        (output) => `${output.name}[${(output.targetShapes[0] ?? []).join(',')}]`,
+      ),
+    ].join(', ');
+    let outerDimReduced = false;
+    for (const candidate of [
+      path.join(frozenDir, req.contract.frozenFiles.testCasesRelPath),
+      path.join(frozenDir, 'test_cases.json'),
+    ]) {
+      try {
+        const raw = JSON.parse(await fs.readFile(candidate, 'utf8')) as unknown;
+        const payload = buildReducedSimCasesPayload(raw, req.contract, {
+          ...(req.caseId !== undefined ? { caseId: req.caseId } : {}),
+          ...(req.maxOuterRows !== undefined ? { maxOuterRows: req.maxOuterRows } : {}),
+          ...(req.reduceOuterDim !== undefined ? { reduceOuterDim: req.reduceOuterDim } : {}),
+        });
+        caseId = payload.caseId;
+        simulatedShapeSummary = payload.simulatedShapeSummary;
+        outerDimReduced = payload.outerDimReduced;
+        break;
+      } catch {
+        // Try the next candidate; fall back to contract shapes.
+      }
+    }
+
+    const coreId = Math.max(0, Math.trunc(req.coreId ?? 0));
+    const socVersion = req.socVersion ?? 'Ascend950DT_9582';
+    const debugSymbolsAvailable = req.withDebugSymbols !== false;
+    const seed = Number.parseInt(
+      createHash('sha256').update(req.contract.operatorName).digest('hex').slice(0, 8),
+      16,
+    );
+    const wall = 18000 + (seed % 4000);
+    const prologue = Math.round(wall * 0.2);
+    const steady = Math.round(wall * 0.6);
+    const epilogue = Math.max(0, wall - prologue - steady);
+    const vectorCycles = Math.round(wall * 0.52);
+    const mte2Cycles = Math.round(wall * 0.44);
+    const mte3Cycles = Math.round(wall * 0.22);
+    const scalarCycles = Math.round(wall * 0.18);
+    const sumActive = vectorCycles + mte2Cycles + mte3Cycles + scalarCycles;
+    const unionActive = Math.round(wall * 0.84);
+    const bubble = Math.max(0, wall - unionActive);
+    const overlapRatio = round3(sumActive / Math.max(unionActive, 1));
+    const steadyUnion = Math.round(steady * 0.88);
+    const steadySpan = steady;
+    const steadyBubble = Math.max(0, steadySpan - steadyUnion);
+    const asciiTimeline = [
+      `Steady-State Pipe Timeline (${prologue.toFixed(1)}..${(prologue + steady).toFixed(1)} ns | █>=65% ▓>=25% ░>0% ·=idle)`,
+      mockGanttRow('SCALAR', [
+        [2, 8, '█'],
+        [18, 23, '▓'],
+        [34, 40, '░'],
+      ]),
+      mockGanttRow('VECTOR', [
+        [6, 14, '█'],
+        [18, 28, '█'],
+        [32, 42, '▓'],
+      ]),
+      mockGanttRow('MTE2', [
+        [0, 10, '▓'],
+        [14, 24, '█'],
+        [28, 38, '▓'],
+        [42, 47, '░'],
+      ]),
+      mockGanttRow('MTE3', [
+        [8, 14, '░'],
+        [24, 30, '▓'],
+        [38, 45, '░'],
+      ]),
+    ].join('\n');
+    const snakeName = toSnakeCase(req.contract.operatorName);
+    const topInstructions = [
+      {
+        instr: 'WAIT_FLAG(MTE2->V)',
+        pipe: 'SCALAR',
+        callCount: Math.max(1, Math.round(seed % 5) + 2),
+        cycles: Math.round(wall * 0.18 * 10) / 10,
+        cycleSharePct: 18.0,
+        runningUs: round4(wall * 0.18 / 1650),
+        detail: 'sync stall on MTE2->V double buffer',
+      },
+      {
+        instr: 'VMUL',
+        pipe: 'VECTOR',
+        callCount: 48,
+        cycles: Math.round(wall * 0.16 * 10) / 10,
+        cycleSharePct: 16.0,
+        runningUs: round4(wall * 0.16 / 1650),
+        detail: 'vector fp16 compute',
+      },
+      {
+        instr: 'COPY_GM_TO_UB',
+        pipe: 'MTE2',
+        callCount: 24,
+        cycles: Math.round(wall * 0.15 * 10) / 10,
+        cycleSharePct: 15.0,
+        runningUs: round4(wall * 0.15 / 1650),
+        detail: 'DataCopy tile load',
+      },
+      {
+        instr: 'PIPE_BARRIER',
+        pipe: 'SCALAR',
+        callCount: 8,
+        cycles: Math.round(wall * 0.08 * 10) / 10,
+        cycleSharePct: 8.0,
+        runningUs: round4(wall * 0.08 / 1650),
+        detail: 'barrier between passes',
+      },
+    ];
+    return {
+      ok: true,
+      socVersion,
+      coreId,
+      caseId,
+      simulatedShapeSummary,
+      outerDimReduced,
+      debugSymbolsAvailable,
+      durationUs: round4(wall / 1650),
+      runningUs: round4((wall - prologue - epilogue * 0.5) / 1650),
+      totalCycles: wall,
+      pipes: [
+        { pipe: 'VECTOR', activeCycles: vectorCycles, activeRatio: round3(vectorCycles / wall), instrCount: 48 },
+        { pipe: 'MTE2', activeCycles: mte2Cycles, activeRatio: round3(mte2Cycles / wall), instrCount: 24 },
+        { pipe: 'MTE3', activeCycles: mte3Cycles, activeRatio: round3(mte3Cycles / wall), instrCount: 24 },
+        { pipe: 'SCALAR', activeCycles: scalarCycles, activeRatio: round3(scalarCycles / wall), instrCount: 32 },
+      ],
+      overlap: {
+        totalWallCycles: wall,
+        unionActiveCycles: unionActive,
+        sumPipeActiveCycles: sumActive,
+        concurrencyRatio: overlapRatio,
+        bubbleCycles: bubble,
+        bubbleRatio: round4(bubble / wall),
+        theoreticalNoBubbleCycles: unionActive,
+        potentialSpeedupRatio: round3(wall / Math.max(unionActive, 1)),
+      },
+      segments: {
+        prologueCycles: prologue,
+        steadyStateCycles: steady,
+        epilogueCycles: epilogue,
+        steadyStateOverlapRatio: overlapRatio,
+        steadyStateBubbleRatio: round4(steadyBubble / Math.max(steadySpan, 1)),
+        steadyStatePipeShares: {
+          VECTOR: round4(vectorCycles / Math.max(steadySpan, 1)),
+          MTE2: round4(mte2Cycles / Math.max(steadySpan, 1)),
+          MTE3: round4(mte3Cycles / Math.max(steadySpan, 1)),
+          SCALAR: round4(scalarCycles / Math.max(steadySpan, 1)),
+        },
+      },
+      topInstructions,
+      ...(debugSymbolsAvailable
+        ? {
+            topSourceLines: [
+              { file: `op_kernel/${snakeName}_kernel.cpp`, line: 128, cycles: round4(wall * 0.22), cycleSharePct: 22.0, pipe: 'VECTOR' },
+              { file: `op_kernel/${snakeName}_kernel.cpp`, line: 96, cycles: round4(wall * 0.17), cycleSharePct: 17.0, pipe: 'MTE2' },
+              { file: `op_kernel/${snakeName}_kernel.cpp`, line: 211, cycles: round4(wall * 0.1), cycleSharePct: 10.0, pipe: 'SCALAR' },
+            ],
+          }
+        : {}),
+      asciiTimeline,
     };
   }
 
