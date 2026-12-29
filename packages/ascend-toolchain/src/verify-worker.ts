@@ -398,9 +398,13 @@ def main():
         )
         Path(args.output_bin).write_bytes(primary_payload or b"")
         dirty_output_written = False
+        dirty_matches_primary = False
         if args.dirty_output_bin and dirty_payload is not None:
-            Path(args.dirty_output_bin).write_bytes(dirty_payload)
-            dirty_output_written = True
+            if dirty_payload == primary_payload:
+                dirty_matches_primary = True
+            else:
+                Path(args.dirty_output_bin).write_bytes(dirty_payload)
+                dirty_output_written = True
         output_payload = {
             "ok": True,
             "abiVersion": abi_version,
@@ -417,6 +421,7 @@ def main():
                 "firstMismatchRun": first_mismatch_run,
             }
             output_payload["dirtyOutputWritten"] = dirty_output_written
+            output_payload["dirtyMatchesPrimary"] = dirty_matches_primary
         _emit(output_meta, output_payload)
         return 0
     except Exception as exc:  # noqa: BLE001

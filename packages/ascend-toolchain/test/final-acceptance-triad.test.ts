@@ -145,6 +145,8 @@ describe('final acceptance triad generated scripts & sanitizer parsers', () => {
     expect(doubleGolden).toContain('--gm-init-patterns');
     expect(doubleGolden).toContain('--determinism-runs');
     expect(doubleGolden).toContain('--determinism-patterns');
+    expect(doubleGolden).toContain('dirty_matches_primary');
+    expect(doubleGolden).toContain('if dirty_matches_primary:');
 
     const pythonVerify = buildPythonCallableVerifyScript(contract, manifest);
     expect(pythonVerify).toContain('_init_output_tensor');
@@ -153,6 +155,10 @@ describe('final acceptance triad generated scripts & sanitizer parsers', () => {
     expect(pythonVerify).toContain('--determinism-patterns');
     expect(pythonVerify).toContain('gmDirtyInit');
     expect(pythonVerify).toContain('determinism');
+    expect(pythonVerify).toContain('dirty_matches_primary');
+    expect(pythonVerify).toContain('if dirty_matches_primary:');
+    expect(worker).toContain('dirtyMatchesPrimary');
+    expect(worker).toContain('if dirty_payload == primary_payload:');
   });
 
   it('parses memcheck, initcheck, racecheck and synccheck reports with distinct issue kinds', () => {
@@ -401,6 +407,12 @@ describe('SshRemoteCannToolchainRunner.runFinalAcceptanceTriad', () => {
     determinismPassed?: boolean;
     failingSanTool?: 'memcheck' | 'initcheck' | 'racecheck' | 'synccheck';
     preSanSha?: string;
+    goldenDriverFailure?: {
+      exitCode?: number;
+      stdout?: string;
+      stderr?: string;
+      timedOut?: boolean;
+    };
   }
 
   async function createSshFixture(scenario: SshScenario = {}): Promise<{
@@ -460,6 +472,17 @@ describe('SshRemoteCannToolchainRunner.runFinalAcceptanceTriad', () => {
         return { exitCode: 0, stdout: '__MULTIOPS_ABI__{"v":2}', stderr: '', durationMs: 1 };
       }
       if (remoteCmd.includes('verify_double_golden.py') && !remoteCmd.includes('mssanitizer')) {
+        if (scenario.goldenDriverFailure !== undefined) {
+          return {
+            exitCode: scenario.goldenDriverFailure.exitCode ?? 0,
+            stdout: scenario.goldenDriverFailure.stdout ?? '',
+            stderr: scenario.goldenDriverFailure.stderr ?? '',
+            durationMs: 2,
+            ...(scenario.goldenDriverFailure.timedOut !== undefined
+              ? { timedOut: scenario.goldenDriverFailure.timedOut }
+              : {}),
+          };
+        }
         const gmDirtyInit =
           scenario.gmDirtyInitPassed === false
             ? {
@@ -571,7 +594,8 @@ describe('SshRemoteCannToolchainRunner.runFinalAcceptanceTriad', () => {
     expect(goldenCmd).toContain(DEFAULT_PATTERNS.join(','));
     const sanCmd = commands.find((cmd) => cmd.includes('mssanitizer'));
     expect(sanCmd).toBeDefined();
-    expect(sanCmd).toContain('-t memcheck --padding 64 --check-device-heap yes');
+    expect(sanCmd).toContain('-t memcheck --padding 64 -- ');
+    expect(sanCmd).not.toContain('--check-device-heap');
     expect(sanCmd).toContain('-t initcheck');
     expect(sanCmd).toContain('-t racecheck --check-dcci yes');
     expect(sanCmd).toContain('-t synccheck');
@@ -641,6 +665,46 @@ describe('SshRemoteCannToolchainRunner.runFinalAcceptanceTriad', () => {
     expect(det.determinism.passed).toBe(false);
     expect(det.determinism.mismatchedCaseIds).toEqual(['c0']);
     expect(det.sanitizerSuite.passed).toBe(true);
+  });
+
+  it('surfaces timeout/exit code/stderr tail when the double-golden driver emits no valid JSON', async () => {
+    const longStderr = `${'w'.repeat(600)}__STDERR_TAIL__`;
+    const timedOutFixture = await createSshFixture({
+      goldenDriverFailure: { exitCode: 124, timedOut: true, stderr: longStderr },
+    });
+    const timedOut = await timedOutFixture.runner.runFinalAcceptanceTriad({
+      workDir: timedOutFixture.workDir,
+      contract: timedOutFixture.contract,
+      frozenDirPath: timedOutFixture.frozenDir,
+      determinismRuns: 5,
+    });
+    expect(timedOut.ok).toBe(false);
+    expect(timedOut.passed).toBe(false);
+    expect(timedOut.failureSource).toBe('tool');
+    expect(timedOut.error).toContain('Double-golden driver emitted no valid JSON');
+    expect(timedOut.error).toContain('timedOut=true');
+    expect(timedOut.error).toContain('exitCode=124');
+    expect(timedOut.error).toContain('__STDERR_TAIL__');
+    const tailMarker = 'stderrTail=';
+    const tailStart = timedOut.error?.indexOf(tailMarker) ?? -1;
+    expect(tailStart).toBeGreaterThan(-1);
+    const tail = (timedOut.error ?? '').slice(tailStart + tailMarker.length).replace(/\)$/, '');
+    expect(tail.length).toBeLessThanOrEqual(400);
+
+    const exitFixture = await createSshFixture({
+      goldenDriverFailure: { exitCode: 3, stdout: 'MULTIOPS_EXECUTED_CASES=c0\n', stderr: 'boom' },
+    });
+    const failed = await exitFixture.runner.runFinalAcceptanceTriad({
+      workDir: exitFixture.workDir,
+      contract: exitFixture.contract,
+      frozenDirPath: exitFixture.frozenDir,
+      determinismRuns: 5,
+    });
+    expect(failed.ok).toBe(false);
+    expect(failed.failureSource).toBe('tool');
+    expect(failed.error).toContain('timedOut=false');
+    expect(failed.error).toContain('exitCode=3');
+    expect(failed.error).toContain('stderrTail=boom');
   });
 
   it('rejects SHA-256 tampering of the verifier-reported artifact and incompatible pre-sanitizer hash', async () => {

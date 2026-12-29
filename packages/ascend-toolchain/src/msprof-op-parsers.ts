@@ -927,7 +927,13 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
     const calls = Math.trunc(parseFiniteNumber(row['call_count']) ?? 0);
     const runUs = parseFiniteNumber(row['running_time_us']) ?? 0;
     const detailClean = normalizeInstrDetail(row['detail'] ?? '');
-    const direction = pickString(row, ['direction', 'dir']);
+    const rawDirection = pickString(row, ['direction', 'dir']);
+    const direction =
+      rawDirection !== undefined && rawDirection.length > 0
+        ? rawDirection
+        : detailClean.length > 0
+          ? detailClean
+          : undefined;
     totalInstrCycles += cycles;
     const key = `${instr}\u0000${pipe}\u0000${detailClean}`;
     const entry = aggInstr.get(key) ?? {

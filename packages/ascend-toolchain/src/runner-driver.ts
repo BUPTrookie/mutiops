@@ -12,7 +12,7 @@ import {
 } from './generic-a5-harness.js';
 import { buildVerifyWorkerScript } from './verify-worker.js';
 
-export const RUNNER_DRIVER_GENERATOR_VERSION = '7';
+export const RUNNER_DRIVER_GENERATOR_VERSION = '8';
 
 export const RUNNER_DRIVER_REL = '.multiops-runner/driver';
 

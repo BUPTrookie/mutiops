@@ -13,6 +13,7 @@ import {
   MockAscendToolchainRunner,
   NpuDeviceLeaseManager,
   type AscendToolchainPort,
+  type FinalAcceptanceRequest,
   type ProfileRequest,
   type ProfileResult,
   type SimulateProfileRequest,
@@ -1786,6 +1787,45 @@ describe('operator gates: freeze validation, profile baseline and managed harnes
 
 
 describe('op_deliver final acceptance triad gate', () => {
+  it('passes an explicit 10-minute timeout to the final acceptance triad', async () => {
+    class TriadSpyToolchain extends MockAscendToolchainRunner {
+      readonly triadRequests: FinalAcceptanceRequest[] = [];
+
+      override async runFinalAcceptanceTriad(req: FinalAcceptanceRequest) {
+        this.triadRequests.push(req);
+        return super.runFinalAcceptanceTriad(req);
+      }
+    }
+    const toolchain = new TriadSpyToolchain();
+    const fixture = await createFixture({ projectId: 'ops-triad-timeout', toolchain });
+    const { mesh, projectId } = fixture;
+    const frozen = await freezeSpec(mesh, projectId);
+    expect(frozen.ok).toBe(true);
+    const init = (await mesh.invokeTool('executor', 'op_init_workspace', {})) as Record<
+      string,
+      unknown
+    >;
+    expect(init.ok).toBe(true);
+    const build = (await mesh.invokeTool('executor', 'ascend_build', {})) as Record<
+      string,
+      unknown
+    >;
+    expect(build.ok).toBe(true);
+    const verify = (await mesh.invokeTool('executor', 'ascend_verify', {})) as Record<
+      string,
+      unknown
+    >;
+    expect(verify).toMatchObject({ ok: true, verifyOk: true });
+    const candidateId = String(verify.candidateId);
+    const delivered = (await mesh.invokeTool('verifier', 'op_deliver', {
+      candidateId,
+    })) as Record<string, unknown>;
+    expect(delivered.ok).toBe(true);
+    expect(toolchain.triadRequests).toHaveLength(1);
+    expect(toolchain.triadRequests[0]?.determinismRuns).toBe(5);
+    expect(toolchain.triadRequests[0]?.timeoutMs).toBe(600_000);
+  });
+
   const markers = [
     'MOCK_DIRTY_GM_FAIL',
     'MOCK_SANITIZER_INITCHECK_FAIL',

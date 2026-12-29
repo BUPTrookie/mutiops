@@ -298,9 +298,13 @@ def _verify_mode(args) -> int:
             raise RuntimeError("candidate Python source changed during execution")
         Path(args.output_bin).write_bytes(primary_payload or b"")
         dirty_output_written = False
+        dirty_matches_primary = False
         if args.dirty_output_bin and dirty_payload is not None:
-            Path(args.dirty_output_bin).write_bytes(dirty_payload)
-            dirty_output_written = True
+            if dirty_payload == primary_payload:
+                dirty_matches_primary = True
+            else:
+                Path(args.dirty_output_bin).write_bytes(dirty_payload)
+                dirty_output_written = True
         output_payload = {
             "ok": True,
             "device": device,
@@ -319,6 +323,7 @@ def _verify_mode(args) -> int:
                 "firstMismatchRun": first_mismatch_run,
             }
             output_payload["dirtyOutputWritten"] = dirty_output_written
+            output_payload["dirtyMatchesPrimary"] = dirty_matches_primary
         out_meta_path.write_text(json.dumps(output_payload), encoding="utf-8")
         return 0
     except Exception as exc:  # noqa: BLE001
@@ -960,6 +965,7 @@ def main():
             run_hashes = []
             bitwise_identical = True
             dirty_bin_path = None
+            dirty_matches_primary = False
             if determinism_enabled:
                 det_meta = worker_meta.get("determinism") if isinstance(worker_meta, dict) else None
                 if not isinstance(det_meta, dict):
@@ -967,6 +973,11 @@ def main():
                 run_hashes = [str(h) for h in (det_meta.get("runHashes") or [])]
                 bitwise_identical = bool(det_meta.get("bitwiseIdentical", True))
                 dirty_bin_path = Path(args.dirty_output_bin) if str(args.dirty_output_bin or "") else (io_dir / "dirty_outputs.bin")
+                dirty_matches_primary = (
+                    bool(worker_meta.get("dirtyMatchesPrimary", False))
+                    if isinstance(worker_meta, dict)
+                    else False
+                )
         except Exception as exc:
             _emit({
                 "passed": False, "cases": case_results, "worstMaxRelError": worst_rel,
@@ -994,50 +1005,59 @@ def main():
         worst_abs_eb = max(worst_abs_eb, ev["absErrorBalance"])
         if determinism_enabled:
             gm_cases_checked += 1
-            dirty_payload = (
-                dirty_bin_path.read_bytes()
-                if (dirty_bin_path is not None and dirty_bin_path.is_file())
-                else None
-            )
-            if dirty_payload is not None or expect_dirty:
-                if dirty_payload is None:
-                    dirty_failed_case_ids.append(case_id)
-                    poison_residue_detected = True
+            if dirty_matches_primary:
+                ev_dirty = ev
+                if ev_dirty["passed"]:
+                    gm_cases_passed += 1
                 else:
-                    dirty_actual = []
-                    consumed = 0
-                    try:
-                        for spec in case_spec["outputs"]:
-                            dtype = _dtype_from_name(spec["dtype"])
-                            byte_count = _element_size(dtype)
-                            for dim in spec["shape"]:
-                                byte_count *= int(dim)
-                            chunk = dirty_payload[consumed : consumed + byte_count]
-                            if len(chunk) != byte_count:
-                                raise ValueError(
-                                    f"dirty output payload truncated for '{spec['name']}'"
-                                )
-                            dirty_actual.append(
-                                _raw_bytes_to_tensor(bytes(chunk), dtype, spec["shape"]).clone()
-                            )
-                            consumed += byte_count
-                        if consumed != len(dirty_payload):
-                            raise ValueError("dirty output payload has trailing bytes")
-                        ev_dirty = _evaluate_case_outputs(
-                            case_spec, golden_list, baseline_list, dirty_actual
-                        )
-                    except Exception as dirty_exc:
+                    dirty_failed_case_ids.append(case_id)
+                if ev_dirty["hasNanOrInf"] or (ev["passed"] and not ev_dirty["passed"]):
+                    poison_residue_detected = True
+            else:
+                dirty_payload = (
+                    dirty_bin_path.read_bytes()
+                    if (dirty_bin_path is not None and dirty_bin_path.is_file())
+                    else None
+                )
+                if dirty_payload is not None or expect_dirty:
+                    if dirty_payload is None:
                         dirty_failed_case_ids.append(case_id)
                         poison_residue_detected = True
                     else:
-                        if ev_dirty["passed"]:
-                            gm_cases_passed += 1
-                        else:
+                        dirty_actual = []
+                        consumed = 0
+                        try:
+                            for spec in case_spec["outputs"]:
+                                dtype = _dtype_from_name(spec["dtype"])
+                                byte_count = _element_size(dtype)
+                                for dim in spec["shape"]:
+                                    byte_count *= int(dim)
+                                chunk = dirty_payload[consumed : consumed + byte_count]
+                                if len(chunk) != byte_count:
+                                    raise ValueError(
+                                        f"dirty output payload truncated for '{spec['name']}'"
+                                    )
+                                dirty_actual.append(
+                                    _raw_bytes_to_tensor(bytes(chunk), dtype, spec["shape"]).clone()
+                                )
+                                consumed += byte_count
+                            if consumed != len(dirty_payload):
+                                raise ValueError("dirty output payload has trailing bytes")
+                            ev_dirty = _evaluate_case_outputs(
+                                case_spec, golden_list, baseline_list, dirty_actual
+                            )
+                        except Exception as dirty_exc:
                             dirty_failed_case_ids.append(case_id)
-                        if ev_dirty["hasNanOrInf"] or (ev["passed"] and not ev_dirty["passed"]):
                             poison_residue_detected = True
-            else:
-                gm_cases_passed += 1
+                        else:
+                            if ev_dirty["passed"]:
+                                gm_cases_passed += 1
+                            else:
+                                dirty_failed_case_ids.append(case_id)
+                            if ev_dirty["hasNanOrInf"] or (ev["passed"] and not ev_dirty["passed"]):
+                                poison_residue_detected = True
+                else:
+                    gm_cases_passed += 1
             case_run_hashes[case_id] = run_hashes
             if (
                 not bitwise_identical

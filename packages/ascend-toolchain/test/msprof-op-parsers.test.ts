@@ -397,6 +397,7 @@ describe('parseSimulatorOutputs', () => {
       {
         instr: 'WAIT_FLAG',
         pipe: 'SCALAR',
+        direction: 'wait on flag',
         callCount: 5,
         cycles: 250,
         cycleSharePct: 51.02,
@@ -524,6 +525,33 @@ describe('parseSimulatorOutputs', () => {
     );
     expect(waitGroup).toMatchObject({ callCount: 5, cycles: 160 });
     expect(result.syncBreakdown?.some((entry) => entry.instr === 'VMUL')).toBe(false);
+  });
+
+  it('derives syncBreakdown direction from detail when the direction column is absent', () => {
+    const instrCsv = [
+      'instr,pipe,call_count,cycles,running_time_us,detail',
+      'PIPE_BARRIER,VECTOR,2,80,0.04,PIPE:VEC',
+      'SET_FLAG,SCALAR,1,40,0.02,PIPE:V TRIGGERPIPE:MTE2',
+    ].join('\n');
+    const result = parseSimulatorOutputs({ instrExeCsv: instrCsv });
+    expect(result.syncBreakdown).toMatchObject([
+      {
+        instr: 'PIPE_BARRIER',
+        pipe: 'VECTOR',
+        direction: 'PIPE:VEC',
+        callCount: 2,
+        cycles: 80,
+      },
+      {
+        instr: 'SET_FLAG',
+        pipe: 'SCALAR',
+        direction: 'PIPE:V TRIGGERPIPE:MTE2',
+        callCount: 1,
+        cycles: 40,
+      },
+    ]);
+    expect(result.syncBreakdown?.[0]?.cycleSharePct).toBeCloseTo((80 / 120) * 100, 2);
+    expect(result.syncBreakdown?.[1]?.cycleSharePct).toBeCloseTo((40 / 120) * 100, 2);
   });
 
   it('parses composite code_exe.csv locations and running time, and rejects empty source line data', () => {

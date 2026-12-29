@@ -4307,6 +4307,7 @@ export class OperatorToolService implements OperatorToolProvider {
               contract,
               frozenDirPath: layout.frozenDir,
               determinismRuns: 5,
+              timeoutMs: 600_000,
               expectedArtifactIdentity,
               ...(deviceEnv ? { deviceEnv } : {}),
               ...(languageOptions !== undefined ? { languageOptions } : {}),

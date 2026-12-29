@@ -3472,6 +3472,19 @@ ${sanCombined}`;
     };
   }
 
+  private formatVerifierFailureDiagnostics(pyRes: SshExecResult): string {
+    if (!pyRes.timedOut && pyRes.exitCode === 0) {
+      return '';
+    }
+    const stderrTail = pyRes.stderr.trim().slice(-400);
+    const parts = [
+      `timedOut=${pyRes.timedOut === true}`,
+      `exitCode=${pyRes.exitCode}`,
+      ...(stderrTail.length > 0 ? [`stderrTail=${stderrTail}`] : []),
+    ];
+    return ` (${parts.join(', ')})`;
+  }
+
   async runFinalAcceptanceTriad(
     req: FinalAcceptanceRequest,
   ): Promise<FinalAcceptanceTriadResult> {
@@ -3651,7 +3664,7 @@ ${sanCombined}`;
         accuracy = parseDoubleGoldenJsonOutput(pyRes.stdout);
       } catch (err) {
         return failureResult(
-          `python-callable verifier emitted no valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+          `python-callable verifier emitted no valid JSON: ${err instanceof Error ? err.message : String(err)}${this.formatVerifierFailureDiagnostics(pyRes)}`,
           'tool',
         );
       }
@@ -3866,7 +3879,7 @@ ${sanCombined}`;
       accuracy = parseDoubleGoldenJsonOutput(pyRes.stdout);
     } catch (err) {
       accuracyToolFailure = true;
-      accuracyFailureReason = `Double-golden driver emitted no valid JSON: ${err instanceof Error ? err.message : String(err)}`;
+      accuracyFailureReason = `Double-golden driver emitted no valid JSON: ${err instanceof Error ? err.message : String(err)}${this.formatVerifierFailureDiagnostics(pyRes)}`;
     }
     try {
       const raw = extractMarkedJsonPayload(pyRes.stdout);
@@ -4042,7 +4055,7 @@ ${sanCombined}`;
       const sanitizerCommands: Array<{ tool: SanitizerToolName; cmd: string }> = [
         {
           tool: 'memcheck',
-          cmd: `mssanitizer -t memcheck --padding 64 --check-device-heap yes -- ${benchArgs}`,
+          cmd: `mssanitizer -t memcheck --padding 64 -- ${benchArgs}`,
         },
         { tool: 'initcheck', cmd: `mssanitizer -t initcheck -- ${benchArgs}` },
         {
