@@ -10,15 +10,13 @@ export type TaskRoleKey =
   | 'coordinator'
   | 'stage1_design'
   | 'stage2_leader'
-  | 'stage2_subagent'
-  | 'stage3_verify';
+  | 'stage2_subagent';
 
 export const MESH_ROLE_KEYS: readonly TaskRoleKey[] = [
   'coordinator',
   'stage1_design',
   'stage2_leader',
   'stage2_subagent',
-  'stage3_verify',
 ];
 
 export interface TaskCreatePayloadInput {

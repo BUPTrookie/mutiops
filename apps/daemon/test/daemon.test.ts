@@ -430,7 +430,6 @@ describe('@multiops/daemon pure mesh server', () => {
       'executor',
       'leader',
       'spec',
-      'verifier',
     ]);
 
     // A legacy task.json directory on disk must not break task.list / task.get.

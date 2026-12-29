@@ -268,12 +268,20 @@ export interface TeamCliResult {
 }
 
 const OPERATOR_TOOL_ACTIONS = new Set([
-  'op_spec_get',
+  // Consolidated domain tools (preferred)
+  'team_msg',
+  'team_manage',
+  'ascend_run',
+  'op_context',
   'op_spec_freeze',
+  'op_deliver',
+  // Historical flat names (compat aliases)
+  'op_spec_get',
   'op_init_workspace',
   'ascend_build',
   'ascend_verify',
   'ascend_profile',
+  'ascend_sim_profile',
   'op_seal_baseline',
   'op_sealed_source_read',
   'op_rag_query',
@@ -282,9 +290,33 @@ const OPERATOR_TOOL_ACTIONS = new Set([
   'op_leaderboard',
   'op_experiment_annotate',
   'op_candidate_diff',
-  'op_deliver',
   'op_branch_promote',
 ]);
+
+const MERGED_ACTION_TOOLS: Record<string, readonly string[]> = {
+  team_msg: ['post', 'send', 'read', 'status', 'ask_human'],
+  team_manage: ['roster', 'spawn', 'stop', 'switch_model'],
+  ascend_run: [
+    'init',
+    'build',
+    'verify',
+    'profile',
+    'sim_profile',
+    'dual_profile',
+    'seal_baseline',
+    'promote',
+  ],
+  op_context: [
+    'spec',
+    'leaderboard',
+    'diff',
+    'rag_query',
+    'sealed_source',
+    'annotate',
+    'rag_record',
+    'hw_kb_submit',
+  ],
+};
 
 function toCamelCaseOptionKey(key: string): string {
   return key.replace(/-([a-zA-Z0-9])/g, (_match, ch: string) => ch.toUpperCase());
@@ -315,6 +347,7 @@ function buildOperatorToolRequest(
   parsed: ParsedTeamArgs,
 ): { action: string; payload: Record<string, unknown> } {
   const payload: Record<string, unknown> = {};
+  const mergedActions = MERGED_ACTION_TOOLS[action];
   for (const positional of parsed.positionals) {
     const trimmed = positional.trim();
     if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
@@ -328,7 +361,11 @@ function buildOperatorToolRequest(
         // Leave non-JSON positionals to the action-specific handling below.
       }
     }
-    if (action === 'op_rag_query') {
+    if (mergedActions && payload.action === undefined && mergedActions.includes(trimmed)) {
+      payload.action = trimmed;
+      continue;
+    }
+    if (action === 'op_rag_query' || (action === 'op_context' && payload.action === 'rag_query')) {
       payload.query = payload.query
         ? `${String(payload.query)} ${positional}`
         : positional;
@@ -338,14 +375,31 @@ function buildOperatorToolRequest(
   }
   for (const [rawKey, rawValues] of parsed.options.entries()) {
     if (rawKey === 'daemon-url' || rawKey === 'daemonUrl') continue;
-    const key = toCamelCaseOptionKey(rawKey);
+    let key = toCamelCaseOptionKey(rawKey);
+    if (
+      mergedActions &&
+      (key === 'toolAction' || key === 'subAction') &&
+      payload.action === undefined
+    ) {
+      key = 'action';
+    }
     const values = rawValues.map(parseOperatorOptionValue);
     payload[key] = values.length > 1 ? values : values[0];
+  }
+  if (mergedActions) {
+    const subAction = typeof payload.action === 'string' ? payload.action : '';
+    if (!subAction) {
+      throw new Error(
+        `team ${action} requires --action <${mergedActions.join('|')}>`,
+      );
+    }
+    const { action: _omitAction, ...rest } = payload;
+    return { action, payload: { args: { action: subAction, ...rest } } };
   }
   return { action, payload };
 }
 
-const TEAM_USAGE = `Usage: multiops team <roster|post|send|read|status|ask-human|spawn|stop|switch-model|op_*> [options]
+const TEAM_USAGE = `Usage: multiops team <roster|post|send|read|status|ask-human|spawn|stop|switch-model|team_msg|team_manage|ascend_run|op_context|op_*> [options]
 
 Environment:
   MULTIOPS_DAEMON_URL     Daemon base URL (default: http://127.0.0.1:4210)
@@ -370,12 +424,17 @@ Actions:
   stop --agent-id <id> [--reason <s>]
   switch-model --agent-id <id> [--harness-preset <id>] [--model <m|null>]
         [--reasoning-effort <e|null>] [--reason <s>]
-  op_spec_get | op_spec_freeze | op_init_workspace | ascend_build | ascend_verify |
-  ascend_profile | op_seal_baseline | op_sealed_source_read | op_rag_query | op_rag_record |
-  op_hw_kb_submit | op_leaderboard | op_experiment_annotate | op_candidate_diff | op_deliver |
-  op_branch_promote
+  team_msg --action <post|send|read|status|ask_human> [options]
+  team_manage --action <roster|spawn|stop|switch_model> [options]
+  ascend_run --action <init|build|verify|profile|sim_profile|dual_profile|seal_baseline|promote> [options]
+  op_context --action <spec|leaderboard|diff|rag_query|sealed_source|annotate|rag_record|hw_kb_submit> [options]
+  op_spec_freeze | op_deliver
+  # Compat aliases: op_spec_get | op_init_workspace | ascend_build | ascend_verify |
+  ascend_profile | ascend_sim_profile | op_seal_baseline | op_sealed_source_read |
+  op_rag_query | op_rag_record | op_hw_kb_submit | op_leaderboard | op_experiment_annotate |
+  op_candidate_diff | op_branch_promote
         Pass tool arguments as --<camel-case-option> <value> (JSON values accepted) or as a
-        single JSON object positional, e.g. multiops team op_rag_query --query "tiling"
+        single JSON object positional, e.g. multiops team op_context --action rag_query --query "tiling"
 `;
 
 interface ParsedTeamArgs {

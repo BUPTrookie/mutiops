@@ -647,79 +647,87 @@ function summarizeSourceDiff(
   };
 }
 
-const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
-  {
-    name: 'op_spec_get',
-    description:
-      '获取当前最新冻结规格契约摘要（数学规格、输入输出、用例数、容差、版本号、executionPlan）；黑盒隔离成员不会看到黄金源码路径。',
-    inputSchema: { type: 'object', additionalProperties: true, properties: {} },
-  },
-  {
-    name: 'op_spec_freeze',
-    description:
-      '校验并冻结/升级算子规格契约（写入 schemaVersion 1.1 与 executionPlan，归档旧版到 versions/vN，递增版本并播报）。需要 canFreezeSpec。contract.attributes（及用例 attributes）必须传具体标量或一维基本类型数组（如 {"eps": 1e-6}），禁止传 {type, default, description} 描述对象。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: {
-        contract: { type: 'object', description: 'FrozenSpecContract 载荷（可省略 schemaVersion/taskId/executionPlan）' },
-        goldenReference: { type: 'string', description: '黄金参考脚本内容' },
-        testCases: { description: '测试用例 JSON（对象或字符串）' },
+const ITERATION_LAYER_ENUM = ['m0_arch', 'm1_tune', 'debug_fix'] as const;
+const FIDELITY_TIER_ENUM = ['r0_smoke', 'r1_fast', 'r2_full'] as const;
+const STATUS_TAG_ENUM = ['active', 'promising', 'dead_end', 'delivered'] as const;
+
+const ALL_ASCEND_RUN_ACTIONS = [
+  'init',
+  'build',
+  'verify',
+  'profile',
+  'sim_profile',
+  'dual_profile',
+  'seal_baseline',
+  'promote',
+] as const;
+
+const ALL_OP_CONTEXT_ACTIONS = [
+  'spec',
+  'leaderboard',
+  'diff',
+  'rag_query',
+  'sealed_source',
+  'annotate',
+  'rag_record',
+  'hw_kb_submit',
+] as const;
+
+const OP_SPEC_FREEZE_DESCRIPTOR: MeshToolDescriptor = {
+  name: 'op_spec_freeze',
+  description:
+    '校验并冻结/升级算子规格契约（写入 schemaVersion 1.1 与 executionPlan，归档旧版到 versions/vN，递增版本并播报）。需要 canFreezeSpec。contract.attributes（及用例 attributes）必须传具体标量或一维基本类型数组（如 {"eps": 1e-6}），禁止传 {type, default, description} 描述对象。',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: true,
+    properties: {
+      contract: {
+        type: 'object',
+        description: 'FrozenSpecContract 载荷（可省略 schemaVersion/taskId/executionPlan）',
       },
+      goldenReference: { type: 'string', description: '黄金参考脚本内容' },
+      testCases: { description: '测试用例 JSON（对象或字符串）' },
     },
   },
-  {
-    name: 'op_init_workspace',
+};
+
+const OP_DELIVER_DESCRIPTOR: MeshToolDescriptor = {
+  name: 'op_deliver',
+  description:
+    '最终权威交付门禁：校验候选属于最新冻结 Spec 版本、verifyOk/antiCheatClean 为真、证据链与可选 CorrectnessMonitor 通过，自动执行最终验收三板斧（GM 脏内存预填充 + mssanitizer 四件套 memcheck/initcheck/racecheck/synccheck + 5 次轮换脏 GM 逐字节确定性检测）后写出 delivery/ 并可同步导出 workspaceDir。需要 canDeliver。',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: true,
+    properties: { candidateId: { type: 'string' } },
+  },
+};
+
+function buildAscendRunDescriptor(allowedActions: readonly string[]): MeshToolDescriptor {
+  return {
+    name: 'ascend_run',
     description:
-      '在成员自己的 worktree 初始化当前内核语言（Ascend C / TileLang）算子脚手架。黑盒模板下的隔离 coder 仅生成骨架。',
+      '算子工程与性能门禁（按成员权限裁剪 action）：action=init（在自己的 worktree 初始化内核脚手架）| build（权威构建）| verify（反作弊扫描 + 双精度黄金验证 + msSanitizer + 证据门禁，写入权威候选并播报）| profile（借用 NPU 租约运行流同步计时 + msprof + Roofline，可选封存基线对比）| sim_profile（纯 CPU 周期精确仿真，不占 NPU 租约）| dual_profile（并行执行真机 profile 与 CPU sim_profile 双轨采集）| seal_baseline（封存不可变基线与去源码指令画像）| promote（将封存代际或源候选的受控源码迁移到自己的 worktree）。',
     inputSchema: {
       type: 'object',
       additionalProperties: true,
-      properties: { overwrite: { type: 'boolean' } },
-    },
-  },
-  {
-    name: 'ascend_build',
-    description: '在自己的 worktree 运行权威构建（Ascend C bisheng/CMake 或 TileLang python-callable 校验）。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
+      required: ['action'],
       properties: {
+        action: {
+          type: 'string',
+          enum: [...allowedActions],
+          description: '要执行的算子工程/性能动作。',
+        },
         clean: { type: 'boolean' },
-        timeoutMs: { type: 'number' },
-      },
-    },
-  },
-  {
-    name: 'ascend_verify',
-    description:
-      '先执行源码转发反作弊扫描，再借用 NPU 租约运行双精度黄金对齐 + msSanitizer（按计划豁免）与计划感知证据门禁，写入权威候选并播报。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: {
+        overwrite: { type: 'boolean' },
         candidateId: { type: 'string' },
-        timeoutMs: { type: 'number' },
         fidelityTier: {
           type: 'string',
-          enum: ['r0_smoke', 'r1_fast', 'r2_full'],
+          enum: [...FIDELITY_TIER_ENUM],
           description: '多保真层级，默认 r2_full；r0_smoke/r1_fast 不能直接交付。',
         },
         hypothesis: { type: 'string' },
         parentCandidateId: { type: 'string' },
-        iterationLayer: { type: 'string', enum: ['m0_arch', 'm1_tune', 'debug_fix'] },
-      },
-    },
-  },
-  {
-    name: 'ascend_profile',
-    description:
-      '借用 NPU 租约运行流同步计时 + msprof + Roofline；若存在最新封存基线可执行同 job 配对计时，更新候选延迟、加速比与 ratioVsSealedRef。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: {
-        candidateId: { type: 'string' },
+        iterationLayer: { type: 'string', enum: [...ITERATION_LAYER_ENUM] },
         compareSealed: { type: 'boolean' },
         baselineLatencyUs: {
           type: 'number',
@@ -728,172 +736,14 @@ const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
         },
         warmupRuns: { type: 'number' },
         repeatRuns: { type: 'number' },
-        timeoutMs: { type: 'number' },
-        fidelityTier: {
-          type: 'string',
-          enum: ['r0_smoke', 'r1_fast', 'r2_full'],
-        },
-        hypothesis: { type: 'string' },
-        parentCandidateId: { type: 'string' },
-        iterationLayer: { type: 'string', enum: ['m0_arch', 'm1_tune', 'debug_fix'] },
-      },
-    },
-  },
-  {
-    name: 'ascend_sim_profile',
-    description:
-      '纯 CPU 周期精确仿真（msprof op simulator，不占 NPU 租约）：自动缩减外层行维并保持内层 tile/1D 参数不变，返回 Pipe 真实重叠率、Prologue/稳态/Epilogue 拆解、48 列 ASCII 稳态流水甘特图、Top Stall 指令与源码行热点；仅支持编译型 abi-so 内核（如 ascendc）。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: {
-        candidateId: { type: 'string' },
         caseId: { type: 'string' },
         maxOuterRows: { type: 'number' },
         reduceOuterDim: { type: 'boolean' },
         coreId: { type: 'number' },
         socVersion: { type: 'string' },
         withDebugSymbols: { type: 'boolean' },
-        timeoutMs: { type: 'number' },
-      },
-    },
-  },
-  {
-    name: 'op_seal_baseline',
-    description:
-      '将已验证候选封存为不可变基线（buildSealedRelease + inspectArtifact 去源码 SASS 画像 + SealedArtifactStore），并归档当前工作区核心源码快照到 sealed/<genId>/src/（forgekernel-whitebox 可读），在公共板播报指令画像。coordinator/verifier 可用。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: {
-        candidateId: { type: 'string' },
         genId: { type: 'string' },
         referenceLatencyUs: { type: 'number' },
-      },
-    },
-  },
-  {
-    name: 'op_sealed_source_read',
-    description:
-      '读取上一代封存基线源码（sealed/<genId>/src/，省略 genId 默认最新代际，listOnly=true 仅列文件）。forgekernel-blackbox 隔离成员严格禁止（FORBIDDEN）；forgekernel-whitebox、standard-operator 及信任角色可读。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: {
-        genId: { type: 'string', description: '封存代际 ID；省略时读取最新封存代际。' },
-        filePath: { type: 'string', description: '可选：仅读取指定相对路径源码文件。' },
-        listOnly: { type: 'boolean', description: '为 true 时仅返回源码文件列表。' },
-      },
-    },
-  },
-  {
-    name: 'op_rag_query',
-    description:
-      '查询本地混合 RAG 引擎：静态规范（static_specs）、重构案例（refactor_cases）、反模式（anti_patterns）、硬件机理（hw_mechanisms）或全部。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: {
-        kind: { type: 'string' },
-        query: { type: 'string' },
-        topK: { type: 'number' },
-        kernelLanguage: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'op_rag_record',
-    description:
-      '显式沉淀 RAG 经验：kind=refactor_experience 写入重构经验，kind=anti_pattern 写入反模式；自动补齐 taskId/kernelLanguage/targetSoc/cannVersion，并按 operationId 幂等去重。coordinator/verifier/coder 可用。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: {
-        kind: { type: 'string', enum: ['refactor_experience', 'anti_pattern'] },
-        draft: { type: 'object' },
-        operationId: { type: 'string' },
-        reason: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'op_leaderboard',
-    description:
-      '查看当前 Spec 版本候选延迟排行榜（含 lineage 字段）、已证伪 dead_end 列表与实时停滞诊断（roundsWithoutGain/stagnated/recommendedAction）。全员只读。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: {
-        specVersion: { type: 'number' },
-        stagnationWindowW: { type: 'number' },
-        windowW: { type: 'number' },
-        minGainThreshold: { type: 'number' },
-      },
-    },
-  },
-  {
-    name: 'op_experiment_annotate',
-    description:
-      '标注候选实验谱系：parentCandidateId / hypothesis / iterationLayer / statusTag / notes；标记 dead_end 且带有 notes 或 hypothesis 时自动写入 anti_pattern 防止重复踩坑。coordinator/verifier/coder 可用。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: {
-        candidateId: { type: 'string' },
-        parentCandidateId: { type: 'string' },
-        hypothesis: { type: 'string' },
-        iterationLayer: { type: 'string', enum: ['m0_arch', 'm1_tune', 'debug_fix'] },
-        statusTag: {
-          type: 'string',
-          enum: ['active', 'promising', 'dead_end', 'delivered'],
-        },
-        notes: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'op_candidate_diff',
-    description:
-      '对比两个候选的延迟差、加速比、瓶颈与反汇编画像；standard-operator 与 forgekernel-whitebox 追加工作区核心源码 diff 摘要，forgekernel-blackbox 隔离成员严格仅返回指标与无源码汇编画像。全员可用。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: {
-        candidateA: { type: 'string' },
-        candidateIdA: { type: 'string' },
-        candidateB: { type: 'string' },
-        candidateIdB: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'op_hw_kb_submit',
-    description:
-      '提交通用硬件机理 draft（走 lint + 可选 probe/独立 LLM 审核门禁，自动转正或隔离）。coordinator/verifier/coder 可用。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: { draft: { type: 'object' } },
-    },
-  },
-  {
-    name: 'op_deliver',
-    description:
-      '最终权威交付门禁：校验候选属于最新冻结 Spec 版本、verifyOk/antiCheatClean 为真、证据链与可选 CorrectnessMonitor 通过后写出 delivery/ 并可同步导出 workspaceDir。需要 canDeliver。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: { candidateId: { type: 'string' } },
-    },
-  },
-  {
-    name: 'op_branch_promote',
-    description:
-      '将源成员/候选工作区或封存代际（sourceGenId）中受控的算子源码文件迁移到调用者自己的 worktree（跳过 .git/node_modules/build/dist/frozen/sealed/ref_bin/stage*/delivery/mesh/.multiops-* 与符号链接/越界路径）；sourceGenId 路径会先通过反作弊扫描，适用于 forgekernel-whitebox 热启动演进；forgekernel-blackbox 隔离成员禁止使用 sourceGenId、禁止迁移未通过反作弊的候选或请求命中隔离边界的路径。需要 canInitWorkspace 或 canBuildVerify 且 workspaceWrite !== false。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: true,
-      properties: {
         sourceGenId: { type: 'string', description: '封存代际 ID（从 sealed/<genId>/src/ 拉取上一代源码热启动；forgekernel-blackbox 隔离成员禁用）。' },
         sourceCandidateId: { type: 'string', description: '源候选 ID（优先按其归属成员定位源工作区）。' },
         sourceAgentId: { type: 'string', description: '源成员 agentId（未提供 sourceCandidateId 时使用）。' },
@@ -903,19 +753,114 @@ const OPERATOR_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
           description: '可选：仅迁移这些相对路径（缺省迁移受控源码全集）。',
         },
         reason: { type: 'string' },
+        timeoutMs: { type: 'number' },
       },
     },
-  },
-];
+  };
+}
 
-const OPERATOR_TOOL_NAMES = new Set(OPERATOR_TOOL_DESCRIPTORS.map((descriptor) => descriptor.name));
+function buildOpContextDescriptor(allowedActions: readonly string[]): MeshToolDescriptor {
+  return {
+    name: 'op_context',
+    description:
+      '上下文与经验门禁（按权限裁剪 action）：action=spec（获取最新冻结规格契约摘要）| leaderboard（候选延迟排行/lineage/dead_end/停滞诊断）| diff（对比两候选延迟/加速比/瓶颈/反汇编画像/受控源码 diff）| rag_query（查询本地混合 RAG）| sealed_source（列出/读取封存基线源码，黑盒隔离成员禁止）| annotate（标注候选谱系与 dead_end）| rag_record（显式沉淀 RAG 经验）| hw_kb_submit（提交硬件机理 draft）。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: true,
+      required: ['action'],
+      properties: {
+        action: {
+          type: 'string',
+          enum: [...allowedActions],
+          description: '要执行的上下文/经验动作。',
+        },
+        specVersion: { type: 'number' },
+        stagnationWindowW: { type: 'number' },
+        windowW: { type: 'number' },
+        minGainThreshold: { type: 'number' },
+        candidateA: { type: 'string' },
+        candidateIdA: { type: 'string' },
+        candidateB: { type: 'string' },
+        candidateIdB: { type: 'string' },
+        kind: { type: 'string' },
+        query: { type: 'string' },
+        topK: { type: 'number' },
+        kernelLanguage: { type: 'string' },
+        genId: { type: 'string', description: '封存代际 ID；省略时读取最新封存代际。' },
+        filePath: { type: 'string', description: '可选：仅读取指定相对路径源码文件。' },
+        listOnly: { type: 'boolean', description: '为 true 时仅返回源码文件列表。' },
+        candidateId: { type: 'string' },
+        parentCandidateId: { type: 'string' },
+        hypothesis: { type: 'string' },
+        iterationLayer: { type: 'string', enum: [...ITERATION_LAYER_ENUM] },
+        statusTag: { type: 'string', enum: [...STATUS_TAG_ENUM] },
+        notes: { type: 'string' },
+        draft: { type: 'object' },
+        operationId: { type: 'string' },
+        reason: { type: 'string' },
+      },
+    },
+  };
+}
+
+const LEGACY_OPERATOR_TOOL_NAMES = new Set([
+  'op_spec_get',
+  'op_spec_freeze',
+  'op_init_workspace',
+  'ascend_build',
+  'ascend_verify',
+  'ascend_profile',
+  'ascend_sim_profile',
+  'op_seal_baseline',
+  'op_sealed_source_read',
+  'op_rag_query',
+  'op_rag_record',
+  'op_leaderboard',
+  'op_experiment_annotate',
+  'op_candidate_diff',
+  'op_hw_kb_submit',
+  'op_deliver',
+  'op_branch_promote',
+]);
+
+export const CONSOLIDATED_OPERATOR_TOOL_NAMES = new Set([
+  'op_spec_freeze',
+  'op_deliver',
+  'ascend_run',
+  'op_context',
+]);
+
+const ALL_OPERATOR_TOOL_NAMES = new Set([
+  ...CONSOLIDATED_OPERATOR_TOOL_NAMES,
+  ...LEGACY_OPERATOR_TOOL_NAMES,
+]);
 
 export function isOperatorToolName(toolName: string): boolean {
-  return OPERATOR_TOOL_NAMES.has(toolName);
+  return ALL_OPERATOR_TOOL_NAMES.has(toolName);
 }
 
 export function listOperatorToolDescriptors(): readonly MeshToolDescriptor[] {
-  return OPERATOR_TOOL_DESCRIPTORS;
+  return [
+    OP_SPEC_FREEZE_DESCRIPTOR,
+    OP_DELIVER_DESCRIPTOR,
+    buildAscendRunDescriptor(ALL_ASCEND_RUN_ACTIONS),
+    buildOpContextDescriptor(ALL_OP_CONTEXT_ACTIONS),
+  ];
+}
+
+function allowedAscendRunActions(
+  capabilities: ReturnType<typeof resolveMemberCapabilities>,
+): string[] {
+  const writable = capabilities.workspaceWrite !== false;
+  const actions: string[] = [];
+  if (capabilities.canInitWorkspace && writable) actions.push('init');
+  if (capabilities.canBuildVerify && writable) actions.push('build');
+  if (capabilities.canBuildVerify) actions.push('verify', 'profile', 'sim_profile', 'dual_profile');
+  if (capabilities.canSealBaseline || capabilities.canDeliver) actions.push('seal_baseline');
+  if ((capabilities.canInitWorkspace || capabilities.canBuildVerify) && writable) {
+    actions.push('promote');
+  }
+  return actions;
 }
 
 /**
@@ -941,13 +886,36 @@ export class OperatorToolService implements OperatorToolProvider {
   }
 
   hasTool(toolName: string): boolean {
-    return OPERATOR_TOOL_NAMES.has(toolName);
+    return ALL_OPERATOR_TOOL_NAMES.has(toolName);
   }
 
   listDescriptors(agentId: string): readonly MeshToolDescriptor[] {
     const member = this.store.getMember(agentId);
     if (!member) return [];
-    return OPERATOR_TOOL_DESCRIPTORS.filter((descriptor) => this.allows(member, descriptor.name));
+    const capabilities = resolveMemberCapabilities(member);
+    const descriptors: MeshToolDescriptor[] = [];
+    if (capabilities.canFreezeSpec) descriptors.push(OP_SPEC_FREEZE_DESCRIPTOR);
+    if (capabilities.canDeliver) descriptors.push(OP_DELIVER_DESCRIPTOR);
+    const ascendActions = allowedAscendRunActions(capabilities);
+    if (ascendActions.length > 0) {
+      descriptors.push(buildAscendRunDescriptor(ascendActions));
+    }
+    descriptors.push(
+      buildOpContextDescriptor(this.allowedContextActions(member, capabilities)),
+    );
+    return descriptors;
+  }
+
+  private allowedContextActions(
+    member: ProjectMember,
+    capabilities: ReturnType<typeof resolveMemberCapabilities>,
+  ): string[] {
+    const actions: string[] = ['spec', 'leaderboard', 'diff', 'rag_query'];
+    const blackboxIsolated =
+      this.template.id === 'forgekernel-blackbox' && isIsolatedWorkerAgent(member);
+    if (!blackboxIsolated) actions.push('sealed_source');
+    if (capabilities.canRecordRag) actions.push('annotate', 'rag_record', 'hw_kb_submit');
+    return actions;
   }
 
   async invoke(
@@ -956,49 +924,169 @@ export class OperatorToolService implements OperatorToolProvider {
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<unknown> {
-    if (!OPERATOR_TOOL_NAMES.has(toolName)) {
+    if (!ALL_OPERATOR_TOOL_NAMES.has(toolName)) {
       throw new MeshValidationError(`Unknown operator tool "${toolName}"`);
     }
-    this.assertPermission(member, toolName);
     const input = isRecord(args) ? args : {};
     switch (toolName) {
+      case 'ascend_run':
+        return this.invokeAscendRun(member, input);
+      case 'op_context':
+        return this.invokeOpContext(member, input);
       case 'op_spec_get':
+        this.assertPermission(member, toolName);
         return this.specGet(member);
       case 'op_spec_freeze':
+        this.assertPermission(member, toolName);
         return this.specFreeze(member, input);
       case 'op_init_workspace':
+        this.assertPermission(member, toolName);
         return this.initWorkspace(member, input);
       case 'ascend_build':
+        this.assertPermission(member, toolName);
         return this.build(member, input);
       case 'ascend_verify':
+        this.assertPermission(member, toolName);
         return this.verify(member, input);
       case 'ascend_profile':
+        this.assertPermission(member, toolName);
         return this.profile(member, input);
       case 'ascend_sim_profile':
+        this.assertPermission(member, toolName);
         return this.simulateProfile(member, input);
       case 'op_seal_baseline':
+        this.assertPermission(member, toolName);
         return this.sealBaseline(member, input);
       case 'op_sealed_source_read':
+        this.assertPermission(member, toolName);
         return this.sealedSourceRead(member, input);
       case 'op_rag_query':
+        this.assertPermission(member, toolName);
         return this.ragQuery(member, input);
       case 'op_rag_record':
+        this.assertPermission(member, toolName);
         return this.ragRecord(member, input);
       case 'op_leaderboard':
+        this.assertPermission(member, toolName);
         return this.leaderboard(member, input);
       case 'op_experiment_annotate':
+        this.assertPermission(member, toolName);
         return this.experimentAnnotate(member, input);
       case 'op_candidate_diff':
+        this.assertPermission(member, toolName);
         return this.candidateDiff(member, input);
       case 'op_hw_kb_submit':
+        this.assertPermission(member, toolName);
         return this.hwKbSubmit(member, input);
       case 'op_deliver':
+        this.assertPermission(member, toolName);
         return this.deliver(member, input);
       case 'op_branch_promote':
+        this.assertPermission(member, toolName);
         return this.branchPromote(member, input);
       default:
         throw new MeshValidationError(`Unknown operator tool "${toolName}"`);
     }
+  }
+
+  private async invokeAscendRun(
+    member: ProjectMember,
+    input: Record<string, unknown>,
+  ): Promise<unknown> {
+    const action = nonEmptyString(input.action) ?? '';
+    switch (action) {
+      case 'init':
+        this.assertPermission(member, 'op_init_workspace');
+        return this.initWorkspace(member, input);
+      case 'build':
+        this.assertPermission(member, 'ascend_build');
+        return this.build(member, input);
+      case 'verify':
+        this.assertPermission(member, 'ascend_verify');
+        return this.verify(member, input);
+      case 'profile':
+        this.assertPermission(member, 'ascend_profile');
+        return this.profile(member, input);
+      case 'sim_profile':
+        this.assertPermission(member, 'ascend_sim_profile');
+        return this.simulateProfile(member, input);
+      case 'dual_profile': {
+        if (!resolveMemberCapabilities(member).canBuildVerify) {
+          throw new MeshStoreError(
+            'FORBIDDEN',
+            `FORBIDDEN: member "@${member.agentId}" lacks canBuildVerify permission for ascend_run(action="dual_profile")`,
+          );
+        }
+        return this.dualProfile(member, input);
+      }
+      case 'seal_baseline':
+        this.assertPermission(member, 'op_seal_baseline');
+        return this.sealBaseline(member, input);
+      case 'promote':
+        this.assertPermission(member, 'op_branch_promote');
+        return this.branchPromote(member, input);
+      default:
+        throw new MeshValidationError(
+          `Unknown ascend_run action "${action}". Expected ${ALL_ASCEND_RUN_ACTIONS.join('|')}.`,
+        );
+    }
+  }
+
+  private async invokeOpContext(
+    member: ProjectMember,
+    input: Record<string, unknown>,
+  ): Promise<unknown> {
+    const action = nonEmptyString(input.action) ?? '';
+    switch (action) {
+      case 'spec':
+        this.assertPermission(member, 'op_spec_get');
+        return this.specGet(member);
+      case 'leaderboard':
+        this.assertPermission(member, 'op_leaderboard');
+        return this.leaderboard(member, input);
+      case 'diff':
+        this.assertPermission(member, 'op_candidate_diff');
+        return this.candidateDiff(member, input);
+      case 'rag_query':
+        this.assertPermission(member, 'op_rag_query');
+        return this.ragQuery(member, input);
+      case 'sealed_source':
+        this.assertPermission(member, 'op_sealed_source_read');
+        return this.sealedSourceRead(member, input);
+      case 'annotate':
+        this.assertPermission(member, 'op_experiment_annotate');
+        return this.experimentAnnotate(member, input);
+      case 'rag_record':
+        this.assertPermission(member, 'op_rag_record');
+        return this.ragRecord(member, input);
+      case 'hw_kb_submit':
+        this.assertPermission(member, 'op_hw_kb_submit');
+        return this.hwKbSubmit(member, input);
+      default:
+        throw new MeshValidationError(
+          `Unknown op_context action "${action}". Expected ${ALL_OP_CONTEXT_ACTIONS.join('|')}.`,
+        );
+    }
+  }
+
+  private async dualProfile(
+    member: ProjectMember,
+    input: Record<string, unknown>,
+  ): Promise<unknown> {
+    const startedMs = Date.now();
+    const [deviceResult, simulatorResult] = await Promise.all([
+      this.profile(member, input),
+      this.simulateProfile(member, input),
+    ]);
+    const devObj = isRecord(deviceResult) ? deviceResult : {};
+    const simObj = isRecord(simulatorResult) ? simulatorResult : {};
+    return {
+      ok: Boolean(devObj.ok),
+      candidateId: devObj.candidateId ?? simObj.candidateId,
+      device: deviceResult,
+      simulator: simulatorResult,
+      wallDurationMs: Date.now() - startedMs,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -1021,6 +1109,7 @@ export class OperatorToolService implements OperatorToolProvider {
       case 'op_init_workspace':
         return capabilities.canInitWorkspace;
       case 'ascend_build':
+        return capabilities.canBuildVerify && capabilities.workspaceWrite !== false;
       case 'ascend_verify':
       case 'ascend_profile':
       case 'ascend_sim_profile':

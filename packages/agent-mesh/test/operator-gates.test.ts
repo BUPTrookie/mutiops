@@ -389,29 +389,121 @@ describe('operator gates: standard-operator authoritative loop', () => {
     });
     const { mesh, store, layout, events, projectId } = fixture;
 
-    // Tool exposure: coordinator gets full operator set; coder lacks privileged gates.
-    const coordinatorTools = toolNames(mesh, 'coordinator');
-    for (const name of [
-      'op_spec_get',
-      'op_spec_freeze',
-      'op_init_workspace',
-      'ascend_build',
-      'ascend_verify',
-      'ascend_profile',
-      'op_seal_baseline',
-      'op_rag_query',
-      'op_hw_kb_submit',
-      'op_deliver',
-      'team_post',
-      'team_spawn',
-    ]) {
-      expect(coordinatorTools).toContain(name);
+    // Tool exposure: strict 3/4/5/6 convergence per role; legacy flat names never exposed.
+    const expectedTools = {
+      executor: ['ascend_run', 'op_context', 'team_msg'],
+      leader: ['ascend_run', 'op_context', 'team_manage', 'team_msg'],
+      spec: ['ascend_run', 'op_context', 'op_deliver', 'op_spec_freeze', 'team_msg'],
+      coordinator: [
+        'ascend_run',
+        'op_context',
+        'op_deliver',
+        'op_spec_freeze',
+        'team_manage',
+        'team_msg',
+      ],
+    } as const;
+    for (const [agentId, expected] of Object.entries(expectedTools)) {
+      expect(toolNames(mesh, agentId)).toEqual(expected);
+      const descriptors = mesh.getTeamToolset(agentId).tools;
+      const ascendRun = descriptors.find((descriptor) => descriptor.name === 'ascend_run')?.inputSchema as
+        | { properties?: { action?: { enum?: string[] } } }
+        | undefined;
+      const context = descriptors.find((descriptor) => descriptor.name === 'op_context')?.inputSchema as
+        | { properties?: { action?: { enum?: string[] } } }
+        | undefined;
+      expect(ascendRun?.properties?.action?.enum).toBeTruthy();
+      expect(context?.properties?.action?.enum).toBeTruthy();
+      for (const legacy of [
+        'op_spec_get',
+        'op_init_workspace',
+        'ascend_build',
+        'ascend_verify',
+        'ascend_profile',
+        'ascend_sim_profile',
+        'op_seal_baseline',
+        'op_sealed_source_read',
+        'op_rag_query',
+        'op_rag_record',
+        'op_leaderboard',
+        'op_experiment_annotate',
+        'op_candidate_diff',
+        'op_hw_kb_submit',
+        'op_branch_promote',
+        'team_post',
+        'team_send',
+        'team_read',
+        'team_status',
+        'team_ask_human',
+        'team_roster',
+        'team_spawn',
+        'team_stop',
+        'team_switch_model',
+      ]) {
+        expect(toolNames(mesh, agentId)).not.toContain(legacy);
+      }
     }
-    const coderTools = toolNames(mesh, 'executor');
-    expect(coderTools).toContain('op_init_workspace');
-    expect(coderTools).toContain('ascend_verify');
-    expect(coderTools).not.toContain('op_spec_freeze');
-    expect(coderTools).not.toContain('op_deliver');
+
+    const actionEnum = (agentId: string, tool: string): string[] => {
+      const descriptor = mesh
+        .getTeamToolset(agentId)
+        .tools.find((entry) => entry.name === tool);
+      return ((descriptor?.inputSchema as { properties?: { action?: { enum?: string[] } } })
+        ?.properties?.action?.enum ?? []);
+    };
+    expect(actionEnum('executor', 'ascend_run')).toEqual([
+      'init',
+      'build',
+      'verify',
+      'profile',
+      'sim_profile',
+      'dual_profile',
+      'promote',
+    ]);
+    expect(actionEnum('leader', 'ascend_run')).toEqual([
+      'verify',
+      'profile',
+      'sim_profile',
+      'dual_profile',
+      'seal_baseline',
+    ]);
+    expect(actionEnum('spec', 'ascend_run')).toEqual([
+      'verify',
+      'profile',
+      'sim_profile',
+      'dual_profile',
+      'seal_baseline',
+    ]);
+    expect(actionEnum('coordinator', 'ascend_run')).toEqual([
+      'verify',
+      'profile',
+      'sim_profile',
+      'dual_profile',
+      'seal_baseline',
+    ]);
+    expect(actionEnum('executor', 'op_context')).toEqual([
+      'spec',
+      'leaderboard',
+      'diff',
+      'rag_query',
+      'sealed_source',
+      'annotate',
+      'rag_record',
+      'hw_kb_submit',
+    ]);
+
+    await expect(
+      mesh.invokeTool('executor', 'ascend_run', { action: 'seal_baseline' }),
+    ).rejects.toThrow(/FORBIDDEN/);
+    await expect(
+      mesh.invokeTool('executor', 'team_manage', { action: 'spawn' }),
+    ).rejects.toThrow(/FORBIDDEN/);
+    await expect(
+      mesh.invokeTool('leader', 'ascend_run', { action: 'build' }),
+    ).rejects.toThrow(/FORBIDDEN/);
+    await expect(
+      mesh.invokeTool('spec', 'ascend_run', { action: 'init' }),
+    ).rejects.toThrow(/FORBIDDEN/);
 
     await expect(
       mesh.invokeTool('executor', 'op_spec_freeze', {
@@ -546,7 +638,7 @@ describe('operator gates: standard-operator authoritative loop', () => {
     ).resolves.toBeTruthy();
 
     await expect(
-      mesh.invokeTool('verifier', 'op_deliver', { candidateId: 'cand-executor-v1' }),
+      mesh.invokeTool('spec', 'op_deliver', { candidateId: 'cand-executor-v1' }),
     ).rejects.toThrow(/targets frozen spec v1, but latest frozen spec is v2/);
 
     const verify2 = (await mesh.invokeTool('executor', 'ascend_verify', {})) as Record<
@@ -578,7 +670,7 @@ describe('operator gates: standard-operator authoritative loop', () => {
     });
     expect('verificationEvidence' in (profile2.candidate as Record<string, unknown>)).toBe(false);
 
-    const delivered = (await mesh.invokeTool('verifier', 'op_deliver', {
+    const delivered = (await mesh.invokeTool('spec', 'op_deliver', {
       candidateId: 'cand-executor-v2',
     })) as Record<string, unknown>;
     expect(delivered).toMatchObject({
@@ -601,7 +693,7 @@ describe('operator gates: standard-operator authoritative loop', () => {
       kernelLanguage: 'ascendc',
       specVersion: 2,
       candidateId: 'cand-executor-v2',
-      deliveredByAgentId: 'verifier',
+      deliveredByAgentId: 'spec',
     });
     expect(delivered.finalAcceptance).toMatchObject({ ok: true, passed: true });
     expect(report.finalAcceptance).toMatchObject({
@@ -649,7 +741,7 @@ describe('operator gates: standard-operator authoritative loop', () => {
         (event) =>
           event.kind === 'gate.delivered' &&
           event.candidateId === 'cand-executor-v2' &&
-          event.agentId === 'verifier' &&
+          event.agentId === 'spec' &&
           event.specVersion === 2 &&
           event.exportedDir === exportedDir,
       ),
@@ -659,7 +751,7 @@ describe('operator gates: standard-operator authoritative loop', () => {
     expect(
       board.some(
         (message) =>
-          message.fromAgentId === 'verifier' &&
+          message.fromAgentId === 'spec' &&
           message.subject === '权威交付完成' &&
           message.body.includes('@user 交付完成'),
       ),
@@ -835,7 +927,7 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
     expect(profile.ok).toBe(true);
 
     // Verifier seals the baseline: black-box SealedRef + source-leak-free SASS summary.
-    const sealed = (await mesh.invokeTool('verifier', 'op_seal_baseline', {})) as Record<
+    const sealed = (await mesh.invokeTool('spec', 'op_seal_baseline', {})) as Record<
       string,
       unknown
     >;
@@ -882,7 +974,7 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
     expect(store.getCandidate('cand-executor-v1')?.ratioVsSealedRef).toBeGreaterThan(0);
 
     // Verifier can deliver the sealed candidate and the blackbox board summary is visible.
-    const delivered = (await mesh.invokeTool('verifier', 'op_deliver', {})) as Record<
+    const delivered = (await mesh.invokeTool('spec', 'op_deliver', {})) as Record<
       string,
       unknown
     >;
@@ -974,7 +1066,7 @@ describe('operator gates: TileLang kernel language flow', () => {
     expect(profile.ok).toBe(true);
     expect(typeof profile.medianLatencyUs).toBe('number');
 
-    const sealed = (await mesh.invokeTool('verifier', 'op_seal_baseline', {})) as Record<
+    const sealed = (await mesh.invokeTool('spec', 'op_seal_baseline', {})) as Record<
       string,
       unknown
     >;
@@ -991,7 +1083,7 @@ describe('operator gates: TileLang kernel language flow', () => {
       ),
     ).toBe(true);
 
-    const delivered = (await mesh.invokeTool('verifier', 'op_deliver', {})) as Record<
+    const delivered = (await mesh.invokeTool('spec', 'op_deliver', {})) as Record<
       string,
       unknown
     >;
@@ -1178,7 +1270,7 @@ describe('operator gates: RAG query and hardware KB submission', () => {
       mesh.invokeTool('executor', 'op_rag_query', { kind: 'static_specs' }),
     ).rejects.toThrow(/non-empty query is required/);
 
-    const submitted = (await mesh.invokeTool('verifier', 'op_hw_kb_submit', {
+    const submitted = (await mesh.invokeTool('spec', 'op_hw_kb_submit', {
       draft: {
         title: 'MTE2 与 Vector 双缓冲流水',
         symptom: 'Vector 空等搬运',
@@ -1317,7 +1409,7 @@ async function initBuildVerifyProfileDeliver(
     unknown
   >;
   expect(profile.ok).toBe(true);
-  const delivered = (await mesh.invokeTool('verifier', 'op_deliver', { candidateId })) as Record<
+  const delivered = (await mesh.invokeTool('spec', 'op_deliver', { candidateId })) as Record<
     string,
     unknown
   >;
@@ -1502,7 +1594,7 @@ describe('operator gates: freeze validation, profile baseline and managed harnes
     expect(verify).toMatchObject({ ok: true, verifyOk: true });
     const profile = (await mesh.invokeTool('executor', 'ascend_profile', {})) as Record<string, unknown>;
     expect(profile.ok).toBe(true);
-    const delivered = (await mesh.invokeTool('verifier', 'op_deliver', {})) as Record<string, unknown>;
+    const delivered = (await mesh.invokeTool('spec', 'op_deliver', {})) as Record<string, unknown>;
     expect(delivered).toMatchObject({ ok: true, delivered: true });
 
     await expect(
@@ -1527,7 +1619,7 @@ describe('operator gates: freeze validation, profile baseline and managed harnes
     store.updateRouterLimits({ maxAutoHops: 1, maxConcurrentAgents: 4 });
 
     mesh.postMessage({
-      fromAgentId: 'verifier',
+      fromAgentId: 'spec',
       channel: 'board',
       body: '@executor 感谢配合，确认收尾',
     });
@@ -1598,7 +1690,7 @@ describe('operator gates: freeze validation, profile baseline and managed harnes
       kernelLanguage: 'ascendc',
       agentId: 'leader',
     });
-    expect(leaderPlaybook).toContain('ascend_sim_profile');
+    expect(leaderPlaybook).toContain('ascend_run(action="dual_profile")');
     expect(leaderPlaybook).toContain('hardwareDetails');
     expect(leaderPlaybook).toContain('imbalanceRatio > 1.15');
     expect(leaderPlaybook).toContain('memoryAmplification > 1.2');
@@ -1612,7 +1704,7 @@ describe('operator gates: freeze validation, profile baseline and managed harnes
       agentId: 'profiler',
       roleProfile: 'profiler',
     });
-    expect(profilerPlaybook).toContain('ascend_sim_profile');
+    expect(profilerPlaybook).toContain('ascend_run(action="dual_profile")');
     expect(profilerPlaybook).toContain('hardwareDetails');
     expect(profilerPlaybook).toContain('imbalanceRatio > 1.15');
     expect(profilerPlaybook).toContain('memoryAmplification > 1.2');
@@ -1626,14 +1718,14 @@ describe('operator gates: freeze validation, profile baseline and managed harnes
       agentId: 'executor',
       roleProfile: 'coder',
     });
-    expect(coderPlaybook).toContain('ascend_sim_profile');
+    expect(coderPlaybook).toContain('ascend_run(action="dual_profile")');
     expect(coderPlaybook).toContain('hardwareDetails');
     expect(coderPlaybook).toContain('memoryAmplification');
     expect(coderPlaybook).toContain('vecWaitRatio > 0.1');
     expect(coderPlaybook).toContain('scalarWaitUs');
   });
 
-  it('exposes ascend_sim_profile to profiling-capable roles and runs simulation without an NPU lease', async () => {
+  it('exposes ascend_run simulated profiling to build-capable roles and runs simulation without an NPU lease', async () => {
     const fixture = await createFixture({ projectId: 'ops-sim-profile' });
     const { mesh, store, projectId, projectDir } = fixture;
     const leader = store.getMember('leader');
@@ -1648,22 +1740,45 @@ describe('operator gates: freeze validation, profile baseline and managed harnes
       roleSummary: '性能剖析与 Roofline 解读',
       worktreePath: profilerWorktree,
     });
+    store.upsertMember({
+      ...leader!,
+      agentId: 'observer',
+      displayName: '旁观者',
+      roleProfile: 'custom',
+      roleSummary: '无构建验证权限的旁观成员',
+      permissions: {
+        canSpawn: false,
+        canFreezeSpec: false,
+        canDeliver: false,
+        canInitWorkspace: false,
+        canBuildVerify: false,
+        canSealBaseline: false,
+        canRecordRag: false,
+        workspaceWrite: false,
+      },
+    });
 
-    for (const agentId of ['coordinator', 'leader', 'executor', 'verifier', 'profiler']) {
-      expect(toolNames(mesh, agentId)).toContain('ascend_sim_profile');
+    for (const agentId of ['coordinator', 'leader', 'executor', 'spec', 'profiler']) {
+      const ascendRun = mesh
+        .getTeamToolset(agentId)
+        .tools.find((tool) => tool.name === 'ascend_run');
+      expect(ascendRun).toBeDefined();
+      const actions = (ascendRun?.inputSchema as { properties?: { action?: { enum?: string[] } } })
+        ?.properties?.action?.enum;
+      expect(actions).toContain('sim_profile');
+      expect(actions).toContain('dual_profile');
     }
-    expect(toolNames(mesh, 'spec')).not.toContain('ascend_sim_profile');
+    expect(toolNames(mesh, 'observer')).not.toContain('ascend_run');
+    await expect(
+      mesh.invokeTool('observer', 'ascend_run', { action: 'sim_profile' }),
+    ).rejects.toThrow(/FORBIDDEN/);
 
     await freezeSpec(mesh, projectId);
-    await expect(
-      mesh.invokeTool('spec', 'ascend_sim_profile', {}),
-    ).rejects.toThrow(
-      /FORBIDDEN: member "@spec" lacks permission for tool ascend_sim_profile/,
-    );
 
     const withLeaseSpy = vi.spyOn(NpuDeviceLeaseManager.prototype, 'withLease');
     try {
-      const sim = (await mesh.invokeTool('executor', 'ascend_sim_profile', {
+      const sim = (await mesh.invokeTool('executor', 'ascend_run', {
+        action: 'sim_profile',
         maxOuterRows: 4,
         withDebugSymbols: true,
       })) as Record<string, unknown>;
@@ -1694,15 +1809,17 @@ describe('operator gates: freeze validation, profile baseline and managed harnes
         expect(/^[█▓░·]+$/.test(cells)).toBe(true);
       }
 
-      const leaderSim = (await mesh.invokeTool('leader', 'ascend_sim_profile', {})) as Record<
-        string,
-        unknown
-      >;
+      const leaderSim = (await mesh.invokeTool('leader', 'ascend_run', {
+        action: 'sim_profile',
+      })) as Record<string, unknown>;
       expect(leaderSim.ok).toBe(true);
-      const profilerSim = (await mesh.invokeTool('profiler', 'ascend_sim_profile', {})) as Record<
-        string,
-        unknown
-      >;
+      const specSim = (await mesh.invokeTool('spec', 'ascend_run', {
+        action: 'sim_profile',
+      })) as Record<string, unknown>;
+      expect(specSim.ok).toBe(true);
+      const profilerSim = (await mesh.invokeTool('profiler', 'ascend_run', {
+        action: 'sim_profile',
+      })) as Record<string, unknown>;
       expect(profilerSim.ok).toBe(true);
       expect(withLeaseSpy).not.toHaveBeenCalled();
     } finally {
@@ -1817,7 +1934,7 @@ describe('op_deliver final acceptance triad gate', () => {
     >;
     expect(verify).toMatchObject({ ok: true, verifyOk: true });
     const candidateId = String(verify.candidateId);
-    const delivered = (await mesh.invokeTool('verifier', 'op_deliver', {
+    const delivered = (await mesh.invokeTool('spec', 'op_deliver', {
       candidateId,
     })) as Record<string, unknown>;
     expect(delivered.ok).toBe(true);
@@ -1866,7 +1983,7 @@ describe('op_deliver final acceptance triad gate', () => {
       const candidateId = String(verify.candidateId);
 
       await expect(
-        mesh.invokeTool('verifier', 'op_deliver', { candidateId }),
+        mesh.invokeTool('spec', 'op_deliver', { candidateId }),
       ).rejects.toThrow(/final acceptance triad failed/);
 
       expect(store.getCandidate(candidateId)?.statusTag).not.toBe('delivered');
@@ -1876,4 +1993,342 @@ describe('op_deliver final acceptance triad gate', () => {
       ).rejects.toThrow();
     });
   }
+});
+
+describe('operator gates: consolidated MCP tool convergence', () => {
+  it('supports all team_msg and team_manage actions and legacy team aliases', async () => {
+    const fixture = await createFixture({ projectId: 'ops-consolidated-team' });
+    const { mesh, store } = fixture;
+
+    const posted = (await mesh.invokeTool('executor', 'team_msg', {
+      action: 'post',
+      body: '阶段实现进展记录',
+      subject: '进展',
+    })) as { message: { channel: string; fromAgentId: string; body: string } };
+    expect(posted.message).toMatchObject({
+      channel: 'board',
+      fromAgentId: 'executor',
+      body: '阶段实现进展记录',
+    });
+
+    const sent = (await mesh.invokeTool('leader', 'team_msg', {
+      action: 'send',
+      to: 'executor',
+      body: '继续优化 VectorAdd',
+    })) as { message: { channel: string; toAgentIds: string[] } };
+    expect(sent.message).toMatchObject({ channel: 'direct', toAgentIds: ['executor'] });
+
+    const read = (await mesh.invokeTool('executor', 'team_msg', {
+      action: 'read',
+      scope: 'all',
+    })) as { scope: string; messages: unknown[] };
+    expect(read.scope).toBe('all');
+    expect(read.messages.length).toBeGreaterThan(0);
+
+    const status = (await mesh.invokeTool('executor', 'team_msg', {
+      action: 'status',
+      statusLine: '优化中：分析 Vector 瓶颈',
+    })) as { statusLine: string };
+    expect(status.statusLine).toBe('优化中：分析 Vector 瓶颈');
+
+    const asked = (await mesh.invokeTool('spec', 'team_msg', {
+      action: 'ask_human',
+      question: '请确认精度阈值是否保持 eps=1e-3',
+      options: ['保持', '放宽'],
+    })) as { message: { channel: string; requiresHumanReply: boolean; body: string } };
+    expect(asked.message).toMatchObject({
+      channel: 'direct',
+      requiresHumanReply: true,
+    });
+    expect(asked.message.body).toContain('eps=1e-3');
+
+    const roster = (await mesh.invokeTool('coordinator', 'team_manage', {
+      action: 'roster',
+    })) as { members: Array<{ agentId: string }> };
+    expect(roster.members.map((member) => member.agentId)).toEqual(
+      expect.arrayContaining(['coordinator', 'spec', 'leader', 'executor']),
+    );
+
+    const spawned = (await mesh.invokeTool('coordinator', 'team_manage', {
+      action: 'spawn',
+      agentId: 'coder-9',
+      displayName: '九号实现',
+      roleSummary: '补充实现与对照实验',
+      roleProfile: 'coder',
+      brief: '请实现第二版 VectorAdd 对照实验',
+    })) as { member: { agentId: string } };
+    expect(spawned.member.agentId).toBe('coder-9');
+    await mesh.waitForIdle(15_000);
+    expect(store.getMember('coder-9')).toBeDefined();
+
+    const switched = (await mesh.invokeTool('leader', 'team_manage', {
+      action: 'switch_model',
+      agentId: 'coder-9',
+      model: 'qwen-max',
+      reasoningEffort: 'high',
+      reason: '提升实现质量',
+    })) as { member: { model?: string; reasoningEffort?: string } };
+    expect(switched.member.model).toBe('qwen-max');
+    expect(switched.member.reasoningEffort).toBe('high');
+
+    const stopped = (await mesh.invokeTool('coordinator', 'team_manage', {
+      action: 'stop',
+      agentId: 'coder-9',
+      reason: '收敛清理',
+    })) as { member: { state: string } };
+    expect(stopped.member.state).toBe('stopped');
+
+    // Legacy flat team tool names remain callable for old clients.
+    const legacyPost = (await mesh.invokeTool('executor', 'team_post', {
+      body: '兼容旧接口的公共板消息',
+    })) as { message: { channel: string } };
+    expect(legacyPost.message.channel).toBe('board');
+    const legacyRoster = (await mesh.invokeTool('coordinator', 'team_roster', {})) as {
+      members: Array<{ agentId: string }>;
+    };
+    expect(legacyRoster.members.some((member) => member.agentId === 'executor')).toBe(true);
+  });
+
+  it('runs all ascend_run actions through the consolidated tool and awaits dual_profile in parallel', async () => {
+    const fixture = await createFixture({ projectId: 'ops-consolidated-run' });
+    const { mesh, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+
+    const init = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'init',
+    })) as Record<string, unknown>;
+    expect(init.ok).toBe(true);
+
+    const build = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'build',
+      clean: true,
+    })) as Record<string, unknown>;
+    expect(build.ok).toBe(true);
+
+    const verify = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'verify',
+      hypothesis: '首版基线实现',
+      iterationLayer: 'm0_arch',
+    })) as Record<string, unknown>;
+    expect(verify).toMatchObject({
+      ok: true,
+      verifyOk: true,
+      candidateId: 'cand-executor-v1',
+    });
+
+    const profile = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'profile',
+    })) as Record<string, unknown>;
+    expect(profile.ok).toBe(true);
+    expect(typeof profile.medianLatencyUs).toBe('number');
+
+    const sim = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'sim_profile',
+      maxOuterRows: 4,
+    })) as Record<string, unknown>;
+    expect(sim.ok).toBe(true);
+
+    const dual = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'dual_profile',
+      maxOuterRows: 4,
+    })) as {
+      ok: boolean;
+      candidateId?: string;
+      device: Record<string, unknown>;
+      simulator: Record<string, unknown>;
+      wallDurationMs: number;
+    };
+    expect(dual.ok).toBe(true);
+    expect(dual.candidateId).toBe('cand-executor-v1');
+    expect(dual.device.ok).toBe(true);
+    expect(dual.simulator.ok).toBe(true);
+    expect(Array.isArray(dual.simulator.topInstructions)).toBe(true);
+    expect(typeof dual.simulator.asciiTimeline).toBe('string');
+    expect(typeof dual.wallDurationMs).toBe('number');
+    expect(dual.wallDurationMs).toBeGreaterThanOrEqual(0);
+
+    const sealed = (await mesh.invokeTool('spec', 'ascend_run', {
+      action: 'seal_baseline',
+    })) as Record<string, unknown>;
+    expect(sealed.ok).toBe(true);
+    expect(typeof sealed.genId).toBe('string');
+
+    const promoted = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'promote',
+      sourceGenId: sealed.genId,
+    })) as Record<string, unknown>;
+    expect(promoted.ok).toBe(true);
+
+    // Legacy flat operator tool names remain callable for old clients.
+    const legacySim = (await mesh.invokeTool('executor', 'ascend_sim_profile', {
+      maxOuterRows: 4,
+    })) as Record<string, unknown>;
+    expect(legacySim.ok).toBe(true);
+  });
+
+  it('runs all op_context actions through the consolidated tool', async () => {
+    const ragEngine = {
+      enabled: true,
+      queryStaticSpecs: async () => [
+        {
+          id: 'spec-1',
+          title: 'VectorAdd 向量化',
+          snippet: '使用双缓冲掩盖 MTE 搬运延迟',
+          score: 0.91,
+        },
+      ],
+      queryRefactorCases: async () => [],
+      queryAntiPatterns: async () => [],
+      queryMechanisms: async () => [],
+      submitHardwareMechanism: async (draft: Record<string, unknown>) => ({
+        ...draft,
+        id: 'hw-mech-1',
+        status: 'certified',
+      }),
+      recordRefactorExperience: async (payload: Record<string, unknown>) => ({
+        ...payload,
+        id: 'ref-exp-1',
+        title: String(payload.refactorAction ?? 'Refactor'),
+      }),
+      recordAntiPattern: async (payload: Record<string, unknown>) => ({
+        ...payload,
+        id: 'anti-pat-1',
+        title: String(payload.symptom ?? 'AntiPattern'),
+      }),
+    } as unknown as OperatorRagEngine;
+    const fixture = await createFixture({ projectId: 'ops-consolidated-context', ragEngine });
+    const { mesh, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+
+    const spec = (await mesh.invokeTool('executor', 'op_context', {
+      action: 'spec',
+    })) as Record<string, unknown>;
+    expect(spec).toMatchObject({ available: true, version: 1 });
+
+    expect(
+      ((await mesh.invokeTool('executor', 'ascend_run', { action: 'init' })) as Record<
+        string,
+        unknown
+      >).ok,
+    ).toBe(true);
+    expect(
+      ((await mesh.invokeTool('executor', 'ascend_run', { action: 'build' })) as Record<
+        string,
+        unknown
+      >).ok,
+    ).toBe(true);
+    expect(
+      ((await mesh.invokeTool('executor', 'ascend_run', { action: 'verify' })) as Record<
+        string,
+        unknown
+      >).ok,
+    ).toBe(true);
+
+    const board = (await mesh.invokeTool('leader', 'op_context', {
+      action: 'leaderboard',
+    })) as Record<string, unknown>;
+    expect(board.ok).toBe(true);
+    expect(Array.isArray(board.leaderboard)).toBe(true);
+    expect((board.counts as { total: number }).total).toBe(1);
+
+    const annotated = (await mesh.invokeTool('executor', 'op_context', {
+      action: 'annotate',
+      candidateId: 'cand-executor-v1',
+      hypothesis: '双缓冲隐藏搬运延迟',
+      iterationLayer: 'm1_tune',
+      statusTag: 'promising',
+      notes: '首轮优化候选',
+    })) as Record<string, unknown>;
+    expect(annotated.ok).toBe(true);
+
+    const ragQuery = (await mesh.invokeTool('leader', 'op_context', {
+      action: 'rag_query',
+      kind: 'static_specs',
+      query: 'VectorAdd 双缓冲',
+    })) as Record<string, unknown>;
+    expect(ragQuery).toMatchObject({ enabled: true, kind: 'static_specs', count: 1 });
+    expect(Array.isArray(ragQuery.hits)).toBe(true);
+
+    const ragRecord = (await mesh.invokeTool('spec', 'op_context', {
+      action: 'rag_record',
+      kind: 'refactor_experience',
+      reason: 'manual_knowledge',
+      draft: {
+        initialBottleneck: 'memory_gm_ub',
+        hypothesis: '使用双缓冲流水隐藏全局内存搬运',
+        architectureSummary: 'TQue 双缓冲 + 分块搬运',
+      },
+    })) as Record<string, unknown>;
+    expect(ragRecord).toMatchObject({
+      ok: true,
+      recorded: true,
+      kind: 'refactor_experience',
+    });
+
+    const hwSubmit = (await mesh.invokeTool('spec', 'op_context', {
+      action: 'hw_kb_submit',
+      draft: {
+        title: 'MTE2 与 Vector 双缓冲流水',
+        symptom: 'Vector 空等搬运',
+        mechanism: '拆分 ping-pong buffer 拉长流水',
+      },
+    })) as Record<string, unknown>;
+    expect(hwSubmit).toMatchObject({ id: 'hw-mech-1', status: 'certified' });
+
+    const sealed = (await mesh.invokeTool('spec', 'ascend_run', {
+      action: 'seal_baseline',
+    })) as Record<string, unknown>;
+    const genId = String(sealed.genId);
+    const sealedSource = (await mesh.invokeTool('leader', 'op_context', {
+      action: 'sealed_source',
+      genId,
+      listOnly: true,
+    })) as Record<string, unknown>;
+    expect(sealedSource).toMatchObject({ ok: true, genId, listOnly: true });
+    expect(Array.isArray(sealedSource.files)).toBe(true);
+
+    const spawned = (await mesh.invokeTool('coordinator', 'team_manage', {
+      action: 'spawn',
+      agentId: 'coder-2',
+      displayName: '二号实现',
+      roleSummary: '第二实现者',
+      roleProfile: 'coder',
+      brief: '请实现 VectorAdd 对照版本',
+    })) as { member: { agentId: string } };
+    expect(spawned.member.agentId).toBe('coder-2');
+    await mesh.waitForIdle(15_000);
+    expect(
+      ((await mesh.invokeTool('coder-2', 'ascend_run', { action: 'init' })) as Record<
+        string,
+        unknown
+      >).ok,
+    ).toBe(true);
+    expect(
+      ((await mesh.invokeTool('coder-2', 'ascend_run', { action: 'build' })) as Record<
+        string,
+        unknown
+      >).ok,
+    ).toBe(true);
+    const verifyCoder2 = (await mesh.invokeTool('coder-2', 'ascend_run', {
+      action: 'verify',
+    })) as Record<string, unknown>;
+    expect(verifyCoder2).toMatchObject({ ok: true, candidateId: 'cand-coder-2-v1' });
+
+    const diff = (await mesh.invokeTool('leader', 'op_context', {
+      action: 'diff',
+      candidateA: 'cand-executor-v1',
+      candidateB: 'cand-coder-2-v1',
+    })) as Record<string, unknown>;
+    expect(diff.ok).toBe(true);
+    expect(diff.diffScope).toBe('metrics_disasm_source');
+    expect((diff.candidateA as { candidateId?: string }).candidateId).toBe('cand-executor-v1');
+    expect((diff.candidateB as { candidateId?: string }).candidateId).toBe('cand-coder-2-v1');
+
+    // Legacy flat operator tool names remain callable for old clients.
+    const legacyLeaderboard = (await mesh.invokeTool('leader', 'op_leaderboard', {})) as Record<
+      string,
+      unknown
+    >;
+    expect(legacyLeaderboard.ok).toBe(true);
+  });
 });

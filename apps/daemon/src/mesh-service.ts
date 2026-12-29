@@ -56,11 +56,18 @@ export interface DaemonMeshServiceOptions {
   ) => void;
 }
 
-function roleForAgent(agentId: string): string {
+function roleForAgent(
+  agentId: string,
+  roleBindings: readonly RoleHarnessBinding[] = [],
+): string {
   if (agentId === 'coordinator') return 'coordinator';
   if (agentId === 'leader' || agentId.startsWith('leader-')) return 'stage2_leader';
   if (agentId === 'spec' || agentId.startsWith('spec-')) return 'stage1_design';
-  if (agentId.startsWith('verifier')) return 'stage3_verify';
+  if (agentId.startsWith('verifier')) {
+    return roleBindings.some((binding) => binding.role === 'stage3_verify')
+      ? 'stage3_verify'
+      : 'stage1_design';
+  }
   if (
     agentId === 'executor' ||
     agentId.startsWith('executor-') ||
@@ -142,14 +149,31 @@ function mapTeamAction(
   record: Record<string, unknown>,
 ): { tool: string; args: Record<string, unknown> } | undefined {
   const canonical = action.replace(/-/g, '_');
-  if (isOperatorToolName(canonical)) {
-    const { action: _omitAction, args: nestedArgs, ...rest } = record;
+  const nestedArgs =
+    record.args && typeof record.args === 'object' && !Array.isArray(record.args)
+      ? (record.args as Record<string, unknown>)
+      : undefined;
+  const isMergedTeamTool = canonical === 'team_msg' || canonical === 'team_manage';
+  if (isOperatorToolName(canonical) || isMergedTeamTool) {
+    const { action: _omitAction, args: _omitArgs, ...rest } = record;
     const merged: Record<string, unknown> = {
       ...rest,
-      ...(nestedArgs && typeof nestedArgs === 'object' && !Array.isArray(nestedArgs)
-        ? (nestedArgs as Record<string, unknown>)
-        : {}),
+      ...(nestedArgs ?? {}),
     };
+    if (
+      canonical === 'ascend_run' ||
+      canonical === 'op_context' ||
+      isMergedTeamTool
+    ) {
+      const subAction =
+        (typeof rest.action === 'string' && rest.action.trim().length > 0
+          ? rest.action.trim()
+          : undefined) ??
+        (nestedArgs && typeof nestedArgs.action === 'string' && nestedArgs.action.trim().length > 0
+          ? nestedArgs.action.trim()
+          : undefined);
+      if (subAction !== undefined) merged.action = subAction;
+    }
     return { tool: canonical, args: merged };
   }
   switch (canonical) {
@@ -288,7 +312,6 @@ export class DaemonMeshService {
         leader: 'stage2_leader',
         executor: 'stage2_subagent',
         coder: 'stage2_subagent',
-        verifier: 'stage3_verify',
       };
       const presetFor = (role: string): string | undefined => bindingFor(role)?.presetId;
       const mapByAgent = (
@@ -342,7 +365,6 @@ export class DaemonMeshService {
             leader: presetFor('stage2_leader') ?? defaultHarnessPresetId,
             executor: presetFor('stage2_subagent') ?? defaultHarnessPresetId,
             coder: presetFor('stage2_subagent') ?? defaultHarnessPresetId,
-            verifier: presetFor('stage3_verify') ?? defaultHarnessPresetId,
           },
           modelByAgent: mapByAgent((binding) => binding?.model),
           reasoningEffortByAgent: mapByAgent((binding) => binding?.reasoningEffort),
@@ -390,7 +412,7 @@ export class DaemonMeshService {
       }
     }
     const registry = this.harnessRegistry;
-    const mappedRole = roleForAgent(member.agentId);
+    const mappedRole = roleForAgent(member.agentId, meta.config.roleBindings);
     const binding: RoleHarnessBinding | undefined =
       meta.config.roleBindings.find((item) => item.role === mappedRole) ??
       meta.config.roleBindings.find((item) => item.role === 'stage2_subagent');

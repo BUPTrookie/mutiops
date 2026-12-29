@@ -39,112 +39,86 @@ function tool(
   return { name, description, inputSchema };
 }
 
-const TEAM_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
-  tool('team_roster', '查看当前项目全部成员、角色职责、实时状态与未读计数。', {
+const TOOL_REF_SCHEMA = {
+  type: 'array',
+  description: '可选引用（file/commit/branch/artifact/verify_result/spec）。',
+  items: {
     type: 'object',
-    additionalProperties: false,
-    properties: {},
-  }),
-  tool('team_post', '在项目公共留言板发言；正文中 @agentId / @all / @user 会自动唤醒对应成员。', {
-    type: 'object',
-    additionalProperties: false,
-    required: ['body'],
+    required: ['kind', 'id'],
     properties: {
-      body: { type: 'string', minLength: 1, description: '留言正文，可包含 @agentId 提及。' },
-      subject: { type: 'string', minLength: 1, description: '可选主题。' },
-      refs: {
-        type: 'array',
-        description: '可选引用（file/commit/branch/artifact/verify_result/spec）。',
-        items: {
-          type: 'object',
-          required: ['kind', 'id'],
-          properties: {
-            kind: {
-              type: 'string',
-              enum: ['file', 'commit', 'branch', 'artifact', 'verify_result', 'spec'],
-            },
-            id: { type: 'string', minLength: 1 },
-            label: { type: 'string', minLength: 1 },
-          },
-        },
+      kind: {
+        type: 'string',
+        enum: ['file', 'commit', 'branch', 'artifact', 'verify_result', 'spec'],
       },
-      replyToMessageId: { type: 'string', minLength: 1, description: '可选：回复某条消息。' },
+      id: { type: 'string', minLength: 1 },
+      label: { type: 'string', minLength: 1 },
     },
-  }),
-  tool('team_send', '向指定成员发送定向消息（direct），自动唤醒收件人。', {
+  },
+};
+
+const TEAM_MSG_DESCRIPTOR: MeshToolDescriptor = tool(
+  'team_msg',
+  '团队消息与状态协作：action=post（公共板发言，正文 @agentId/@user 自动唤醒）| send（向指定成员发私信）| read（只读拉取 board/inbox）| status（更新一句话状态栏）| ask_human（高优向 @user 求助并等待回复）。',
+  {
     type: 'object',
     additionalProperties: false,
-    required: ['to', 'body'],
+    required: ['action'],
     properties: {
+      action: {
+        type: 'string',
+        enum: ['post', 'send', 'read', 'status', 'ask_human'],
+        description: '要执行的团队协作动作。',
+      },
       to: {
-        description: '收件成员 agentId（单个或数组），也可使用 user。',
+        description: '收件成员 agentId（单个或数组，send 必填），也可使用 user。',
         anyOf: [
           { type: 'string', minLength: 1 },
           { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
         ],
       },
-      body: { type: 'string', minLength: 1 },
-      subject: { type: 'string', minLength: 1 },
-      refs: {
-        type: 'array',
-        items: {
-          type: 'object',
-          required: ['kind', 'id'],
-          properties: {
-            kind: {
-              type: 'string',
-              enum: ['file', 'commit', 'branch', 'artifact', 'verify_result', 'spec'],
-            },
-            id: { type: 'string', minLength: 1 },
-            label: { type: 'string', minLength: 1 },
-          },
-        },
+      body: { type: 'string', minLength: 1, description: 'post/send 的留言正文，可包含 @agentId 提及。' },
+      subject: { type: 'string', minLength: 1, description: '可选主题。' },
+      refs: TOOL_REF_SCHEMA,
+      replyToMessageId: { type: 'string', minLength: 1, description: '可选：回复某条消息。' },
+      scope: {
+        type: 'string',
+        enum: ['board', 'inbox', 'all'],
+        default: 'all',
+        description: 'read 拉取范围。',
       },
-      replyToMessageId: { type: 'string', minLength: 1 },
-    },
-  }),
-  tool('team_read', '只读拉取公共留言板（board）或自己的收件箱（inbox），不会隐式确认已读。', {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      scope: { type: 'string', enum: ['board', 'inbox', 'all'], default: 'all' },
       afterSeq: { type: 'integer', minimum: 0 },
       limit: { type: 'integer', minimum: 1 },
-    },
-  }),
-  tool('team_status', '更新自己的单行状态栏（statusLine），让其他成员看到当前进展。', {
-    type: 'object',
-    additionalProperties: false,
-    required: ['statusLine'],
-    properties: {
-      statusLine: { type: 'string', description: '一句话进展状态。' },
-    },
-  }),
-  tool('team_ask_human', '向 @user 发送高优求助/确认请求，并将自己置为等待人工回复。', {
-    type: 'object',
-    additionalProperties: false,
-    required: ['question'],
-    properties: {
-      question: { type: 'string', minLength: 1 },
+      statusLine: { type: 'string', description: 'status 的一句话进展状态。' },
+      question: { type: 'string', minLength: 1, description: 'ask_human 的求助/确认问题。' },
       options: {
         type: 'array',
         items: { type: 'string', minLength: 1 },
-        description: '可选选项列表。',
+        description: 'ask_human 可选选项列表。',
       },
     },
-  }),
-  tool('team_spawn', '动态招募新成员：按 roleProfile/workspaceMode 分配工作区（isolated 独立 worktree / inherit 共享根目录）、加入花名册并发送任务简报唤醒。', {
+  },
+);
+
+const TEAM_MANAGE_DESCRIPTOR: MeshToolDescriptor = tool(
+  'team_manage',
+  '团队成员管理（需 canSpawn）：action=roster（查看成员花名册与状态）| spawn（招募新成员并分配工作区）| stop（停止已完成成员）| switch_model（在线切换成员 Harness/模型/思考强度）。',
+  {
     type: 'object',
     additionalProperties: false,
-    required: ['agentId', 'roleSummary', 'brief'],
+    required: ['action'],
     properties: {
+      action: {
+        type: 'string',
+        enum: ['roster', 'spawn', 'stop', 'switch_model'],
+        description: '要执行的成员管理动作。',
+      },
       agentId: { type: 'string', minLength: 1 },
       displayName: { type: 'string', minLength: 1 },
       roleSummary: { type: 'string', minLength: 1 },
       roleProfile: {
         type: 'string',
         enum: ['coordinator', 'spec', 'leader', 'coder', 'verifier', 'profiler', 'custom'],
-        description: '角色画像（缺省按 agentId 前缀推断）。',
+        description: '角色画像（兼容历史值，推荐 coordinator|spec|leader|coder|profiler|custom；缺省按 agentId 前缀推断）。',
       },
       workspaceMode: {
         type: 'string',
@@ -174,36 +148,22 @@ const TEAM_TOOL_DESCRIPTORS: readonly MeshToolDescriptor[] = [
       reasoningEffort: { type: 'string', minLength: 1 },
       branchId: { type: 'string', minLength: 1 },
       brief: { type: 'string', minLength: 1 },
-    },
-  }),
-  tool('team_switch_model', '在线切换成员（或自己）的 Harness 预设/模型/思考强度，无需重建工作区；切换 Harness 会清空旧 providerSessionId。', {
-    type: 'object',
-    additionalProperties: false,
-    required: ['agentId'],
-    properties: {
-      agentId: { type: 'string', minLength: 1, description: '目标成员 agentId。' },
-      harnessPresetId: { type: 'string', minLength: 1 },
-      model: {
-        anyOf: [{ type: 'string' }, { type: 'null' }],
-        description: '模型覆盖；传 null 或 "" 清空为默认模型。',
-      },
-      reasoningEffort: {
-        anyOf: [{ type: 'string' }, { type: 'null' }],
-        description: '思考强度；传 null 或 "" 清空为默认。',
-      },
       reason: { type: 'string', minLength: 1 },
     },
-  }),
-  tool('team_stop', '停止一个已完成任务的成员（abort 进行中的会话并置为 stopped）。', {
-    type: 'object',
-    additionalProperties: false,
-    required: ['agentId'],
-    properties: {
-      agentId: { type: 'string', minLength: 1 },
-      reason: { type: 'string', minLength: 1 },
-    },
-  }),
-];
+  },
+);
+
+export const LEGACY_TEAM_TOOL_NAMES = [
+  'team_roster',
+  'team_post',
+  'team_send',
+  'team_read',
+  'team_status',
+  'team_ask_human',
+  'team_spawn',
+  'team_switch_model',
+  'team_stop',
+] as const;
 
 const TeamPostArgsSchema = z.object({
   body: z.string().min(1),
@@ -327,9 +287,15 @@ export class TeamMcpToolset {
     private readonly operator?: OperatorToolProvider,
   ) {
     this.agentId = agentId;
+    const member = mesh.getMember(agentId);
+    const capabilities = member ? resolveMemberCapabilities(member) : undefined;
+    const teamDescriptors: MeshToolDescriptor[] = [
+      TEAM_MSG_DESCRIPTOR,
+      ...(capabilities?.canSpawn ? [TEAM_MANAGE_DESCRIPTOR] : []),
+    ];
     this.tools = operator
-      ? [...TEAM_TOOL_DESCRIPTORS, ...operator.listDescriptors(agentId)]
-      : TEAM_TOOL_DESCRIPTORS;
+      ? [...teamDescriptors, ...operator.listDescriptors(agentId)]
+      : teamDescriptors;
   }
 
   async invoke(toolName: string, args: Record<string, unknown> = {}): Promise<unknown> {
@@ -343,27 +309,77 @@ export class TeamMcpToolset {
     if (this.operator?.hasTool(toolName)) {
       return this.operator.invoke(this.agentId, member, toolName, args);
     }
+    const input = args ?? {};
     switch (toolName) {
+      case 'team_msg':
+        return this.dispatchTeamMsg(input);
+      case 'team_manage':
+        return this.dispatchTeamManage(input);
       case 'team_roster':
         return this.teamRoster();
       case 'team_post':
-        return this.teamPost(args);
+        return this.teamPost(input);
       case 'team_send':
-        return this.teamSend(args);
+        return this.teamSend(input);
       case 'team_read':
-        return this.teamRead(args);
+        return this.teamRead(input);
       case 'team_status':
-        return this.teamStatus(args);
+        return this.teamStatus(input);
       case 'team_ask_human':
-        return this.teamAskHuman(args);
+        return this.teamAskHuman(input);
       case 'team_spawn':
-        return this.teamSpawn(args);
+        return this.teamSpawn(input);
       case 'team_switch_model':
-        return this.teamSwitchModel(args);
+        return this.teamSwitchModel(input);
       case 'team_stop':
-        return this.teamStop(args);
+        return this.teamStop(input);
       default:
         throw new Error(`Unknown team tool "${toolName}"`);
+    }
+  }
+
+  private async dispatchTeamMsg(args: Record<string, unknown>): Promise<unknown> {
+    const action = typeof args.action === 'string' ? args.action : '';
+    switch (action) {
+      case 'post':
+        return this.teamPost(args);
+      case 'send':
+        return this.teamSend(args);
+      case 'read':
+        return this.teamRead(args);
+      case 'status':
+        return this.teamStatus(args);
+      case 'ask_human':
+        return this.teamAskHuman(args);
+      default:
+        throw new Error(
+          `Unknown team_msg action "${action}". Expected post|send|read|status|ask_human.`,
+        );
+    }
+  }
+
+  private async dispatchTeamManage(args: Record<string, unknown>): Promise<unknown> {
+    const caller = this.mesh.getMember(this.agentId);
+    const canSpawn = caller ? resolveMemberCapabilities(caller).canSpawn : false;
+    if (!canSpawn) {
+      throw new Error(
+        `FORBIDDEN: member "@${this.agentId}" lacks canSpawn permission for team_manage`,
+      );
+    }
+    const action = typeof args.action === 'string' ? args.action : '';
+    switch (action) {
+      case 'roster':
+        return this.teamRoster();
+      case 'spawn':
+        return this.teamSpawn(args);
+      case 'stop':
+        return this.teamStop(args);
+      case 'switch_model':
+        return this.teamSwitchModel(args);
+      default:
+        throw new Error(
+          `Unknown team_manage action "${action}". Expected roster|spawn|stop|switch_model.`,
+        );
     }
   }
 
@@ -552,7 +568,7 @@ export class TeamMcpToolset {
 }
 
 export function listTeamToolDescriptors(): readonly MeshToolDescriptor[] {
-  return TEAM_TOOL_DESCRIPTORS;
+  return [TEAM_MSG_DESCRIPTOR, TEAM_MANAGE_DESCRIPTOR];
 }
 
 export type { MeshDelivery };

@@ -424,36 +424,17 @@ describe('mesh daemon: MCP toolset mounting', () => {
     expect(list.status).toBe(200);
     const tools = (list.body.result as { tools: Array<{ name: string }> }).tools;
     expect(tools.map((tool) => tool.name).sort()).toEqual([
-      'ascend_build',
-      'ascend_profile',
-      'ascend_sim_profile',
-      'ascend_verify',
-      'op_candidate_diff',
+      'ascend_run',
+      'op_context',
       'op_deliver',
-      'op_experiment_annotate',
-      'op_hw_kb_submit',
-      'op_init_workspace',
-      'op_leaderboard',
-      'op_rag_query',
-      'op_rag_record',
-      'op_seal_baseline',
-      'op_sealed_source_read',
       'op_spec_freeze',
-      'op_spec_get',
-      'team_ask_human',
-      'team_post',
-      'team_read',
-      'team_roster',
-      'team_send',
-      'team_spawn',
-      'team_status',
-      'team_stop',
-      'team_switch_model',
+      'team_manage',
+      'team_msg',
     ]);
 
     const statusCall = await mcpRpc(endpoint.url, endpoint.bearerToken, 'tools/call', {
-      name: 'team_status',
-      arguments: { statusLine: 'MCP 在线' },
+      name: 'team_msg',
+      arguments: { action: 'status', statusLine: 'MCP 在线' },
     });
     expect(statusCall.status).toBe(200);
     const statusResult = statusCall.body.result as {
@@ -469,8 +450,8 @@ describe('mesh daemon: MCP toolset mounting', () => {
     expect(mesh.getMember('coordinator')?.statusLine).toBe('MCP 在线');
 
     const rosterCall = await mcpRpc(endpoint.url, endpoint.bearerToken, 'tools/call', {
-      name: 'team_roster',
-      arguments: {},
+      name: 'team_manage',
+      arguments: { action: 'roster' },
     });
     const rosterResult = rosterCall.body.result as {
       isError?: boolean;
@@ -482,7 +463,6 @@ describe('mesh daemon: MCP toolset mounting', () => {
       'executor',
       'leader',
       'spec',
-      'verifier',
     ]);
   });
 });
@@ -518,7 +498,6 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
       'executor',
       'leader',
       'spec',
-      'verifier',
     ]);
     expect(membersById.get('coordinator')).toMatchObject({
       displayName: '总控',
@@ -529,8 +508,18 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
       permissions: { canSpawn: true, canFreezeSpec: true, canDeliver: true },
     });
     expect(membersById.get('spec')).toMatchObject({
+      displayName: '规格与验收',
+      roleProfile: 'spec',
       harnessPresetId: 'claude-code',
-      permissions: { canSpawn: false, canFreezeSpec: true, canDeliver: false },
+      workspaceMode: 'inherit',
+      worktreePath: layout.taskDir,
+      permissions: {
+        canSpawn: false,
+        canFreezeSpec: true,
+        canDeliver: true,
+        workspaceWrite: false,
+        isolationLevel: 'trusted',
+      },
     });
     expect(membersById.get('leader')).toMatchObject({
       displayName: '优化主控',
@@ -572,13 +561,9 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
       workspaceWrite: false,
       isolationLevel: 'trusted',
     });
-    expect(membersById.get('verifier')?.permissions).toMatchObject({
+    expect(membersById.get('spec')?.permissions).toMatchObject({
       workspaceWrite: false,
       isolationLevel: 'trusted',
-    });
-    expect(membersById.get('verifier')).toMatchObject({
-      harnessPresetId: 'workbuddy',
-      permissions: { canSpawn: false, canFreezeSpec: false, canDeliver: true },
     });
 
     const roster = await client.call<{ projectId: string; members: ProjectMember[] }>(
@@ -591,12 +576,11 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
       'executor',
       'leader',
       'spec',
-      'verifier',
     ]);
 
     await waitFor(
       () =>
-        meshEvents(client, 'mesh-default').filter((event) => event.kind === 'member.added').length >= 5,
+        meshEvents(client, 'mesh-default').filter((event) => event.kind === 'member.added').length >= 4,
     );
     expect(
       meshEvents(client, 'mesh-default')
@@ -605,7 +589,7 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
         )
         .map((event) => event.member.agentId)
         .sort(),
-    ).toEqual(['coordinator', 'executor', 'leader', 'spec', 'verifier']);
+    ).toEqual(['coordinator', 'executor', 'leader', 'spec']);
 
     const posted = await client.call<{ message: MeshMessage; deliveries: MeshDelivery[] }>(
       RPC_METHODS.MESH_POST,
@@ -711,7 +695,6 @@ describe('mesh daemon: task creation, RPCs and event.mesh push', () => {
       'executor',
       'leader',
       'spec',
-      'verifier',
     ]);
     const forcedSnapshot = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
       projectId: 'forced-mesh',
@@ -1072,7 +1055,7 @@ describe('mesh daemon: /team-api HTTP endpoint', () => {
       (roster.json.result as { members: Array<{ agentId: string }> }).members
         .map((member) => member.agentId)
         .sort(),
-    ).toEqual(['coordinator', 'executor', 'leader', 'spec', 'verifier']);
+    ).toEqual(['coordinator', 'executor', 'leader', 'spec']);
 
     const status = await callTeamApi(address, 'mesh-http-api', {
       token: coordinatorToken,
@@ -1244,13 +1227,6 @@ describe('mesh daemon: template inheritance and role model bindings', () => {
         model: 'model-coder',
         reasoningEffort: 'low',
       },
-      {
-        role: 'stage3_verify',
-        instanceId: 'mesh-inherit-verifier',
-        presetId: 'workbuddy',
-        model: 'model-verifier',
-        reasoningEffort: 'high',
-      },
     ];
     const created = await createTask(client, 'mesh-inherit', undefined, {
       stage2StrategyId: 'forge-ascend-loop',
@@ -1287,15 +1263,10 @@ describe('mesh daemon: template inheritance and role model bindings', () => {
       model: 'model-coder',
       reasoningEffort: 'low',
     });
-    expect(members.get('verifier')).toMatchObject({
-      harnessPresetId: 'workbuddy',
-      model: 'model-verifier',
-      reasoningEffort: 'high',
-    });
 
     const frozenDir = path.resolve(layout.frozenDir);
     const sealedDir = path.resolve(path.join(layout.stage2Dir, 'sealed'));
-    for (const agentId of ['coordinator', 'spec', 'leader', 'executor', 'verifier']) {
+    for (const agentId of ['coordinator', 'spec', 'leader', 'executor']) {
       const member = members.get(agentId)!;
       expect(member.permissions.deniedReadPaths).toEqual(
         expect.arrayContaining([frozenDir, sealedDir]),
@@ -1317,7 +1288,7 @@ describe('mesh daemon: template inheritance and role model bindings', () => {
 
     expect(
       mesh.getTeamToolset('executor').tools.map((tool) => tool.name),
-    ).toContain('op_sealed_source_read');
+    ).toContain('op_context');
     await expect(mesh.invokeTool('executor', 'op_sealed_source_read', {})).rejects.toThrow(
       /FORBIDDEN: op_sealed_source_read rejected: isolated member "@executor" cannot read previous-generation sealed source/,
     );
@@ -1340,7 +1311,7 @@ describe('mesh daemon: template inheritance and role model bindings', () => {
     const members = new Map(snapshot.members.map((member) => [member.agentId, member]));
     const frozenDir = path.resolve(layout.frozenDir);
     const sealedDir = path.resolve(path.join(layout.stage2Dir, 'sealed'));
-    for (const agentId of ['coordinator', 'spec', 'leader', 'executor', 'verifier']) {
+    for (const agentId of ['coordinator', 'spec', 'leader', 'executor']) {
       const member = members.get(agentId)!;
       expect(member.permissions.deniedReadPaths ?? []).not.toEqual(
         expect.arrayContaining([frozenDir]),
@@ -1356,7 +1327,7 @@ describe('mesh daemon: template inheritance and role model bindings', () => {
 
     const mesh = await server.meshService.getMesh('mesh-whitebox');
     expect(mesh.getTeamToolset('executor').tools.map((tool) => tool.name)).toContain(
-      'op_sealed_source_read',
+      'op_context',
     );
     await expect(mesh.invokeTool('executor', 'op_sealed_source_read', {})).rejects.toThrow(
       /op_sealed_source_read rejected: no sealed generation is available yet/,
@@ -1380,7 +1351,6 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
     const layout = server.workspaceManager.getLayout('mesh-ops');
     const specToken = mesh.getMemberToken('spec');
     const coderToken = mesh.getMemberToken('executor');
-    const verifierToken = mesh.getMemberToken('verifier');
 
     const initialSnapshot = await client.call<MeshSnapshotLike>(RPC_METHODS.MESH_SNAPSHOT, {
       projectId: 'mesh-ops',
@@ -1565,7 +1535,7 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
     expect(afterProfile.bestCandidate?.medianLatencyUs).toBeGreaterThan(0);
 
     const deliver = await callTeamApi(address, 'mesh-ops', {
-      token: verifierToken,
+      token: specToken,
       body: { action: 'op_deliver', candidateId: 'cand-executor-v1' },
     });
     expect(deliver.status).toBe(200);
@@ -1611,7 +1581,7 @@ describe('mesh daemon: operator gate tools over /team-api', () => {
         (event) =>
           event.kind === 'gate.delivered' &&
           event.candidateId === 'cand-executor-v1' &&
-          event.agentId === 'verifier',
+          event.agentId === 'spec',
       ),
     );
     expect(
@@ -1702,8 +1672,8 @@ describe('mesh daemon: multiops team CLI fallback', () => {
     expect(rosterResult).toMatchObject({ action: 'roster', status: 200, ok: true });
     expect(rosterCapture.text()).toContain('@coordinator');
     expect(rosterCapture.text()).toContain('@spec');
+    expect(rosterCapture.text()).toContain('@leader');
     expect(rosterCapture.text()).toContain('@executor');
-    expect(rosterCapture.text()).toContain('@verifier');
 
     const statusCapture = captureStdout();
     const statusResult = await runTeamCommand(['status', '总控在线'], {
@@ -1749,12 +1719,12 @@ describe('mesh daemon: multiops team CLI fallback', () => {
     );
 
     const sendCapture = captureStdout();
-    const sendResult = await runTeamCommand(['send', '--to', 'verifier', '请检查实现'], {
+    const sendResult = await runTeamCommand(['send', '--to', 'leader', '请检查实现'], {
       env: baseEnv,
       ...sendCapture.ctx,
     });
     expect(sendResult.status).toBe(200);
-    expect(sendCapture.text()).toContain('[seq 2] @coordinator → @verifier: 请检查实现');
+    expect(sendCapture.text()).toContain('[seq 2] @coordinator → @leader: 请检查实现');
     await mesh.waitForIdle(15_000);
     await sleep(20);
 

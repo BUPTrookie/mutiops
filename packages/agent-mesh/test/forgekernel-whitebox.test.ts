@@ -325,7 +325,7 @@ describe('forgekernel-whitebox template policy', () => {
     expect(template.coordinatorDeniedReadPaths).toEqual([]);
     expect(template.coordinatorDeniedGlobs).toEqual([]);
     expect(template.briefSection).toBe(FORGEKERNEL_WHITEBOX_BRIEF_SECTION);
-    expect(template.briefSection).toContain('op_sealed_source_read');
+    expect(template.briefSection).toContain('op_context(action="sealed_source")');
     expect(template.briefSection).toContain('ratioVsSealedRef');
     expect(template.briefSection).toContain('ARCH_REF');
     expect(template.briefSection).toContain('golden_reference.py');
@@ -344,13 +344,13 @@ describe('forgekernel-whitebox template policy', () => {
       roleProfile: 'coder',
       kernelLanguage: 'ascendc',
     });
-    expect(playbook).toContain('op_sealed_source_read');
-    expect(playbook).toContain('op_candidate_diff');
-    expect(playbook).toContain('ascend_profile(compareSealed=true)');
+    expect(playbook).toContain('op_context(action="sealed_source")');
+    expect(playbook).toContain('op_context(action="diff")');
+    expect(playbook).toContain('ascend_run(action="profile", compareSealed=true)');
     expect(playbook).toContain('ratioVsSealedRef');
     expect(playbook).toContain('M1');
     expect(playbook).toContain('M0');
-    expect(playbook).toContain('op_branch_promote(sourceGenId=');
+    expect(playbook).toContain('ascend_run(action="promote", sourceGenId=');
   });
 
   it('applies whitebox permissions to default coders while keeping sealed paths readable', async () => {
@@ -361,7 +361,7 @@ describe('forgekernel-whitebox template policy', () => {
     const { store, layout, template, mesh } = fixture;
     const frozenDir = path.resolve(layout.frozenDir);
     const sealedDir = path.resolve(path.join(layout.stage2Dir, 'sealed'));
-    for (const agentId of ['executor', 'coordinator', 'spec', 'verifier']) {
+    for (const agentId of ['executor', 'coordinator', 'spec']) {
       const member = store.getMember(agentId)!;
       const deniedPaths = member.permissions.deniedReadPaths ?? [];
       expect(deniedPaths).not.toContain(frozenDir);
@@ -400,7 +400,7 @@ describe('forgekernel-whitebox cross-generation source collaboration', () => {
     const { mesh, store, layout, projectId } = fixture;
     await prepareVerifiedCandidate(fixture, projectId);
 
-    const sealed = (await mesh.invokeTool('verifier', 'op_seal_baseline', {})) as Record<
+    const sealed = (await mesh.invokeTool('spec', 'op_seal_baseline', {})) as Record<
       string,
       unknown
     >;
@@ -567,7 +567,7 @@ describe('forgekernel-blackbox isolation remains strict', () => {
       mesh.invokeTool('executor', 'op_sealed_source_read', { genId: 'gen-any' }),
     ).rejects.toThrow(/FORBIDDEN: op_sealed_source_read rejected/);
     // Trusted verifier roles still pass the whitebox gate and reach generation lookup.
-    await expect(mesh.invokeTool('verifier', 'op_sealed_source_read', {})).rejects.toThrow(
+    await expect(mesh.invokeTool('spec', 'op_sealed_source_read', {})).rejects.toThrow(
       /op_sealed_source_read rejected: no sealed generation is available yet/,
     );
     await expect(

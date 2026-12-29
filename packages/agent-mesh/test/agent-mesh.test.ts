@@ -291,34 +291,49 @@ describe('agent mesh: reactive orchestration end to end', () => {
         const mesh = meshRef;
         if (!mesh) throw new Error('mesh not ready');
         if (context.agentId === 'coordinator' && context.agentCallIndex === 1) {
-          await callTeamToolViaHttp(env, 'team_post', {
+          await callTeamToolViaHttp(env, 'team_msg', {
+            action: 'post',
             subject: '任务拆解',
             body: '@spec 请撰写 RmsNorm 规格与黄金用例',
           });
-        } else if (context.agentId === 'spec') {
-          await callTeamToolViaHttp(env, 'team_status', { statusLine: '规格已冻结' });
-          await callTeamToolViaHttp(env, 'team_send', {
+        } else if (context.agentId === 'spec' && context.agentCallIndex === 1) {
+          await callTeamToolViaHttp(env, 'team_msg', {
+            action: 'status',
+            statusLine: '规格已冻结',
+          });
+          await callTeamToolViaHttp(env, 'team_msg', {
+            action: 'send',
             to: 'leader',
             body: '规格已冻结，请核算 Roofline 并派发实现',
           });
         } else if (context.agentId === 'leader') {
-          await callTeamToolViaHttp(env, 'team_status', { statusLine: 'Roofline 已核算' });
-          await callTeamToolViaHttp(env, 'team_send', {
+          await callTeamToolViaHttp(env, 'team_msg', {
+            action: 'status',
+            statusLine: 'Roofline 已核算',
+          });
+          await callTeamToolViaHttp(env, 'team_msg', {
+            action: 'send',
             to: 'executor',
             body: '请按冻结规格与优化指令实现 RmsNorm',
           });
         } else if (context.agentId === 'executor') {
-          await callTeamToolViaHttp(env, 'team_status', { statusLine: '实现完成' });
-          await callTeamToolViaHttp(env, 'team_post', {
-            body: '@verifier 请验收 RmsNorm 实现',
+          await callTeamToolViaHttp(env, 'team_msg', {
+            action: 'status',
+            statusLine: '实现完成',
           });
-        } else if (context.agentId === 'verifier') {
-          await callTeamToolViaHttp(env, 'team_send', {
+          await callTeamToolViaHttp(env, 'team_msg', {
+            action: 'post',
+            body: '@spec 请验收 RmsNorm 实现',
+          });
+        } else if (context.agentId === 'spec' && context.agentCallIndex === 2) {
+          await callTeamToolViaHttp(env, 'team_msg', {
+            action: 'send',
             to: ['coordinator'],
             body: '验收通过，可以交付',
           });
         } else if (context.agentId === 'coordinator' && context.agentCallIndex === 2) {
-          await callTeamToolViaHttp(env, 'team_post', {
+          await callTeamToolViaHttp(env, 'team_msg', {
+            action: 'post',
             body: '@user RmsNorm 已验收通过并交付',
           });
         } else {
@@ -348,7 +363,7 @@ describe('agent mesh: reactive orchestration end to end', () => {
       'spec',
       'leader',
       'executor',
-      'verifier',
+      'spec',
       'coordinator',
     ]);
     expect(harness.maxActive).toBeLessThanOrEqual(5);
@@ -366,8 +381,8 @@ describe('agent mesh: reactive orchestration end to end', () => {
       { from: 'coordinator', channel: 'board', hop: 1, to: ['spec'] },
       { from: 'spec', channel: 'direct', hop: 2, to: ['leader'] },
       { from: 'leader', channel: 'direct', hop: 3, to: ['executor'] },
-      { from: 'executor', channel: 'board', hop: 4, to: ['verifier'] },
-      { from: 'verifier', channel: 'direct', hop: 5, to: ['coordinator'] },
+      { from: 'executor', channel: 'board', hop: 4, to: ['spec'] },
+      { from: 'spec', channel: 'direct', hop: 5, to: ['coordinator'] },
       { from: 'coordinator', channel: 'board', hop: 6, to: ['user'] },
     ]);
     expect(messages[1]?.subject).toBe('任务拆解');
@@ -375,7 +390,7 @@ describe('agent mesh: reactive orchestration end to end', () => {
 
     const coordinatorFirst = harness.calls[0]!;
     expect(coordinatorFirst.staticBriefMarkdown).toContain('Task ID: mesh-e2e');
-    expect(coordinatorFirst.staticBriefMarkdown).toContain('team_post');
+    expect(coordinatorFirst.staticBriefMarkdown).toContain('team_msg');
     expect(coordinatorFirst.staticBriefMarkdown).toContain('multiops team');
     expect(coordinatorFirst.perTurnPrompt).toContain('最新成员花名册');
     expect(coordinatorFirst.perTurnPrompt).toContain('请启动 RmsNorm 算子任务');
@@ -422,7 +437,7 @@ describe('agent mesh: reactive orchestration end to end', () => {
     expect(store.getMember('spec')?.statusLine).toBe('规格已冻结');
     expect(store.getMember('leader')?.statusLine).toBe('Roofline 已核算');
     expect(store.getMember('executor')?.statusLine).toBe('实现完成');
-    for (const agentId of ['coordinator', 'spec', 'leader', 'executor', 'verifier']) {
+    for (const agentId of ['coordinator', 'spec', 'leader', 'executor']) {
       const deliveries = store.listDeliveriesForMember(agentId);
       expect(deliveries.length).toBeGreaterThan(0);
       expect(deliveries.every((delivery) => delivery.status === 'acked')).toBe(true);
@@ -590,16 +605,16 @@ describe('agent mesh: dynamic roster, permissions and human escalation', () => {
     );
 
     // Read-only team_read while the router is paused never acks deliveries.
-    const verifierCallsBefore = (harness.callsByAgent.get('verifier') ?? []).length;
+    const specCallsBefore = (harness.callsByAgent.get('spec') ?? []).length;
     const paused = await mesh.pauseAll('只读检查');
     expect(paused.paused).toBe(true);
     const sent = mesh.postMessage({
-      fromAgentId: 'spec',
+      fromAgentId: 'leader',
       channel: 'direct',
-      to: ['verifier'],
+      to: ['spec'],
       body: '只读检查消息',
     });
-    const readInbox = (await mesh.invokeTool('verifier', 'team_read', { scope: 'inbox' })) as {
+    const readInbox = (await mesh.invokeTool('spec', 'team_read', { scope: 'inbox' })) as {
       scope: string;
       messages: MeshMessage[];
       unreadCount: number;
@@ -607,14 +622,14 @@ describe('agent mesh: dynamic roster, permissions and human escalation', () => {
     expect(readInbox.scope).toBe('inbox');
     expect(readInbox.messages.map((message) => message.body)).toContain('只读检查消息');
     expect(readInbox.unreadCount).toBe(1);
-    expect(store.getMember('verifier')?.unreadCount).toBe(1);
+    expect(store.getMember('spec')?.unreadCount).toBe(1);
     expect(
-      store.listDeliveriesForMember('verifier').find((d) => d.messageId === sent.message.messageId)
+      store.listDeliveriesForMember('spec').find((d) => d.messageId === sent.message.messageId)
         ?.status,
     ).toBe('pending');
-    expect((harness.callsByAgent.get('verifier') ?? []).length).toBe(verifierCallsBefore);
+    expect((harness.callsByAgent.get('spec') ?? []).length).toBe(specCallsBefore);
 
-    const readBoard = (await mesh.invokeTool('verifier', 'team_read', {
+    const readBoard = (await mesh.invokeTool('spec', 'team_read', {
       scope: 'board',
       limit: 1,
     })) as { messages: MeshMessage[] };
@@ -623,11 +638,11 @@ describe('agent mesh: dynamic roster, permissions and human escalation', () => {
     await mesh.resumeAll();
     await mesh.waitForIdle(15_000);
     await sleep(20);
-    expect(store.getMember('verifier')?.unreadCount).toBe(0);
-    expect((harness.callsByAgent.get('verifier') ?? []).length).toBe(verifierCallsBefore + 1);
+    expect(store.getMember('spec')?.unreadCount).toBe(0);
+    expect((harness.callsByAgent.get('spec') ?? []).length).toBe(specCallsBefore + 1);
 
     // team_ask_human posts a direct high-priority question to @user and parks the member.
-    const askResult = (await mesh.invokeTool('verifier', 'team_ask_human', {
+    const askResult = (await mesh.invokeTool('spec', 'team_ask_human', {
       question: '验收是否通过？',
       options: ['通过', '驳回'],
     })) as { message: MeshMessage; deliveries: MeshDelivery[] };
@@ -641,9 +656,9 @@ describe('agent mesh: dynamic roster, permissions and human escalation', () => {
     expect(askResult.message.body).toContain('2. 驳回');
     expect(askResult.deliveries).toHaveLength(1);
     expect(askResult.deliveries[0]).toMatchObject({ agentId: 'user', status: 'delivered' });
-    expect(store.getMember('verifier')?.state).toBe('waiting');
-    expect(store.getMember('verifier')?.statusLine).toBe('等待用户回复');
-    expect(store.getMember('verifier')?.unreadCount).toBe(0);
+    expect(store.getMember('spec')?.state).toBe('waiting');
+    expect(store.getMember('spec')?.statusLine).toBe('等待用户回复');
+    expect(store.getMember('spec')?.unreadCount).toBe(0);
 
     // Self-stop is allowed and revokes token + blocks further tool use.
     const specToken = mesh.getMemberToken('spec');
@@ -657,7 +672,6 @@ describe('agent mesh: dynamic roster, permissions and human escalation', () => {
       'executor',
       'leader',
       'spec',
-      'verifier',
     ]);
     const stopped = (await mesh.invokeTool('spec', 'team_stop', {
       agentId: 'spec',
@@ -705,10 +719,10 @@ describe('agent mesh: concurrency, serial rounds and hop fuse', () => {
     capGate.resolve();
     await mesh.waitForIdle(15_000);
     await sleep(20);
-    expect(harness.calls.length).toBe(5);
+    expect(harness.calls.length).toBe(4);
     expect(harness.maxActive).toBe(2);
     expect(new Set(harness.calls.map((call) => call.envOverrides?.MULTIOPS_AGENT_ID))).toEqual(
-      new Set(['coordinator', 'spec', 'leader', 'executor', 'verifier']),
+      new Set(['coordinator', 'spec', 'leader', 'executor']),
     );
     for (const member of store.listMembers()) {
       expect(member.state).toBe('waiting');

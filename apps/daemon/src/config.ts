@@ -124,12 +124,6 @@ export const DEFAULT_ROLE_BINDINGS: readonly RoleHarnessBinding[] = [
     presetId: 'qoder',
     protocolDriver: 'acp',
   },
-  {
-    role: 'stage3_verify',
-    instanceId: 'workbuddy-verifier',
-    presetId: 'workbuddy',
-    protocolDriver: 'acp',
-  },
 ];
 
 export const DEFAULT_BUDGET_LIMIT: BudgetLimit = {

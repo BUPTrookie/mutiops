@@ -280,10 +280,9 @@ describe('@multiops/desktop MultiOpsRpcClient pure mesh E2E', () => {
       'executor',
       'leader',
       'spec',
-      'verifier',
     ]);
     const initialRoster = await client.meshRoster(taskId);
-    expect(initialRoster.members).toHaveLength(5);
+    expect(initialRoster.members).toHaveLength(4);
 
     const posted = await client.meshPost({
       projectId: taskId,

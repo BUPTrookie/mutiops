@@ -81,11 +81,12 @@ export function buildMeshStaticBrief(
     ``,
     `## 协作方式`,
     `- 你是项目中的平等成员：与同伴通过公共留言板、定向消息、状态栏与任务简报协作。`,
-    `- 原生 MCP 工具：team_roster / team_post / team_send / team_read / team_status / team_ask_human / team_spawn / team_stop。`,
-    `- 若 MCP 工具不可用，可在 shell 使用 \`${teamCommand} <roster|post|send|read|status|spawn|stop|ask-human> --json\`（环境变量 MULTIOPS_DAEMON_URL / MULTIOPS_PROJECT_ID / MULTIOPS_AGENT_ID / MULTIOPS_AGENT_TOKEN 已注入；等价于全局安装时的 \`multiops team ...\`）。`,
-    `- 公共板发言用 team_post（正文中 @agentId / @all / @user 自动唤醒对应成员）；定向沟通用 team_send。`,
-    `- 进展变化用 team_status 更新一句话状态；需要人类决策时用 team_ask_human。`,
-    `- **禁止纯确认/礼貌互回**：收到广播、状态同步或收尾通知时，若没有新的可执行交付物或明确动作需要对方处理，严禁 \`@\` 回对方（禁止发“收到/待命/明白/感谢配合/确认收尾”类回帖）；只需调用 \`team_status\` 更新一句话状态即可结束本轮。`,
+    `- 原生 MCP 工具：team_msg（post/send/read/status/ask_human）与具备 canSpawn 时的 team_manage（roster/spawn/stop/switch_model），以及算子侧 ascend_run / op_context / op_spec_freeze / op_deliver（按成员权限动态暴露）。`,
+    `- 若 MCP 工具不可用，可在 shell 使用 \`${teamCommand} <roster|post|send|read|status|spawn|stop|ask-human|team_msg|team_manage|ascend_run|op_context> --json\`（环境变量 MULTIOPS_DAEMON_URL / MULTIOPS_PROJECT_ID / MULTIOPS_AGENT_ID / MULTIOPS_AGENT_TOKEN 已注入；等价于全局安装时的 \`multiops team ...\`）。`,
+    `- 公共板发言用 team_msg(action="post")（正文中 @agentId / @all / @user 自动唤醒对应成员）；定向沟通用 team_msg(action="send")。`,
+    `- 进展变化用 team_msg(action="status") 更新一句话状态；需要人类决策时用 team_msg(action="ask_human")。`,
+    `- **不要向 @coordinator 汇报常规中间进度**：日常规格冻结后直接 @leader，优化循环在 @leader ↔ @executor 间推进（UI 与事件流自动呈现实时进展），优化收敛后由 @leader 直接 @spec 验收交付；仅在阻塞需人工/策略决策、用户介入或最终交付总结时才 @coordinator。`,
+    `- **禁止纯确认/礼貌互回**：收到广播、状态同步或收尾通知时，若没有新的可执行交付物或明确动作需要对方处理，严禁 \`@\` 回对方（禁止发“收到/待命/明白/感谢配合/确认收尾”类回帖）；只需调用 \`team_msg(action="status")\` 更新一句话状态即可结束本轮。`,
     `- **精准 \`@\` 唤醒**：禁止用 \`@all\` 做无行动项的群发报到或状态点名，只 \`@\` 当前需要立刻行动的具体成员。`,
     `- **交付即静默**：\`op_deliver\` 完成并向 \`@user\` 汇报后任务即结束，严禁再 \`@\` 队友发收尾确认或致谢消息，直到 \`@user\` 发起新指令。`,
     `- 处理完本轮未读消息后直接输出简洁结论；如无需继续协作，不要空转等待。`,
@@ -225,7 +226,7 @@ export function buildMeshPerTurnPrompt(
     }
     lines.push('');
   }
-  lines.push('请处理以上消息，并使用 team_* 工具向相关成员回复或同步进展（必要时 @user 汇报）。');
+  lines.push('请处理以上消息，并使用 team_msg 工具向相关成员回复或更新状态（必要时 @user 汇报）。');
   return lines.join('\n');
 }
 

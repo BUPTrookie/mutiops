@@ -364,18 +364,28 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     });
     expect(store.getMember('spec')).toMatchObject({
       roleProfile: 'spec',
-      permissions: { canFreezeSpec: true, workspaceWrite: true, isolationLevel: 'trusted' },
+      permissions: {
+        canFreezeSpec: true,
+        canDeliver: true,
+        canBuildVerify: true,
+        canSealBaseline: true,
+        canRecordRag: true,
+        workspaceWrite: false,
+        isolationLevel: 'trusted',
+      },
     });
-    expect(store.getMember('verifier')).toMatchObject({
-      roleProfile: 'verifier',
-      permissions: { canDeliver: true, workspaceWrite: false, isolationLevel: 'trusted' },
+    expect(store.getMember('leader')).toMatchObject({
+      roleProfile: 'leader',
+      workspaceMode: 'inherit',
+      worktreePath: layout.taskDir,
+      permissions: { canSpawn: true, canBuildVerify: true, workspaceWrite: false },
     });
 
     for (const [agentId, body] of [
       ['coordinator', '@coordinator 统筹本轮'],
       ['spec', '@spec 准备冻结'],
+      ['leader', '@leader 优化调度'],
       ['executor', '@executor 实现算子'],
-      ['verifier', '@verifier 审计候选'],
     ] as const) {
       mesh.postMessage({ fromAgentId: 'user', channel: 'board', body });
     }
@@ -384,12 +394,12 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     const turnOf = (agentId: string) => harness.callsByAgent.get(agentId)?.[0];
     expect(turnOf('coordinator')?.permissionMode).toBe('read_only');
     expect(turnOf('coordinator')?.workingDirectory).toBe(layout.taskDir);
-    expect(turnOf('spec')?.permissionMode).toBe('workspace_write');
+    expect(turnOf('spec')?.permissionMode).toBe('read_only');
     expect(turnOf('spec')?.workingDirectory).toBe(layout.taskDir);
+    expect(turnOf('leader')?.permissionMode).toBe('read_only');
+    expect(turnOf('leader')?.workingDirectory).toBe(layout.taskDir);
     expect(turnOf('executor')?.permissionMode).toBe('workspace_write');
     expect(turnOf('executor')?.workingDirectory).toBe(coder1.worktreePath);
-    expect(turnOf('verifier')?.permissionMode).toBe('read_only');
-    expect(turnOf('verifier')?.workingDirectory).toBe(layout.taskDir);
 
     // Arbitrary agentId with explicit roleProfile: profiler-a behaves like a profiler.
     const profilerSpawned = await mesh.spawnMember({
@@ -419,18 +429,30 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     await mesh.waitForIdle(15_000);
 
     const profilerTools = toolNames(mesh, 'profiler-a');
-    for (const name of [
-      'ascend_profile',
-      'ascend_verify',
-      'op_seal_baseline',
-      'op_rag_record',
-      'op_leaderboard',
-    ]) {
-      expect(profilerTools).toContain(name);
-    }
-    for (const name of ['op_init_workspace', 'op_spec_freeze', 'op_deliver', 'op_branch_promote']) {
-      expect(profilerTools).not.toContain(name);
-    }
+    expect(profilerTools).toEqual(['ascend_run', 'op_context', 'team_msg']);
+    const profilerToolset = mesh.getTeamToolset('profiler-a');
+    const profilerActionEnum = (tool: string): string[] => {
+      const descriptor = profilerToolset.tools.find((entry) => entry.name === tool);
+      return ((descriptor?.inputSchema as { properties?: { action?: { enum?: string[] } } })
+        ?.properties?.action?.enum ?? []);
+    };
+    expect(profilerActionEnum('ascend_run')).toEqual([
+      'verify',
+      'profile',
+      'sim_profile',
+      'dual_profile',
+      'seal_baseline',
+    ]);
+    expect(profilerActionEnum('op_context')).toEqual([
+      'spec',
+      'leaderboard',
+      'diff',
+      'rag_query',
+      'sealed_source',
+      'annotate',
+      'rag_record',
+      'hw_kb_submit',
+    ]);
     await expect(
       mesh.invokeTool('profiler-a', 'op_spec_freeze', {
         contract: makeContract('m5-profiles'),
@@ -486,18 +508,32 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     await mesh.waitForIdle(15_000);
 
     const tilingTools = toolNames(mesh, 'tiling-guru');
-    for (const name of [
-      'op_init_workspace',
-      'ascend_build',
-      'ascend_profile',
-      'op_branch_promote',
-      'op_rag_record',
-    ]) {
-      expect(tilingTools).toContain(name);
-    }
-    for (const name of ['op_spec_freeze', 'op_deliver', 'op_seal_baseline']) {
-      expect(tilingTools).not.toContain(name);
-    }
+    expect(tilingTools).toEqual(['ascend_run', 'op_context', 'team_msg']);
+    const tilingToolset = mesh.getTeamToolset('tiling-guru');
+    const tilingActionEnum = (tool: string): string[] => {
+      const descriptor = tilingToolset.tools.find((entry) => entry.name === tool);
+      return ((descriptor?.inputSchema as { properties?: { action?: { enum?: string[] } } })
+        ?.properties?.action?.enum ?? []);
+    };
+    expect(tilingActionEnum('ascend_run')).toEqual([
+      'init',
+      'build',
+      'verify',
+      'profile',
+      'sim_profile',
+      'dual_profile',
+      'promote',
+    ]);
+    expect(tilingActionEnum('op_context')).toEqual([
+      'spec',
+      'leaderboard',
+      'diff',
+      'rag_query',
+      'sealed_source',
+      'annotate',
+      'rag_record',
+      'hw_kb_submit',
+    ]);
     const tilingFirst = harness.callsByAgent.get('tiling-guru')?.[0];
     expect(tilingFirst?.permissionMode).toBe('workspace_write');
     expect(tilingFirst?.workingDirectory).toBe(tilingSpawned.member.worktreePath);
@@ -591,8 +627,23 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
       'spec',
       'leader',
       'executor',
-      'verifier',
     ]);
+    expect(defaultMembers.find((member) => member.agentId === 'spec')).toMatchObject({
+      displayName: '规格与验收',
+      roleProfile: 'spec',
+      workspaceMode: 'inherit',
+      permissions: {
+        canSpawn: false,
+        canFreezeSpec: true,
+        canDeliver: true,
+        canInitWorkspace: false,
+        canBuildVerify: true,
+        canSealBaseline: true,
+        canRecordRag: true,
+        workspaceWrite: false,
+        isolationLevel: 'trusted',
+      },
+    });
     expect(defaultMembers.find((member) => member.agentId === 'leader')).toMatchObject({
       displayName: '优化主控',
       roleProfile: 'leader',
@@ -862,7 +913,7 @@ describe('M5 flexibility: dynamic control and live status', () => {
     });
     await expect(
       mesh.invokeTool('executor', 'team_switch_model', {
-        agentId: 'verifier',
+        agentId: 'coordinator',
         model: 'forbidden-model',
       }),
     ).rejects.toThrow(/FORBIDDEN: member "@executor" lacks canSpawn permission/);

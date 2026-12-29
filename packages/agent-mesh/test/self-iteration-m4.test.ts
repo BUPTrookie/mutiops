@@ -703,7 +703,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
         .filter((doc) => doc.operationId === profileRecord.operationId),
     ).toHaveLength(1);
 
-    const delivered = await meshInvoke(fixture, 'verifier', 'op_deliver', {
+    const delivered = await meshInvoke(fixture, 'spec', 'op_deliver', {
       candidateId: 'cand-executor-v1',
     });
     expect(delivered).toMatchObject({
@@ -720,7 +720,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     expect(deliverRecord.docId).not.toBe(profileDocId);
     const deliverDocId = String(deliverRecord.docId);
 
-    const deliveredAgain = await meshInvoke(fixture, 'verifier', 'op_deliver', {
+    const deliveredAgain = await meshInvoke(fixture, 'spec', 'op_deliver', {
       candidateId: 'cand-executor-v1',
     });
     expect(deliveredAgain.ragRecorded).toMatchObject({
@@ -764,7 +764,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
         tags: ['manual-extra'],
       },
     };
-    const recorded = await meshInvoke(fixture, 'verifier', 'op_rag_record', manualArgs);
+    const recorded = await meshInvoke(fixture, 'spec', 'op_rag_record', manualArgs);
     expect(recorded).toMatchObject({
       ok: true,
       recorded: true,
@@ -785,7 +785,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
       cannVersion: '8.5.0',
     });
     const docId = String(recorded.docId);
-    const recordedAgain = await meshInvoke(fixture, 'verifier', 'op_rag_record', manualArgs);
+    const recordedAgain = await meshInvoke(fixture, 'spec', 'op_rag_record', manualArgs);
     expect(recordedAgain).toMatchObject({
       operationId,
       docId,
@@ -849,7 +849,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
       disabledByConfigRag.engine.getCollectionDocuments('refactor_experiences').length;
     const disabledConfigResult = await meshInvoke(
       disabledByConfig,
-      'verifier',
+      'spec',
       'op_rag_record',
       manualArgs,
     );
@@ -1042,7 +1042,7 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       ),
     ).toBe(true);
 
-    const deadEndBoard = await meshInvoke(fixture, 'verifier', 'op_leaderboard', {});
+    const deadEndBoard = await meshInvoke(fixture, 'spec', 'op_leaderboard', {});
     expect(deadEndBoard.counts).toEqual({ total: 5, verified: 5, falsified: 1, deadEnd: 1 });
     const deadEndEntry = obj((deadEndBoard.deadEnds as Json[])[0]);
     expect(deadEndEntry).toMatchObject({
@@ -1056,14 +1056,14 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     });
     expect((deadEndBoard.falsified as Json[])[0]).toEqual(deadEndEntry);
 
-    const sealed = await meshInvoke(fixture, 'verifier', 'op_seal_baseline', {
+    const sealed = await meshInvoke(fixture, 'spec', 'op_seal_baseline', {
       candidateId: 'cand-c2',
       genId: 'gen-c2',
     });
     expect(sealed).toMatchObject({ ok: true, genId: 'gen-c2' });
     expect(store.getCandidate('cand-c2')?.sealedGenId).toBe('gen-c2');
 
-    const sealedBoard = await meshInvoke(fixture, 'verifier', 'op_leaderboard', {});
+    const sealedBoard = await meshInvoke(fixture, 'spec', 'op_leaderboard', {});
     expect(sealedBoard.stagnation).toMatchObject({
       bestCandidateId: 'cand-c2',
       roundsWithoutGain: 3,
@@ -1255,7 +1255,7 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       parentCandidateId: 'cand-parent',
     });
     await expect(
-      meshInvoke(fixture, 'verifier', 'op_deliver', { candidateId: 'cand-r0' }),
+      meshInvoke(fixture, 'spec', 'op_deliver', { candidateId: 'cand-r0' }),
     ).rejects.toThrow(/fidelityTier=r0_smoke and is not deliverable/);
     await expect(
       meshInvoke(fixture, 'executor', 'ascend_verify', {
@@ -1273,7 +1273,7 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     expect(r1).toMatchObject({ ok: true, verifyOk: true, candidateId: 'cand-r1' });
     expect(obj(r1.candidate)).toMatchObject({ fidelityTier: 'r1_fast' });
     await expect(
-      meshInvoke(fixture, 'verifier', 'op_deliver', { candidateId: 'cand-r1' }),
+      meshInvoke(fixture, 'spec', 'op_deliver', { candidateId: 'cand-r1' }),
     ).rejects.toThrow(/fidelityTier=r1_fast and is not deliverable/);
 
     const upgraded = await meshInvoke(fixture, 'executor', 'ascend_verify', {
@@ -1292,7 +1292,7 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     });
     expect(profiled.ok).toBe(true);
     expect(obj(profiled.candidate).fidelityTier).toBe('r2_full');
-    const delivered = await meshInvoke(fixture, 'verifier', 'op_deliver', {
+    const delivered = await meshInvoke(fixture, 'spec', 'op_deliver', {
       candidateId: 'cand-r0',
     });
     expect(delivered).toMatchObject({
@@ -1323,7 +1323,7 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       await meshInvoke(fixture, 'executor', 'ascend_profile', { candidateId: 'cand-first' }),
     ).toMatchObject({ ok: true });
     expect(
-      await meshInvoke(fixture, 'verifier', 'op_seal_baseline', { candidateId: 'cand-first' }),
+      await meshInvoke(fixture, 'spec', 'op_seal_baseline', { candidateId: 'cand-first' }),
     ).toMatchObject({ ok: true });
 
     const resets = eventsOfKind(events, 'router.progress_reset');
@@ -1340,7 +1340,7 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
         }),
         expect.objectContaining({
           reason: 'seal_baseline:gen-cand-first',
-          agentId: 'verifier',
+          agentId: 'spec',
         }),
       ]),
     );
@@ -1556,10 +1556,10 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       brief.indexOf('# MultiOps Agent Mesh 成员简报'),
     );
     for (const snippet of [
-      'op_leaderboard',
-      'op_experiment_annotate',
-      'op_candidate_diff',
-      'op_rag_record',
+      'op_context(action="leaderboard")',
+      'op_context(action="annotate")',
+      'op_context(action="diff")',
+      'op_context(action="rag_record")',
       'fidelityTier=r0_smoke|r1_fast|r2_full',
       'op_deliver',
       'ragHints',
@@ -1606,8 +1606,8 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     expect(leaderPlaybook).toContain('MFU% / MBU%');
     expect(leaderPlaybook).toContain('MFU/MBU Roofline');
     expect(leaderPlaybook).toContain('msprof');
-    expect(leaderPlaybook).toContain('op_seal_baseline');
-    expect(leaderPlaybook).toContain('op_leaderboard');
+    expect(leaderPlaybook).toContain('ascend_run(action="seal_baseline")');
+    expect(leaderPlaybook).toContain('op_context(action="leaderboard")');
     expect(leaderPlaybook).toContain('workspaceWrite=false');
     expect(leaderPlaybook).toContain('默认收敛门槛');
     expect(leaderPlaybook).toContain('禁止首版跑绿后直接草率交付');
@@ -1673,7 +1673,7 @@ describe('M4 daemon wiring: hardware review/probe and correctness monitor gates'
     };
 
     const staticEntry = obj(
-      await mesh.invokeTool('verifier', 'op_hw_kb_submit', { draft: { ...draftBase } }),
+      await mesh.invokeTool('spec', 'op_hw_kb_submit', { draft: { ...draftBase } }),
     );
     expect(staticEntry).toMatchObject({ status: 'certified', lintWarnings: [] });
     const staticProbe = obj(staticEntry.probeResult);
@@ -1697,7 +1697,7 @@ describe('M4 daemon wiring: hardware review/probe and correctness monitor gates'
     expect(envelope.abortSignal).toBeInstanceOf(AbortSignal);
 
     const mockEntry = obj(
-      await mesh.invokeTool('verifier', 'op_hw_kb_submit', {
+      await mesh.invokeTool('spec', 'op_hw_kb_submit', {
         draft: {
           ...draftBase,
           title: 'UB 双缓冲流水机理（mock probe）',
@@ -1715,7 +1715,7 @@ describe('M4 daemon wiring: hardware review/probe and correctness monitor gates'
     expect(harness.calls).toHaveLength(2);
 
     const rejectedEntry = obj(
-      await mesh.invokeTool('verifier', 'op_hw_kb_submit', {
+      await mesh.invokeTool('spec', 'op_hw_kb_submit', {
         draft: {
           ...draftBase,
           title: 'UB 双缓冲流水机理（rejected probe）',
@@ -1750,7 +1750,7 @@ describe('M4 daemon wiring: hardware review/probe and correctness monitor gates'
       'm4-hw-no-reviewer',
     );
     const noReviewerEntry = obj(
-      await noReviewerTask.mesh.invokeTool('verifier', 'op_hw_kb_submit', {
+      await noReviewerTask.mesh.invokeTool('spec', 'op_hw_kb_submit', {
         draft: {
           ...draftBase,
           title: 'UB 双缓冲流水机理（无独立评审）',
@@ -1784,7 +1784,7 @@ describe('M4 daemon wiring: hardware review/probe and correctness monitor gates'
       }),
     ).toMatchObject({ ok: true, verifyOk: true });
     const delivered = obj(
-      await okTask.mesh.invokeTool('verifier', 'op_deliver', {
+      await okTask.mesh.invokeTool('spec', 'op_deliver', {
         candidateId: 'cand-executor-v1',
       }),
     );
@@ -1849,7 +1849,7 @@ describe('M4 daemon wiring: hardware review/probe and correctness monitor gates'
 
     let deliveryError: unknown;
     try {
-      await alarmTask.mesh.invokeTool('verifier', 'op_deliver', {
+      await alarmTask.mesh.invokeTool('spec', 'op_deliver', {
         candidateId: 'cand-executor-v1',
       });
     } catch (err) {

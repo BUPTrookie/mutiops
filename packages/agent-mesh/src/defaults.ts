@@ -63,12 +63,12 @@ export const ROLE_PROFILE_DEFAULTS: Record<MeshRoleProfile, ResolvedMemberCapabi
     isolationLevel: 'trusted',
     canSpawn: false,
     canFreezeSpec: true,
-    canDeliver: false,
+    canDeliver: true,
     canInitWorkspace: false,
-    canBuildVerify: false,
-    canSealBaseline: false,
+    canBuildVerify: true,
+    canSealBaseline: true,
     canRecordRag: true,
-    workspaceWrite: true,
+    workspaceWrite: false,
   },
   leader: {
     roleProfile: 'leader',
@@ -248,29 +248,30 @@ export function buildMemberPermissions(input: {
   return { roleProfile, permissions };
 }
 
-/** Default 5-member roster seeded into every new mesh-mode project. */
+/** Default 4-member roster seeded into every new mesh-mode project. */
 export const DEFAULT_MESH_MEMBERS: readonly DefaultMeshMemberSpec[] = [
   {
     agentId: 'coordinator',
     displayName: '总控',
-    roleSummary: '总控与汇报：对接用户、拆解全局目标、协调规格/优化/验收节奏并汇总进展',
+    roleSummary: '总控与用户接口：对接用户需求与中途改向、触发规格冻结、处理阻塞与最终汇报',
     roleProfile: 'coordinator',
     workspaceMode: 'inherit',
     permissions: { canSpawn: true, canFreezeSpec: true, canDeliver: true },
   },
   {
     agentId: 'spec',
-    displayName: '规格设计',
-    roleSummary: '规格设计与黄金用例：撰写并冻结数学契约、黄金测试用例与执行计划',
+    displayName: '规格与验收',
+    roleSummary:
+      '规格冻结与权威验收：产出并冻结数学契约/黄金参考/测试用例，优化收敛后执行反作弊、三板斧终验与 op_deliver 交付',
     roleProfile: 'spec',
     workspaceMode: 'inherit',
-    permissions: { canSpawn: false, canFreezeSpec: true, canDeliver: false },
+    permissions: { canSpawn: false, canFreezeSpec: true, canDeliver: true },
   },
   {
     agentId: 'leader',
     displayName: '优化主控',
     roleSummary:
-      '优化主控：核算 MFU/MBU Roofline 上限、解读 msprof 与停滞信号、决策 M1 微调与 M0 重构/跨代封存，并向执行算子派发优化指令',
+      '优化主控：核算 MFU/MBU Roofline 上限、解读双轨 profiling 与停滞信号、决策 M1 微调与 M0 架构重构/基线封存，向算子执行派发指令并在收敛后交由规格与验收交付',
     roleProfile: 'leader',
     workspaceMode: 'inherit',
     permissions: { canSpawn: true, canFreezeSpec: false, canDeliver: false },
@@ -278,18 +279,11 @@ export const DEFAULT_MESH_MEMBERS: readonly DefaultMeshMemberSpec[] = [
   {
     agentId: 'executor',
     displayName: '算子执行',
-    roleSummary: '算子执行与实现：在独立 worktree 中编写 Ascend C / TileLang 算子并执行构建、验证与性能剖析',
+    roleSummary:
+      '算子执行与实现：在独立 worktree 中编写 Ascend C / TileLang 算子源码，执行构建、验证与双轨性能剖析',
     roleProfile: 'coder',
     workspaceMode: 'isolated',
     permissions: { canSpawn: false, canFreezeSpec: false, canDeliver: false },
-  },
-  {
-    agentId: 'verifier',
-    displayName: '验收审计',
-    roleSummary: '验收与反作弊审计：执行权威验证、核对证据链并决定是否具备交付条件',
-    roleProfile: 'verifier',
-    workspaceMode: 'inherit',
-    permissions: { canSpawn: false, canFreezeSpec: false, canDeliver: true },
   },
 ];
 
@@ -312,7 +306,7 @@ export interface CreateDefaultMeshMembersOptions {
   overrides?: Partial<Record<string, Partial<ProjectMemberInput>>>;
 }
 
-/** Build the default 5 member records ready for `MeshStore.upsertMember`. */
+/** Build the default 4 member records ready for `MeshStore.upsertMember`. */
 export function createDefaultMeshMembers(
   options: CreateDefaultMeshMembersOptions,
 ): ProjectMemberInput[] {

@@ -49,7 +49,7 @@ export interface MeshWorkbenchProps {
   busy?: boolean;
 }
 
-const DEFAULT_AGENT_IDS = ['coordinator', 'spec', 'leader', 'executor', 'verifier'] as const;
+const DEFAULT_AGENT_IDS = ['coordinator', 'spec', 'leader', 'executor'] as const;
 
 const REF_KIND_LABELS: Record<MeshMessageRefKind, string> = {
   file: '文件',

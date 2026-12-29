@@ -1,6 +1,6 @@
 # 实施进度（按模块）— 可扩展内核语言（TileLang 优先）+ 竞品基线
 
-> 最后更新：2026-12-29 15:56（每完成一个模块改动就追加「更新日志」并改状态，避免上下文丢失）
+> 最后更新：2026-12-29 16:33（每完成一个模块改动就追加「更新日志」并改状态，避免上下文丢失）
 > 协作约定见 `agents.md` 第四节：**每次跑完测试必须更新本文档**。
 > 方案来源：本仓库既有设计与阶段性评审记录（不复写本机绝对路径）
 > 工作范围：Phase M1 / M2 / M3 / M4 / M5 已全部完成并提交到 `main`（分支 `main`）
@@ -57,6 +57,7 @@
 | 38 | 双轨算子性能诊断（真机 `msprof op` 硬件明细 + CPU 周期仿真 `ascend_sim_profile`，2026-12-29） | ✅ | `packages/contracts/src/metrics.ts`、`packages/ascend-toolchain/src/{msprof-op-parsers,ports,index,mock-runner,ssh-cann-runner}.ts`、`packages/agent-mesh/src/{operator-tools,playbooks}.ts`、`packages/ascend-toolchain/test/{msprof-op-parsers,real-cann-and-http-mcp,verification-evidence}.test.ts`、`packages/agent-mesh/test/operator-gates.test.ts`、`apps/daemon/test/mesh-rpc.test.ts`、`.agents/skills/ascend-dual-track-profiling/`、`docs/module-progress.md` | 新增 `HardwareDiagnosticDetails` / `SimulatorProfileResult` 契约、纯函数解析与缩维模块、`ascend_profile` best-effort 硬件明细采集（主 `ok:true` 权威口径不变）、纯 CPU 无 NPU 租约的 `ascend_sim_profile`（自动缩外层行保内层 tile/1D 参数、`-g` 回退、Pipe 重叠率/分段/48 列稳态甘特图/Top-10 指令与源码行热点、非 `abi-so` 清晰提示）与全员/`leader`/`coder`/`profiler` Playbook 双轨引导；黑盒隔离成员路径剥离；2026-12-29 A2 修复真机硬件明细本地 cwd 隔离与非零退出有效 CSV 容错、仿真调试构建改 `RelWithDebInfo`+`-O2 -g`、trace `us→cycles` 换算与语义化指令聚合/组合源码定位、成功 `ascend_profile` 去除 `rawLog` 并同步 `.agents/skills/ascend-dual-track-profiling/scripts/parse_dual_track_profile.py`；全量 46 files / 453 tests ✅ |
 | 39 | 最终验收三板斧（GM 脏内存预填充 + msSanitizer 四件套 + 逐字节确定性检测，2026-12-29） | ✅ | `packages/contracts/src/metrics.ts`、`packages/ascend-toolchain/src/{cann-parsers,verify-worker,generic-a5-harness,python-invocation,mock-runner,ssh-cann-runner,ports,runner-driver}.ts`、`packages/agent-mesh/src/{operator-tools,playbooks}.ts`、`packages/ascend-toolchain/test/final-acceptance-triad.test.ts`、`packages/agent-mesh/test/operator-gates.test.ts` | `runFinalAcceptanceTriad` 接入 `op_deliver` 门禁并写入交付报告；支持 GM `default/zero/dirty_nan/dirty_magic` 预填充、5 次逐字节确定性详情、msSanitizer 四工具单脚本采集与 python-callable 豁免；mock 支持失败注入；2026-12-29 15:56 A2 真机热修：memcheck 去 `--check-device-heap yes`（CANN 9.2.0 兼容）、`dirtyMatchesPrimary` 跳过重复写盘与二次 CPU FP64、驱动生成版本 `'8'`、超时/退出码/stderr 诊断、`op_deliver` 显式 600s 超时、`syncBreakdown.direction` 从 detail 提取；提交 `main`（不 push） |
 | 40 | MCP 双轨 Profiling 信息补全与返回体精简（2026-12-29） | ✅ | `packages/contracts/src/metrics.ts`、`packages/ascend-toolchain/src/{ssh-cann-runner,msprof-op-parsers,mock-runner}.ts`、`packages/agent-mesh/src/operator-tools.ts`、`packages/ascend-toolchain/test/{msprof-op-parsers,real-cann-and-http-mcp}.test.ts`、`packages/agent-mesh/test/{operator-gates,self-iteration-m4}.test.ts` | 真机 `msprof op` 补齐 Memory/MemoryL0/ArithmeticUtilization 指标与精确 CSV 匹配；解析补 Mix 分项均衡、L1/L0/Fixpipe/流水占比、零噪过滤、仿真 Top-8 与 `syncBreakdown` Top-6、`topSourceLines[].pipe`；`ascend_profile` 移除顶层证据、精简 candidate、ragHints 轻量化与同 `(agentId,bottleneckType)` 去重；未改 `.agents/skills/` |
+| 41 | 4 角色收口与 3–6 MCP 工具大收敛（2026-12-29） | ✅ | `packages/agent-mesh/src/{defaults,tools,operator-tools,router,templates,playbooks}.ts`、`apps/daemon/src/{config,mesh-service,server,cli}.ts`、`apps/desktop/src/renderer/lib/task-create-payload.ts`、`apps/desktop/src/renderer/components/{CreateTaskModal,MeshWorkbench,MeshSpawnModal}.tsx`、相关单测 | 默认班底收口为 coordinator/spec/leader/executor 4 角色（spec 合并验收与交付，workspaceWrite=false/read_only；verifier/stage3_verify 仅保留枚举与历史读库回退）；Agent 暴露工具收敛为 6 个（team_msg/team_manage/ascend_run/op_context/op_spec_freeze/op_deliver），按角色为 executor 3 / leader 4 / spec 5 / coordinator 6；旧平铺工具名仅供内部兼容路由，不出现在 tools/list 与 allowedTools；新增 ascend_run(action="dual_profile") 并行真机+CPU 仿真；全量 47 files / 477 tests 全绿。 |
 
 ### Stage 2 Leader ↔ Student 直接通信与结构化产物（2026-12-18）
 
@@ -506,6 +507,13 @@
 
 ## 验证记录
 
+- 2026-12-29 16:33 — **4 角色收口与 3–6 MCP 工具大收敛全量验证通过并 daemon 重启（提交 `main`，不 push）**：
+  - 架构决策：默认班底由 5 人收口为 `coordinator / spec / leader / executor` 4 人；`spec` 合并「规格与验收」，`workspaceWrite:false`、`workspaceMode:'inherit'`、`canFreezeSpec/canDeliver/canBuildVerify/canSealBaseline/canRecordRag` 全开；`verifier` 角色档案、`stage3_verify` 绑定枚举、`verifier*` 成员解析仅保留历史 DB/旧任务兼容，新建任务、弹窗与默认绑定不再产生 verifier；总控平时免进度打扰（仅用户指令/阻塞/最终交付时唤醒）。
+  - 工具收敛：`tools/list` 只暴露 6 个高内聚工具（`team_msg`、`team_manage`、`ascend_run`、`op_context`、`op_spec_freeze`、`op_deliver`）；各默认角色精确为 executor 3 / leader 4 / spec 5 / coordinator 6，并按权限裁剪 action enum（如 executor 无 seal_baseline，leader 无 init/build/promote，spec 无 init/build/promote；`op_context` 全员默认 8 个 action，黑盒隔离成员裁掉 `sealed_source`）；`ascend_run(action="dual_profile")` 通过 `Promise.all` 并行返回 `device` + `simulator` + `wallDurationMs`。旧平铺工具名仅在 `TeamMcpToolset.invoke` / `OperatorToolService.invoke` / `/team-api` / `multiops team` CLI 的内部兼容路由中可用，不出现在 `tools/list` 与 `allowedTools`。
+  - 断言调整：`operator-gates.test.ts` 新增收敛工具全路径、双轨并行、越权 FORBIDDEN（executor `seal_baseline`/spawn、leader build、spec init）与严格 3/4/5/6 暴露清单断言；受影响测试由 5 成员/旧工具名/verifier 断言同步为 4 成员/新工具调用/`spec` 验收交付（`agent-mesh.test.ts`、`flexibility-m5.test.ts`、`forgekernel-whitebox.test.ts`、`self-iteration-m4.test.ts`、`apps/daemon/test/{mesh-rpc,daemon}.test.ts`、`apps/desktop/test/{mesh-workbench,rpc-client,tier2-ui}.test.ts`）。
+  - 验证：`npm run typecheck` ✅；`npm run build` ✅（renderer `assets/index-CPs1VEB_.js` / `assets/index-BTUJeDc1.css`）；`node scripts/validate-knowledge-seeds.mjs` ✅（`failureCount: 0`）；`npm test -- --maxWorkers=3` ✅ **47 files / 477 tests 全部通过**（无 skipped）；`git diff --check` ✅；敏感信息扫描零命中。
+  - `npm run restart:daemon` ✅：端口 4210，`oldPid: null → newPid: 12832`，启动参数 `serve --port 4210`，`/health` 返回 `ok:true, status:"ready", toolchainMode:"ssh-cann"`，`/` 服务最新 `assets/index-CPs1VEB_.js` 与 `assets/index-BTUJeDc1.css`（均 HTTP 200）。
+
 - 2026-12-29 15:56 — **最终验收三板斧 A2 真机 4 项热修 + syncBreakdown direction 补全，全量验证通过并 daemon 重启（提交 `main`，不 push）**：
   - 修复：① `ssh-cann-runner.ts` 的 memcheck 命令改为 `mssanitizer -t memcheck --padding 64 -- ${benchArgs}`（去掉 `--check-device-heap yes`）；② `verify-worker.ts` 与 `python-invocation.ts` 的 `_verify_mode` 在 `dirty_payload == primary_payload` 时记录 `dirtyMatchesPrimary: true` 且不写 `dirty_outputs.bin`，`generic-a5-harness.ts` / `python-invocation.ts` 外层脚本在 `dirty_matches_primary` 下复用主 `ev` 作为 `ev_dirty` 跳过读盘与二次 CPU FP64 `_evaluate_case_outputs`，否则保留独立评测；`runner-driver.ts` 生成版本升至 `'8'`；③ `runFinalAcceptanceTriadUnlocked` 在驱动无有效 JSON 且 `timedOut` 或 `exitCode !== 0` 时把 `timedOut` / `exitCode` / ≤400 字符 stderr 尾部拼入失败原因，`operator-tools.ts` `deliver()` 显式传入 `timeoutMs: 600_000`；④ `msprof-op-parsers.ts` 的 `syncBreakdown` 在 `direction` 列缺失/为空且 `detail` 非空时以 `detail` 作为 `direction`（如 `PIPE:VEC`、`PIPE:V TRIGGERPIPE:MTE2`）。
   - 关键决策：① A2 CANN 9.2.0 上 `--check-device-heap yes` 会在 CANN runtime 内触发 SIGSEGV（signal 11）并误报 22 条 runtime 泄漏，故去掉该参数、保留 `--padding 64` 的 64B GM 安全区越界保护；② 脏输出与主输出逐字节相等时数学上评估结果必然一致，免去第二份 67MB+ 写盘与二次 CPU FP64 评测（大 shape 提速约 50%），不等时仍独立评测以精确发现脏值残留/精度退化；③ 驱动无有效 JSON 的失败原因不再被 `Missing __MULTIOPS_JSON_BEGIN__` 掩盖；④ `syncBreakdown.direction` 回退到规范化 detail，原有解析单测断言随之补上 `direction: 'wait on flag'`（有意行为调整）。
@@ -810,6 +818,12 @@
 6. 补测试（计划 §验证 2 剩余清单：python worker/benchmark/paired 脚本生成、证据协议、基线存储）。
 
 ## 更新日志
+
+- 2026-12-29 16:33 — **4 角色收口与 3–6 MCP 工具大收敛完成、全量验证通过并 daemon 重启（提交 `main`，不 push）**：
+  - 改动摘要：默认 4 角色班底与 `spec` 验收交付合一；`tools/list` 收敛为 `team_msg / team_manage / ascend_run / op_context / op_spec_freeze / op_deliver` 并按角色暴露 3/4/5/6 个；新增并行 `dual_profile`；更新 router/templates/playbooks 工具语法与免进度打扰规则；daemon 默认绑定/角色回退/`/team-api`/CLI 与桌面弹窗、workbench、payload 同步为 4 角色。
+  - 关键决策：`verifier`/`stage3_verify` 仅保留枚举、读库回退与历史兼容；旧平铺工具名仅内部兼容路由，绝不进入 Agent 工具清单或 `--allowedTools`；`spec` 改为只读 `workspaceWrite:false`/`read_only` 防止误改源码；断言随 4 角色/新工具清单同步调整。
+  - 验证：`npm run typecheck` ✅、`npm run build` ✅、`validate-knowledge-seeds` ✅（failureCount 0）、全量 `npm test -- --maxWorkers=3` ✅ **47 files / 477 tests**、`git diff --check` ✅、敏感扫描零命中；`npm run restart:daemon` ✅（port 4210，health ready，最新 JS/CSS 均 200）。
+  - 下一步：使用真实 harness 对新 6 工具清单做一次端到端对话冒烟，并观察旧 5 成员历史任务打开与 `verifier*` 回退路径。
 
 - 2026-12-29 15:56 — **最终验收三板斧 A2 真机热修完成、全量验证通过并 daemon 重启（提交 `main`，不 push）**：
   - 改动摘要：`ssh-cann-runner.ts` memcheck 去 `--check-device-heap yes` 并补驱动失败诊断（timedOut/exitCode/stderr 尾 ≤400 字符）；`verify-worker.ts`/`python-invocation.ts`/`generic-a5-harness.ts` 支持 `dirtyMatchesPrimary` 跳过重复写盘与二次 CPU FP64 评测；`runner-driver.ts` 版本 `'7'`→`'8'`；`operator-tools.ts` `deliver()` 传 `timeoutMs: 600_000`；`msprof-op-parsers.ts` `syncBreakdown.direction` 回退提取 `detail`；更新 3 个单测文件（新增生成脚本断言、驱动失败诊断、direction 回退、门禁超时 spy 等 3 例并调整 1 处旧断言）。

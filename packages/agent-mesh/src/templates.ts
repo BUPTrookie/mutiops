@@ -34,37 +34,37 @@ const FORGEKERNEL_DENIED_GLOBS = [
 
 const STANDARD_BRIEF_SECTION = [
   '## 权威算子门禁工具',
-  '- 契约：`op_spec_get` 查看最新冻结契约摘要（全员可用）；具备 canFreezeSpec 的成员用 `op_spec_freeze` 冻结/升级规格（v1 → v2 自动归档旧版）。',
-  '- 实现：`op_init_workspace` 初始化算子脚手架（coder/coordinator），`ascend_build` 构建，`ascend_verify` 跑反作弊扫描 + 双精度黄金验证 + msSanitizer（按计划豁免）并记录候选，`ascend_profile` 跑计时/Roofline/可选封存基线对比。',
+  '- 契约：`op_context(action="spec")` 查看最新冻结契约摘要（全员可用）；具备 canFreezeSpec 的成员用 `op_spec_freeze` 冻结/升级规格（v1 → v2 自动归档旧版）。',
+  '- 实现：`ascend_run(action="init")` 初始化算子脚手架（coder/coordinator），`ascend_run(action="build")` 构建，`ascend_run(action="verify")` 跑反作弊扫描 + 双精度黄金验证 + msSanitizer（按计划豁免）并记录候选，`ascend_run(action="profile")` 跑计时/Roofline/可选封存基线对比，`ascend_run(action="sim_profile")` 纯 CPU 周期仿真，`ascend_run(action="dual_profile")` 并行采集真机指标与 CPU 流水排布。',
   '- 交付：具备 canDeliver 的成员调用 `op_deliver` 执行最终门禁（必须命中最新冻结 Spec 版本、verifyOk 与 antiCheatClean 均为 true 且验证证据链通过）。',
-  '- 参考与沉淀：`op_rag_query` 查询静态规范/重构案例/反模式/硬件机理；`op_rag_record` 显式沉淀重构经验或反模式（也可由验证失败/显著提速/交付自动沉淀）；coordinator/verifier/coder 可用 `op_hw_kb_submit` 提交硬件机理 draft。',
-  '- 策略闭环：`op_leaderboard` 查看延迟排行/lineage/dead_end/停滞诊断，`op_experiment_annotate` 标注假设与死路，`op_candidate_diff` 对比候选指标与（standard 模板下）核心源码 diff；验证失败/瓶颈分析返回的 `ragHints` 给出对症 RAG 提示。',
-  '- 多保真：`ascend_verify` / `ascend_profile` 支持 `fidelityTier=r0_smoke|r1_fast|r2_full`（默认 r2_full）；`op_deliver` 仅接受 `r2_full` 候选。',
+  '- 参考与沉淀：`op_context(action="rag_query")` 查询静态规范/重构案例/反模式/硬件机理；`op_context(action="rag_record")` 显式沉淀重构经验或反模式（也可由验证失败/显著提速/交付自动沉淀）；coordinator/spec/leader/coder 可用 `op_context(action="hw_kb_submit")` 提交硬件机理 draft。',
+  '- 策略闭环：`op_context(action="leaderboard")` 查看延迟排行/lineage/dead_end/停滞诊断，`op_context(action="annotate")` 标注假设与死路，`op_context(action="diff")` 对比候选指标与（standard 模板下）核心源码 diff；验证失败/瓶颈分析返回的 `ragHints` 给出对症 RAG 提示。',
+  '- 多保真：`ascend_run(action="verify")` / `ascend_run(action="profile")` 支持 `fidelityTier=r0_smoke|r1_fast|r2_full`（默认 r2_full）；`op_deliver` 仅接受 `r2_full` 候选。',
 ].join('\n');
 
 const FORGEKERNEL_BRIEF_SECTION = [
   '## ForgeKernel 黑盒协作（M0 架构优先）',
-  '- 严禁读取 `frozen/` 黄金源码、`sealed/` 封存基线与 `ref_bin/`（隔离成员的 deniedReadPaths/deniedGlobs 已启用）；通过 `op_spec_get` / `op_rag_query` 获取规格摘要与经验。',
-  '- 先做 M0 架构设计与切分（Cube/Vector/MTE 流水、tiling、同步），再编码并依次用 `ascend_build` / `ascend_verify` / `ascend_profile` 获取权威证据。',
+  '- 严禁读取 `frozen/` 黄金源码、`sealed/` 封存基线与 `ref_bin/`（隔离成员的 deniedReadPaths/deniedGlobs 已启用）；通过 `op_context(action="spec")` / `op_context(action="rag_query")` 获取规格摘要与经验。',
+  '- 先做 M0 架构设计与切分（Cube/Vector/MTE 流水、tiling、同步），再编码并依次用 `ascend_run(action="build")` / `ascend_run(action="verify")` / `ascend_run(action="profile")` 获取权威证据。',
   '- 禁止任何形式的源码转发或引用标记（golden_reference、sealed、ref_bin、closed_ref 等），反作弊扫描命中将直接拒判并播报。',
-  '- 跨代基线：coordinator/verifier 用 `op_seal_baseline` 封存已验证候选（输出黑盒 SealedRef 与去源码指令画像），后续候选通过 `ascend_profile` 的 `compareSealed` 对比 ratioVsSealedRef。',
+  '- 跨代基线：coordinator/spec 用 `ascend_run(action="seal_baseline")` 封存已验证候选（输出黑盒 SealedRef 与去源码指令画像），后续候选通过 `ascend_run(action="profile", compareSealed=true)` 的 ratioVsSealedRef 对比。',
   '- 最终交付前请确认候选属于最新冻结 Spec 版本、`fidelityTier=r2_full` 并通过权威验证，再由具备 canDeliver 的成员调用 `op_deliver`。',
-  '- 黑盒策略闭环：`op_leaderboard` 读取停滞诊断，`op_experiment_annotate` 标注 lineage 与 dead_end（自动沉淀 anti_pattern），`op_candidate_diff` 仅返回指标与无源码反汇编画像，严禁向隔离成员暴露任何源码；`ragHints` 提供对症反模式/静态规范/重构经验。',
+  '- 黑盒策略闭环：`op_context(action="leaderboard")` 读取停滞诊断，`op_context(action="annotate")` 标注 lineage 与 dead_end（自动沉淀 anti_pattern），`op_context(action="diff")` 仅返回指标与无源码反汇编画像，严禁向隔离成员暴露任何源码；`ragHints` 提供对症反模式/静态规范/重构经验。',
 ].join('\n');
 
 export const FORGEKERNEL_WHITEBOX_BRIEF_SECTION = [
   '## ForgeKernel 明盒协作（M0 架构优先 + 跨代源码可读）',
-  '- 明盒团队保留 M0 架构优先与跨代封存基线：先做 M0 架构设计与切分（Cube/Vector/MTE 流水、tiling、同步），再用 `ascend_profile`（`compareSealed=true`）对齐上一代封存基线的 `ratioVsSealedRef` 与 `ARCH_REF` 反汇编画像。',
-  '- 上一代封存源码可读：用 `op_sealed_source_read` 列出/读取 `sealed/<genId>/src/` 源码（省略 genId 默认最新代际，`listOnly=true` 仅列文件）；用 `op_candidate_diff` 查看指标、反汇编画像与核心源码 diff 摘要；可用 `op_branch_promote(sourceGenId=...)` 将上一代封存源码拉入自己的独立 worktree 热启动演进。',
+  '- 明盒团队保留 M0 架构优先与跨代封存基线：先做 M0 架构设计与切分（Cube/Vector/MTE 流水、tiling、同步），再用 `ascend_run(action="profile", compareSealed=true)` 对齐上一代封存基线的 `ratioVsSealedRef` 与 `ARCH_REF` 反汇编画像。',
+  '- 上一代封存源码可读：用 `op_context(action="sealed_source")` 列出/读取 `sealed/<genId>/src/` 源码（省略 genId 默认最新代际，`listOnly=true` 仅列文件）；用 `op_context(action="diff")` 查看指标、反汇编画像与核心源码 diff 摘要；可用 `ascend_run(action="promote", sourceGenId=...)` 将上一代封存源码拉入自己的独立 worktree 热启动演进。',
   '- 仍须遵守黄金参考隔离与反作弊门禁：严禁读取或抄袭 `frozen/golden_reference.py`（deniedGlobs 已隔离），严禁源码转发标记，也严禁调用 `aclnn`/`torch_npu` 等外部算子；反作弊扫描命中将直接拒判并播报。',
-  '- 跨代封存：coordinator/verifier 用 `op_seal_baseline` 封存已验证候选（归档当前源码快照到 `sealed/<genId>/src/` 并输出指令画像），后续候选通过 `ascend_profile` 的 `compareSealed` 对比 `ratioVsSealedRef`；停滞时按 `op_leaderboard` 的停滞诊断执行外循环重构（`outer_loop_refactor`）。',
+  '- 跨代封存：coordinator/spec 用 `ascend_run(action="seal_baseline")` 封存已验证候选（归档当前源码快照到 `sealed/<genId>/src/` 并输出指令画像），后续候选通过 `ascend_run(action="profile", compareSealed=true)` 对比 `ratioVsSealedRef`；停滞时按 `op_context(action="leaderboard")` 的停滞诊断执行外循环重构（`outer_loop_refactor`）。',
   '- 最终交付前请确认候选属于最新冻结 Spec 版本、`fidelityTier=r2_full` 并通过权威验证，再由具备 canDeliver 的成员调用 `op_deliver`。',
 ].join('\n');
 
 /**
  * Whether `agentId` is an implementation worker subject to template source isolation.
- * Coordinator/spec/leader/verifier (and profiler) are trusted roles; every other member
- * inherits the template's deniedReadPaths / deniedGlobs.
+ * Coordinator/spec/leader (and profiler/historical verifier) are trusted roles; every other
+ * member inherits the template's deniedReadPaths / deniedGlobs.
  */
 export function legacyIsolatedWorkerAgent(agentId: string): boolean {
   return !/^(coordinator|spec|leader|verifier|profiler)(?:$|[-_])/.test(agentId);

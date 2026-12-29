@@ -230,7 +230,7 @@ describe('@multiops/desktop pure Agent Mesh App layout', () => {
 });
 
 describe('@multiops/desktop simplified CreateTaskModal', () => {
-  it('contains only pure Mesh task fields: operator, workspace picker, team template, kernel language and 5 members', async () => {
+  it('contains only pure Mesh task fields: operator, workspace picker, team template, kernel language and 4 members', async () => {
     const source = await readRenderer('components/CreateTaskModal.tsx');
 
     for (const token of [
@@ -256,14 +256,13 @@ describe('@multiops/desktop simplified CreateTaskModal', () => {
       'ForgeKernel 黑盒（禁读上一代源码 + 二进制/反汇编对齐）',
       "meshTemplate === 'forgekernel-blackbox'",
       "meshTemplate === 'forgekernel-whitebox'",
-      'Agent Mesh 会创建 coordinator / spec / leader / executor / verifier 五个常驻成员',
-      '5 成员默认编队与 Harness 配置',
+      'Agent Mesh 会创建 coordinator / spec / leader / executor 四个常驻成员',
+      '4 成员默认编队与 Harness 配置',
       'MESH_ROLE_KEYS',
       'coordinator · 总控',
-      'spec · 规格设计',
+      'spec · 规格与验收',
       'leader · 优化主控',
       'executor · 算子执行',
-      'verifier · 验收审计',
       'stage2_leader',
       'stage2_subagent',
       '探测本机 CLI 与模型中…',

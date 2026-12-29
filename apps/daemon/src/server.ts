@@ -689,11 +689,18 @@ function createDaemonHwProbeRunner(params: {
   };
 }
 
-function meshMemberRole(agentId: string): AgentRole {
+function meshMemberRole(
+  agentId: string,
+  roleBindings: readonly RoleHarnessBinding[] = [],
+): AgentRole {
   if (agentId === 'coordinator') return 'coordinator';
   if (agentId === 'leader' || agentId.startsWith('leader-')) return 'stage2_leader';
   if (agentId === 'spec' || agentId.startsWith('spec-')) return 'stage1_design';
-  if (agentId.startsWith('verifier')) return 'stage3_verify';
+  if (agentId.startsWith('verifier')) {
+    return roleBindings.some((binding) => binding.role === 'stage3_verify')
+      ? 'stage3_verify'
+      : 'stage1_design';
+  }
   return 'stage2_subagent';
 }
 
@@ -1012,7 +1019,7 @@ export class MultiOpsDaemonServer {
         const dynamic = this.dynamicHarnessRegistry;
         if (!dynamic) return undefined;
         try {
-          const role = meshMemberRole(member.agentId);
+          const role = meshMemberRole(member.agentId, meta.config.roleBindings);
           const binding = meta.config.roleBindings.find((item) => item.role === role);
           const matchesModel = (member.model ?? undefined) === (binding?.model ?? undefined);
           const matchesEffort =
@@ -1027,7 +1034,6 @@ export class MultiOpsDaemonServer {
             'leader',
             'executor',
             'coder-1',
-            'verifier',
           ].includes(member.agentId);
           if (binding && isDefaultMember && matchesModel && matchesEffort && matchesPreset) {
             return dynamic.resolveForTaskRole(meta, role);
@@ -1068,7 +1074,7 @@ export class MultiOpsDaemonServer {
   }
 
   private resolveMeshReviewerHarness(meta: TaskMeta): AgentHarnessInstance | undefined {
-    const roles = ['stage3_verify', 'stage2_leader', 'coordinator'] as const;
+    const roles = ['stage1_design', 'stage2_leader', 'coordinator', 'stage3_verify'] as const;
     for (const role of roles) {
       const binding = meta.config.roleBindings.find((item) => item.role === role);
       if (this.dynamicHarnessRegistry && binding) {
