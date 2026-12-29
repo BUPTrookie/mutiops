@@ -144,14 +144,19 @@ function renderBlock(block: MarkdownBlock, key: number): ReactNode {
       const items = block.items.map((item, itemIndex) => (
         <li key={itemIndex}>{renderInlines(parseMarkdownInlines(item))}</li>
       ));
-      return block.ordered ? (
-        <ol key={key} className="md-list ordered">
+      if (!block.ordered) {
+        return (
+          <ul key={key} className="md-list">
+            {items}
+          </ul>
+        );
+      }
+      const listClass =
+        block.listStyle === 'upper-alpha' ? 'md-list ordered alpha' : 'md-list ordered';
+      return (
+        <ol key={key} className={listClass}>
           {items}
         </ol>
-      ) : (
-        <ul key={key} className="md-list">
-          {items}
-        </ul>
       );
     }
     case 'blockquote':

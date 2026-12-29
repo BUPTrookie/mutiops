@@ -688,6 +688,7 @@ describe('@multiops/desktop Agent Mesh workbench, spawn modal and protocol wirin
       'md-table',
       'md-list',
       'md-list ordered',
+      'md-list ordered alpha',
       'md-quote',
       'md-hr',
       'md-p',
@@ -930,12 +931,13 @@ describe('@multiops/desktop responsive layout and removed legacy files', () => {
       '.orca-final-report',
       '.md-content',
       '.md-content strong',
-      'font-weight: 700',
+      'font-weight: 600;',
       '.md-inline-code',
       '.md-code-block',
       '.md-table-wrap',
       '.md-table',
       '.md-list',
+      '.md-list.ordered.alpha',
       '.md-quote',
       '.md-hr',
       '.md-p',
@@ -980,20 +982,70 @@ describe('@multiops/desktop responsive layout and removed legacy files', () => {
   it('uses modern CJK-friendly sans and mono typography with readable defaults', async () => {
     const css = await readRenderer('styles.css');
     for (const token of [
-      "--font-sans: 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Segoe UI Variable Text', 'Microsoft YaHei UI', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;",
+      "--font-sans: 'PingFang SC', 'HarmonyOS Sans SC', 'MiSans', 'Noto Sans SC', 'Source Han Sans SC', 'Microsoft YaHei', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;",
       "--font-mono: 'Cascadia Code', 'JetBrains Mono', 'Sarasa Mono SC', 'Fira Code', Consolas, monospace;",
       'font-size: 13.5px;',
       'line-height: 1.6;',
       'font-variant-numeric: tabular-nums;',
       'text-rendering: optimizeLegibility;',
-      '-webkit-font-smoothing: antialiased;',
-      '-moz-osx-font-smoothing: grayscale;',
+      'line-height: 1.85;',
+      'letter-spacing: 0.015em;',
+      'font-weight: 600;',
+      'border-radius: 14px;',
       '.orca-msg-body {',
       '.overview-card {',
-      'font-weight: 600;',
+      '.md-list.ordered.alpha {',
+      'list-style: upper-alpha;',
+      'background: #fcfcfb;',
     ]) {
       expect(css, token).toContain(token);
     }
+    expect(css).not.toContain('Microsoft YaHei UI');
+    expect(css).not.toContain('-webkit-font-smoothing');
+    expect(css).not.toContain('-moz-osx-font-smoothing');
+    expect(css).not.toContain('border-left: 2px solid var(--border-strong)');
+
+    const ruleOf = (selector: string): string => {
+      const start = css.indexOf(`${selector} {`);
+      expect(start, selector).toBeGreaterThanOrEqual(0);
+      const end = css.indexOf('}', start);
+      return css.slice(start, end);
+    };
+
+    const strongRule = ruleOf('.md-content strong');
+    expect(strongRule).toContain('font-weight: 600;');
+    expect(strongRule).toContain('color: #111827;');
+
+    const inlineCodeRule = ruleOf('.md-inline-code');
+    expect(inlineCodeRule).toContain('border: none;');
+    expect(inlineCodeRule).toContain('background: rgba(15, 23, 42, 0.048);');
+    expect(inlineCodeRule).toContain('padding: 1.5px 5.5px;');
+    expect(inlineCodeRule).toContain('font-weight: 400;');
+
+    const mentionRule = ruleOf('.mesh-mention');
+    expect(mentionRule).toContain('display: inline;');
+    expect(mentionRule).toContain('padding: 0 2px;');
+    expect(mentionRule).toContain('background: transparent;');
+    expect(mentionRule).toContain('color: #4f46e5;');
+    expect(mentionRule).toContain('font-weight: 500;');
+    expect(mentionRule).toContain('font-family: inherit;');
+    expect(mentionRule).toContain('font-size: inherit;');
+
+    const mentionSpecialRule = ruleOf('.mesh-mention.special');
+    expect(mentionSpecialRule).toContain('background: transparent;');
+    expect(mentionSpecialRule).toContain('color: #b45309;');
+
+    const composerRule = ruleOf('.orca-composer-box');
+    expect(composerRule).toContain('border-radius: 14px;');
+    expect(composerRule).toContain('border: 1px solid rgba(15, 23, 42, 0.1);');
+    expect(composerRule).toContain('box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);');
+
+    const finalReportRule = ruleOf('.orca-final-report .orca-msg-body');
+    expect(finalReportRule).toContain('padding: 4px 0;');
+    expect(finalReportRule).toContain('font-size: 14.5px;');
+    expect(finalReportRule).toContain('line-height: 1.85;');
+    expect(finalReportRule).toContain('letter-spacing: 0.015em;');
+    expect(finalReportRule).not.toContain('border-left');
   });
 
   it('removed legacy workflow desktop components, libs, tests and daemon workflow files', async () => {

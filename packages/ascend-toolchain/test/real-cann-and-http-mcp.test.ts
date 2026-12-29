@@ -979,6 +979,27 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     const sshCalls = recorded.filter((c) => c.command === 'ssh');
     expect(sshCalls.some((c) => (c.args.at(-1) ?? '').includes('ASCEND_RT_VISIBLE_DEVICES'))).toBe(true);
     expect(sshCalls.some((c) => (c.args.at(-1) ?? '').includes('Ascend950DT_9582'))).toBe(true);
+
+    const decodeQuoteEscapes = (command: string): string => {
+      let current = command;
+      for (let depth = 0; depth < 10; depth += 1) {
+        const next = current.replace(/'\\''/g, "'");
+        if (next === current) break;
+        current = next;
+      }
+      return current;
+    };
+    const remoteTmp = `${runner.remoteWorkRoot}/.tmp`;
+    const envCommands = sshCalls
+      .map((c) => decodeQuoteEscapes(c.args.at(-1) ?? ''))
+      .filter((cmd) => cmd.includes('ASCEND_RT_VISIBLE_DEVICES'));
+    expect(envCommands.length).toBeGreaterThan(0);
+    for (const cmd of envCommands) {
+      expect(cmd).toContain(`mkdir -p '${remoteTmp}'`);
+      expect(cmd).toContain(
+        `export TMPDIR='${remoteTmp}' TEMP='${remoteTmp}' TMP='${remoteTmp}'`,
+      );
+    }
   });
 });
 

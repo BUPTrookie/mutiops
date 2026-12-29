@@ -1432,6 +1432,9 @@ describe('operator gates: freeze validation, profile baseline and managed harnes
     expect(coordinatorPlaybook).toContain('按流水线精准 `@` 下一步责任人');
     expect(coordinatorPlaybook).toContain('不要开局 `@all` 收集“收到待命”');
     expect(coordinatorPlaybook).toContain('也不要在交付后再次 `@` 成员');
+    expect(coordinatorPlaybook).toContain('面向 `@user` 的汇报排版');
+    expect(coordinatorPlaybook).toContain('结论与核心指标放最前面');
+    expect(coordinatorPlaybook).toContain('单段不超过 3 行');
     const specPlaybook = buildStrategyPlaybook({
       templateId: 'standard-operator',
       kernelLanguage: 'ascendc',

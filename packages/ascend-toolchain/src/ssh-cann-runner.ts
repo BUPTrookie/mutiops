@@ -1211,11 +1211,18 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     return deadline !== undefined && this.now() >= deadline;
   }
 
+  private remoteTmpDir(): string {
+    return `${this.remoteWorkRoot}/.tmp`;
+  }
+
   private buildCannEnvPrefix(deviceId?: string): string {
     const dev = deviceId ?? this.defaultDeviceId;
+    const remoteTmp = this.remoteTmpDir();
     return [
       `source ${shellQuote(this.cannEnvScript)}`,
       `export ASCEND_RT_VISIBLE_DEVICES=${shellQuote(dev)}`,
+      `mkdir -p ${shellQuote(remoteTmp)}`,
+      `export TMPDIR=${shellQuote(remoteTmp)} TEMP=${shellQuote(remoteTmp)} TMP=${shellQuote(remoteTmp)}`,
     ].join(' && ');
   }
 
@@ -1281,9 +1288,12 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     deviceId?: string;
   }): string {
     const dev = params.deviceId ?? this.defaultDeviceId;
+    const remoteTmp = this.remoteTmpDir();
     const parts = [
       `source ${shellQuote(this.cannEnvScript)}`,
       `export ASCEND_RT_VISIBLE_DEVICES=${shellQuote(dev)}`,
+      `mkdir -p ${shellQuote(remoteTmp)}`,
+      `export TMPDIR=${shellQuote(remoteTmp)} TEMP=${shellQuote(remoteTmp)} TMP=${shellQuote(remoteTmp)}`,
     ];
     if (params.runtime.envScript) {
       parts.push(`source ${shellQuote(params.runtime.envScript)}`);

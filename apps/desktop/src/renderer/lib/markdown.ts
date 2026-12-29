@@ -22,6 +22,7 @@ export interface MarkdownTableBlock {
 export interface MarkdownListBlock {
   type: 'list';
   ordered: boolean;
+  listStyle?: 'decimal' | 'upper-alpha';
   items: string[];
 }
 
@@ -93,7 +94,9 @@ const HEADING_RE = /^\s{0,3}(#{1,4})\s+(.*)$/;
 const HR_RE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
 const QUOTE_RE = /^\s*>\s?/;
 const UL_ITEM_RE = /^\s{0,3}[-*+]\s+(.*)$/;
-const OL_ITEM_RE = /^\s{0,3}\d+[.)]\s+(.*)$/;
+const OL_ITEM_RE = /^\s{0,3}\d+(?:[.)]\s+|[、）]\s*)(.*)$/;
+const ALPHA_ITEM_RE = /^\s{0,3}[A-Z][.、)]\s+(.*)$/;
+const CIRCLED_ITEM_RE = /^\s{0,3}[①②③④⑤⑥⑦⑧⑨⑩]\s*(.*)$/;
 const TABLE_SEPARATOR_CELL_RE = /^:?-{3,}:?$/;
 const SAFE_LINK_RE = /^https?:\/\//i;
 const MENTION_RE = /^@([A-Za-z0-9_-]+)/;
@@ -147,6 +150,26 @@ function isTableStart(lines: readonly string[], index: number): boolean {
   return splitTableRow(line).length === align.length;
 }
 
+type ListKind = 'bullet' | 'decimal' | 'upper-alpha' | 'circled';
+
+function isUpperAlphaListStart(lines: readonly string[], index: number): boolean {
+  const line = lines[index] ?? '';
+  if (!ALPHA_ITEM_RE.test(line)) return false;
+  const next = lines[index + 1];
+  if (next !== undefined && ALPHA_ITEM_RE.test(next)) return true;
+  const prev = index > 0 ? (lines[index - 1] ?? '').trimEnd() : '';
+  return /[:：]$/.test(prev);
+}
+
+function startListKind(lines: readonly string[], index: number): ListKind | null {
+  const line = lines[index] ?? '';
+  if (UL_ITEM_RE.test(line)) return 'bullet';
+  if (OL_ITEM_RE.test(line)) return 'decimal';
+  if (isUpperAlphaListStart(lines, index)) return 'upper-alpha';
+  if (CIRCLED_ITEM_RE.test(line)) return 'circled';
+  return null;
+}
+
 function isBlockStart(lines: readonly string[], index: number): boolean {
   const line = lines[index];
   if (!line) return false;
@@ -155,15 +178,32 @@ function isBlockStart(lines: readonly string[], index: number): boolean {
     HEADING_RE.test(line) ||
     HR_RE.test(line) ||
     QUOTE_RE.test(line) ||
-    UL_ITEM_RE.test(line) ||
-    OL_ITEM_RE.test(line) ||
-    isTableStart(lines, index)
+    isTableStart(lines, index) ||
+    startListKind(lines, index) !== null
   );
 }
 
-function listItemText(line: string, ordered: boolean): string | null {
-  const match = (ordered ? OL_ITEM_RE : UL_ITEM_RE).exec(line);
-  return match ? (match[1] ?? '').trim() : null;
+function listItemText(line: string, kind: ListKind): string | null {
+  switch (kind) {
+    case 'bullet': {
+      const match = UL_ITEM_RE.exec(line);
+      return match ? (match[1] ?? '').trim() : null;
+    }
+    case 'decimal': {
+      const match = OL_ITEM_RE.exec(line);
+      return match ? (match[1] ?? '').trim() : null;
+    }
+    case 'upper-alpha': {
+      const match = ALPHA_ITEM_RE.exec(line);
+      return match ? (match[1] ?? '').trim() : null;
+    }
+    case 'circled': {
+      const match = CIRCLED_ITEM_RE.exec(line);
+      return match ? (match[1] ?? '').trim() : null;
+    }
+    default:
+      return null;
+  }
 }
 
 export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
@@ -237,16 +277,15 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
       continue;
     }
 
-    const unorderedFirst = listItemText(line, false);
-    const orderedFirst = listItemText(line, true);
-    if (unorderedFirst !== null || orderedFirst !== null) {
-      const ordered = orderedFirst !== null;
+    const listKind = startListKind(lines, i);
+    if (listKind !== null) {
+      const ordered = listKind !== 'bullet';
       const items: string[] = [];
       let current: string | null = null;
       while (i < lines.length) {
         const itemLine = lines[i] ?? '';
         if (itemLine.trim().length === 0) break;
-        const nextItem = listItemText(itemLine, ordered);
+        const nextItem = listItemText(itemLine, listKind);
         if (nextItem !== null) {
           if (current !== null) items.push(current.trim());
           current = nextItem;
@@ -261,7 +300,9 @@ export function parseMarkdownBlocks(markdown: string): MarkdownBlock[] {
         break;
       }
       if (current !== null) items.push(current.trim());
-      blocks.push({ type: 'list', ordered, items });
+      const block: MarkdownListBlock = { type: 'list', ordered, items };
+      if (listKind === 'upper-alpha') block.listStyle = 'upper-alpha';
+      blocks.push(block);
       continue;
     }
 
@@ -429,7 +470,7 @@ export function stripMarkdownToPlainPreview(markdown: string): string {
     let piece = line;
     piece = piece.replace(/^\s{0,3}#{1,6}\s+/, '');
     piece = piece.replace(/^(?:\s*>\s?)+/, '');
-    piece = piece.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '');
+    piece = piece.replace(/^\s*(?:(?:[-*+]|\d+[.)]|[A-Z][.)、])\s+|\d+[、）]\s*|[①-⑩]\s*)/, '');
     piece = piece.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_match, label: string) => label);
     piece = piece.replace(/\*\*|__/g, '');
     piece = piece.replace(/`/g, '');

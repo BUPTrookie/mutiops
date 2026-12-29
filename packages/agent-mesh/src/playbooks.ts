@@ -84,6 +84,7 @@ function roleSpecificLines(context: StrategyPlaybookContext): string[] {
     '- RAG 诊断与沉淀：失败返回中的 `ragHints` 给出对症 antiPatterns/staticSpecs 或 refactorCases/hwMechanisms，先读再改；验证失败会自动幂等沉淀 anti_pattern，显著提速（speedupVsBase>=1.1 或刷新最佳延迟>=10%）与交付成功会自动沉淀 refactor_experience；也可用 `op_rag_record` 显式沉淀（自动补 taskId/kernelLanguage/targetSoc/cannVersion，operationId 幂等）。每次沉淀产生 `gate.rag_recorded` 事件。',
     '- MFU / MBU Roofline 上限与对照：规格冻结后、首轮编码/调优前，由 Leader（或 Profiler）先依据目标芯片峰值算力与 HBM 峰值带宽，结合算子理论 FLOPs 与最小 GM 读写字节数，计算 MFU / MBU Roofline 上限——算术强度 AI = FLOPs / Bytes、Compute-bound / Memory-bound 判定、理论计算下界 `t_compute_floor` 与访存下界 `t_mem_floor`、总下界 `t_floor_us = max(t_compute_floor, t_mem_floor)`——并在公共板明确写出本算子的优化天花板；此后每次 `ascend_profile` 返回延迟与 `msprof` 指标后，必须同步对照该 Roofline 上限核算当前实测 MFU%、MBU% 及与 `t_floor_us` 的剩余空间，再结合瓶颈归因决定 M1 微调、M0 架构重构或接近上限收敛交付。',
     '- 默认收敛门槛：当用户未显式给出延迟或 MFU/MBU 目标时，禁止首版跑绿后直接草率交付——`@leader` 必须结合 MFU/MBU Roofline 上限与 `msprof` 瓶颈至少驱动 1 轮以上针对性优化（必要时封存基线对比或做 M0 外循环重构），直到逼近 Roofline 上限或停滞窗口确认无显著增益后，再交由 `@verifier` 执行 `op_deliver`。',
+    '- 面向 `@user` 的汇报排版：结论与核心指标放最前面，使用简洁短句 + Markdown 标题/列表/表格 + 空行分段，单段不超过 3 行，避免括号套括号的大段公文堆砌。',
   ];
   if (templateId === 'forgekernel-blackbox') {
     common.push(

@@ -84,6 +84,62 @@ describe('@multiops/desktop markdown block parser', () => {
     ]);
   });
 
+  it('splits alpha, numeral and circled lists glued to a preceding paragraph', () => {
+    const blocks = parseMarkdownBlocks(
+      [
+        '最小修复（任一即可）：',
+        'A. 您/运维在主机执行清理',
+        'B. 给 multiops daemon 增加缓存',
+        '',
+        '排查步骤：',
+        '1) 先看日志',
+        '2) 再复现',
+        '',
+        '补充步骤：',
+        '1、第一步',
+        '2、第二步',
+        '',
+        '结论如下：',
+        '① 第一项',
+        '② 第二项',
+      ].join('\n'),
+    );
+    expect(blocks).toEqual([
+      { type: 'paragraph', text: '最小修复（任一即可）：' },
+      {
+        type: 'list',
+        ordered: true,
+        listStyle: 'upper-alpha',
+        items: ['您/运维在主机执行清理', '给 multiops daemon 增加缓存'],
+      },
+      { type: 'paragraph', text: '排查步骤：' },
+      { type: 'list', ordered: true, items: ['先看日志', '再复现'] },
+      { type: 'paragraph', text: '补充步骤：' },
+      { type: 'list', ordered: true, items: ['第一步', '第二步'] },
+      { type: 'paragraph', text: '结论如下：' },
+      { type: 'list', ordered: true, items: ['第一项', '第二项'] },
+    ]);
+  });
+
+  it('keeps isolated letter-prefixed sentences as paragraphs unless continuing a list or following a colon line', () => {
+    expect(parseMarkdownBlocks('A. 这是一句普通英文缩写开头的句子\n继续说明')).toEqual([
+      { type: 'paragraph', text: 'A. 这是一句普通英文缩写开头的句子\n继续说明' },
+    ]);
+    expect(parseMarkdownBlocks('如下：\nA. 唯一项')).toEqual([
+      { type: 'paragraph', text: '如下：' },
+      { type: 'list', ordered: true, listStyle: 'upper-alpha', items: ['唯一项'] },
+    ]);
+    expect(parseMarkdownBlocks('前文\nA. 第一项\nB. 第二项')).toEqual([
+      { type: 'paragraph', text: '前文' },
+      {
+        type: 'list',
+        ordered: true,
+        listStyle: 'upper-alpha',
+        items: ['第一项', '第二项'],
+      },
+    ]);
+  });
+
   it('does not swallow block starts into paragraphs and handles empty input', () => {
     expect(parseMarkdownBlocks('')).toEqual([]);
     const blocks = parseMarkdownBlocks('段落\n## 标题\n- 列表项');
