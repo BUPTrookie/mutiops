@@ -138,11 +138,24 @@ export interface VerifyRagHints {
   staticSpecs: RagSnippetHit[];
 }
 
+export interface ProfileRagHint {
+  id: string;
+  title: string;
+  summary?: string;
+  remediation?: string;
+}
+
 export interface ProfileRagHints {
   querySummary: string;
   bottleneck: PrimaryBottleneck;
-  refactorCases: RagRefactorCaseHit[];
-  hwMechanisms: unknown[];
+  refactorCases: ProfileRagHint[];
+  hwMechanisms: ProfileRagHint[];
+}
+
+export interface DeduplicatedProfileRagHints {
+  deduplicated: true;
+  bottleneck: PrimaryBottleneck;
+  hintIds: string[];
 }
 
 export interface RecordedRagInfo {
@@ -237,6 +250,11 @@ function positiveInt(value: unknown): number | undefined {
 
 function truncateText(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max)}\n...[truncated]`;
+}
+
+function truncateHintField(text: string): string {
+  const max = 220;
+  return text.length <= max ? text : `${text.slice(0, max - 3)}...`;
 }
 
 function sha256Hex(data: Uint8Array | string): string {
@@ -910,6 +928,7 @@ export class OperatorToolService implements OperatorToolProvider {
   private readonly runtime: OperatorRuntimeOptions;
   private readonly template: ResolvedMeshTemplate;
   private readonly lastBuilds = new Map<string, { ok: boolean; artifactPath?: string }>();
+  private readonly profileRagHintSignatures = new Map<string, string>();
 
   constructor(options: {
     store: MeshStore;
@@ -1428,12 +1447,12 @@ export class OperatorToolService implements OperatorToolProvider {
     const operatorCategory = input.contract.operatorCategory;
     const querySummary =
       `bottleneck=${input.bottleneck}; kernelLanguage=${input.kernelLanguage}; ` +
-      `operator=${input.contract.operatorName}; targetSoc=${targetSoc ?? 'unknown'}; topK=3`;
-    let refactorCases: RagRefactorCaseHit[] = [];
-    let hwMechanisms: unknown[] = [];
+      `operator=${input.contract.operatorName}; targetSoc=${targetSoc ?? 'unknown'}; topK=2`;
+    let refactorHits: RagRefactorCaseHit[] = [];
+    let hwMechanisms: ProfileRagHint[] = [];
     if (engine.enabled !== false && typeof engine.queryRefactorCases === 'function') {
       try {
-        refactorCases = (
+        refactorHits = (
           await engine.queryRefactorCases({
             queryText: `${input.contract.operatorName} ${input.bottleneck}`,
             ...(operatorCategory ? { operatorCategory } : {}),
@@ -1443,11 +1462,11 @@ export class OperatorToolService implements OperatorToolProvider {
             ...(targetSoc ? { targetSoc } : {}),
             ...(cannVersion ? { cannVersion } : {}),
             kernelLanguage: input.kernelLanguage,
-            topK: 3,
+            topK: 2,
           })
-        ).slice(0, 3);
+        ).slice(0, 2);
       } catch {
-        refactorCases = [];
+        refactorHits = [];
       }
     }
     if (engine.enabled !== false && typeof engine.queryMechanisms === 'function') {
@@ -1462,16 +1481,20 @@ export class OperatorToolService implements OperatorToolProvider {
           ...(targetSoc ? { soc: targetSoc } : {}),
           ...(cannVersion ? { cannVersion } : {}),
           symptom,
-          topK: 3,
+          topK: 2,
         },
-        { symptom, topK: 3 },
-        { topK: 3 },
+        { symptom, topK: 2 },
+        { topK: 2 },
       ];
       for (const query of mechanismQueries) {
         try {
           const hits = await engine.queryMechanisms(query);
           if (hits.length > 0) {
-            hwMechanisms = hits.slice(0, 3);
+            hwMechanisms = hits.slice(0, 2).map((hit) => ({
+              id: hit.id,
+              title: hit.title,
+              summary: truncateHintField(hit.mechanism),
+            }));
             break;
           }
         } catch {
@@ -1479,12 +1502,44 @@ export class OperatorToolService implements OperatorToolProvider {
         }
       }
     }
+    const refactorCases: ProfileRagHint[] = refactorHits.slice(0, 2).map((hit) => ({
+      id: hit.id,
+      title: hit.title,
+      summary: truncateHintField(hit.content),
+      remediation: truncateHintField(hit.refactorAction),
+    }));
     return {
       querySummary,
       bottleneck: input.bottleneck,
       refactorCases,
       hwMechanisms,
     };
+  }
+
+  private dedupeProfileRagHints(
+    agentId: string,
+    hints: ProfileRagHints,
+  ): ProfileRagHints | DeduplicatedProfileRagHints {
+    const hintIds = Array.from(
+      new Set([
+        ...hints.refactorCases.map((hint) => hint.id),
+        ...hints.hwMechanisms.map((hint) => hint.id),
+      ]),
+    );
+    if (hintIds.length === 0) {
+      return hints;
+    }
+    const key = `${agentId}\u0000${hints.bottleneck}`;
+    const signature = [...hintIds].sort().join('\u0000');
+    if (this.profileRagHintSignatures.get(key) === signature) {
+      return {
+        deduplicated: true,
+        bottleneck: hints.bottleneck,
+        hintIds,
+      };
+    }
+    this.profileRagHintSignatures.set(key, signature);
+    return hints;
   }
 
   private async loadEffectiveContract(): Promise<{
@@ -2404,7 +2459,7 @@ export class OperatorToolService implements OperatorToolProvider {
     const significantSpeedup =
       speedupVsBase >= 1.1 ||
       (gainOverBestBefore !== undefined && gainOverBestBefore + 1e-12 >= 0.1);
-    let ragHints: ProfileRagHints | undefined;
+    let ragHints: ProfileRagHints | DeduplicatedProfileRagHints | undefined;
     let ragRecorded: RecordedRagInfo | undefined;
     if (this.ragAvailable()) {
       const [hints, recorded] = await Promise.all([
@@ -2424,7 +2479,7 @@ export class OperatorToolService implements OperatorToolProvider {
             })
           : Promise.resolve(undefined),
       ]);
-      ragHints = hints;
+      ragHints = hints ? this.dedupeProfileRagHints(member.agentId, hints) : undefined;
       ragRecorded = recorded;
     }
     await this.notifyLifecycle({
@@ -2435,7 +2490,15 @@ export class OperatorToolService implements OperatorToolProvider {
     return {
       ok: true,
       candidateId: updated.candidateId,
-      candidate: updated,
+      candidate: {
+        candidateId: updated.candidateId,
+        agentId: updated.agentId,
+        specVersion: updated.specVersion,
+        fidelityTier: updated.fidelityTier ?? 'r2_full',
+        ...(updated.statusTag ? { statusTag: updated.statusTag } : {}),
+        ...(updated.iterationLayer ? { iterationLayer: updated.iterationLayer } : {}),
+        ...(updated.parentCandidateId ? { parentCandidateId: updated.parentCandidateId } : {}),
+      },
       medianLatencyUs,
       speedupVsBase,
       bottleneckType: primaryBottleneck,
@@ -2451,9 +2514,6 @@ export class OperatorToolService implements OperatorToolProvider {
       roofline: profileResult.roofline,
       samplesUs: profileResult.samplesUs,
       ...(profileResult.achievedRung ? { achievedRung: profileResult.achievedRung } : {}),
-      ...(profileResult.verificationEvidence
-        ? { verificationEvidence: profileResult.verificationEvidence }
-        : {}),
     };
   }
 

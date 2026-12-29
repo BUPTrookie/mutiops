@@ -334,6 +334,7 @@ export interface MsprofOpDeviceDiagnosticsInput {
   memoryUbCsv?: string;
   l2CacheCsv?: string;
   memoryCsv?: string;
+  memoryL0Csv?: string;
   arithmeticCsv?: string;
   stdout?: string;
   hostEventMedianUs?: number;
@@ -384,9 +385,19 @@ export function parseMsprofOpDeviceDiagnostics(
 
   const pipeRows = parseCsvRows(input.pipeUtilizationCsv);
   const coreTimes: Array<[number, number]> = [];
+  const aivTimes: Array<[number, number]> = [];
+  const aicTimes: Array<[number, number]> = [];
   const pipeAcc = {
+    mte1ActiveBwGBs: [] as number[],
     mte2ActiveBwGBs: [] as number[],
     mte3ActiveBwGBs: [] as number[],
+    fixpipeActiveBwGBs: [] as number[],
+    fixpipeRatio: [] as number[],
+    vecRatio: [] as number[],
+    cubeRatio: [] as number[],
+    scalarRatio: [] as number[],
+    mte2Ratio: [] as number[],
+    mte3Ratio: [] as number[],
     scalarMte2StallUs: [] as number[],
     scalarMte3StallUs: [] as number[],
     scalarUbStallUs: [] as number[],
@@ -396,13 +407,29 @@ export function parseMsprofOpDeviceDiagnostics(
   pipeRows.forEach((row, idx) => {
     const bidVal = pickNumber(row, ['block_id']);
     const bid = bidVal !== undefined ? Math.trunc(bidVal) : idx;
+    const aivTime = pickNumber(row, ['aiv_time_us']);
+    if (aivTime !== undefined && aivTime > 0) {
+      aivTimes.push([bid, aivTime]);
+    }
+    const aicTime = pickNumber(row, ['aic_time_us']);
+    if (aicTime !== undefined && aicTime > 0) {
+      aicTimes.push([bid, aicTime]);
+    }
     const coreTime = pickNumber(row, ['aiv_time_us', 'aic_time_us', 'aicore_time_us']);
     if (coreTime !== undefined && coreTime > 0) {
       coreTimes.push([bid, coreTime]);
     }
     const columns: Array<[keyof typeof pipeAcc, string[]]> = [
+      ['mte1ActiveBwGBs', ['aic_mte1_active_bw_gb_s', 'aiv_mte1_active_bw_gb_s', 'mte1_active_bw']],
       ['mte2ActiveBwGBs', ['aiv_mte2_active_bw_gb_s', 'aic_mte2_active_bw_gb_s', 'aiv_mte2_active_bw', 'aic_mte2_active_bw']],
       ['mte3ActiveBwGBs', ['aiv_mte3_active_bw_gb_s', 'aic_mte3_active_bw_gb_s', 'aiv_mte3_active_bw', 'aic_mte3_active_bw']],
+      ['fixpipeActiveBwGBs', ['aic_fixpipe_active_bw_gb_s', 'aiv_fixpipe_active_bw_gb_s', 'fixpipe_active_bw']],
+      ['fixpipeRatio', ['aic_fixpipe_ratio', 'fixpipe_ratio']],
+      ['vecRatio', ['aiv_vec_ratio']],
+      ['cubeRatio', ['aic_cube_ratio']],
+      ['scalarRatio', ['aiv_scalar_ratio', 'aic_scalar_ratio']],
+      ['mte2Ratio', ['aiv_mte2_ratio', 'aic_mte2_ratio']],
+      ['mte3Ratio', ['aiv_mte3_ratio', 'aic_mte3_ratio']],
       ['scalarMte2StallUs', ['aiv_scalar_mte2_stall_time_us', 'aic_scalar_mte2_stall_time_us']],
       ['scalarMte3StallUs', ['aiv_scalar_mte3_stall_time_us', 'aic_scalar_mte3_stall_time_us']],
       ['scalarUbStallUs', ['aiv_scalar_stall_by_ub_time_us', 'aiv_scalar_ub_stall_time_us', 'aic_scalar_ub_stall_time_us']],
@@ -417,25 +444,38 @@ export function parseMsprofOpDeviceDiagnostics(
     }
   });
 
-  if (coreTimes.length > 0) {
-    const values = coreTimes.map(([, time]) => time);
+  const buildImbalance = (times: Array<[number, number]>) => {
+    const values = times.map(([, time]) => time);
     const minTime = Math.min(...values);
-    let slowestBlock = coreTimes[0]![0];
-    let maxTime = coreTimes[0]![1];
-    for (const [blockId, time] of coreTimes) {
+    let slowestBlock = times[0]![0];
+    let maxTime = times[0]![1];
+    for (const [blockId, time] of times) {
       if (time > maxTime) {
         maxTime = time;
         slowestBlock = blockId;
       }
     }
-    out.coreImbalance = {
-      activeBlocks: coreTimes.length,
+    return {
+      activeBlocks: times.length,
       minCoreTimeUs: roundTo(minTime, 4),
       medianCoreTimeUs: roundTo(median(values), 4),
       maxCoreTimeUs: roundTo(maxTime, 4),
       imbalanceRatio: minTime > 0 ? roundTo(maxTime / minTime, 4) : 1,
       slowestBlockId: slowestBlock,
     };
+  };
+
+  if (coreTimes.length > 0) {
+    const imbalance = buildImbalance(coreTimes);
+    if (aivTimes.length > 0 && aicTimes.length > 0) {
+      out.coreImbalance = {
+        ...imbalance,
+        aivImbalance: buildImbalance(aivTimes),
+        aicImbalance: buildImbalance(aicTimes),
+      };
+    } else {
+      out.coreImbalance = imbalance;
+    }
   }
   const pipeDetails: NonNullable<HardwareDiagnosticDetails['pipeDetails']> = {};
   let hasPipeDetail = false;
@@ -443,7 +483,7 @@ export function parseMsprofOpDeviceDiagnostics(
     [keyof typeof pipeAcc, number[]]
   >) {
     const avg = average(values);
-    if (avg !== undefined) {
+    if (avg !== undefined && avg !== 0) {
       pipeDetails[key] = avg;
       hasPipeDetail = true;
     }
@@ -489,7 +529,7 @@ export function parseMsprofOpDeviceDiagnostics(
   let hasConflict = false;
   for (const [key, values] of Object.entries(rcAcc) as Array<[string, number[]]>) {
     const avg = average(values);
-    if (avg !== undefined) {
+    if (avg !== undefined && avg !== 0) {
       (resourceConflict as Record<string, number>)[key] = avg;
       hasConflict = true;
     }
@@ -513,7 +553,36 @@ export function parseMsprofOpDeviceDiagnostics(
       if (value !== undefined) values.push(value);
     }
     const avg = average(values);
-    if (avg !== undefined) {
+    if (avg !== undefined && avg !== 0) {
+      (memoryDetails as Record<string, number>)[dst] = avg;
+    }
+  }
+
+  const memRows = parseCsvRows(input.memoryCsv);
+  const l0Rows = parseCsvRows(input.memoryL0Csv);
+  const memoryBwColumns: Array<[string, string[]]> = [
+    ['l1ReadBwGBs', ['aic_l1_read_bw_gb_s', 'aiv_l1_read_bw_gb_s', 'l1_read_bw_gb_s', 'aic_l1_read_bw', 'l1_read_bw']],
+    ['l1WriteBwGBs', ['aic_l1_write_bw_gb_s', 'aiv_l1_write_bw_gb_s', 'l1_write_bw_gb_s', 'aic_l1_write_bw', 'l1_write_bw']],
+    ['l0aReadBwGBs', ['aic_l0a_read_bw_gb_s', 'l0a_read_bw_gb_s', 'aic_l0a_read_bw', 'l0a_read_bw']],
+    ['l0bReadBwGBs', ['aic_l0b_read_bw_gb_s', 'l0b_read_bw_gb_s', 'aic_l0b_read_bw', 'l0b_read_bw']],
+    ['l0cReadBwGBs', ['aic_l0c_read_bw_gb_s', 'l0c_read_bw_gb_s', 'aic_l0c_read_bw', 'l0c_read_bw']],
+    ['l0cWriteBwGBs', ['aic_l0c_write_bw_gb_s', 'l0c_write_bw_gb_s', 'aic_l0c_write_bw', 'l0c_write_bw']],
+  ];
+  for (const [dst, cols] of memoryBwColumns) {
+    const collect = (rows: CsvRow[]): number[] => {
+      const values: number[] = [];
+      for (const row of rows) {
+        const value = pickNumber(row, cols);
+        if (value !== undefined) values.push(value);
+      }
+      return values;
+    };
+    let values = collect(l0Rows);
+    if (values.length === 0) {
+      values = collect(memRows);
+    }
+    const avg = average(values);
+    if (avg !== undefined && avg !== 0) {
       (memoryDetails as Record<string, number>)[dst] = avg;
     }
   }
@@ -536,7 +605,6 @@ export function parseMsprofOpDeviceDiagnostics(
     }
   }
 
-  const memRows = parseCsvRows(input.memoryCsv);
   let gmReadTotal = 0;
   let gmWriteTotal = 0;
   for (const row of memRows) {
@@ -598,7 +666,7 @@ export function parseMsprofOpDeviceDiagnostics(
       if (value !== undefined) values.push(value);
     }
     const avg = average(values);
-    if (avg !== undefined) {
+    if (avg !== undefined && avg !== 0) {
       (arithmeticDetails as Record<string, number>)[dst] = avg;
     }
   }
@@ -842,7 +910,15 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
     runningUs: number;
     detail: string;
   }
+  interface SyncAgg {
+    instr: string;
+    pipe: string;
+    direction?: string;
+    callCount: number;
+    cycles: number;
+  }
   const aggInstr = new Map<string, InstrAgg>();
+  const aggSync = new Map<string, SyncAgg>();
   let totalInstrCycles = 0;
   for (const row of instrRows) {
     const instr = row['instr'] || 'UNKNOWN';
@@ -851,6 +927,7 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
     const calls = Math.trunc(parseFiniteNumber(row['call_count']) ?? 0);
     const runUs = parseFiniteNumber(row['running_time_us']) ?? 0;
     const detailClean = normalizeInstrDetail(row['detail'] ?? '');
+    const direction = pickString(row, ['direction', 'dir']);
     totalInstrCycles += cycles;
     const key = `${instr}\u0000${pipe}\u0000${detailClean}`;
     const entry = aggInstr.get(key) ?? {
@@ -865,10 +942,23 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
     entry.cycles += cycles;
     entry.runningUs += runUs;
     aggInstr.set(key, entry);
+    if (/^(?:WAIT_FLAG|SET_FLAG|BAR|PIPE_BARRIER|WAIT_EVENT|SET_EVENT)\b/i.test(instr.trim())) {
+      const syncKey = `${instr}\u0000${pipe}\u0000${direction ?? ''}`;
+      const syncEntry = aggSync.get(syncKey) ?? {
+        instr,
+        pipe,
+        ...(direction !== undefined ? { direction } : {}),
+        callCount: 0,
+        cycles: 0,
+      };
+      syncEntry.callCount += calls;
+      syncEntry.cycles += cycles;
+      aggSync.set(syncKey, syncEntry);
+    }
   }
   if (aggInstr.size > 0) {
     const denom = totalInstrCycles > 0 ? totalInstrCycles : 1;
-    const sorted = [...aggInstr.values()].sort((a, b) => b.cycles - a.cycles).slice(0, 10);
+    const sorted = [...aggInstr.values()].sort((a, b) => b.cycles - a.cycles).slice(0, 8);
     out.topInstructions = sorted.map((entry) => ({
       instr: entry.instr,
       pipe: entry.pipe,
@@ -879,11 +969,24 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
       ...(entry.detail.length > 0 ? { detail: entry.detail } : {}),
     }));
   }
+  if (aggSync.size > 0) {
+    const denom = totalInstrCycles > 0 ? totalInstrCycles : 1;
+    const sorted = [...aggSync.values()].sort((a, b) => b.cycles - a.cycles).slice(0, 6);
+    out.syncBreakdown = sorted.map((entry) => ({
+      instr: entry.instr,
+      pipe: entry.pipe,
+      ...(entry.direction !== undefined ? { direction: entry.direction } : {}),
+      callCount: entry.callCount,
+      cycles: roundTo(entry.cycles, 1),
+      cycleSharePct: roundTo((entry.cycles / denom) * 100, 2),
+    }));
+  }
 
   const codeRows = parseCsvRows(input.codeExeCsv);
   interface CodeAgg {
     file: string;
     line: number;
+    directPipe?: string;
     cycles: number;
   }
   const aggCode = new Map<string, CodeAgg>();
@@ -937,21 +1040,28 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
       fileRaw.replace(/\\/g, '/').split('/').filter((part) => part.length > 0).pop() ??
       fileRaw;
     const line = Math.trunc(lineNum);
-    const key = `${shortFile}\u0000${line}`;
+    const directPipe = pickString(row, ['pipe', 'pipe_type', 'unit']);
+    const key = `${shortFile}\u0000${line}\u0000${directPipe ?? ''}`;
     totalCodeCycles += cycles;
-    const entry = aggCode.get(key) ?? { file: shortFile, line, cycles: 0 };
+    const entry = aggCode.get(key) ?? {
+      file: shortFile,
+      line,
+      ...(directPipe !== undefined ? { directPipe } : {}),
+      cycles: 0,
+    };
     entry.cycles += cycles;
     aggCode.set(key, entry);
   }
   out.debugSymbolsAvailable = aggCode.size > 0;
   if (aggCode.size > 0) {
     const denom = totalCodeCycles > 0 ? totalCodeCycles : 1;
-    const sorted = [...aggCode.values()].sort((a, b) => b.cycles - a.cycles).slice(0, 10);
+    const sorted = [...aggCode.values()].sort((a, b) => b.cycles - a.cycles).slice(0, 8);
     out.topSourceLines = sorted.map((entry) => ({
       file: entry.file,
       line: entry.line,
       cycles: roundTo(entry.cycles, 1),
       cycleSharePct: roundTo((entry.cycles / denom) * 100, 2),
+      ...(entry.directPipe !== undefined ? { pipe: entry.directPipe } : {}),
     }));
   }
 

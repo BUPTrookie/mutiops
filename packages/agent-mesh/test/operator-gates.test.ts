@@ -496,6 +496,17 @@ describe('operator gates: standard-operator authoritative loop', () => {
     expect(profile1.ratioVsSealedRef).toBeUndefined();
     expect(profile1.rawLog).toBeUndefined();
     expect('rawLog' in profile1).toBe(false);
+    expect('verificationEvidence' in profile1).toBe(false);
+    const candidate1 = profile1.candidate as Record<string, unknown>;
+    expect(candidate1).toMatchObject({
+      candidateId: 'cand-executor-v1',
+      agentId: 'executor',
+      specVersion: 1,
+      fidelityTier: 'r2_full',
+    });
+    expect('verificationEvidence' in candidate1).toBe(false);
+    expect('medianLatencyUs' in candidate1).toBe(false);
+    expect('profiling' in candidate1).toBe(false);
     const hw1 = profile1.hardwareDetails as Record<string, unknown>;
     expect(hw1).toMatchObject({
       opName: 'vector_add_kernel',
@@ -557,6 +568,14 @@ describe('operator gates: standard-operator authoritative loop', () => {
     expect(profile2.hardwareDetails).toBeDefined();
     expect(profile2.rawLog).toBeUndefined();
     expect('rawLog' in profile2).toBe(false);
+    expect('verificationEvidence' in profile2).toBe(false);
+    expect(profile2.candidate).toMatchObject({
+      candidateId: 'cand-executor-v2',
+      agentId: 'executor',
+      specVersion: 2,
+      fidelityTier: 'r2_full',
+    });
+    expect('verificationEvidence' in (profile2.candidate as Record<string, unknown>)).toBe(false);
 
     const delivered = (await mesh.invokeTool('verifier', 'op_deliver', {
       candidateId: 'cand-executor-v2',
@@ -1167,6 +1186,96 @@ describe('operator gates: RAG query and hardware KB submission', () => {
     })) as Record<string, unknown>;
     expect(submitted).toMatchObject({ id: 'hw-mech-1', status: 'certified' });
     expect((submitted.entry as Record<string, unknown>).id).toBe('hw-mech-1');
+  });
+});
+
+describe('operator gates: ascend_profile response slimming and ragHints dedup', () => {
+  it('returns a slim candidate and lightweight ragHints, then deduplicates repeated hint sets', async () => {
+    const longText = 'L'.repeat(320);
+    const ragEngine = {
+      enabled: true,
+      queryRefactorCases: async () => [
+        {
+          id: 'ref-1',
+          title: 'Refactor 1',
+          content: `summary-1 ${longText}`,
+          refactorAction: `action-1 ${longText}`,
+        },
+        {
+          id: 'ref-2',
+          title: 'Refactor 2',
+          content: 'summary-2',
+          refactorAction: 'action-2',
+        },
+        {
+          id: 'ref-3',
+          title: 'Refactor 3',
+          content: 'summary-3',
+          refactorAction: 'action-3',
+        },
+      ],
+      queryMechanisms: async () => [
+        { id: 'hw-1', title: 'Mechanism 1', mechanism: `mechanism-1 ${longText}` },
+        { id: 'hw-2', title: 'Mechanism 2', mechanism: 'mechanism-2' },
+        { id: 'hw-3', title: 'Mechanism 3', mechanism: 'mechanism-3' },
+      ],
+    } as unknown as OperatorRagEngine;
+    const fixture = await createFixture({
+      projectId: 'ops-profile-rag-dedup',
+      ragEngine,
+    });
+    const { mesh, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    await mesh.invokeTool('executor', 'op_init_workspace', {});
+    await mesh.invokeTool('executor', 'ascend_build', {});
+    await mesh.invokeTool('executor', 'ascend_verify', {});
+
+    const profile1 = (await mesh.invokeTool('executor', 'ascend_profile', {})) as Record<
+      string,
+      unknown
+    >;
+    expect(profile1.ok).toBe(true);
+    expect('verificationEvidence' in profile1).toBe(false);
+    expect('rawLog' in profile1).toBe(false);
+    const candidate = profile1.candidate as Record<string, unknown>;
+    expect(candidate).toMatchObject({
+      candidateId: 'cand-executor-v1',
+      agentId: 'executor',
+      specVersion: 1,
+      fidelityTier: 'r2_full',
+    });
+    expect('verificationEvidence' in candidate).toBe(false);
+    expect('medianLatencyUs' in candidate).toBe(false);
+
+    const hints1 = profile1.ragHints as Record<string, unknown>;
+    expect(hints1.deduplicated).toBeUndefined();
+    const refactorCases = hints1.refactorCases as Array<Record<string, unknown>>;
+    const hwMechanisms = hints1.hwMechanisms as Array<Record<string, unknown>>;
+    expect(refactorCases).toHaveLength(2);
+    expect(hwMechanisms).toHaveLength(2);
+    expect(refactorCases.map((entry) => entry.id)).toEqual(['ref-1', 'ref-2']);
+    expect(hwMechanisms.map((entry) => entry.id)).toEqual(['hw-1', 'hw-2']);
+    for (const entry of [...refactorCases, ...hwMechanisms]) {
+      expect(Object.keys(entry).sort()).toEqual(
+        entry.remediation !== undefined ? ['id', 'remediation', 'summary', 'title'] : ['id', 'summary', 'title'],
+      );
+      expect(String(entry.summary).length).toBeLessThanOrEqual(220);
+      if (entry.remediation !== undefined) {
+        expect(String(entry.remediation).length).toBeLessThanOrEqual(220);
+      }
+    }
+
+    const profile2 = (await mesh.invokeTool('executor', 'ascend_profile', {})) as Record<
+      string,
+      unknown
+    >;
+    expect(profile2.ok).toBe(true);
+    expect(profile2.ragHints).toEqual({
+      deduplicated: true,
+      bottleneck: profile1.bottleneckType,
+      hintIds: ['ref-1', 'ref-2', 'hw-1', 'hw-2'],
+    });
+    expect(JSON.stringify(profile2)).not.toContain('verificationEvidence');
   });
 });
 

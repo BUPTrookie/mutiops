@@ -48,9 +48,9 @@ describe('parseMsprofOpDeviceDiagnostics', () => {
       'vector_add_kernel,AI_VECTOR_CORE,100.0,32,1650,1800',
     ].join('\n');
     const pipe = [
-      'block_id,aiv_time_us,aiv_mte2_active_bw(GB/s),aiv_mte3_active_bw(GB/s),aiv_scalar_mte2_stall_time(us),aiv_scalar_mte3_stall_time(us),aiv_scalar_stall_by_ub_time(us),aiv_scalar_vector_stall_time(us),aiv_scalar_wait_time(us)',
-      '0,80,100,50,1.2,1.0,0.5,0.5,2.0',
-      '1,100,140,70,1.8,2.0,1.5,1.0,4.0',
+      'block_id,aiv_time_us,aiv_mte1_active_bw(GB/s),aiv_mte2_active_bw(GB/s),aiv_mte3_active_bw(GB/s),aic_fixpipe_active_bw(GB/s),aic_fixpipe_ratio,aiv_vec_ratio,aic_cube_ratio,aiv_scalar_ratio,aiv_mte2_ratio,aiv_mte3_ratio,aiv_scalar_mte2_stall_time(us),aiv_scalar_mte3_stall_time(us),aiv_scalar_stall_by_ub_time(us),aiv_scalar_vector_stall_time(us),aiv_scalar_wait_time(us)',
+      '0,80,30,100,50,20,0.15,0.65,0.0,0.2,0.35,0.16,1.2,1.0,0.5,0.5,2.0',
+      '1,100,50,140,70,40,0.25,0.75,0.0,0.3,0.45,0.24,1.8,2.0,1.5,1.0,4.0',
     ].join('\n');
     const resource = [
       'block_id,aiv_vec_total_cflt_ratio,aiv_vec_bankgroup_cflt_ratio,aiv_vec_bank_cflt_ratio,aiv_vec_resc_cflt_ratio,aiv_vec_mte_cflt_ratio,aiv_vec_wait_ratio,aiv_mte2_wait_ratio,aiv_mte3_wait_ratio,aic_cube_wait_ratio,aic_mte1_wait_ratio',
@@ -71,6 +71,11 @@ describe('parseMsprofOpDeviceDiagnostics', () => {
       'block_id,gm_read_kb,gm_write',
       '0,1024,1.5 MB',
       '1,2048,0',
+    ].join('\n');
+    const memoryL0 = [
+      'block_id,aic_l1_read_bw_gb_s,aic_l1_write_bw_gb_s,aic_l0a_read_bw_gb_s,aic_l0b_read_bw_gb_s,aic_l0c_read_bw_gb_s,aic_l0c_write_bw_gb_s',
+      '0,200,150,300,280,90,120',
+      '1,220,170,320,300,110,140',
     ].join('\n');
     const arithmetic = [
       'block_id,aic_mac_ratio,aiv_vec_fp16_ratio,aiv_vec_fp32_ratio,aiv_vec_int32_ratio',
@@ -102,6 +107,7 @@ describe('parseMsprofOpDeviceDiagnostics', () => {
       memoryUbCsv: memoryUb,
       l2CacheCsv: l2,
       memoryCsv: memory,
+      memoryL0Csv: memoryL0,
       arithmeticCsv: arithmetic,
       stdout,
       hostEventMedianUs: 120,
@@ -127,14 +133,23 @@ describe('parseMsprofOpDeviceDiagnostics', () => {
     });
 
     expect(details.pipeDetails).toMatchObject({
+      mte1ActiveBwGBs: 40,
       mte2ActiveBwGBs: 120,
       mte3ActiveBwGBs: 60,
+      fixpipeActiveBwGBs: 30,
+      fixpipeRatio: 0.2,
+      vecRatio: 0.7,
+      scalarRatio: 0.25,
+      mte2Ratio: 0.4,
+      mte3Ratio: 0.2,
       scalarMte2StallUs: 1.5,
       scalarMte3StallUs: 1.5,
       scalarUbStallUs: 1,
       scalarVectorStallUs: 0.75,
       scalarWaitUs: 3,
     });
+    // Pure AIV kernels have all-zero Cube-specific metrics; zero-noise filter drops them.
+    expect(details.pipeDetails?.cubeRatio).toBeUndefined();
     expect(details.resourceConflict).toMatchObject({
       vecTotalConflictRatio: 0.3,
       vecBankgroupConflictRatio: 0.15,
@@ -145,13 +160,19 @@ describe('parseMsprofOpDeviceDiagnostics', () => {
       mte2WaitRatio: 0.3,
       mte3WaitRatio: 0.2,
       cubeWaitRatio: 0.2,
-      mte1WaitRatio: 0,
     });
+    expect(details.resourceConflict?.mte1WaitRatio).toBeUndefined();
     expect(details.memoryDetails).toMatchObject({
       ubReadBwVectorGBs: 110,
       ubWriteBwVectorGBs: 80,
       ubReadBwScalarGBs: 12,
       ubWriteBwScalarGBs: 8,
+      l1ReadBwGBs: 210,
+      l1WriteBwGBs: 160,
+      l0aReadBwGBs: 310,
+      l0bReadBwGBs: 290,
+      l0cReadBwGBs: 100,
+      l0cWriteBwGBs: 130,
       l2ReadHitRatePct: 85,
       l2WriteHitRatePct: 55,
       l2TotalHitRatePct: 70,
@@ -161,17 +182,69 @@ describe('parseMsprofOpDeviceDiagnostics', () => {
       memoryAmplification: 4.7186,
     });
     expect(details.arithmeticDetails).toMatchObject({
-      cubeMacRatio: 0,
       vecFp16Ratio: 0.7,
       vecFp32Ratio: 0.3,
       vecInt32Ratio: 0.1,
     });
+    expect(details.arithmeticDetails?.cubeMacRatio).toBeUndefined();
     expect(details.rooflineSummary).toContain('AI Core utilization: 65%');
     expect(details.rooflineSummary).toContain('Memory Bandwidth: 48%');
     expect(details.performanceAdvice).toEqual([
       'Vector pipe is dominant; optimize UB bank conflict.',
       'Increase double buffer overlap.',
     ]);
+  });
+
+  it('splits Mix (AIC + AIV) core imbalance into aivImbalance and aicImbalance', () => {
+    const pipe = [
+      'block_id,aiv_time_us,aic_time_us,aiv_vec_ratio,aic_cube_ratio,aic_cube_wait_ratio,aiv_mte2_ratio',
+      '0,80,40,0.6,0.8,0.1,0.2',
+      '1,100,50,0.7,0.9,0.2,0.3',
+    ].join('\n');
+    const details = parseMsprofOpDeviceDiagnostics({ pipeUtilizationCsv: pipe });
+    expect(details.coreImbalance).toMatchObject({
+      activeBlocks: 2,
+      minCoreTimeUs: 80,
+      maxCoreTimeUs: 100,
+      imbalanceRatio: 1.25,
+      aivImbalance: {
+        activeBlocks: 2,
+        minCoreTimeUs: 80,
+        medianCoreTimeUs: 90,
+        maxCoreTimeUs: 100,
+        imbalanceRatio: 1.25,
+        slowestBlockId: 1,
+      },
+      aicImbalance: {
+        activeBlocks: 2,
+        minCoreTimeUs: 40,
+        medianCoreTimeUs: 45,
+        maxCoreTimeUs: 50,
+        imbalanceRatio: 1.25,
+        slowestBlockId: 1,
+      },
+    });
+    expect(details.pipeDetails).toMatchObject({
+      vecRatio: 0.65,
+      cubeRatio: 0.85,
+      mte2Ratio: 0.25,
+    });
+  });
+
+  it('keeps zero scalar L2 hit-rate fields while omitting all-zero bandwidth fields', () => {
+    const details = parseMsprofOpDeviceDiagnostics({
+      pipeUtilizationCsv: 'block_id,aiv_vec_ratio,aic_cube_ratio\n0,0.5,0\n',
+      memoryUbCsv: 'block_id,aiv_ub_read_bw_vector(GB/s)\n0,0\n',
+      l2CacheCsv: 'block_id,aiv_read_hit_rate,aiv_write_hit_rate,aiv_total_hit_rate\n0,0,0,0\n',
+      arithmeticCsv: 'block_id,aic_mac_ratio,aiv_vec_fp16_ratio\n0,0,0.4\n',
+    });
+    expect(details.pipeDetails).toEqual({ vecRatio: 0.5 });
+    expect(details.memoryDetails).toEqual({
+      l2ReadHitRatePct: 0,
+      l2WriteHitRatePct: 0,
+      l2TotalHitRatePct: 0,
+    });
+    expect(details.arithmeticDetails).toEqual({ vecFp16Ratio: 0.4 });
   });
 
   it('falls back to stdout basic fields and vertical memory tables', () => {
@@ -294,7 +367,7 @@ describe('parseSimulatorOutputs', () => {
       steadyStatePipeShares: { VECTOR: 0.3333, MTE2: 0.3333 },
     });
 
-    expect(result.topInstructions).toHaveLength(10);
+    expect(result.topInstructions).toHaveLength(8);
     expect(result.topInstructions?.[0]).toMatchObject({
       instr: 'WAIT_FLAG',
       pipe: 'SCALAR',
@@ -316,9 +389,18 @@ describe('parseSimulatorOutputs', () => {
 
     expect(result.debugSymbolsAvailable).toBe(true);
     expect(result.topSourceLines).toEqual([
-      { file: 'vector_add.cpp', line: 42, cycles: 1500, cycleSharePct: 81.08 },
-      { file: 'tile.cpp', line: 17, cycles: 300, cycleSharePct: 16.22 },
-      { file: 'vector_add.cpp', line: 7, cycles: 50, cycleSharePct: 2.7 },
+      { file: 'vector_add.cpp', line: 42, cycles: 1500, cycleSharePct: 81.08, pipe: 'VECTOR' },
+      { file: 'tile.cpp', line: 17, cycles: 300, cycleSharePct: 16.22, pipe: 'MTE2' },
+      { file: 'vector_add.cpp', line: 7, cycles: 50, cycleSharePct: 2.7, pipe: 'VECTOR' },
+    ]);
+    expect(result.syncBreakdown).toEqual([
+      {
+        instr: 'WAIT_FLAG',
+        pipe: 'SCALAR',
+        callCount: 5,
+        cycles: 250,
+        cycleSharePct: 51.02,
+      },
     ]);
 
     const timeline = result.asciiTimeline ?? '';
@@ -396,6 +478,52 @@ describe('parseSimulatorOutputs', () => {
       cycles: 40,
       detail: 'PIPE:MTE2',
     });
+  });
+
+  it('aggregates syncBreakdown by instr/pipe/direction and trims top-8 source lines', () => {
+    const instrCsv = [
+      'instr,pipe,direction,call_count,cycles,running_time_us,detail',
+      'WAIT_FLAG,SCALAR,V->MTE2,2,100,0.05,wait A',
+      'WAIT_FLAG,SCALAR,V->MTE2,3,60,0.03,wait B',
+      'SET_FLAG,SCALAR,MTE2->V,4,200,0.1,set',
+      'BAR,SCALAR,,5,150,0.075,bar',
+      'PIPE_BARRIER,SCALAR,,1,140,0.07,barrier',
+      'WAIT_EVENT,SCALAR,C0,1,130,0.065,event',
+      'SET_EVENT,SCALAR,C0,1,120,0.06,event',
+      'WAIT_FLAG,SCALAR,MTE2->V,1,110,0.055,wait C',
+      'WAIT_FLAG,SCALAR,MTE3->V,1,50,0.025,wait D',
+      'VMUL,VECTOR,,1,400,0.2,vec',
+    ].join('\n');
+    const codeLines = ['file,line,cycles,pipe'];
+    for (let i = 0; i < 10; i += 1) {
+      codeLines.push(`kernel.cpp,${i + 1},${1000 - i * 50},${i % 2 === 0 ? 'VECTOR' : 'MTE2'}`);
+    }
+    const result = parseSimulatorOutputs({
+      instrExeCsv: instrCsv,
+      codeExeCsv: codeLines.join('\n'),
+      stdout: 'duration_time(us) 10 running_time(us) 8\nTotal tick: 1000',
+    });
+    expect(result.topInstructions?.length).toBeLessThanOrEqual(8);
+    expect(result.topSourceLines).toHaveLength(8);
+    expect(result.topSourceLines?.[0]).toMatchObject({
+      file: 'kernel.cpp',
+      line: 1,
+      pipe: 'VECTOR',
+    });
+    expect(result.syncBreakdown?.length).toBeLessThanOrEqual(6);
+    expect(result.syncBreakdown?.[0]).toMatchObject({
+      instr: 'SET_FLAG',
+      pipe: 'SCALAR',
+      direction: 'MTE2->V',
+      callCount: 4,
+      cycles: 200,
+    });
+    expect(result.syncBreakdown?.[0]?.cycleSharePct).toBeCloseTo((200 / 1460) * 100, 2);
+    const waitGroup = result.syncBreakdown?.find(
+      (entry) => entry.instr === 'WAIT_FLAG' && entry.direction === 'V->MTE2',
+    );
+    expect(waitGroup).toMatchObject({ callCount: 5, cycles: 160 });
+    expect(result.syncBreakdown?.some((entry) => entry.instr === 'VMUL')).toBe(false);
   });
 
   it('parses composite code_exe.csv locations and running time, and rejects empty source line data', () => {

@@ -922,9 +922,9 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
           'rms_norm_kernel,AI_VECTOR_CORE,6.0,32,1650,1800',
         ].join('\n');
         const pipe = [
-          'block_id,aiv_time_us,aiv_mte2_active_bw(GB/s),aiv_scalar_wait_time(us)',
-          '0,6.0,120,1.2',
-          '1,7.5,140,1.8',
+          'block_id,aiv_time_us,aiv_mte1_active_bw(GB/s),aiv_mte2_active_bw(GB/s),aic_fixpipe_active_bw(GB/s),aic_fixpipe_ratio,aiv_vec_ratio,aiv_scalar_wait_time(us)',
+          '0,6.0,25,120,18,0.15,0.6,1.2',
+          '1,7.5,35,140,22,0.25,0.7,1.8',
         ].join('\n');
         const resource = [
           'block_id,aiv_vec_bank_cflt_ratio,aiv_vec_bankgroup_cflt_ratio,aiv_vec_wait_ratio',
@@ -941,6 +941,10 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
         const memory = [
           'block_id,gm_read_bytes,gm_write_bytes',
           '0,8388608,4194304',
+        ].join('\n');
+        const memoryL0 = [
+          'block_id,aic_l1_read_bw_gb_s,aic_l1_write_bw_gb_s,aic_l0a_read_bw_gb_s,aic_l0b_read_bw_gb_s,aic_l0c_read_bw_gb_s,aic_l0c_write_bw_gb_s',
+          '0,180,90,240,220,60,75',
         ].join('\n');
         const arithmetic = [
           'block_id,aiv_vec_fp16_ratio',
@@ -960,6 +964,7 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
           block('MEMORY_UB', memoryUb),
           block('L2', l2),
           block('MEMORY', memory),
+          block('MEMORY_L0', memoryL0),
           block('ARITHMETIC', arithmetic),
         ].join('\n');
         return { exitCode: 0, stdout, stderr: '', durationMs: 5 };
@@ -1048,10 +1053,20 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
         vecWaitRatio: 0.12,
       },
       pipeDetails: {
+        mte1ActiveBwGBs: 30,
         mte2ActiveBwGBs: 130,
+        fixpipeActiveBwGBs: 20,
+        fixpipeRatio: 0.2,
+        vecRatio: 0.65,
         scalarWaitUs: 1.5,
       },
       memoryDetails: {
+        l1ReadBwGBs: 180,
+        l1WriteBwGBs: 90,
+        l0aReadBwGBs: 240,
+        l0bReadBwGBs: 220,
+        l0cReadBwGBs: 60,
+        l0cWriteBwGBs: 75,
         l2ReadHitRatePct: 82,
         actualGmTotalBytes: 12_582_912,
         memoryAmplification: 2,
@@ -1093,8 +1108,15 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     const hardwareCommand = decodedCommands.find((cmd) => cmd.includes('opprof_detail'));
     expect(hardwareCommand).toBeDefined();
     expect(hardwareCommand).toContain(
-      'msprof op --output=./opprof_detail --aic-metrics=PipeUtilization,MemoryUB,ResourceConflictRatio,L2Cache,Roofline --launch-count=1 --warm-up=2',
+      'msprof op --output=./opprof_detail --aic-metrics=PipeUtilization,MemoryUB,Memory,MemoryL0,ResourceConflictRatio,L2Cache,ArithmeticUtilization,Roofline --launch-count=1 --warm-up=2',
     );
+    expect(hardwareCommand).toContain(
+      "MEMORY_CSV=$(find ./opprof_detail -type f -name 'Memory.csv' 2>/dev/null | sort | head -n 1)",
+    );
+    expect(hardwareCommand).toContain(
+      "MEMORY_L0_CSV=$(find ./opprof_detail -type f -name 'MemoryL0*.csv' 2>/dev/null | sort | head -n 1)",
+    );
+    expect(hardwareCommand).toContain('__MULTIOPS_HW_MEMORY_L0_BEGIN__');
     expect(hardwareCommand).toContain("--case-ids 'c0'");
     expect(hardwareCommand).toContain('--artifact-path');
     const hardwareRequest = sshCalls.find((call) =>
@@ -1340,7 +1362,7 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     expect(debugResult.ok).toBe(true);
     expect(debugResult.debugSymbolsAvailable).toBe(true);
     expect(debugResult.topSourceLines).toEqual([
-      { file: 'rmsnorm_kernel.cpp', line: 142, cycles: 800, cycleSharePct: 100 },
+      { file: 'rmsnorm_kernel.cpp', line: 142, cycles: 800, cycleSharePct: 100, pipe: 'VECTOR' },
     ]);
     expect(debugResult.outerDimReduced).toBe(true);
     const secondSimCommand = recorded

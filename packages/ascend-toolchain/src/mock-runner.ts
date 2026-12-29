@@ -651,8 +651,16 @@ function computeMockHardwareDetails(
       mte1WaitRatio: isCube ? round4(mteWait * 0.35) : 0.01,
     },
     pipeDetails: {
+      mte1ActiveBwGBs: round3(18 + profiling.mteRatio * 40),
       mte2ActiveBwGBs: round3(42 + profiling.mteRatio * 120),
       mte3ActiveBwGBs: round3(28 + profiling.mteRatio * 70),
+      fixpipeActiveBwGBs: round3(12 + profiling.cubeUtil * 36),
+      fixpipeRatio: round3(isCube ? 0.18 + profiling.cubeUtil * 0.2 : 0.06),
+      vecRatio: round3(isCube ? 0.08 + profiling.vectorUtil * 0.1 : profiling.vectorUtil),
+      cubeRatio: round3(isCube ? profiling.cubeUtil : 0.04 + profiling.vectorUtil * 0.05),
+      scalarRatio: round3(0.05 + profiling.scalarRatio * 0.2),
+      mte2Ratio: round3(profiling.mteRatio),
+      mte3Ratio: round3(Math.max(0.02, profiling.mteRatio * 0.6)),
       scalarMte2StallUs: round4(deviceDuration * vecWait * 0.35),
       scalarMte3StallUs: round4(deviceDuration * vecWait * 0.2),
       scalarUbStallUs: round4(deviceDuration * bankConflict * 0.4),
@@ -664,6 +672,12 @@ function computeMockHardwareDetails(
       ubWriteBwVectorGBs: round3(64 + profiling.vectorUtil * 140),
       ubReadBwScalarGBs: 12.5,
       ubWriteBwScalarGBs: 8.25,
+      l1ReadBwGBs: round3(64 + profiling.vectorUtil * 90),
+      l1WriteBwGBs: round3(48 + profiling.vectorUtil * 70),
+      l0aReadBwGBs: round3(40 + profiling.cubeUtil * 110),
+      l0bReadBwGBs: round3(36 + profiling.cubeUtil * 95),
+      l0cReadBwGBs: round3(22 + profiling.cubeUtil * 48),
+      l0cWriteBwGBs: round3(28 + profiling.cubeUtil * 56),
       l2ReadHitRatePct: l2ReadHit,
       l2WriteHitRatePct: l2WriteHit,
       l2TotalHitRatePct: round4((l2ReadHit + l2WriteHit) / 2),
@@ -2059,6 +2073,23 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
         },
       },
       topInstructions,
+      syncBreakdown: [
+        {
+          instr: 'WAIT_FLAG(MTE2->V)',
+          pipe: 'SCALAR',
+          direction: 'MTE2->V',
+          callCount: Math.max(1, Math.round(seed % 5) + 2),
+          cycles: Math.round(wall * 0.18 * 10) / 10,
+          cycleSharePct: 18.0,
+        },
+        {
+          instr: 'PIPE_BARRIER',
+          pipe: 'SCALAR',
+          callCount: 8,
+          cycles: Math.round(wall * 0.08 * 10) / 10,
+          cycleSharePct: 8.0,
+        },
+      ],
       ...(debugSymbolsAvailable
         ? {
             topSourceLines: [

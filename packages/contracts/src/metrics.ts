@@ -524,6 +524,26 @@ export const HardwareDiagnosticDetailsSchema = z.object({
       maxCoreTimeUs: z.number().nonnegative(),
       imbalanceRatio: z.number().nonnegative(),
       slowestBlockId: z.number().int().nonnegative().optional(),
+      aivImbalance: z
+        .object({
+          activeBlocks: z.number().int().nonnegative(),
+          minCoreTimeUs: z.number().nonnegative(),
+          medianCoreTimeUs: z.number().nonnegative(),
+          maxCoreTimeUs: z.number().nonnegative(),
+          imbalanceRatio: z.number().nonnegative(),
+          slowestBlockId: z.number().int().nonnegative().optional(),
+        })
+        .optional(),
+      aicImbalance: z
+        .object({
+          activeBlocks: z.number().int().nonnegative(),
+          minCoreTimeUs: z.number().nonnegative(),
+          medianCoreTimeUs: z.number().nonnegative(),
+          maxCoreTimeUs: z.number().nonnegative(),
+          imbalanceRatio: z.number().nonnegative(),
+          slowestBlockId: z.number().int().nonnegative().optional(),
+        })
+        .optional(),
     })
     .optional(),
   resourceConflict: z
@@ -542,8 +562,16 @@ export const HardwareDiagnosticDetailsSchema = z.object({
     .optional(),
   pipeDetails: z
     .object({
+      mte1ActiveBwGBs: z.number().nonnegative().optional(),
       mte2ActiveBwGBs: z.number().nonnegative().optional(),
       mte3ActiveBwGBs: z.number().nonnegative().optional(),
+      fixpipeActiveBwGBs: z.number().nonnegative().optional(),
+      fixpipeRatio: z.number().nonnegative().optional(),
+      vecRatio: z.number().nonnegative().optional(),
+      cubeRatio: z.number().nonnegative().optional(),
+      scalarRatio: z.number().nonnegative().optional(),
+      mte2Ratio: z.number().nonnegative().optional(),
+      mte3Ratio: z.number().nonnegative().optional(),
       scalarMte2StallUs: z.number().nonnegative().optional(),
       scalarMte3StallUs: z.number().nonnegative().optional(),
       scalarUbStallUs: z.number().nonnegative().optional(),
@@ -560,6 +588,12 @@ export const HardwareDiagnosticDetailsSchema = z.object({
       l2ReadHitRatePct: z.number().nonnegative().optional(),
       l2WriteHitRatePct: z.number().nonnegative().optional(),
       l2TotalHitRatePct: z.number().nonnegative().optional(),
+      l1ReadBwGBs: z.number().nonnegative().optional(),
+      l1WriteBwGBs: z.number().nonnegative().optional(),
+      l0aReadBwGBs: z.number().nonnegative().optional(),
+      l0bReadBwGBs: z.number().nonnegative().optional(),
+      l0cReadBwGBs: z.number().nonnegative().optional(),
+      l0cWriteBwGBs: z.number().nonnegative().optional(),
       actualGmReadBytes: z.number().nonnegative().optional(),
       actualGmWriteBytes: z.number().nonnegative().optional(),
       actualGmTotalBytes: z.number().nonnegative().optional(),
@@ -647,6 +681,18 @@ export const SimulatorProfileResultSchema = z.object({
         cycles: z.number().nonnegative(),
         cycleSharePct: z.number().nonnegative(),
         pipe: z.string().optional(),
+      }),
+    )
+    .optional(),
+  syncBreakdown: z
+    .array(
+      z.object({
+        instr: z.string(),
+        pipe: z.string(),
+        direction: z.string().optional(),
+        callCount: z.number().int().nonnegative(),
+        cycles: z.number().nonnegative(),
+        cycleSharePct: z.number().nonnegative(),
       }),
     )
     .optional(),

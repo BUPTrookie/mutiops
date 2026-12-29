@@ -650,13 +650,17 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     expect(String(hints1.querySummary)).toContain('kernelLanguage=ascendc');
     expect(String(hints1.querySummary)).toContain('operator=VectorAdd');
     expect(String(hints1.querySummary)).toContain('targetSoc=Ascend950DT_9582');
-    expect(String(hints1.querySummary)).toContain('topK=3');
-    expect((hints1.hwMechanisms as unknown[]).length).toBe(3);
-    expect((hints1.refactorCases as unknown[]).length).toBeLessThanOrEqual(3);
+    expect(String(hints1.querySummary)).toContain('topK=2');
+    expect((hints1.hwMechanisms as unknown[]).length).toBe(2);
+    expect((hints1.refactorCases as unknown[]).length).toBeLessThanOrEqual(2);
     expect(obj(profile1.candidate)).toMatchObject({
-      hypothesis: '双缓冲掩盖 MTE2 搬运延迟',
+      candidateId: 'cand-executor-v1',
+      agentId: 'executor',
+      specVersion: 1,
+      fidelityTier: 'r2_full',
       iterationLayer: 'm1_tune',
     });
+    expect(obj(profile1.candidate).hypothesis).toBeUndefined();
 
     await writeKernel(fixture, `${baseSource}\n// OPT: DOUBLE_BUFFER\n`);
     const reverified = await meshInvoke(fixture, 'executor', 'ascend_verify', {

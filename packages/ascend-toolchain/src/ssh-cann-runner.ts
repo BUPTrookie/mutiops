@@ -205,6 +205,8 @@ const HW_L2_BEGIN_MARKER = '__MULTIOPS_HW_L2_BEGIN__';
 const HW_L2_END_MARKER = '__MULTIOPS_HW_L2_END__';
 const HW_MEMORY_BEGIN_MARKER = '__MULTIOPS_HW_MEMORY_BEGIN__';
 const HW_MEMORY_END_MARKER = '__MULTIOPS_HW_MEMORY_END__';
+const HW_MEMORY_L0_BEGIN_MARKER = '__MULTIOPS_HW_MEMORY_L0_BEGIN__';
+const HW_MEMORY_L0_END_MARKER = '__MULTIOPS_HW_MEMORY_L0_END__';
 const HW_ARITHMETIC_BEGIN_MARKER = '__MULTIOPS_HW_ARITHMETIC_BEGIN__';
 const HW_ARITHMETIC_END_MARKER = '__MULTIOPS_HW_ARITHMETIC_END__';
 const SIM_INSTR_BEGIN_MARKER = '__MULTIOPS_SIM_INSTR_BEGIN__';
@@ -4499,7 +4501,7 @@ ${sanCombined}`;
     signal?: AbortSignal;
   }): Promise<{ details?: HardwareDiagnosticDetails; log: string; exitCode: number }> {
     const msprofOpCmd =
-      `msprof op --output=./opprof_detail --aic-metrics=PipeUtilization,MemoryUB,ResourceConflictRatio,L2Cache,Roofline --launch-count=1 --warm-up=2 ${params.benchRel} --warmup 1 --repeat 1 --case-ids ${shellQuote(params.primaryCaseId)} --artifact-path ${shellQuote(params.remoteSo)}`;
+      `msprof op --output=./opprof_detail --aic-metrics=PipeUtilization,MemoryUB,Memory,MemoryL0,ResourceConflictRatio,L2Cache,ArithmeticUtilization,Roofline --launch-count=1 --warm-up=2 ${params.benchRel} --warmup 1 --repeat 1 --case-ids ${shellQuote(params.primaryCaseId)} --artifact-path ${shellQuote(params.remoteSo)}`;
     const findCsv = (pattern: string): string =>
       `$(find ./opprof_detail -type f -name '${pattern}' 2>/dev/null | sort | head -n 1)`;
     const markerBlock = (begin: string, end: string, variable: string): string[] => [
@@ -4518,7 +4520,8 @@ ${sanCombined}`;
       `RESOURCE_CSV=${findCsv('ResourceConflictRatio*.csv')}`,
       `MEMORY_UB_CSV=${findCsv('MemoryUB*.csv')}`,
       `L2_CSV=${findCsv('L2Cache*.csv')}`,
-      `MEMORY_CSV=${findCsv('Memory*.csv')}`,
+      `MEMORY_CSV=${findCsv('Memory.csv')}`,
+      `MEMORY_L0_CSV=${findCsv('MemoryL0*.csv')}`,
       `ARITHMETIC_CSV=${findCsv('ArithmeticUtilization*.csv')}`,
       ...markerBlock(HW_OP_BASIC_BEGIN_MARKER, HW_OP_BASIC_END_MARKER, 'OP_BASIC_CSV'),
       ...markerBlock(HW_PIPE_BEGIN_MARKER, HW_PIPE_END_MARKER, 'PIPE_CSV'),
@@ -4526,6 +4529,7 @@ ${sanCombined}`;
       ...markerBlock(HW_MEMORY_UB_BEGIN_MARKER, HW_MEMORY_UB_END_MARKER, 'MEMORY_UB_CSV'),
       ...markerBlock(HW_L2_BEGIN_MARKER, HW_L2_END_MARKER, 'L2_CSV'),
       ...markerBlock(HW_MEMORY_BEGIN_MARKER, HW_MEMORY_END_MARKER, 'MEMORY_CSV'),
+      ...markerBlock(HW_MEMORY_L0_BEGIN_MARKER, HW_MEMORY_L0_END_MARKER, 'MEMORY_L0_CSV'),
       ...markerBlock(HW_ARITHMETIC_BEGIN_MARKER, HW_ARITHMETIC_END_MARKER, 'ARITHMETIC_CSV'),
       'exit $HW_RC',
     ].join('\n');
@@ -4554,6 +4558,7 @@ ${sanCombined}`;
       memoryUbCsv: block(HW_MEMORY_UB_BEGIN_MARKER, HW_MEMORY_UB_END_MARKER),
       l2CacheCsv: block(HW_L2_BEGIN_MARKER, HW_L2_END_MARKER),
       memoryCsv: block(HW_MEMORY_BEGIN_MARKER, HW_MEMORY_END_MARKER),
+      memoryL0Csv: block(HW_MEMORY_L0_BEGIN_MARKER, HW_MEMORY_L0_END_MARKER),
       arithmeticCsv: block(HW_ARITHMETIC_BEGIN_MARKER, HW_ARITHMETIC_END_MARKER),
       stdout: result.stdout,
       ...(params.hostEventMedianUs !== undefined
