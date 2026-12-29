@@ -2878,6 +2878,36 @@ def _abi_dtype_code(dtype: torch.dtype) -> int:
     return mapping[dtype]
 
 
+def _init_output_tensor(shape, dtype: torch.dtype, device, mode: str) -> torch.Tensor:
+    if mode == "default":
+        return torch.empty(tuple(shape), dtype=dtype, device=device).contiguous()
+    if mode == "zero":
+        return torch.zeros(tuple(shape), dtype=dtype, device=device).contiguous()
+    if mode == "dirty_nan":
+        if dtype.is_floating_point:
+            return torch.full(tuple(shape), float("nan"), dtype=dtype, device=device).contiguous()
+        if dtype == torch.bool:
+            return torch.ones(tuple(shape), dtype=torch.bool, device=device).contiguous()
+        numel = math.prod(int(d) for d in shape) if shape else 1
+        return (
+            torch.full((numel * _element_size(dtype),), 0xA5, dtype=torch.uint8, device=device)
+            .view(dtype)
+            .reshape(tuple(shape))
+            .contiguous()
+        )
+    if mode == "dirty_magic":
+        if dtype == torch.bool:
+            return torch.ones(tuple(shape), dtype=torch.bool, device=device).contiguous()
+        numel = math.prod(int(d) for d in shape) if shape else 1
+        return (
+            torch.full((numel * _element_size(dtype),), 0x5A, dtype=torch.uint8, device=device)
+            .view(dtype)
+            .reshape(tuple(shape))
+            .contiguous()
+        )
+    raise ValueError(f"Unsupported gm_init_mode '{mode}'")
+
+
 def _make_input_tensor(shape, dtype: torch.dtype, tc: dict):
     dist = str(tc.get("distribution", "normal")).lower()
     value_range = tc.get("valueRange")
@@ -3158,7 +3188,7 @@ def _write_input_pack(cpu_inputs, case_spec, io_dir: Path):
     return meta_path, bin_path
 
 
-def _run_isolated_worker(args, case_spec, cpu_inputs, io_dir: Path):
+def _run_isolated_worker(args, case_spec, cpu_inputs, io_dir: Path, patterns=None):
     worker = Path(args.worker_script)
     if not worker.is_file():
         raise RuntimeError(f"runner-owned worker script is missing: {worker}")
@@ -3186,6 +3216,11 @@ def _run_isolated_worker(args, case_spec, cpu_inputs, io_dir: Path):
         "--output-meta", str(out_meta_path),
         "--output-bin", str(out_bin_path),
     ]
+    if patterns is not None:
+        worker_cmd.extend([
+            "--gm-init-patterns", ",".join(patterns),
+            "--dirty-output-bin", str(io_dir / "dirty_outputs.bin"),
+        ])
     worker_env = None
     if isolation:
         worker_env = {
@@ -3351,7 +3386,7 @@ def _load_candidate_runner(work_dir: Path, eps_default: float, so_path=None, for
             ]
             lib.launch_op.restype = ctypes.c_int
 
-            def _prepare_abi_v2(*tensors, output_specs=None, attrs=None):
+            def _prepare_abi_v2(*tensors, output_specs=None, attrs=None, gm_init_mode="default"):
                 """Allocate outputs, descriptors, attrs and stream exactly once.
 
                 The returned closure only calls launch_op; the benchmark may therefore
@@ -3362,7 +3397,7 @@ def _load_candidate_runner(work_dir: Path, eps_default: float, so_path=None, for
                     raise ValueError("ABI v2 runner requires explicit manifest output specs")
                 dev = contig_inputs[0].device
                 out_tensors = [
-                    torch.empty(tuple(shp), dtype=dt, device=dev).contiguous()
+                    _init_output_tensor(tuple(shp), dt, dev, gm_init_mode)
                     for (shp, dt) in output_specs
                 ]
                 in_arr = (MultiOpsTensorDesc * len(contig_inputs))(*[_to_tensor_desc(t) for t in contig_inputs])
@@ -3389,8 +3424,13 @@ def _load_candidate_runner(work_dir: Path, eps_default: float, so_path=None, for
 
                 return _launch
 
-            def _run_abi_v2(*tensors, output_specs=None, attrs=None):
-                return _prepare_abi_v2(*tensors, output_specs=output_specs, attrs=attrs)()
+            def _run_abi_v2(*tensors, output_specs=None, attrs=None, gm_init_mode="default"):
+                return _prepare_abi_v2(
+                    *tensors,
+                    output_specs=output_specs,
+                    attrs=attrs,
+                    gm_init_mode=gm_init_mode,
+                )()
 
             _run_abi_v2.prepare = _prepare_abi_v2
 
@@ -3408,15 +3448,15 @@ def _load_candidate_runner(work_dir: Path, eps_default: float, so_path=None, for
             ]
             lib.launch_op.restype = ctypes.c_int
 
-            def _prepare_legacy_abi(*tensors, output_specs=None, attrs=None, eps=eps_default):
+            def _prepare_legacy_abi(*tensors, output_specs=None, attrs=None, eps=eps_default, gm_init_mode="default"):
                 """Allocate the output and prepare all launch arguments once."""
                 x = tensors[0].contiguous()
                 second = tensors[1].contiguous() if len(tensors) > 1 else x
                 if output_specs:
                     shp, dt = output_specs[0]
-                    y = torch.empty(tuple(shp), dtype=dt, device=x.device).contiguous()
+                    y = _init_output_tensor(tuple(shp), dt, x.device, gm_init_mode)
                 else:
-                    y = torch.empty_like(x)
+                    y = _init_output_tensor(tuple(x.shape), x.dtype, x.device, gm_init_mode)
                 cols = int(x.shape[-1]) if x.ndim >= 1 else int(x.numel())
                 rows = int(x.numel() // cols) if cols > 0 else 1
                 eff_eps = float((attrs or {}).get("eps", eps))
@@ -3442,9 +3482,13 @@ def _load_candidate_runner(work_dir: Path, eps_default: float, so_path=None, for
 
                 return _launch
 
-            def _run_legacy_abi(*tensors, output_specs=None, attrs=None, eps=eps_default):
+            def _run_legacy_abi(*tensors, output_specs=None, attrs=None, eps=eps_default, gm_init_mode="default"):
                 return _prepare_legacy_abi(
-                    *tensors, output_specs=output_specs, attrs=attrs, eps=eps
+                    *tensors,
+                    output_specs=output_specs,
+                    attrs=attrs,
+                    eps=eps,
+                    gm_init_mode=gm_init_mode,
                 )()
 
             _run_legacy_abi.prepare = _prepare_legacy_abi
@@ -3530,6 +3574,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import math
 import os
 import subprocess
 import sys
@@ -3659,10 +3704,29 @@ def main():
     parser.add_argument("--expect-frozen-sha256", default="")
     parser.add_argument("--require-npu", action="store_true")
     parser.add_argument("--isolation-command", default="")
+    parser.add_argument("--gm-init-mode", default="default")
+    parser.add_argument("--determinism-runs", type=int, default=1)
+    parser.add_argument("--determinism-patterns", default="")
     args = parser.parse_args()
 
     work_dir = Path(args.work_dir)
     frozen_dir = Path(args.frozen_dir)
+    gm_init_mode = str(args.gm_init_mode or "default")
+    determinism_runs = int(args.determinism_runs)
+    determinism_patterns_arg = str(args.determinism_patterns or "")
+    determinism_enabled = (
+        determinism_runs >= 2 or gm_init_mode != "default" or bool(determinism_patterns_arg.strip())
+    )
+    if determinism_patterns_arg.strip():
+        reset_patterns = [p.strip() for p in determinism_patterns_arg.split(",") if p.strip()]
+    elif determinism_runs >= 2:
+        _cycle = ["zero", "dirty_nan", "dirty_magic", "dirty_nan", "zero"]
+        reset_patterns = [_cycle[i % len(_cycle)] for i in range(determinism_runs)]
+    else:
+        reset_patterns = [gm_init_mode]
+    if not reset_patterns:
+        reset_patterns = [gm_init_mode]
+    expect_dirty = any(p.startswith("dirty_") for p in reset_patterns)
     executed_ids = []
     use_worker = bool(args.worker_script)
     abi_version = int(args.abi_version) if int(args.abi_version) > 0 else int(DEFAULT_ABI_VERSION)
@@ -3740,6 +3804,12 @@ def main():
     worst_abs = 0.0
     worst_rmse = 0.0
     worst_abs_eb = 0.0
+    gm_cases_checked = 0
+    gm_cases_passed = 0
+    dirty_failed_case_ids = []
+    poison_residue_detected = False
+    case_run_hashes = {}
+    mismatched_case_ids = []
 
     for case_spec in selected:
         case_id = case_spec["caseId"]
@@ -3767,24 +3837,83 @@ def main():
             except Exception:
                 baseline_list = _normalize_tensor_outputs(_call_ref(baseline_fn, cpu_inputs, case_attrs))
 
+            io_dir = work_dir / ".multiops-runner" / "io" / case_id
+            dirty_bin_path = None
+            run_hashes = []
+            bitwise_identical = True
             if use_worker:
-                io_dir = work_dir / ".multiops-runner" / "io" / case_id
                 actual_list, worker_meta = _run_isolated_worker(
-                    args, case_spec, cpu_inputs, io_dir
+                    args,
+                    case_spec,
+                    cpu_inputs,
+                    io_dir,
+                    reset_patterns if determinism_enabled else None,
                 )
                 actual_raw = actual_list
+                if determinism_enabled:
+                    det_meta = worker_meta.get("determinism") if isinstance(worker_meta, dict) else None
+                    if not isinstance(det_meta, dict):
+                        raise RuntimeError("isolated worker did not report determinism metadata")
+                    run_hashes = [str(h) for h in (det_meta.get("runHashes") or [])]
+                    bitwise_identical = bool(det_meta.get("bitwiseIdentical", True))
+                    dirty_bin_path = io_dir / "dirty_outputs.bin"
             else:
                 npu_inputs = [t.to(device) for t in cpu_inputs]
                 output_specs = [
                     (tuple(int(x) for x in spec["shape"]), _dtype_from_name(spec["dtype"]))
                     for spec in case_spec["outputs"]
                 ]
-                if abi_version >= 1:
-                    actual_raw = candidate_fn(*npu_inputs, output_specs=output_specs, attrs=case_attrs)
+                if determinism_enabled:
+                    primary_outputs = None
+                    primary_payload_bytes = None
+                    first_dirty_nan_outputs = None
+                    first_dirty_outputs = None
+                    for run_idx, pat in enumerate(reset_patterns):
+                        run_inputs = [t.clone() for t in npu_inputs]
+                        if abi_version >= 1:
+                            run_raw = candidate_fn(
+                                *run_inputs,
+                                output_specs=output_specs,
+                                attrs=case_attrs,
+                                gm_init_mode=pat,
+                            )
+                        else:
+                            run_raw = candidate_fn(*run_inputs)
+                        if hasattr(torch, "npu") and torch.npu.is_available():
+                            torch.npu.synchronize()
+                        outputs_run = _normalize_tensor_outputs(run_raw)
+                        payload_bytes = b"".join(_tensor_to_raw_bytes(t) for t in outputs_run)
+                        run_hashes.append(hashlib.sha256(payload_bytes).hexdigest())
+                        if run_idx == 0:
+                            primary_outputs = outputs_run
+                            primary_payload_bytes = payload_bytes
+                        if payload_bytes != primary_payload_bytes:
+                            bitwise_identical = False
+                        if pat == "dirty_nan" and first_dirty_nan_outputs is None:
+                            first_dirty_nan_outputs = outputs_run
+                        if pat.startswith("dirty_") and first_dirty_outputs is None:
+                            first_dirty_outputs = outputs_run
+                    actual_raw = primary_outputs
+                    dirty_outputs = (
+                        first_dirty_nan_outputs
+                        if first_dirty_nan_outputs is not None
+                        else first_dirty_outputs
+                    )
+                    dirty_bin_path = io_dir / "dirty_outputs.bin"
+                    if dirty_outputs is not None:
+                        io_dir.mkdir(parents=True, exist_ok=True)
+                        dirty_bin_path.write_bytes(
+                            b"".join(_tensor_to_raw_bytes(t) for t in dirty_outputs)
+                        )
                 else:
-                    actual_raw = candidate_fn(*npu_inputs)
-                if hasattr(torch, "npu") and torch.npu.is_available():
-                    torch.npu.synchronize()
+                    if abi_version >= 1:
+                        actual_raw = candidate_fn(
+                            *npu_inputs, output_specs=output_specs, attrs=case_attrs
+                        )
+                    else:
+                        actual_raw = candidate_fn(*npu_inputs)
+                    if hasattr(torch, "npu") and torch.npu.is_available():
+                        torch.npu.synchronize()
         except Exception as exc:
             if executed_ids and executed_ids[-1] == case_id:
                 pass
@@ -3823,6 +3952,59 @@ def main():
         worst_abs = max(worst_abs, ev["maxAbsError"])
         worst_rmse = max(worst_rmse, ev["rmse"])
         worst_abs_eb = max(worst_abs_eb, ev["absErrorBalance"])
+        if determinism_enabled:
+            gm_cases_checked += 1
+            dirty_payload = (
+                dirty_bin_path.read_bytes()
+                if (dirty_bin_path is not None and dirty_bin_path.is_file())
+                else None
+            )
+            if dirty_payload is not None or expect_dirty:
+                if dirty_payload is None:
+                    dirty_failed_case_ids.append(case_id)
+                    poison_residue_detected = True
+                else:
+                    dirty_actual = []
+                    consumed = 0
+                    try:
+                        for spec in case_spec["outputs"]:
+                            dtype = _dtype_from_name(spec["dtype"])
+                            byte_count = _element_size(dtype)
+                            for dim in spec["shape"]:
+                                byte_count *= int(dim)
+                            chunk = dirty_payload[consumed : consumed + byte_count]
+                            if len(chunk) != byte_count:
+                                raise ValueError(
+                                    f"dirty output payload truncated for '{spec['name']}'"
+                                )
+                            dirty_actual.append(
+                                _raw_bytes_to_tensor(bytes(chunk), dtype, spec["shape"]).clone()
+                            )
+                            consumed += byte_count
+                        if consumed != len(dirty_payload):
+                            raise ValueError("dirty output payload has trailing bytes")
+                        ev_dirty = _evaluate_case_outputs(
+                            case_spec, golden_list, baseline_list, dirty_actual
+                        )
+                    except Exception as dirty_exc:
+                        dirty_failed_case_ids.append(case_id)
+                        poison_residue_detected = True
+                    else:
+                        if ev_dirty["passed"]:
+                            gm_cases_passed += 1
+                        else:
+                            dirty_failed_case_ids.append(case_id)
+                        if ev_dirty["hasNanOrInf"] or (ev["passed"] and not ev_dirty["passed"]):
+                            poison_residue_detected = True
+            else:
+                gm_cases_passed += 1
+            case_run_hashes[case_id] = run_hashes
+            if (
+                not bitwise_identical
+                or len(set(run_hashes)) > 1
+                or len(run_hashes) != len(reset_patterns)
+            ):
+                mismatched_case_ids.append(case_id)
 
     print("MULTIOPS_EXECUTED_CASES=" + ",".join(executed_ids))
     contract_mismatch_reason = next((r.get("reason") for r in case_results if r.get("reason")), None)
@@ -3841,6 +4023,28 @@ def main():
         "manifestSha256": frozen_manifest_sha256,
         "toolFailure": False,
         **({"error": contract_mismatch_reason} if contract_mismatch_reason else {}),
+        **({
+            "gmDirtyInit": {
+                "passed": (
+                    gm_cases_checked == gm_cases_passed
+                    and len(dirty_failed_case_ids) == 0
+                    and not poison_residue_detected
+                ),
+                "patternsTested": reset_patterns,
+                "casesChecked": gm_cases_checked,
+                "casesPassed": gm_cases_passed,
+                "failedCaseIds": dirty_failed_case_ids,
+                "poisonResidueDetected": poison_residue_detected,
+            },
+            "determinism": {
+                "passed": len(mismatched_case_ids) == 0,
+                "runs": len(reset_patterns),
+                "resetPatterns": reset_patterns,
+                "casesChecked": len(case_results),
+                "mismatchedCaseIds": mismatched_case_ids,
+                "perCaseHashes": case_run_hashes,
+            },
+        } if determinism_enabled else {}),
     })
 
 

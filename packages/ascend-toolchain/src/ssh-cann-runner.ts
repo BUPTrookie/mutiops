@@ -6,15 +6,24 @@ import path from 'node:path';
 import {
   computeRooflineMetrics,
   BaselineBenchmarkResultSchema,
+  FinalAcceptanceDeterminismResultSchema,
+  FinalAcceptanceGmDirtyInitResultSchema,
   type AccuracyResult,
   type BaselineBenchmarkResult,
   type BaselineRevision,
   type BinaryInspectionResult,
   type FidelityRung,
+  type FinalAcceptanceDeterminismResult,
+  type FinalAcceptanceGmDirtyInitResult,
+  type FinalAcceptanceSanitizerSuiteResult,
+  type FinalAcceptanceTriadResult,
   type FrozenSpecContract,
   type HardwareDiagnosticDetails,
   type PairedBenchmarkResult,
+  type SanitizerIssue,
   type SanitizerResult,
+  type SanitizerToolName,
+  type SanitizerToolRunResult,
   type SealedBuildResult,
   type SealedRef,
   type SimulatorProfileResult,
@@ -89,6 +98,7 @@ import type {
   CleanBuildGate,
   CleanBuildVerifyRequest,
   CleanBuildVerifyResult,
+  FinalAcceptanceRequest,
   InitProjectRequest,
   InitProjectResult,
   ProfileRequest,
@@ -3456,6 +3466,774 @@ ${sanCombined}`;
       failureSource: anyToolFailure ? 'tool' : ok ? undefined : 'candidate',
       ...(anyToolFailure
         ? { toolFailure: { reason: accuracyFailureReason ?? sanitizerFailureReason ?? 'verification tool failure' } }
+        : {}),
+    };
+  }
+
+  async runFinalAcceptanceTriad(
+    req: FinalAcceptanceRequest,
+  ): Promise<FinalAcceptanceTriadResult> {
+    throwIfAborted(req.signal);
+    const startedMs = this.now();
+    return this.withOperationDeadline(req.timeoutMs, () =>
+      this.withRemoteWorkLock(req.workDir, () =>
+        this.runFinalAcceptanceTriadUnlocked(req, startedMs),
+      ),
+    );
+  }
+
+  private async runFinalAcceptanceTriadUnlocked(
+    req: FinalAcceptanceRequest,
+    startedMs: number,
+  ): Promise<FinalAcceptanceTriadResult> {
+    const determinismRuns = Math.max(2, Math.trunc(req.determinismRuns ?? 5));
+    const defaultPatterns = ['zero', 'dirty_nan', 'dirty_magic', 'dirty_nan', 'zero'];
+    const resetPatterns = Array.from(
+      { length: determinismRuns },
+      (_, idx) => defaultPatterns[idx % defaultPatterns.length] ?? 'zero',
+    );
+    const patternsCsv = resetPatterns.join(',');
+    const failureResult = (
+      reason: string,
+      source: 'candidate' | 'tool',
+    ): FinalAcceptanceTriadResult => ({
+      ok: false,
+      passed: false,
+      durationMs: Math.max(1, this.now() - startedMs),
+      gmDirtyInit: {
+        passed: false,
+        patternsTested: resetPatterns,
+        casesChecked: 0,
+        casesPassed: 0,
+        failedCaseIds: [],
+        poisonResidueDetected: false,
+        error: reason,
+      },
+      sanitizerSuite: {
+        passed: false,
+        toolsRun: [],
+        results: {},
+        totalIssueCount: 0,
+        failedTools: [],
+        error: reason,
+      },
+      determinism: {
+        passed: false,
+        runs: determinismRuns,
+        resetPatterns,
+        casesChecked: 0,
+        mismatchedCaseIds: [],
+        error: reason,
+      },
+      failureSource: source,
+      error: reason,
+    });
+    const localFrozen = req.frozenDirPath ?? path.join(req.workDir, 'frozen');
+    const loaded = await this.loadFrozenManifest(
+      localFrozen,
+      req.workDir,
+      req.contract,
+      req.frozenDirPath !== undefined,
+    );
+    if (!loaded.ok) {
+      return failureResult(loaded.reason, 'tool');
+    }
+    const manifest = loaded.manifest;
+    const expectedCaseIds = manifest.cases.map((entry) => entry.caseId);
+    const requiredIdentity = req.expectedArtifactIdentity;
+
+    if (isPythonCallableContract(req.contract)) {
+      const deviceId = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? this.defaultDeviceId;
+      const plan = req.contract.executionPlan;
+      const backendId = plan?.language.id ?? 'python';
+      const sanitizerUnavailable = plan?.sanitizer.mode === 'unavailable';
+      const runtime = this.resolveLanguageRuntime(
+        req.contract,
+        req.runtimeProfileId,
+        req.languageOptions,
+      );
+      const entry = resolvePythonEntryPoint(req.contract);
+      const staged = await this.stagePythonInvocation({
+        workDir: req.workDir,
+        contract: req.contract,
+        manifest,
+        localFrozen,
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+        ...(req.signal !== undefined ? { signal: req.signal } : {}),
+        ...(req.runtimeProfileId !== undefined ? { runtimeProfileId: req.runtimeProfileId } : {}),
+      });
+      if (!staged.ok) {
+        return failureResult(staged.reason, staged.candidate ? 'candidate' : 'tool');
+      }
+      const expectedManifestSha256 =
+        (await sha256OfFile(path.join(localFrozen, 'manifest.sha256'))) ??
+        req.contract.frozenFiles.manifestSha256;
+      if (requiredIdentity !== undefined) {
+        const identityMismatch =
+          (requiredIdentity.artifactSha256 !== undefined &&
+            requiredIdentity.artifactSha256 !== staged.sourceSha256) ||
+          (requiredIdentity.sourceSha256 !== undefined &&
+            requiredIdentity.sourceSha256 !== staged.sourceSha256) ||
+          (requiredIdentity.manifestSha256 !== undefined &&
+            requiredIdentity.manifestSha256 !== expectedManifestSha256) ||
+          (requiredIdentity.abiVersion !== undefined && requiredIdentity.abiVersion !== 1) ||
+          requiredIdentity.sanitizerArtifactSha256 !== undefined;
+        if (identityMismatch) {
+          return failureResult(
+            'final acceptance artifact identity does not match the registered candidate',
+            'tool',
+          );
+        }
+      }
+      if (!sanitizerUnavailable) {
+        const reason =
+          'final acceptance triad requires msSanitizer for python-callable execution, but the execution plan does not declare sanitizer.mode=unavailable';
+        return {
+          ok: false,
+          passed: false,
+          durationMs: Math.max(1, this.now() - startedMs),
+          gmDirtyInit: {
+            passed: false,
+            patternsTested: resetPatterns,
+            casesChecked: 0,
+            casesPassed: 0,
+            failedCaseIds: [],
+            poisonResidueDetected: false,
+            error: reason,
+          },
+          sanitizerSuite: {
+            passed: false,
+            toolsRun: [],
+            results: {},
+            totalIssueCount: 0,
+            failedTools: [],
+            error: reason,
+          },
+          determinism: {
+            passed: false,
+            runs: determinismRuns,
+            resetPatterns,
+            casesChecked: 0,
+            mismatchedCaseIds: [],
+            error: reason,
+          },
+          failureSource: 'tool',
+          error: reason,
+        };
+      }
+      const verifyScript = [
+        this.buildPythonRuntimePrelude({
+          runtime,
+          contract: req.contract,
+          ...(req.languageOptions !== undefined ? { languageOptions: req.languageOptions } : {}),
+          remoteDir: staged.remoteRoot,
+          deviceId,
+        }),
+        `${shellQuote(runtime.pythonBin)} ${shellQuote(staged.verifierPath)} --work-dir ${shellQuote(staged.remoteRoot)} --frozen-dir ${shellQuote(`${staged.remoteRoot}/frozen`)} --worker-script ${shellQuote(staged.workerPath)} --source-root ${shellQuote(staged.sourceRoot)} --entry-point ${shellQuote(entry.entryPoint)} --expect-source-sha256 ${shellQuote(staged.sourceSha256)} --expect-frozen-sha256 ${shellQuote(expectedManifestSha256)} --runtime-fingerprint ${shellQuote(runtime.runtimeFingerprint)} --cache-dir ${shellQuote(staged.cacheDir)} --isolation-command ${shellQuote(JSON.stringify(runtime.workerIsolationCommand))} --require-npu --determinism-runs ${determinismRuns} --determinism-patterns ${shellQuote(patternsCsv)}`,
+      ].join(' && ');
+      let pyRes: SshExecResult;
+      try {
+        pyRes = await this.runDeviceJob(deviceId, verifyScript, {
+          cwd: req.workDir,
+          remoteDir: this.getRemoteWorkDir(req.workDir),
+          timeoutMs: req.timeoutMs,
+          signal: req.signal,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+        return failureResult(err instanceof Error ? err.message : String(err), 'tool');
+      }
+      throwIfAborted(req.signal);
+      let accuracy: AccuracyResult;
+      try {
+        accuracy = parseDoubleGoldenJsonOutput(pyRes.stdout);
+      } catch (err) {
+        return failureResult(
+          `python-callable verifier emitted no valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+          'tool',
+        );
+      }
+      let rawRecord: Record<string, unknown> | undefined;
+      try {
+        const raw = extractMarkedJsonPayload(pyRes.stdout);
+        if (typeof raw === 'object' && raw !== null) {
+          rawRecord = raw as Record<string, unknown>;
+        }
+      } catch {
+        rawRecord = undefined;
+      }
+      let accuracyFailureReason: string | undefined;
+      let executedCaseIds = extractExecutedCaseIds(pyRes.stdout);
+      if (executedCaseIds.length === 0) {
+        executedCaseIds = accuracy.executedCaseIds ?? accuracy.cases.map((c) => c.caseId);
+      }
+      if (accuracy.toolFailure === true) {
+        accuracyFailureReason =
+          accuracy.error ?? `python-callable verifier failed (exit ${pyRes.exitCode})`;
+      }
+      const identityMissing =
+        accuracy.sourceSha256 === undefined ||
+        accuracy.manifestSha256 === undefined ||
+        accuracy.device === undefined;
+      const identityMismatch =
+        (accuracy.sourceSha256 !== undefined && accuracy.sourceSha256 !== staged.sourceSha256) ||
+        (accuracy.manifestSha256 !== undefined &&
+          accuracy.manifestSha256 !== expectedManifestSha256) ||
+        accuracy.device === 'cpu' ||
+        (accuracy.invocationAdapter !== undefined &&
+          accuracy.invocationAdapter !== 'python-callable') ||
+        (accuracy.backendId !== undefined && accuracy.backendId !== backendId) ||
+        (accuracy.runtimeFingerprint !== undefined &&
+          accuracy.runtimeFingerprint !== runtime.runtimeFingerprint);
+      const rowIds = accuracy.cases.map((c) => c.caseId);
+      const rowDiff = diffExecutedCaseIds(executedCaseIds, rowIds);
+      const caseDiff = diffExecutedCaseIds(expectedCaseIds, executedCaseIds);
+      if (accuracyFailureReason === undefined) {
+        if (identityMissing) {
+          accuracyFailureReason =
+            'verifier did not report its source snapshot SHA-256, manifest SHA-256 and device';
+        } else if (identityMismatch) {
+          accuracyFailureReason =
+            'verifier reported a different source snapshot/manifest/device identity than the runner bound';
+        } else if (!rowDiff.ok || rowIds.length === 0) {
+          accuracyFailureReason = `accuracy result rows do not match executed case IDs (rows=${rowIds.length}, executed=${executedCaseIds.length})`;
+        } else if (!caseDiff.ok) {
+          accuracyFailureReason = [
+            caseDiff.missing.length > 0 ? `missing cases [${caseDiff.missing.join(',')}]` : '',
+            caseDiff.unexpected.length > 0
+              ? `unexpected cases [${caseDiff.unexpected.join(',')}]`
+              : '',
+            caseDiff.duplicates.length > 0
+              ? `duplicate cases [${caseDiff.duplicates.join(',')}]`
+              : '',
+            executedCaseIds.length === 0 ? 'no cases executed' : '',
+          ]
+            .filter((part) => part.length > 0)
+            .join('; ');
+        }
+      }
+      if (accuracyFailureReason !== undefined) {
+        return failureResult(accuracyFailureReason, 'tool');
+      }
+      const gmParsed = FinalAcceptanceGmDirtyInitResultSchema.safeParse(rawRecord?.gmDirtyInit);
+      if (!gmParsed.success) {
+        return failureResult(
+          'python-callable verifier did not report valid gmDirtyInit evidence',
+          'tool',
+        );
+      }
+      const detParsed = FinalAcceptanceDeterminismResultSchema.safeParse(rawRecord?.determinism);
+      if (!detParsed.success) {
+        return failureResult(
+          'python-callable verifier did not report valid determinism evidence',
+          'tool',
+        );
+      }
+      const gmDirtyInit = gmParsed.data;
+      const determinism = detParsed.data;
+      if (
+        gmDirtyInit.casesChecked < expectedCaseIds.length ||
+        determinism.casesChecked < expectedCaseIds.length
+      ) {
+        return failureResult(
+          'python-callable verifier did not cover all frozen cases in final acceptance evidence',
+          'tool',
+        );
+      }
+      const sanitizerSuite: FinalAcceptanceSanitizerSuiteResult = {
+        passed: true,
+        waived: true,
+        waivedReason: 'msSanitizer unavailable for python-callable backend',
+        toolsRun: [],
+        results: {},
+        totalIssueCount: 0,
+        failedTools: [],
+      };
+      const passed =
+        accuracy.passed &&
+        gmDirtyInit.passed &&
+        sanitizerSuite.passed &&
+        determinism.passed;
+      return {
+        ok: passed,
+        passed,
+        durationMs: Math.max(1, this.now() - startedMs),
+        gmDirtyInit,
+        sanitizerSuite,
+        determinism,
+        ...(passed ? {} : { failureSource: 'candidate' as const }),
+      };
+    }
+
+    const deviceId = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? this.defaultDeviceId;
+    const remoteDir = this.getRemoteWorkDir(req.workDir);
+    const manifestShaForBuild = await sha256OfFile(path.join(localFrozen, 'manifest.sha256'));
+    const built = await this.buildRunnerDriver({
+      workDir: req.workDir,
+      sourceDir: req.workDir,
+      contract: req.contract,
+      manifest,
+      ...(manifestShaForBuild !== undefined ? { manifestSha256: manifestShaForBuild } : {}),
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+      warmupRuns: 2,
+      repeatRuns: 5,
+    });
+    if (!built.ok) {
+      return failureResult(built.reason, built.source);
+    }
+    const { layout, abiVersion, remoteRoot } = built;
+    if (await fileExists(localFrozen)) {
+      try {
+        await this.syncDirectoryToRemote(localFrozen, `${remoteRoot}/frozen`, {
+          cleanRemote: true,
+          timeoutMs: req.timeoutMs,
+          signal: req.signal,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+        return failureResult(
+          `frozen directory upload failed: ${err instanceof Error ? err.message : String(err)}`,
+          'tool',
+        );
+      }
+    }
+    const expectedSoSha256 = await sha256OfFile(path.join(req.workDir, layout.soRel));
+    const expectedManifestSha256 = await sha256OfFile(
+      path.join(localFrozen, 'manifest.sha256'),
+    );
+    if (requiredIdentity !== undefined) {
+      const actualSourceSha = await computeSourceSetSha256(req.workDir);
+      const identityMismatch =
+        (requiredIdentity.artifactSha256 !== undefined &&
+          requiredIdentity.artifactSha256 !== expectedSoSha256) ||
+        (requiredIdentity.sourceSha256 !== undefined &&
+          requiredIdentity.sourceSha256 !== actualSourceSha) ||
+        (requiredIdentity.manifestSha256 !== undefined &&
+          requiredIdentity.manifestSha256 !== expectedManifestSha256) ||
+        (requiredIdentity.abiVersion !== undefined &&
+          requiredIdentity.abiVersion !== abiVersion);
+      if (identityMismatch) {
+        return failureResult(
+          'final acceptance artifact identity does not match the registered candidate',
+          'tool',
+        );
+      }
+    }
+    const remoteSo = `${remoteRoot}/${layout.soRel}`;
+    const remoteSanSo = `${remoteRoot}/${layout.sanSoRel}`;
+    const expectedSanShaForRun = await sha256OfFile(path.join(req.workDir, layout.sanSoRel));
+    const expectationFlags = [
+      expectedSoSha256 !== undefined ? ` --expect-so-sha256 ${expectedSoSha256}` : '',
+      expectedManifestSha256 !== undefined
+        ? ` --expect-frozen-sha256 ${expectedManifestSha256}`
+        : '',
+      ' --require-npu',
+    ].join('');
+    const goldenScript = [
+      this.remotePrelude(remoteRoot, deviceId),
+      `pre_san_sha=$(sha256sum ${shellQuote(remoteSanSo)} 2>/dev/null | awk '{print $1}')`,
+      `printf '__MULTIOPS_SAN_PRE_SHA__%s\\n' "$pre_san_sha" >&2`,
+      `${shellQuote(this.pythonBin)} ${layout.verifierRel} --work-dir . --frozen-dir ./frozen --worker-script ${layout.workerRel} --so ${shellQuote(remoteSo)} --abi-version ${abiVersion} --isolation-command ${shellQuote(JSON.stringify(this.workerIsolationCommand))}${expectationFlags} --determinism-runs ${determinismRuns} --determinism-patterns ${shellQuote(patternsCsv)}`,
+    ].join('\n');
+    let pyRes: SshExecResult;
+    try {
+      pyRes = await this.runDeviceJob(deviceId, goldenScript, {
+        cwd: req.workDir,
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+        remoteDir,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+      return failureResult(err instanceof Error ? err.message : String(err), 'tool');
+    }
+    throwIfAborted(req.signal);
+    const preSanSha = /__MULTIOPS_SAN_PRE_SHA__([a-f0-9]*)/i.exec(pyRes.stderr)?.[1] ?? '';
+    const toolFailureReasons: string[] = [];
+    const markToolFailure = (reason: string): void => {
+      if (!toolFailureReasons.includes(reason)) {
+        toolFailureReasons.push(reason);
+      }
+    };
+    let accuracy: AccuracyResult | undefined;
+    let rawRecord: Record<string, unknown> | undefined;
+    let accuracyToolFailure = false;
+    let accuracyFailureReason: string | undefined;
+    try {
+      accuracy = parseDoubleGoldenJsonOutput(pyRes.stdout);
+    } catch (err) {
+      accuracyToolFailure = true;
+      accuracyFailureReason = `Double-golden driver emitted no valid JSON: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    try {
+      const raw = extractMarkedJsonPayload(pyRes.stdout);
+      if (typeof raw === 'object' && raw !== null) {
+        rawRecord = raw as Record<string, unknown>;
+      }
+    } catch {
+      rawRecord = undefined;
+    }
+    if (pyRes.exitCode !== 0) {
+      accuracyToolFailure = true;
+      accuracyFailureReason =
+        accuracyFailureReason ??
+        (pyRes.stderr.includes('quarantined')
+          ? pyRes.stderr.trim()
+          : `Double-golden driver exited with code ${pyRes.exitCode}`);
+    }
+    if (accuracy !== undefined && accuracy.toolFailure === true) {
+      accuracyToolFailure = true;
+      accuracyFailureReason = accuracy.error ?? accuracyFailureReason;
+    }
+    let executedCaseIds = extractExecutedCaseIds(pyRes.stdout);
+    if (executedCaseIds.length === 0 && accuracy !== undefined) {
+      executedCaseIds = accuracy.executedCaseIds ?? accuracy.cases.map((c) => c.caseId);
+    }
+    if (!accuracyToolFailure && accuracy !== undefined) {
+      const identityMissing =
+        accuracy.soSha256 === undefined ||
+        accuracy.manifestSha256 === undefined ||
+        accuracy.abiVersion === undefined ||
+        accuracy.device === undefined;
+      const artifactMismatch =
+        (expectedSoSha256 !== undefined &&
+          accuracy.soSha256 !== undefined &&
+          accuracy.soSha256 !== expectedSoSha256) ||
+        (expectedManifestSha256 !== undefined &&
+          accuracy.manifestSha256 !== undefined &&
+          accuracy.manifestSha256 !== expectedManifestSha256);
+      const childAbiMismatch =
+        accuracy.abiVersion !== undefined && accuracy.abiVersion !== abiVersion;
+      const cpuFallback = accuracy.device === 'cpu';
+      const rowIds = accuracy.cases.map((c) => c.caseId);
+      const rowDiff = diffExecutedCaseIds(executedCaseIds, rowIds);
+      const caseDiff = diffExecutedCaseIds(expectedCaseIds, executedCaseIds);
+      if (identityMissing) {
+        accuracyToolFailure = true;
+        accuracyFailureReason =
+          'verifier did not report its actual loaded artifact SHA-256, ABI version and device';
+      } else if (artifactMismatch || childAbiMismatch || cpuFallback) {
+        accuracyToolFailure = true;
+        accuracyFailureReason = artifactMismatch
+          ? 'verifier reported a different artifact/frozen manifest SHA-256 than the runner bound'
+          : childAbiMismatch
+            ? 'verifier reported a different ABI version than the runner probed'
+            : 'verifier fell back to CPU; real-device verification requires NPU';
+      } else if (!rowDiff.ok || rowIds.length === 0) {
+        accuracyToolFailure = true;
+        accuracyFailureReason = `accuracy result rows do not match executed case IDs (rows=${rowIds.length}, executed=${executedCaseIds.length})`;
+      } else if (!caseDiff.ok) {
+        accuracyToolFailure = true;
+        accuracyFailureReason = [
+          caseDiff.missing.length > 0 ? `missing cases [${caseDiff.missing.join(',')}]` : '',
+          caseDiff.unexpected.length > 0
+            ? `unexpected cases [${caseDiff.unexpected.join(',')}]`
+            : '',
+          caseDiff.duplicates.length > 0
+            ? `duplicate cases [${caseDiff.duplicates.join(',')}]`
+            : '',
+          executedCaseIds.length === 0 ? 'no cases executed' : '',
+        ]
+          .filter((part) => part.length > 0)
+          .join('; ');
+      }
+    }
+    if (accuracyToolFailure) {
+      markToolFailure(accuracyFailureReason ?? 'final acceptance verification tool failure');
+    }
+    let gmDirtyInit: FinalAcceptanceGmDirtyInitResult = {
+      passed: false,
+      patternsTested: resetPatterns,
+      casesChecked: 0,
+      casesPassed: 0,
+      failedCaseIds: [],
+      poisonResidueDetected: false,
+      ...(accuracyToolFailure
+        ? { error: accuracyFailureReason ?? 'verification preflight failed' }
+        : {}),
+    };
+    let determinism: FinalAcceptanceDeterminismResult = {
+      passed: false,
+      runs: determinismRuns,
+      resetPatterns,
+      casesChecked: 0,
+      mismatchedCaseIds: [],
+      ...(accuracyToolFailure
+        ? { error: accuracyFailureReason ?? 'verification preflight failed' }
+        : {}),
+    };
+    if (rawRecord !== undefined) {
+      const gmParsed = FinalAcceptanceGmDirtyInitResultSchema.safeParse(rawRecord.gmDirtyInit);
+      if (gmParsed.success) {
+        gmDirtyInit = gmParsed.data;
+      } else if (!accuracyToolFailure) {
+        accuracyToolFailure = true;
+        accuracyFailureReason =
+          'final acceptance verifier did not report valid gmDirtyInit evidence';
+        markToolFailure(accuracyFailureReason);
+        gmDirtyInit = { ...gmDirtyInit, error: accuracyFailureReason };
+      }
+      const detParsed = FinalAcceptanceDeterminismResultSchema.safeParse(rawRecord.determinism);
+      if (detParsed.success) {
+        determinism = detParsed.data;
+      } else if (!accuracyToolFailure) {
+        accuracyToolFailure = true;
+        accuracyFailureReason =
+          'final acceptance verifier did not report valid determinism evidence';
+        markToolFailure(accuracyFailureReason);
+        determinism = { ...determinism, error: accuracyFailureReason };
+      }
+    } else if (!accuracyToolFailure) {
+      accuracyToolFailure = true;
+      accuracyFailureReason =
+        'final acceptance verifier did not report gmDirtyInit/determinism evidence';
+      markToolFailure(accuracyFailureReason);
+      gmDirtyInit = { ...gmDirtyInit, error: accuracyFailureReason };
+      determinism = { ...determinism, error: accuracyFailureReason };
+    }
+    if (!accuracyToolFailure) {
+      if (
+        gmDirtyInit.casesChecked < expectedCaseIds.length ||
+        determinism.casesChecked < expectedCaseIds.length
+      ) {
+        accuracyToolFailure = true;
+        accuracyFailureReason =
+          'final acceptance verifier did not cover all frozen cases in gmDirtyInit/determinism evidence';
+        markToolFailure(accuracyFailureReason);
+      }
+    }
+
+    const suiteErrors: string[] = [];
+    let suiteToolFailure = false;
+    let sanitizerSuite: FinalAcceptanceSanitizerSuiteResult;
+    if (accuracyToolFailure) {
+      suiteToolFailure = true;
+      suiteErrors.push(
+        `msSanitizer suite not executed: ${accuracyFailureReason ?? 'verification preflight failed'}`,
+      );
+      sanitizerSuite = {
+        passed: false,
+        toolsRun: [],
+        results: {},
+        totalIssueCount: 0,
+        failedTools: [],
+        error: suiteErrors.join('; '),
+      };
+    } else if (expectedSanShaForRun === undefined || preSanSha !== expectedSanShaForRun) {
+      suiteToolFailure = true;
+      suiteErrors.push(
+        `sanitizer artifact SHA-256 ${preSanSha || 'missing'} does not match the registered ${expectedSanShaForRun ?? 'missing'} value before execution`,
+      );
+      sanitizerSuite = {
+        passed: false,
+        toolsRun: [],
+        results: {},
+        totalIssueCount: 0,
+        failedTools: [],
+        error: suiteErrors.join('; '),
+      };
+    } else {
+      const casesCsv = expectedCaseIds.join(',');
+      const casesArg = /^[A-Za-z0-9_.,:-]+$/.test(casesCsv) ? casesCsv : shellQuote(casesCsv);
+      const benchArgs = `${layout.sanBenchRel} --warmup 0 --repeat 1 --case-ids ${casesArg} --artifact-path ${shellQuote(remoteSanSo)}`;
+      const sanitizerCommands: Array<{ tool: SanitizerToolName; cmd: string }> = [
+        {
+          tool: 'memcheck',
+          cmd: `mssanitizer -t memcheck --padding 64 --check-device-heap yes -- ${benchArgs}`,
+        },
+        { tool: 'initcheck', cmd: `mssanitizer -t initcheck -- ${benchArgs}` },
+        {
+          tool: 'racecheck',
+          cmd: `mssanitizer -t racecheck --check-dcci yes -- ${benchArgs}`,
+        },
+        { tool: 'synccheck', cmd: `mssanitizer -t synccheck -- ${benchArgs}` },
+      ];
+      const sanLines: string[] = [this.remotePrelude(remoteRoot, deviceId)];
+      for (const entry of sanitizerCommands) {
+        sanLines.push(
+          `printf '\\n__MULTIOPS_SAN_TOOL_BEGIN__${entry.tool}\\n'`,
+          `${entry.cmd} 2>&1`,
+          `__multiops_san_rc=$?`,
+          `printf '\\n__MULTIOPS_SAN_TOOL_RC__${entry.tool}=%s\\n' "$__multiops_san_rc"`,
+          `printf '__MULTIOPS_SAN_TOOL_END__${entry.tool}\\n'`,
+        );
+      }
+      sanLines.push(
+        `post_sha=$(sha256sum ${shellQuote(remoteSanSo)} 2>/dev/null | awk '{print $1}')`,
+        `printf '__MULTIOPS_SAN_POST_SHA__%s\\n' "$post_sha"`,
+        `exit 0`,
+      );
+      const sanScript = sanLines.join('\n');
+      let sanRes: SshExecResult | undefined;
+      try {
+        sanRes = await this.runDeviceJob(deviceId, sanScript, {
+          cwd: req.workDir,
+          timeoutMs: req.timeoutMs,
+          signal: req.signal,
+          isolate: true,
+          remoteDir,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+        suiteToolFailure = true;
+        suiteErrors.push(
+          `msSanitizer suite job failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      throwIfAborted(req.signal);
+      const sanStdout = sanRes?.stdout ?? '';
+      const postMarker = /__MULTIOPS_SAN_POST_SHA__([a-f0-9]*)/i.exec(sanStdout);
+      const postSanSha = postMarker?.[1] ?? '';
+      if (sanRes !== undefined && postMarker === null) {
+        suiteToolFailure = true;
+        suiteErrors.push('msSanitizer suite did not report a post-run artifact SHA-256');
+      } else if (sanRes !== undefined && postSanSha !== expectedSanShaForRun) {
+        suiteToolFailure = true;
+        suiteErrors.push(
+          `sanitizer loaded artifact SHA-256 ${postSanSha || 'unknown'} does not match the runner-built sanitizer library`,
+        );
+      }
+      const results: Record<string, SanitizerToolRunResult> = {};
+      const failedTools: SanitizerToolName[] = [];
+      let totalIssueCount = 0;
+      for (const entry of sanitizerCommands) {
+        const { tool } = entry;
+        const beginToken = `__MULTIOPS_SAN_TOOL_BEGIN__${tool}`;
+        const rcToken = `__MULTIOPS_SAN_TOOL_RC__${tool}=`;
+        const beginIdx = sanStdout.indexOf(beginToken);
+        const rcIdx =
+          beginIdx >= 0 ? sanStdout.indexOf(rcToken, beginIdx + beginToken.length) : -1;
+        if (beginIdx < 0 || rcIdx < 0) {
+          suiteToolFailure = true;
+          const message = `mssanitizer ${tool} produced no output section`;
+          suiteErrors.push(message);
+          results[tool] = {
+            tool,
+            passed: false,
+            zeroError: false,
+            issueCount: 1,
+            issues: [{ kind: 'other', message }],
+            completed: false,
+            exitCode: 1,
+          };
+          failedTools.push(tool);
+          totalIssueCount += 1;
+          continue;
+        }
+        const section = sanStdout
+          .slice(beginIdx + beginToken.length, rcIdx)
+          .replace(/^\r?\n/, '')
+          .replace(/\r?\n$/, '');
+        const rcLineRaw = sanStdout.slice(rcIdx + rcToken.length);
+        const rcLine = rcLineRaw.split(/\r?\n/, 1)[0]?.trim() ?? '';
+        const rcParsed = Number.parseInt(rcLine, 10);
+        const rc = Number.isFinite(rcParsed) ? rcParsed : 1;
+        const parsedSan = parseMsSanitizerReport(section);
+        const parsedCases = extractExecutedCaseIds(section);
+        const artifactLine = /multiops_bench ok .*?abi=(\d+)\s+artifact=(\S+)/.exec(section);
+        const artifactOk =
+          artifactLine !== null &&
+          Number(artifactLine[1]) === abiVersion &&
+          artifactLine[2] === remoteSanSo;
+        const casesCovered = expectedCaseIds.every((id) => parsedCases.includes(id));
+        const issues: SanitizerIssue[] = [...parsedSan.issues];
+        const errorKeywordText = section.replace(
+          /ERROR\s+SUMMARY\s*:?\s*\d+\s+errors?[^\n]*/gi,
+          '',
+        );
+        const hasErrorKeyword =
+          /\bERROR\b/.test(errorKeywordText) || /WARNING:.*error/i.test(section);
+        const implicitClean =
+          rc === 0 &&
+          issues.length === 0 &&
+          artifactOk &&
+          casesCovered &&
+          !hasErrorKeyword;
+        const effectiveCompleted = parsedSan.completed === true || implicitClean;
+        let anomalyReason: string | undefined;
+        if (artifactLine === null) {
+          anomalyReason = `${tool} sanitizer did not report its loaded artifact path and ABI`;
+        } else if (!artifactOk) {
+          anomalyReason = `${tool} sanitizer reported ABI=${artifactLine[1]} artifact=${artifactLine[2]}, expected ABI ${abiVersion} ${remoteSanSo}`;
+        } else if (!casesCovered) {
+          anomalyReason = `${tool} sanitizer did not execute the full frozen case set (executed=${parsedCases.join(',') || 'none'})`;
+        } else if (rc !== 0 && issues.length === 0) {
+          anomalyReason = `${tool} sanitizer exited with code ${rc} without a diagnostic`;
+        } else if (hasErrorKeyword && issues.length === 0) {
+          anomalyReason = `${tool} sanitizer emitted an ERROR/WARNING without a parsed diagnostic`;
+        } else if (!effectiveCompleted && issues.length === 0) {
+          anomalyReason = `${tool} sanitizer produced no recognized completion summary`;
+        }
+        if (anomalyReason !== undefined) {
+          suiteToolFailure = true;
+          suiteErrors.push(anomalyReason);
+          issues.push({ kind: 'other', message: anomalyReason });
+        }
+        const zeroError =
+          rc === 0 &&
+          issues.length === 0 &&
+          effectiveCompleted &&
+          !hasErrorKeyword &&
+          anomalyReason === undefined;
+        const rawSummary =
+          parsedSan.completed === true
+            ? parsedSan.rawSummary
+            : implicitClean
+              ? 'msSanitizer: 0 error(s) detected'
+              : parsedSan.rawSummary;
+        const toolResult: SanitizerToolRunResult = {
+          tool,
+          passed: zeroError,
+          zeroError,
+          issueCount: issues.length,
+          issues,
+          completed: effectiveCompleted,
+          exitCode: rc,
+          ...(parsedSan.completedSummary !== undefined
+            ? { completedSummary: parsedSan.completedSummary }
+            : {}),
+          ...(rawSummary !== undefined ? { rawSummary } : {}),
+          ...(parsedCases.length > 0 ? { executedCaseIds: parsedCases } : {}),
+        };
+        results[tool] = toolResult;
+        totalIssueCount += issues.length;
+        if (!zeroError) {
+          failedTools.push(tool);
+        }
+      }
+      sanitizerSuite = {
+        passed: failedTools.length === 0 && !suiteToolFailure,
+        toolsRun: sanitizerCommands.map((entry) => entry.tool),
+        results,
+        totalIssueCount,
+        failedTools,
+        ...(suiteErrors.length > 0 ? { error: suiteErrors.join('; ') } : {}),
+      };
+    }
+
+    const accuracyPassed = accuracy?.passed === true;
+    const passed =
+      accuracyPassed && gmDirtyInit.passed && sanitizerSuite.passed && determinism.passed;
+    const anyToolFailure =
+      accuracyToolFailure || suiteToolFailure || toolFailureReasons.length > 0;
+    const ok = passed && !anyToolFailure;
+    const failureSource = anyToolFailure ? 'tool' : passed ? undefined : 'candidate';
+    return {
+      ok,
+      passed,
+      durationMs: Math.max(1, this.now() - startedMs),
+      gmDirtyInit,
+      sanitizerSuite,
+      determinism,
+      ...(failureSource !== undefined ? { failureSource } : {}),
+      ...(anyToolFailure
+        ? {
+            error:
+              toolFailureReasons.join('; ') ||
+              suiteErrors.join('; ') ||
+              'final acceptance triad tool failure',
+          }
         : {}),
     };
   }

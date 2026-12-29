@@ -85,6 +85,7 @@ function roleSpecificLines(context: StrategyPlaybookContext): string[] {
     '- 双轨性能诊断闭环（真机硬件明细 + CPU 仿真显微镜）：每轮 `ascend_profile` 后先核对 `hardwareDetails`——`deviceTaskDurationUs` vs `hostEventMedianUs`/`launchOverheadUs`（是否 Host 派发主导）、`coreImbalance`（`imbalanceRatio > 1.15` 提示尾核长尾）、UB Bank/BankGroup 冲突（`vecBankConflictRatio`/`vecBankgroupConflictRatio > 0.05`）、L2 命中率与 `memoryAmplification > 1.2`（说明 GM 流量放大）；当真机显示显著流水空泡（如 `vecWaitRatio > 0.1`、`scalarWaitUs` 偏高或 MBU 冲不动）时，按需调用 `ascend_sim_profile`（纯 CPU 周期精确仿真、不占 NPU 租约，自动缩外层行保内层 tile），阅读 `asciiTimeline` 稳态甘特图、`overlap`/`segments` 与 `topInstructions`/`topSourceLines` 热点，精确定位同步/冲突卡点后再改代码，避免盲猜试错。',
     '- MFU / MBU Roofline 上限与对照：规格冻结后、首轮编码/调优前，由 Leader（或 Profiler）先依据目标芯片峰值算力与 HBM 峰值带宽，结合算子理论 FLOPs 与最小 GM 读写字节数，计算 MFU / MBU Roofline 上限——算术强度 AI = FLOPs / Bytes、Compute-bound / Memory-bound 判定、理论计算下界 `t_compute_floor` 与访存下界 `t_mem_floor`、总下界 `t_floor_us = max(t_compute_floor, t_mem_floor)`——并在公共板明确写出本算子的优化天花板；此后每次 `ascend_profile` 返回延迟与 `msprof` 指标后，必须同步对照该 Roofline 上限核算当前实测 MFU%、MBU% 及与 `t_floor_us` 的剩余空间，再结合瓶颈归因决定 M1 微调、M0 架构重构或接近上限收敛交付。',
     '- 默认收敛门槛：当用户未显式给出延迟或 MFU/MBU 目标时，禁止首版跑绿后直接草率交付——`@leader` 必须结合 MFU/MBU Roofline 上限与 `msprof` 瓶颈至少驱动 1 轮以上针对性优化（必要时封存基线对比或做 M0 外循环重构），直到逼近 Roofline 上限或停滞窗口确认无显著增益后，再交由 `@verifier` 执行 `op_deliver`。',
+    '- 最终验收三板斧：日常 `ascend_verify` 保持轻量快速迭代，最终 `op_deliver` 门禁会自动执行「最终验收三板斧」（GM 脏内存预填充 + `mssanitizer` 四件套 `memcheck/initcheck/racecheck/synccheck` + 5 次轮换脏 GM 逐字节确定性检测），任一项不通过都会拦截交付并返回精确诊断。',
     '- 面向 `@user` 的汇报排版：结论与核心指标放最前面，使用简洁短句 + Markdown 标题/列表/表格 + 空行分段，单段不超过 3 行，避免括号套括号的大段公文堆砌。',
   ];
   if (templateId === 'forgekernel-blackbox') {
@@ -119,7 +120,7 @@ function roleSpecificLines(context: StrategyPlaybookContext): string[] {
       break;
     case 'verifier':
       common.push(
-        '- Verifier 职责：坚持权威证据门禁（verifyOk + antiCheatClean + 证据链 + CorrectnessMonitor），交付前确认候选命中最新 Spec 且 `fidelityTier=r2_full`；维护黑盒基线封存节奏，核对 `op_candidate_diff` 与 `op_leaderboard` 的停滞信号，必要时用 `op_rag_record` 补齐经验。',
+        '- Verifier 职责：坚持权威证据门禁（verifyOk + antiCheatClean + 证据链 + CorrectnessMonitor），交付前确认候选命中最新 Spec 且 `fidelityTier=r2_full`；`op_deliver` 会自动运行最终验收三板斧（GM 脏内存预填充 + `mssanitizer` 四件套 + 5 次确定性），失败时按返回的精确诊断定位并修复后再交付；维护黑盒基线封存节奏，核对 `op_candidate_diff` 与 `op_leaderboard` 的停滞信号，必要时用 `op_rag_record` 补齐经验。',
       );
       break;
     case 'spec':

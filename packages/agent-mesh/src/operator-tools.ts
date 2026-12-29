@@ -9,6 +9,7 @@ import {
   PrimaryBottleneckSchema,
   type BinaryInspectionResult,
   type FailureClass,
+  type FinalAcceptanceTriadResult,
   type FrozenSpecContract,
   type HardwareMechanismDraft,
   type MeshCandidateRecord,
@@ -4223,6 +4224,80 @@ export class OperatorToolService implements OperatorToolProvider {
       }
     }
 
+    let finalAcceptance: FinalAcceptanceTriadResult | undefined;
+    if (typeof this.runtime.toolchain.runFinalAcceptanceTriad === 'function') {
+      const languageOptions = this.kernelLanguageOptions();
+      const finalAcceptanceLanguageId =
+        contract.executionPlan?.language.id ?? meta.config.kernelLanguage ?? 'ascendc';
+      const runtimeProfileId = hasKernelLanguage(finalAcceptanceLanguageId)
+        ? getKernelLanguage(finalAcceptanceLanguageId).runtimeProfileId
+        : undefined;
+      const expectedArtifactIdentity = {
+        ...(evidence.accuracy?.sourceSha256
+          ? { sourceSha256: evidence.accuracy.sourceSha256 }
+          : {}),
+        manifestSha256,
+      };
+      try {
+        finalAcceptance = await this.runWithLease(
+          `mesh:${this.store.projectId}:${member.agentId}:final_acceptance`,
+          (deviceEnv) =>
+            this.runtime.toolchain.runFinalAcceptanceTriad!({
+              workDir: candidateWorktree,
+              contract,
+              frozenDirPath: layout.frozenDir,
+              determinismRuns: 5,
+              expectedArtifactIdentity,
+              ...(deviceEnv ? { deviceEnv } : {}),
+              ...(languageOptions !== undefined ? { languageOptions } : {}),
+              ...(runtimeProfileId ? { runtimeProfileId } : {}),
+            }),
+        );
+      } catch (err) {
+        throw new MeshValidationError(
+          `op_deliver rejected: final acceptance triad failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+      if (!finalAcceptance.ok || !finalAcceptance.passed) {
+        const parts: string[] = [];
+        const gm = finalAcceptance.gmDirtyInit;
+        if (!gm.passed) {
+          parts.push(
+            `gmDirtyInit(failed=[${gm.failedCaseIds.join(',')}], poisonResidue=${gm.poisonResidueDetected}${
+              gm.error ? `, error=${gm.error}` : ''
+            })`,
+          );
+        }
+        const sanSuite = finalAcceptance.sanitizerSuite;
+        if (!sanSuite.passed) {
+          parts.push(
+            `sanitizerSuite(failedTools=[${sanSuite.failedTools.join(',')}], issues=${sanSuite.totalIssueCount}${
+              sanSuite.error ? `, error=${sanSuite.error}` : ''
+            })`,
+          );
+        }
+        const det = finalAcceptance.determinism;
+        if (!det.passed) {
+          parts.push(
+            `determinism(mismatched=[${det.mismatchedCaseIds.join(',')}], runs=${det.runs}${
+              det.error ? `, error=${det.error}` : ''
+            })`,
+          );
+        }
+        if (parts.length === 0) {
+          parts.push(
+            finalAcceptance.error ??
+              `ok=${finalAcceptance.ok}, passed=${finalAcceptance.passed}`,
+          );
+        }
+        throw new MeshValidationError(
+          `op_deliver rejected: final acceptance triad failed: ${parts.join('; ')}`,
+        );
+      }
+    }
+
     let finalCandidate: MeshCandidateRecord = candidate;
     if (candidate.statusTag !== 'delivered') {
       try {
@@ -4263,6 +4338,7 @@ export class OperatorToolService implements OperatorToolProvider {
       deliveredAt,
       evidenceGates: gateOutcome.additionalGates,
       verificationEvidence: evidence,
+      ...(finalAcceptance ? { finalAcceptance } : {}),
       ...(correctnessStatus ? { correctness: correctnessStatus } : {}),
     };
     await fs.writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
@@ -4297,9 +4373,12 @@ export class OperatorToolService implements OperatorToolProvider {
     const ratioText = candidate.ratioVsSealedRef
       ? `，ratioVsSealedRef=${candidate.ratioVsSealedRef}`
       : '';
+    const finalAcceptanceText = finalAcceptance
+      ? '，已通过最终验收三板斧（GM脏初始化 + msSanitizer四件套/豁免 + 5次确定性）'
+      : '';
     this.postBoardAs(
       member.agentId,
-      `@user 交付完成：${contract.operatorName} 候选 ${candidate.candidateId}（规格 v${latestVersion.version}，${kernelLanguage}${latencyText}${speedupText}${ratioText}）已通过权威门禁并写入 delivery/。`,
+      `@user 交付完成：${contract.operatorName} 候选 ${candidate.candidateId}（规格 v${latestVersion.version}，${kernelLanguage}${latencyText}${speedupText}${ratioText}${finalAcceptanceText}）已通过权威门禁并写入 delivery/。`,
       '权威交付完成',
     );
     await this.notifyLifecycle({
@@ -4340,6 +4419,7 @@ export class OperatorToolService implements OperatorToolProvider {
       ...(exportedDir ? { exportedDir } : {}),
       files: deliveredFiles,
       candidate: finalCandidate,
+      ...(finalAcceptance ? { finalAcceptance } : {}),
       ...(correctnessStatus ? { correctness: correctnessStatus } : {}),
       ...(ragRecorded ? { ragRecorded } : {}),
     };

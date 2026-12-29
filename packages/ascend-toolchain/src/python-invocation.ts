@@ -225,52 +225,101 @@ def _verify_mode(args) -> int:
             chunk = data[offset : offset + byte_count]
             cpu_inputs.append(_raw_bytes_to_tensor(bytes(chunk), dtype, spec["shape"]).clone())
         dev_inputs = [t.to(device).contiguous() for t in cpu_inputs]
-        outputs = [
-            torch.empty(tuple(int(d) for d in spec["shape"]), dtype=_dtype_from_name(spec["dtype"]), device=device).contiguous()
-            for spec in case["outputs"]
-        ]
+        patterns = (
+            [p.strip() for p in str(args.gm_init_patterns or "").split(",") if p.strip()]
+            if str(args.gm_init_patterns or "").strip()
+            else [str(args.gm_init_mode or "default")]
+        )
         stream = _stream_handle()
-        _invoke_entry(fn, dev_inputs, outputs, case.get("attrs") or {}, stream)
-        _sync_device()
-        if not isinstance(outputs, (list, tuple)):
-            raise RuntimeError("run() must write results into the provided outputs list")
-        if len(outputs) != len(case["outputs"]):
-            raise RuntimeError(f"output arity changed: expected {len(case['outputs'])}, got {len(outputs)}")
-        meta_outputs = []
-        payload = bytearray()
-        for spec, tensor in zip(case["outputs"], outputs):
-            want_dtype = _dtype_from_name(spec["dtype"])
-            want_shape = tuple(int(d) for d in spec["shape"])
-            if not isinstance(tensor, torch.Tensor):
-                raise RuntimeError(f"output '{spec['name']}' is not a torch.Tensor")
-            if tuple(int(d) for d in tensor.shape) != want_shape:
-                raise RuntimeError(f"output '{spec['name']}' shape mismatch: expected {list(want_shape)}, got {list(tensor.shape)}")
-            if tensor.dtype != want_dtype:
-                raise RuntimeError(f"output '{spec['name']}' dtype mismatch: expected {want_dtype}, got {tensor.dtype}")
-            cpu = tensor.detach().cpu().contiguous()
-            raw = _tensor_to_raw_bytes(cpu)
-            meta_outputs.append({
-                "name": spec["name"],
-                "shape": [int(d) for d in spec["shape"]],
-                "dtype": str(spec["dtype"]).upper(),
-                "numel": int(cpu.numel()),
-                "bytes": len(raw),
-                "offset": len(payload),
-            })
-            payload.extend(raw)
+        primary_payload = None
+        primary_meta_outputs = []
+        first_dirty_nan_payload = None
+        first_dirty_payload = None
+        run_hashes = []
+        bitwise_identical = True
+        first_mismatch_run = None
+        for run_idx, pat in enumerate(patterns):
+            run_inputs = [t.clone() for t in dev_inputs]
+            outputs = [
+                _init_output_tensor(
+                    tuple(int(d) for d in spec["shape"]),
+                    _dtype_from_name(spec["dtype"]),
+                    device,
+                    pat,
+                )
+                for spec in case["outputs"]
+            ]
+            _invoke_entry(fn, run_inputs, outputs, case.get("attrs") or {}, stream)
+            _sync_device()
+            if not isinstance(outputs, (list, tuple)):
+                raise RuntimeError("run() must write results into the provided outputs list")
+            if len(outputs) != len(case["outputs"]):
+                raise RuntimeError(f"output arity changed: expected {len(case['outputs'])}, got {len(outputs)}")
+            meta_outputs = []
+            payload = bytearray()
+            for spec, tensor in zip(case["outputs"], outputs):
+                want_dtype = _dtype_from_name(spec["dtype"])
+                want_shape = tuple(int(d) for d in spec["shape"])
+                if not isinstance(tensor, torch.Tensor):
+                    raise RuntimeError(f"output '{spec['name']}' is not a torch.Tensor")
+                if tuple(int(d) for d in tensor.shape) != want_shape:
+                    raise RuntimeError(f"output '{spec['name']}' shape mismatch: expected {list(want_shape)}, got {list(tensor.shape)}")
+                if tensor.dtype != want_dtype:
+                    raise RuntimeError(f"output '{spec['name']}' dtype mismatch: expected {want_dtype}, got {tensor.dtype}")
+                cpu = tensor.detach().cpu().contiguous()
+                raw = _tensor_to_raw_bytes(cpu)
+                meta_outputs.append({
+                    "name": spec["name"],
+                    "shape": [int(d) for d in spec["shape"]],
+                    "dtype": str(spec["dtype"]).upper(),
+                    "numel": int(cpu.numel()),
+                    "bytes": len(raw),
+                    "offset": len(payload),
+                })
+                payload.extend(raw)
+            run_payload = bytes(payload)
+            run_hashes.append(hashlib.sha256(run_payload).hexdigest())
+            if run_idx == 0:
+                primary_payload = run_payload
+                primary_meta_outputs = meta_outputs
+            if run_payload != primary_payload:
+                bitwise_identical = False
+                if first_mismatch_run is None:
+                    first_mismatch_run = run_idx
+            if pat == "dirty_nan" and first_dirty_nan_payload is None:
+                first_dirty_nan_payload = run_payload
+            if pat.startswith("dirty_") and first_dirty_payload is None:
+                first_dirty_payload = run_payload
+        dirty_payload = (
+            first_dirty_nan_payload if first_dirty_nan_payload is not None else first_dirty_payload
+        )
         after_sha = _source_sha(source_root)
         if after_sha != source_sha:
             raise RuntimeError("candidate Python source changed during execution")
-        Path(args.output_bin).write_bytes(bytes(payload))
-        out_meta_path.write_text(json.dumps({
+        Path(args.output_bin).write_bytes(primary_payload or b"")
+        dirty_output_written = False
+        if args.dirty_output_bin and dirty_payload is not None:
+            Path(args.dirty_output_bin).write_bytes(dirty_payload)
+            dirty_output_written = True
+        output_payload = {
             "ok": True,
             "device": device,
             "sourceSha256": source_sha,
             "invocationAdapter": "python-callable",
             "backendId": args.backend_id,
             "runtimeFingerprint": args.runtime_fingerprint,
-            "outputs": meta_outputs,
-        }), encoding="utf-8")
+            "outputs": primary_meta_outputs,
+        }
+        if len(patterns) >= 2 or str(args.gm_init_mode or "default") != "default":
+            output_payload["gmInitMode"] = ",".join(patterns)
+            output_payload["determinism"] = {
+                "patterns": patterns,
+                "runHashes": run_hashes,
+                "bitwiseIdentical": bitwise_identical,
+                "firstMismatchRun": first_mismatch_run,
+            }
+            output_payload["dirtyOutputWritten"] = dirty_output_written
+        out_meta_path.write_text(json.dumps(output_payload), encoding="utf-8")
         return 0
     except Exception as exc:  # noqa: BLE001
         out_meta_path.write_text(json.dumps({
@@ -415,6 +464,9 @@ def main():
     parser.add_argument("--input-bin", default="")
     parser.add_argument("--output-meta", default="")
     parser.add_argument("--output-bin", default="")
+    parser.add_argument("--gm-init-mode", default="default")
+    parser.add_argument("--gm-init-patterns", default="")
+    parser.add_argument("--dirty-output-bin", default="")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeat", type=int, default=5)
     args = parser.parse_args()
@@ -485,6 +537,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import math
 import os
 import subprocess
 import sys
@@ -675,7 +728,7 @@ def _emit(report):
     print(JSON_END)
 
 
-def _run_worker(args, worker_script: Path, case_spec, cpu_inputs, io_dir: Path, expected_source_sha: str, cache_dir: Path):
+def _run_worker(args, worker_script: Path, case_spec, cpu_inputs, io_dir: Path, expected_source_sha: str, cache_dir: Path, patterns=None):
     in_meta, in_bin = _write_input_pack(cpu_inputs, case_spec, io_dir)
     case_path = io_dir / "case.json"
     case_path.write_text(json.dumps(case_spec), encoding="utf-8")
@@ -699,6 +752,12 @@ def _run_worker(args, worker_script: Path, case_spec, cpu_inputs, io_dir: Path, 
         "--output-meta", str(out_meta_path),
         "--output-bin", str(out_bin_path),
     ]
+    if patterns is not None:
+        dirty_path = Path(args.dirty_output_bin) if str(args.dirty_output_bin or "") else (io_dir / "dirty_outputs.bin")
+        worker_cmd.extend([
+            "--gm-init-patterns", ",".join(patterns),
+            "--dirty-output-bin", str(dirty_path),
+        ])
     if args.require_npu:
         worker_cmd.append("--require-npu")
     env = None
@@ -770,6 +829,11 @@ def main():
     parser.add_argument("--require-npu", action="store_true")
     parser.add_argument("--isolation-command", default="")
     parser.add_argument("--cache-dir", default="")
+    parser.add_argument("--gm-init-mode", default="default")
+    parser.add_argument("--gm-init-patterns", default="")
+    parser.add_argument("--dirty-output-bin", default="")
+    parser.add_argument("--determinism-runs", type=int, default=1)
+    parser.add_argument("--determinism-patterns", default="")
     args = parser.parse_args()
 
     work_dir = Path(args.work_dir)
@@ -777,6 +841,28 @@ def main():
     source_root = Path(args.source_root)
     worker = Path(args.worker_script)
     cache_dir = Path(args.cache_dir) if args.cache_dir else (work_dir / ".multiops-runner" / "python_jit_cache")
+    gm_init_mode = str(args.gm_init_mode or "default")
+    determinism_runs = int(args.determinism_runs)
+    determinism_patterns_arg = str(args.determinism_patterns or "")
+    gm_init_patterns_arg = str(args.gm_init_patterns or "")
+    determinism_enabled = (
+        determinism_runs >= 2
+        or gm_init_mode != "default"
+        or bool(determinism_patterns_arg.strip())
+        or bool(gm_init_patterns_arg.strip())
+    )
+    if determinism_patterns_arg.strip():
+        reset_patterns = [p.strip() for p in determinism_patterns_arg.split(",") if p.strip()]
+    elif gm_init_patterns_arg.strip():
+        reset_patterns = [p.strip() for p in gm_init_patterns_arg.split(",") if p.strip()]
+    elif determinism_runs >= 2:
+        _cycle = ["zero", "dirty_nan", "dirty_magic", "dirty_nan", "zero"]
+        reset_patterns = [_cycle[i % len(_cycle)] for i in range(determinism_runs)]
+    else:
+        reset_patterns = [gm_init_mode]
+    if not reset_patterns:
+        reset_patterns = [gm_init_mode]
+    expect_dirty = any(p.startswith("dirty_") for p in reset_patterns)
     executed_ids = []
     source_sha = ""
     frozen_manifest_sha256 = ""
@@ -835,6 +921,12 @@ def main():
     worst_abs = 0.0
     worst_rmse = 0.0
     worst_abs_eb = 0.0
+    gm_cases_checked = 0
+    gm_cases_passed = 0
+    dirty_failed_case_ids = []
+    poison_residue_detected = False
+    case_run_hashes = {}
+    mismatched_case_ids = []
     for case_spec in selected:
         case_id = case_spec["caseId"]
         executed_ids.append(case_id)
@@ -853,9 +945,28 @@ def main():
             except Exception:
                 baseline_list = _normalize_tensor_outputs(_call_ref(baseline_fn, cpu_inputs, case_attrs))
             io_dir = work_dir / ".multiops-runner" / "python_io" / case_id
-            actual_list, worker_meta = _run_worker(args, worker, case_spec, cpu_inputs, io_dir, source_sha, cache_dir)
+            actual_list, worker_meta = _run_worker(
+                args,
+                worker,
+                case_spec,
+                cpu_inputs,
+                io_dir,
+                source_sha,
+                cache_dir,
+                reset_patterns if determinism_enabled else None,
+            )
             if worker_meta.get("runtimeFingerprint"):
                 pass
+            run_hashes = []
+            bitwise_identical = True
+            dirty_bin_path = None
+            if determinism_enabled:
+                det_meta = worker_meta.get("determinism") if isinstance(worker_meta, dict) else None
+                if not isinstance(det_meta, dict):
+                    raise RuntimeError("python worker did not report determinism metadata")
+                run_hashes = [str(h) for h in (det_meta.get("runHashes") or [])]
+                bitwise_identical = bool(det_meta.get("bitwiseIdentical", True))
+                dirty_bin_path = Path(args.dirty_output_bin) if str(args.dirty_output_bin or "") else (io_dir / "dirty_outputs.bin")
         except Exception as exc:
             _emit({
                 "passed": False, "cases": case_results, "worstMaxRelError": worst_rel,
@@ -881,6 +992,59 @@ def main():
         worst_abs = max(worst_abs, ev["maxAbsError"])
         worst_rmse = max(worst_rmse, ev["rmse"])
         worst_abs_eb = max(worst_abs_eb, ev["absErrorBalance"])
+        if determinism_enabled:
+            gm_cases_checked += 1
+            dirty_payload = (
+                dirty_bin_path.read_bytes()
+                if (dirty_bin_path is not None and dirty_bin_path.is_file())
+                else None
+            )
+            if dirty_payload is not None or expect_dirty:
+                if dirty_payload is None:
+                    dirty_failed_case_ids.append(case_id)
+                    poison_residue_detected = True
+                else:
+                    dirty_actual = []
+                    consumed = 0
+                    try:
+                        for spec in case_spec["outputs"]:
+                            dtype = _dtype_from_name(spec["dtype"])
+                            byte_count = _element_size(dtype)
+                            for dim in spec["shape"]:
+                                byte_count *= int(dim)
+                            chunk = dirty_payload[consumed : consumed + byte_count]
+                            if len(chunk) != byte_count:
+                                raise ValueError(
+                                    f"dirty output payload truncated for '{spec['name']}'"
+                                )
+                            dirty_actual.append(
+                                _raw_bytes_to_tensor(bytes(chunk), dtype, spec["shape"]).clone()
+                            )
+                            consumed += byte_count
+                        if consumed != len(dirty_payload):
+                            raise ValueError("dirty output payload has trailing bytes")
+                        ev_dirty = _evaluate_case_outputs(
+                            case_spec, golden_list, baseline_list, dirty_actual
+                        )
+                    except Exception as dirty_exc:
+                        dirty_failed_case_ids.append(case_id)
+                        poison_residue_detected = True
+                    else:
+                        if ev_dirty["passed"]:
+                            gm_cases_passed += 1
+                        else:
+                            dirty_failed_case_ids.append(case_id)
+                        if ev_dirty["hasNanOrInf"] or (ev["passed"] and not ev_dirty["passed"]):
+                            poison_residue_detected = True
+            else:
+                gm_cases_passed += 1
+            case_run_hashes[case_id] = run_hashes
+            if (
+                not bitwise_identical
+                or len(set(run_hashes)) > 1
+                or len(run_hashes) != len(reset_patterns)
+            ):
+                mismatched_case_ids.append(case_id)
 
     print("MULTIOPS_EXECUTED_CASES=" + ",".join(executed_ids))
     _emit({
@@ -892,6 +1056,28 @@ def main():
         "soSha256": "", "manifestSha256": frozen_manifest_sha256, "toolFailure": False,
         "invocationAdapter": INVOCATION_ADAPTER, "backendId": BACKEND_ID,
         "runtimeFingerprint": args.runtime_fingerprint or "",
+        **({
+            "gmDirtyInit": {
+                "passed": (
+                    gm_cases_checked == gm_cases_passed
+                    and len(dirty_failed_case_ids) == 0
+                    and not poison_residue_detected
+                ),
+                "patternsTested": reset_patterns,
+                "casesChecked": gm_cases_checked,
+                "casesPassed": gm_cases_passed,
+                "failedCaseIds": dirty_failed_case_ids,
+                "poisonResidueDetected": poison_residue_detected,
+            },
+            "determinism": {
+                "passed": len(mismatched_case_ids) == 0,
+                "runs": len(reset_patterns),
+                "resetPatterns": reset_patterns,
+                "casesChecked": len(case_results),
+                "mismatchedCaseIds": mismatched_case_ids,
+                "perCaseHashes": case_run_hashes,
+            },
+        } if determinism_enabled else {}),
     })
 
 

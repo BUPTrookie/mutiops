@@ -13,6 +13,10 @@ import {
   type BaselineRevision,
   type BinaryInspectionResult,
   type FidelityRung,
+  type FinalAcceptanceDeterminismResult,
+  type FinalAcceptanceGmDirtyInitResult,
+  type FinalAcceptanceSanitizerSuiteResult,
+  type FinalAcceptanceTriadResult,
   type FrozenSpecContract,
   type HardwareDiagnosticDetails,
   type PairedBenchmarkResult,
@@ -21,6 +25,8 @@ import {
   type SanitizerIssue,
   type SanitizerIssueKind,
   type SanitizerResult,
+  type SanitizerToolName,
+  type SanitizerToolRunResult,
   type SealedBuildResult,
   type SealedRef,
   type SimulatorProfileResult,
@@ -47,6 +53,7 @@ import type {
   CleanBuildGate,
   CleanBuildVerifyRequest,
   CleanBuildVerifyResult,
+  FinalAcceptanceRequest,
   InitProjectRequest,
   InitProjectResult,
   ProfileRequest,
@@ -1285,6 +1292,142 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
       rawLog,
       verificationEvidence,
       failureSource: ok ? undefined : 'candidate',
+    };
+  }
+
+  async runFinalAcceptanceTriad(req: FinalAcceptanceRequest): Promise<FinalAcceptanceTriadResult> {
+    throwIfAborted(req.signal);
+    const startedMs = this.now();
+    const pythonCallable = isPythonCallableContract(req.contract);
+    const files = pythonCallable
+      ? await collectDirFiles(req.workDir, 'op_kernel', ['.py'])
+      : await collectDirFiles(req.workDir, 'op_kernel', ['.cpp', '.cc', '.c']);
+    const combined = files.map((entry) => entry.content).join('\n');
+    const hasMarker = (name: string): boolean =>
+      new RegExp(`(?://|#)\\s*${name}\\b`).test(combined);
+    const determinismRuns = Math.max(2, Math.trunc(req.determinismRuns ?? 5));
+    const defaultPatterns = ['zero', 'dirty_nan', 'dirty_magic', 'dirty_nan', 'zero'];
+    const resetPatterns = Array.from(
+      { length: determinismRuns },
+      (_, idx) => defaultPatterns[idx % defaultPatterns.length] ?? 'zero',
+    );
+    const manifestCases = await loadMockFrozenCases(req);
+    const caseIds = manifestCases?.map((entry) => entry.caseId) ?? ['case_0'];
+    const primaryCaseId =
+      manifestCases?.find((entry) => entry.category === 'normal')?.caseId ??
+      manifestCases?.[0]?.caseId ??
+      'case_0';
+    const baseHash = (caseId: string): string =>
+      createHash('sha256')
+        .update(`mock-final-acceptance:${req.contract.operatorName}:${caseId}`)
+        .digest('hex');
+    const perCaseHashes: Record<string, string[]> = {};
+    for (const caseId of caseIds) {
+      perCaseHashes[caseId] = resetPatterns.map(() => baseHash(caseId));
+    }
+    const dirtyFail = hasMarker('MOCK_DIRTY_GM_FAIL');
+    const determinismFail = hasMarker('MOCK_DETERMINISM_FAIL');
+    if (determinismFail) {
+      perCaseHashes[primaryCaseId] = resetPatterns.map((_, idx) =>
+        createHash('sha256')
+          .update(`mock-final-acceptance-nondeterministic:${primaryCaseId}:${idx}`)
+          .digest('hex'),
+      );
+    }
+    const gmDirtyInit: FinalAcceptanceGmDirtyInitResult = dirtyFail
+      ? {
+          passed: false,
+          patternsTested: resetPatterns,
+          casesChecked: caseIds.length,
+          casesPassed: Math.max(0, caseIds.length - 1),
+          failedCaseIds: [primaryCaseId],
+          poisonResidueDetected: true,
+        }
+      : {
+          passed: true,
+          patternsTested: resetPatterns,
+          casesChecked: caseIds.length,
+          casesPassed: caseIds.length,
+          failedCaseIds: [],
+          poisonResidueDetected: false,
+        };
+    const waived = pythonCallable && req.contract.executionPlan?.sanitizer.mode === 'unavailable';
+    let sanitizerSuite: FinalAcceptanceSanitizerSuiteResult;
+    if (waived) {
+      sanitizerSuite = {
+        passed: true,
+        waived: true,
+        waivedReason: 'msSanitizer unavailable for python-callable backend',
+        toolsRun: [],
+        results: {},
+        totalIssueCount: 0,
+        failedTools: [],
+      };
+    } else {
+      const tools: SanitizerToolName[] = ['memcheck', 'initcheck', 'racecheck', 'synccheck'];
+      const failMap: Record<SanitizerToolName, { marker: string; kind: SanitizerIssueKind }> = {
+        memcheck: { marker: 'MOCK_SANITIZER_FAIL', kind: 'out_of_bounds' },
+        initcheck: { marker: 'MOCK_SANITIZER_INITCHECK_FAIL', kind: 'uninitialized_read' },
+        racecheck: { marker: 'MOCK_SANITIZER_RACECHECK_FAIL', kind: 'race_or_core_overwrite' },
+        synccheck: { marker: 'MOCK_SANITIZER_SYNCCHECK_FAIL', kind: 'sync_error' },
+      };
+      const results: Record<string, SanitizerToolRunResult> = {};
+      const failedTools: SanitizerToolName[] = [];
+      let totalIssueCount = 0;
+      for (const tool of tools) {
+        const spec = failMap[tool];
+        const failed = hasMarker(spec.marker);
+        const issues: SanitizerIssue[] = failed
+          ? [{ kind: spec.kind, message: `Simulated mssanitizer ${tool} failure` }]
+          : [];
+        const toolResult: SanitizerToolRunResult = {
+          tool,
+          passed: !failed,
+          zeroError: !failed,
+          issueCount: issues.length,
+          issues,
+          completed: true,
+          exitCode: 0,
+          completedSummary: failed
+            ? `Mock mssanitizer ${tool} finished with errors.`
+            : 'Sanitizer finished. No error detected.',
+          rawSummary: failed
+            ? `msSanitizer: ${issues.length} error(s) detected`
+            : 'msSanitizer: 0 error(s) detected',
+          executedCaseIds: [...caseIds],
+        };
+        results[tool] = toolResult;
+        totalIssueCount += issues.length;
+        if (failed) {
+          failedTools.push(tool);
+        }
+      }
+      sanitizerSuite = {
+        passed: failedTools.length === 0,
+        toolsRun: tools,
+        results,
+        totalIssueCount,
+        failedTools,
+      };
+    }
+    const mismatchedCaseIds = determinismFail ? [primaryCaseId] : [];
+    const determinism: FinalAcceptanceDeterminismResult = {
+      passed: mismatchedCaseIds.length === 0,
+      runs: resetPatterns.length,
+      resetPatterns,
+      casesChecked: caseIds.length,
+      mismatchedCaseIds,
+      perCaseHashes,
+    };
+    const passed = gmDirtyInit.passed && sanitizerSuite.passed && determinism.passed;
+    return {
+      ok: passed,
+      passed,
+      durationMs: Math.max(1, this.now() - startedMs),
+      gmDirtyInit,
+      sanitizerSuite,
+      determinism,
+      ...(passed ? {} : { failureSource: 'candidate' as const }),
     };
   }
 

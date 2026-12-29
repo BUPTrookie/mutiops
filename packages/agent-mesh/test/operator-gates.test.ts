@@ -583,6 +583,14 @@ describe('operator gates: standard-operator authoritative loop', () => {
       candidateId: 'cand-executor-v2',
       deliveredByAgentId: 'verifier',
     });
+    expect(delivered.finalAcceptance).toMatchObject({ ok: true, passed: true });
+    expect(report.finalAcceptance).toMatchObject({
+      ok: true,
+      passed: true,
+      gmDirtyInit: { passed: true },
+      sanitizerSuite: { passed: true },
+      determinism: { passed: true, runs: 5 },
+    });
     await expect(
       fs.stat(path.join(layout.deliveryDir, 'frozen', 'spec_contract.json')),
     ).resolves.toBeTruthy();
@@ -1665,4 +1673,58 @@ describe('operator gates: freeze validation, profile baseline and managed harnes
     expect(toolchain.simulateRequests[0]?.frozenDirPath).toBe(layout.frozenDir);
     expect(toolchain.simulateRequests[0]?.maxOuterRows).toBe(4);
   });
+});
+
+
+describe('op_deliver final acceptance triad gate', () => {
+  const markers = [
+    'MOCK_DIRTY_GM_FAIL',
+    'MOCK_SANITIZER_INITCHECK_FAIL',
+    'MOCK_SANITIZER_RACECHECK_FAIL',
+    'MOCK_SANITIZER_SYNCCHECK_FAIL',
+    'MOCK_DETERMINISM_FAIL',
+  ] as const;
+
+  for (const marker of markers) {
+    it(`rejects delivery and keeps the candidate undelivered when ${marker} is present`, async () => {
+      const fixture = await createFixture({
+        projectId: `ops-triad-${marker.toLowerCase().replaceAll('_', '-')}`,
+      });
+      const { mesh, layout, store, events, projectId } = fixture;
+      const frozen = await freezeSpec(mesh, projectId);
+      expect(frozen.ok).toBe(true);
+      const init = (await mesh.invokeTool('executor', 'op_init_workspace', {})) as Record<
+        string,
+        unknown
+      >;
+      expect(init.ok).toBe(true);
+      const kernelRel = String(init.kernelSourceRelPath ?? 'op_kernel/vector_add.cpp');
+      const worktreePath =
+        store.getMember('executor')?.worktreePath ?? layout.taskDir;
+      const kernelPath = path.join(worktreePath, kernelRel);
+      const existing = await fs.readFile(kernelPath, 'utf8');
+      await fs.writeFile(kernelPath, `// ${marker}\n${existing}`, 'utf8');
+      const build = (await mesh.invokeTool('executor', 'ascend_build', {})) as Record<
+        string,
+        unknown
+      >;
+      expect(build.ok).toBe(true);
+      const verify = (await mesh.invokeTool('executor', 'ascend_verify', {})) as Record<
+        string,
+        unknown
+      >;
+      expect(verify).toMatchObject({ ok: true, verifyOk: true });
+      const candidateId = String(verify.candidateId);
+
+      await expect(
+        mesh.invokeTool('verifier', 'op_deliver', { candidateId }),
+      ).rejects.toThrow(/final acceptance triad failed/);
+
+      expect(store.getCandidate(candidateId)?.statusTag).not.toBe('delivered');
+      expect(events.some((event) => event.kind === 'gate.delivered')).toBe(false);
+      await expect(
+        fs.access(path.join(layout.deliveryDir, 'verification_report.json')),
+      ).rejects.toThrow();
+    });
+  }
 });

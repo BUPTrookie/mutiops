@@ -39,6 +39,36 @@ def _element_bytes(dtype: torch.dtype) -> int:
     return torch.empty((), dtype=dtype).element_size()
 
 
+def _init_output_tensor(shape, dtype: torch.dtype, device, mode: str) -> torch.Tensor:
+    if mode == "default":
+        return torch.empty(tuple(shape), dtype=dtype, device=device).contiguous()
+    if mode == "zero":
+        return torch.zeros(tuple(shape), dtype=dtype, device=device).contiguous()
+    if mode == "dirty_nan":
+        if dtype.is_floating_point:
+            return torch.full(tuple(shape), float("nan"), dtype=dtype, device=device).contiguous()
+        if dtype == torch.bool:
+            return torch.ones(tuple(shape), dtype=torch.bool, device=device).contiguous()
+        numel = math.prod(int(d) for d in shape) if shape else 1
+        return (
+            torch.full((numel * _element_bytes(dtype),), 0xA5, dtype=torch.uint8, device=device)
+            .view(dtype)
+            .reshape(tuple(shape))
+            .contiguous()
+        )
+    if mode == "dirty_magic":
+        if dtype == torch.bool:
+            return torch.ones(tuple(shape), dtype=torch.bool, device=device).contiguous()
+        numel = math.prod(int(d) for d in shape) if shape else 1
+        return (
+            torch.full((numel * _element_bytes(dtype),), 0x5A, dtype=torch.uint8, device=device)
+            .view(dtype)
+            .reshape(tuple(shape))
+            .contiguous()
+        )
+    raise ValueError(f"Unsupported gm_init_mode '{mode}'")
+
+
 def _tensor_to_raw_bytes(tensor: torch.Tensor) -> bytes:
     """Serialize a contiguous CPU tensor as raw bytes without NumPy dtype support issues
     (BF16 has no NumPy dtype; a uint8 view works for every dtype)."""
@@ -78,6 +108,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -188,11 +219,11 @@ def _load_adapter(lib, abi_version: int):
         ]
         lib.launch_op.restype = ctypes.c_int
 
-        def run(tensors, output_specs, attrs):
+        def run(tensors, output_specs, attrs, gm_init_mode="default"):
             contig = [t.contiguous() for t in tensors]
             device = contig[0].device
             outs = [
-                torch.empty(tuple(shape), dtype=_dtype_from_name(dtype), device=device).contiguous()
+                _init_output_tensor(tuple(shape), _dtype_from_name(dtype), device, gm_init_mode)
                 for (shape, dtype) in output_specs
             ]
             in_arr = (MultiOpsTensorDesc * len(contig))(*[_to_desc(t) for t in contig])
@@ -225,11 +256,11 @@ def _load_adapter(lib, abi_version: int):
     ]
     lib.launch_op.restype = ctypes.c_int
 
-    def run_legacy(tensors, output_specs, attrs):
+    def run_legacy(tensors, output_specs, attrs, gm_init_mode="default"):
         x = tensors[0].contiguous()
         weight = tensors[1].contiguous() if len(tensors) > 1 else x
         shape, dtype = output_specs[0]
-        y = torch.empty(tuple(shape), dtype=_dtype_from_name(dtype), device=x.device).contiguous()
+        y = _init_output_tensor(tuple(shape), _dtype_from_name(dtype), x.device, gm_init_mode)
         cols = int(x.shape[-1])
         rows = int(x.numel() // cols) if cols > 0 else 1
         stream = (
@@ -267,6 +298,9 @@ def main():
     parser.add_argument("--input-bin", required=True)
     parser.add_argument("--output-meta", required=True)
     parser.add_argument("--output-bin", required=True)
+    parser.add_argument("--gm-init-mode", default="default")
+    parser.add_argument("--gm-init-patterns", default="")
+    parser.add_argument("--dirty-output-bin", default="")
     args = parser.parse_args()
 
     output_meta = Path(args.output_meta)
@@ -310,37 +344,80 @@ def main():
             (tuple(int(d) for d in spec["shape"]), spec["dtype"]) for spec in case["outputs"]
         ]
         adapter = _load_adapter(lib, abi_version)
-        outs = adapter(inputs, output_specs, case.get("attrs") or {})
-        if hasattr(torch, "npu") and torch.npu.is_available():
-            torch.npu.synchronize()
-
-        meta_outputs = []
-        payload = bytearray()
-        for spec, tensor in zip(case["outputs"], outs):
-            dtype = _dtype_from_name(spec["dtype"])
-            if tuple(int(d) for d in tensor.shape) != tuple(int(d) for d in spec["shape"]):
-                raise ValueError(f"output '{spec['name']}' shape mismatch from adapter")
-            cpu = tensor.detach().cpu().contiguous()
-            raw = _tensor_to_raw_bytes(cpu)
-            meta_outputs.append(
-                {
-                    "name": spec["name"],
-                    "shape": [int(d) for d in spec["shape"]],
-                    "dtype": str(spec["dtype"]).upper(),
-                    "numel": int(cpu.numel()),
-                    "bytes": len(raw),
-                    "offset": len(payload),
-                }
-            )
-            payload.extend(raw)
-        Path(args.output_bin).write_bytes(bytes(payload))
-        _emit(output_meta, {
+        patterns = (
+            [p.strip() for p in str(args.gm_init_patterns or "").split(",") if p.strip()]
+            if str(args.gm_init_patterns or "").strip()
+            else [str(args.gm_init_mode or "default")]
+        )
+        primary_payload = None
+        primary_meta_outputs = []
+        first_dirty_nan_payload = None
+        first_dirty_payload = None
+        run_hashes = []
+        bitwise_identical = True
+        first_mismatch_run = None
+        for run_idx, pat in enumerate(patterns):
+            run_inputs = [t.clone() for t in inputs]
+            outs = adapter(run_inputs, output_specs, case.get("attrs") or {}, pat)
+            if hasattr(torch, "npu") and torch.npu.is_available():
+                torch.npu.synchronize()
+            meta_outputs = []
+            payload = bytearray()
+            for spec, tensor in zip(case["outputs"], outs):
+                dtype = _dtype_from_name(spec["dtype"])
+                if tuple(int(d) for d in tensor.shape) != tuple(int(d) for d in spec["shape"]):
+                    raise ValueError(f"output '{spec['name']}' shape mismatch from adapter")
+                cpu = tensor.detach().cpu().contiguous()
+                raw = _tensor_to_raw_bytes(cpu)
+                meta_outputs.append(
+                    {
+                        "name": spec["name"],
+                        "shape": [int(d) for d in spec["shape"]],
+                        "dtype": str(spec["dtype"]).upper(),
+                        "numel": int(cpu.numel()),
+                        "bytes": len(raw),
+                        "offset": len(payload),
+                    }
+                )
+                payload.extend(raw)
+            run_payload = bytes(payload)
+            run_hashes.append(hashlib.sha256(run_payload).hexdigest())
+            if run_idx == 0:
+                primary_payload = run_payload
+                primary_meta_outputs = meta_outputs
+            if run_payload != primary_payload:
+                bitwise_identical = False
+                if first_mismatch_run is None:
+                    first_mismatch_run = run_idx
+            if pat == "dirty_nan" and first_dirty_nan_payload is None:
+                first_dirty_nan_payload = run_payload
+            if pat.startswith("dirty_") and first_dirty_payload is None:
+                first_dirty_payload = run_payload
+        dirty_payload = (
+            first_dirty_nan_payload if first_dirty_nan_payload is not None else first_dirty_payload
+        )
+        Path(args.output_bin).write_bytes(primary_payload or b"")
+        dirty_output_written = False
+        if args.dirty_output_bin and dirty_payload is not None:
+            Path(args.dirty_output_bin).write_bytes(dirty_payload)
+            dirty_output_written = True
+        output_payload = {
             "ok": True,
             "abiVersion": abi_version,
             "device": device,
             "soSha256": so_sha256,
-            "outputs": meta_outputs,
-        })
+            "outputs": primary_meta_outputs,
+        }
+        if len(patterns) >= 2 or str(args.gm_init_mode or "default") != "default":
+            output_payload["gmInitMode"] = ",".join(patterns)
+            output_payload["determinism"] = {
+                "patterns": patterns,
+                "runHashes": run_hashes,
+                "bitwiseIdentical": bitwise_identical,
+                "firstMismatchRun": first_mismatch_run,
+            }
+            output_payload["dirtyOutputWritten"] = dirty_output_written
+        _emit(output_meta, output_payload)
         return 0
     except Exception as exc:  # noqa: BLE001
         _emit(output_meta, {"ok": False, "abiVersion": abi_version, "stage": stage, "error": str(exc)})

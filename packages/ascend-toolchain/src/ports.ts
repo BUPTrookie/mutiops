@@ -4,6 +4,7 @@ import type {
   BaselineRevision,
   BinaryInspectionResult,
   FidelityRung,
+  FinalAcceptanceTriadResult,
   FrozenSpecContract,
   HardwareDiagnosticDetails,
   KernelInvocationAdapter,
@@ -108,6 +109,20 @@ export interface VerifyRequest {
   /** Language options from TaskConfig.kernelLanguageOptions. */
   languageOptions?: Readonly<Record<string, unknown>>;
   /** Runtime profile id selecting a configured Python environment. */
+  runtimeProfileId?: string;
+  signal?: AbortSignal;
+}
+
+export interface FinalAcceptanceRequest {
+  workDir: string;
+  operationId?: string;
+  expectedArtifactIdentity?: ArtifactIdentity;
+  contract: FrozenSpecContract;
+  frozenDirPath?: string;
+  determinismRuns?: number;
+  timeoutMs?: number;
+  deviceEnv?: Readonly<Record<string, string>>;
+  languageOptions?: Readonly<Record<string, unknown>>;
   runtimeProfileId?: string;
   signal?: AbortSignal;
 }
@@ -288,6 +303,7 @@ export interface AscendToolchainPort {
     opts?: { refInJob?: boolean; order?: Array<'ref' | 'candidate'> },
   ): Promise<ProfileResult & { paired: PairedBenchmarkResult }>;
   verifyAccuracyAndMemory(req: VerifyRequest): Promise<VerifyResult>;
+  runFinalAcceptanceTriad?(req: FinalAcceptanceRequest): Promise<FinalAcceptanceTriadResult>;
   benchmarkAndProfile(req: ProfileRequest): Promise<ProfileResult>;
   simulateProfile?(req: SimulateProfileRequest): Promise<SimulatorProfileResult>;
   runCleanBuildVerification(req: CleanBuildVerifyRequest): Promise<CleanBuildVerifyResult>;

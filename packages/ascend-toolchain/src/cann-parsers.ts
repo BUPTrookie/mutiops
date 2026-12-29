@@ -171,6 +171,16 @@ export function parseBishengDiagnostics(stderr: string, stdout = ''): BuildDiagn
 
 function classifySanitizerKind(text: string): SanitizerIssueKind {
   const lower = text.toLowerCase();
+  if (/uninitialized|initcheck|read\s+from\s+uninitialized/.test(lower)) {
+    return 'uninitialized_read';
+  }
+  if (
+    /sync\s*error|synccheck|unmatched\s+set_flag|wait_flag|pipe[_\s]+barrier|deadlock|barrier\s+error/.test(
+      lower,
+    )
+  ) {
+    return 'sync_error';
+  }
   if (/unaligned|misaligned|alignment\s+(?:error|fault|violation)/.test(lower)) {
     return 'misaligned_access';
   }
@@ -184,7 +194,7 @@ function classifySanitizerKind(text: string): SanitizerIssueKind {
     return 'illegal_write';
   }
   if (
-    /race\s+condition|data\s+race|core\s+overwrite|multi-?core\s+overwrite|race_or_core_overwrite/.test(
+    /\brace\b|\bhazard\b|\bdcci\b|\bwaw\b|\bwar\b|raw\s+hazard|core\s+overwrite|multi-?core\s+overwrite|race_or_core_overwrite/.test(
       lower,
     )
   ) {
@@ -203,10 +213,10 @@ const SANITIZER_KERNEL_RE = /(?:kernel(?:\s+name)?\s*[:=]\s*|in\s+kernel\s+)([A-
 const SANITIZER_LOCATION_RE =
   /(?:location\s*[:=]\s*|at\s+)([A-Za-z0-9_./\\:-]+:\d+(?::\d+)?)/i;
 const SANITIZER_SUMMARY_COUNT_RE =
-  /(?:ERROR\s+SUMMARY|msSanitizer(?:\s+SUMMARY)?)\s*:\s*(\d+)\s+error/i;
-const SANITIZER_NO_ERROR_RE = /Sanitizer finished[^\n]*No error detected/i;
+  /(?:ERROR\s+SUMMARY|msSanitizer(?:\s+SUMMARY)?|Summary)\s*:\s*(\d+)\s+error/i;
+const SANITIZER_NO_ERROR_RE = /(?:Sanitizer finished[^\n]*)?No error detected/i;
 const SANITIZER_COMPLETION_RE =
-  /(?:Sanitizer finished[^\n]*(?:No error detected|\d+\s+error[^\n]*)|ERROR\s+SUMMARY\s*:\s*\d+\s+errors?[^\n]*|msSanitizer(?:\s+SUMMARY)?\s*:\s*\d+\s+errors?[^\n]*)/i;
+  /(?:Sanitizer finished[^\n]*(?:No error detected|\d+\s+error[^\n]*)|ERROR\s+SUMMARY\s*:\s*\d+\s+errors?[^\n]*|msSanitizer(?:\s+SUMMARY)?\s*:\s*\d+\s+errors?[^\n]*|Summary\s*:\s*\d+\s+error[^\n]*|No error detected)/i;
 const EXECUTED_CASES_ENV_RE = /MULTIOPS_EXECUTED_CASES=([A-Za-z0-9_.:,+-]+)/;
 const EXECUTED_CASES_BENCH_RE = /multiops_bench ok \([^)]*cases:\s*([^)]*)\)/i;
 
@@ -294,7 +304,7 @@ export function parseMsSanitizerReport(output: string): SanitizerResult {
 
     // Inline error lines like "Invalid write of size 4 at 0x... in kernel ..."
     if (
-      /^(?:illegal|invalid)\s+(?:read|write)|out[-_\s]?of[-_\s]?bounds|(?:mis|un)aligned\s+access|race\s+condition|core\s+overwrite/i.test(
+      /^(?:illegal|invalid)\s+(?:read|write)|out[-_\s]?of[-_\s]?bounds|(?:mis|un)aligned\s+access|race\s+condition|core\s+overwrite|uninitialized\s+(?:read|access)|read\s+from\s+uninitialized|sync\s+error|unmatched\s+(?:set_flag|wait_flag)|deadlock|missing\s+dcci|data\s+race|hazard/i.test(
         line,
       )
     ) {

@@ -202,6 +202,8 @@ export const SanitizerIssueKindSchema = z.enum([
   'out_of_bounds',
   'misaligned_access',
   'race_or_core_overwrite',
+  'uninitialized_read',
+  'sync_error',
   'memory_leak',
   'other',
 ]);
@@ -233,6 +235,79 @@ export const SanitizerResultSchema = z.object({
 });
 
 export type SanitizerResult = z.infer<typeof SanitizerResultSchema>;
+
+export const SanitizerToolNameSchema = z.enum(['memcheck', 'initcheck', 'racecheck', 'synccheck']);
+
+export type SanitizerToolName = z.infer<typeof SanitizerToolNameSchema>;
+
+export const SanitizerToolRunResultSchema = z.object({
+  tool: SanitizerToolNameSchema,
+  passed: z.boolean(),
+  zeroError: z.boolean(),
+  issueCount: z.number().int().nonnegative(),
+  issues: z.array(SanitizerIssueSchema),
+  completed: z.boolean(),
+  exitCode: z.number().int(),
+  completedSummary: z.string().optional(),
+  rawSummary: z.string().optional(),
+  executedCaseIds: z.array(z.string()).optional(),
+});
+
+export type SanitizerToolRunResult = z.infer<typeof SanitizerToolRunResultSchema>;
+
+export const FinalAcceptanceGmDirtyInitResultSchema = z.object({
+  passed: z.boolean(),
+  patternsTested: z.array(z.string()),
+  casesChecked: z.number().int().nonnegative(),
+  casesPassed: z.number().int().nonnegative(),
+  failedCaseIds: z.array(z.string()),
+  poisonResidueDetected: z.boolean(),
+  error: z.string().optional(),
+});
+
+export type FinalAcceptanceGmDirtyInitResult = z.infer<typeof FinalAcceptanceGmDirtyInitResultSchema>;
+
+export const FinalAcceptanceSanitizerSuiteResultSchema = z.object({
+  passed: z.boolean(),
+  waived: z.boolean().optional(),
+  waivedReason: z.string().optional(),
+  toolsRun: z.array(SanitizerToolNameSchema),
+  results: z.record(z.string(), SanitizerToolRunResultSchema),
+  totalIssueCount: z.number().int().nonnegative(),
+  failedTools: z.array(SanitizerToolNameSchema),
+  error: z.string().optional(),
+});
+
+export type FinalAcceptanceSanitizerSuiteResult = z.infer<
+  typeof FinalAcceptanceSanitizerSuiteResultSchema
+>;
+
+export const FinalAcceptanceDeterminismResultSchema = z.object({
+  passed: z.boolean(),
+  runs: z.number().int().min(1),
+  resetPatterns: z.array(z.string()),
+  casesChecked: z.number().int().nonnegative(),
+  mismatchedCaseIds: z.array(z.string()),
+  perCaseHashes: z.record(z.array(z.string())).optional(),
+  error: z.string().optional(),
+});
+
+export type FinalAcceptanceDeterminismResult = z.infer<
+  typeof FinalAcceptanceDeterminismResultSchema
+>;
+
+export const FinalAcceptanceTriadResultSchema = z.object({
+  ok: z.boolean(),
+  passed: z.boolean(),
+  durationMs: z.number().nonnegative(),
+  gmDirtyInit: FinalAcceptanceGmDirtyInitResultSchema,
+  sanitizerSuite: FinalAcceptanceSanitizerSuiteResultSchema,
+  determinism: FinalAcceptanceDeterminismResultSchema,
+  failureSource: z.enum(['candidate', 'tool']).optional(),
+  error: z.string().optional(),
+});
+
+export type FinalAcceptanceTriadResult = z.infer<typeof FinalAcceptanceTriadResultSchema>;
 
 /**
  * Explicit outcome of an independently executed verification driver.
