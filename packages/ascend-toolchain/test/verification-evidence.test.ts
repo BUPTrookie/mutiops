@@ -76,6 +76,28 @@ function extractArtifactPath(command: string): string {
   const match = /([A-Za-z]:[\\/][^'"\s]*?libmultiops_op\.so|\/[^'"\s]*?libmultiops_op\.so)/.exec(raw);
   return match?.[1] ?? '';
 }
+function decodeQuoteEscapes(command: string): string {
+  let current = command;
+  for (let depth = 0; depth < 10; depth += 1) {
+    const next = current.replace(/'\\''/g, "'");
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+function parseRemoteRunnerRequest(command: string): Record<string, unknown> | undefined {
+  const decoded = decodeQuoteEscapes(command);
+  const match = /__MULTIOPS_RUNNER_JSON__'\n([\s\S]*?)\n__MULTIOPS_RUNNER_JSON__/.exec(decoded);
+  if (!match) return undefined;
+  try {
+    return JSON.parse(match[1]!) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+function remoteRunnerOutput(payload: unknown): string {
+  return `${MULTIOPS_JSON_BEGIN_MARKER}\n${JSON.stringify(payload)}\n${MULTIOPS_JSON_END_MARKER}`;
+}
 function makeAccuracy(executed: readonly string[], passed = true): AccuracyResult {
   return {
     passed,
@@ -196,6 +218,109 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
       return {
         exitCode: 0,
         stdout: `__MULTIOPS_ABI__${JSON.stringify({ v: options.abiVersion ?? 2 })}`,
+        stderr: '',
+        durationMs: 1,
+      };
+    }
+    if (cmd.includes('remote_runner.py')) {
+      const request = parseRemoteRunnerRequest(cmd);
+      if (request === undefined) {
+        return { exitCode: 1, stdout: '', stderr: 'invalid remote runner request', durationMs: 1 };
+      }
+      const soPath = String(request.soPath ?? '');
+      const benchJson = {
+        warmupRuns: request.warmup ?? 2,
+        repeatRuns: request.repeat ?? 5,
+        samplesUs: [10, 11],
+        medianLatencyUs: 10.5,
+        perCaseLatenciesUs: { c0: 10.5, c1: 10.5 },
+        timing: {
+          protocolVersion: '2',
+          method: options.benchTimingMethod ?? 'npu_event',
+          primaryCaseId: options.benchTimingPrimaryCaseId ?? 'c0',
+          samplesUs: [10, 11],
+          warmupRuns: request.warmup ?? 2,
+          repeatRuns: request.repeat ?? 5,
+        },
+        executedCaseIds: ['c0', 'c1'],
+        abiVersion: effectiveAbi(options),
+        device: 'npu:0',
+        soSha256: ELF_SHA,
+        manifestSha256: MANIFEST_SHA,
+      };
+      if (request.op === 'fast_profile') {
+        const primary = String(request.primaryCaseId ?? 'c0');
+        const fastJson = {
+          ...benchJson,
+          timing: { ...benchJson.timing, primaryCaseId: primary },
+          executedCaseIds: [primary],
+        };
+        return {
+          exitCode: 0,
+          stdout: remoteRunnerOutput({
+            ok: true,
+            op: 'fast_profile',
+            soSha256: ELF_SHA,
+            benchExitCode: 0,
+            benchStdout: `${MULTIOPS_JSON_BEGIN_MARKER}\n${JSON.stringify(fastJson)}\n${MULTIOPS_JSON_END_MARKER}`,
+            benchStderr: '',
+            benchJson: fastJson,
+          }),
+          stderr: '',
+          durationMs: 2,
+        };
+      }
+      if (request.op === 'full_profile') {
+        const expectedIds = Array.isArray(request.expectedCaseIds)
+          ? request.expectedCaseIds.map((entry) => String(entry))
+          : ['c0', 'c1'];
+        const msprofCases = expectedIds.map((caseId) => {
+          if (options.msprofFailCase === caseId) {
+            return {
+              caseId,
+              exitCode: 0,
+              stdout: `multiops_bench ok (1 cases: ${caseId}) abi=${effectiveAbi(options)} artifact=${soPath}`,
+              stderr: '',
+              summaryCsv: '',
+            };
+          }
+          const csv =
+            options.profCsv ??
+            [
+              'Op Name,Task Type,Task Duration(us),aicore_time(us),aiv_time(us),aiv_vec_ratio,aiv_mte2_ratio,pipe_bubble_ratio',
+              `vector_add_kernel,AI_VECTOR_CORE,${options.msprofLatencyByCase?.[caseId] ?? 10.5},0,9.0,0.4,0.3,0.05`,
+            ].join('\n');
+          const completed = options.msprofExecuted ?? [caseId];
+          return {
+            caseId,
+            exitCode: options.msprofExit ?? 0,
+            stdout: `multiops_bench ok (${completed.length} cases: ${completed.join(',')}) abi=${effectiveAbi(options)} artifact=${soPath}`,
+            stderr: '',
+            summaryCsv: csv,
+          };
+        });
+        return {
+          exitCode: 0,
+          stdout: remoteRunnerOutput({
+            ok: true,
+            op: 'full_profile',
+            preSoSha256: ELF_SHA,
+            postSoSha256: ELF_SHA,
+            bench: {
+              exitCode: 0,
+              stdout: `${MULTIOPS_JSON_BEGIN_MARKER}\n${JSON.stringify(benchJson)}\n${MULTIOPS_JSON_END_MARKER}`,
+              stderr: '',
+              json: benchJson,
+            },
+            msprofCases,
+          }),
+          stderr: '',
+          durationMs: 2,
+        };
+      }
+      return {
+        exitCode: 0,
+        stdout: remoteRunnerOutput({ ok: false, op: request.op, reason: 'unsupported test op' }),
         stderr: '',
         durationMs: 1,
       };
@@ -550,15 +675,14 @@ describe('independent verification evidence gates (G1)', () => {
       validMeasurements: true,
       measuredCaseIds: ['c0', 'c1'],
     });
-    // Warmup/repeat are runtime CLI arguments, so changing them needs no rebuild.
-    expect(
-      fx.sshCommands.some(
-        (c) =>
-          c.includes('benchmark_stream_sync.py') &&
-          c.includes('--warmup 2') &&
-          c.includes('--repeat 5'),
-      ),
-    ).toBe(true);
+    // Warmup/repeat travel inside the single remote_runner full_profile request.
+    const fullRequest = fx.sshCommands
+      .filter((c) => c.includes('remote_runner.py'))
+      .map((c) => parseRemoteRunnerRequest(c))
+      .find((req) => req?.op === 'full_profile');
+    expect(fullRequest?.warmup).toBe(2);
+    expect(fullRequest?.repeat).toBe(5);
+    expect(String(fullRequest?.benchScriptRel)).toContain('benchmark_stream_sync.py');
   });
 
   it('converts a verifier process start failure into a structured tooling failure', async () => {
@@ -720,8 +844,11 @@ describe('runner-owned execution & provenance (recheck #1/#2/#5/#6)', () => {
     });
     expect(fx.sshCommands.some((c) => c.includes('cmake -S . -B build'))).toBe(false);
     expect(fx.sshCommands.some((c) => c.includes('./build/multiops_bench'))).toBe(false);
-    const msprof = fx.sshCommands.find((c) => c.includes('msprof'));
-    expect(msprof).toContain('.multiops-runner/driver/build/multiops_bench');
+    const fullProfileCmd = fx.sshCommands.find((c) => c.includes('remote_runner.py'));
+    expect(fullProfileCmd).toBeDefined();
+    const fullRequest = parseRemoteRunnerRequest(fullProfileCmd!);
+    expect(fullRequest?.op).toBe('full_profile');
+    expect(fullRequest?.benchRel).toBe('.multiops-runner/driver/build/multiops_bench');
   });
 
   it('rejects profiling when msprof exits non-zero even with a valid CSV', async () => {
@@ -1278,7 +1405,7 @@ describe('SSH handshake budgets', () => {
       frozenDirPath: fx.frozenDir,
     });
     expect(profile.ok).toBe(true);
-    expect(fx.sshCommands).toHaveLength(6); // 3 + one msprof per two frozen cases + one best-effort hardware detail call
+    expect(fx.sshCommands).toHaveLength(3); // cache probe + frozen sync + single remote_runner full_profile SSH
     fx.sshCommands.length = 0;
 
     const cold = await setupFixture();
@@ -1299,7 +1426,7 @@ describe('SSH handshake budgets', () => {
       frozenDirPath: coldProfileFx.frozenDir,
     });
     expect(coldProfile.ok).toBe(true);
-    expect(coldProfileFx.sshCommands).toHaveLength(11); // cold profile: 8 + one msprof per two cases + one best-effort hardware detail call
+    expect(coldProfileFx.sshCommands).toHaveLength(8); // cold driver build + single remote_runner full_profile SSH
   });
 });
 

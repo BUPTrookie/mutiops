@@ -27,6 +27,7 @@ import {
   type SealedBuildResult,
   type SealedRef,
   type SimulatorProfileResult,
+  type VendorBaselineComparison,
   type VerificationEvidence,
 } from '@multiops/contracts';
 import {
@@ -79,6 +80,7 @@ import {
   writeRunnerDriverArtifacts,
   type RunnerDriverLayout,
 } from './runner-driver.js';
+import { buildRemoteRunnerScript } from './remote-runner-script.js';
 import {
   DEFAULT_ASCEND_910B_BPEAK_BYTES_PER_SEC,
   DEFAULT_ASCEND_910B_PPEAK_OPS_PER_SEC,
@@ -191,30 +193,6 @@ def ${params.entrySymbol}(inputs, outputs, attrs, *, stream=None):
 
 const OPERATION_DEADLINE = new AsyncLocalStorage<number>();
 
-const PROF_BEGIN_MARKER = '__MULTIOPS_PROF_BEGIN__';
-const PROF_END_MARKER = '__MULTIOPS_PROF_END__';
-const HW_OP_BASIC_BEGIN_MARKER = '__MULTIOPS_HW_OP_BASIC_BEGIN__';
-const HW_OP_BASIC_END_MARKER = '__MULTIOPS_HW_OP_BASIC_END__';
-const HW_PIPE_BEGIN_MARKER = '__MULTIOPS_HW_PIPE_BEGIN__';
-const HW_PIPE_END_MARKER = '__MULTIOPS_HW_PIPE_END__';
-const HW_RESOURCE_BEGIN_MARKER = '__MULTIOPS_HW_RESOURCE_BEGIN__';
-const HW_RESOURCE_END_MARKER = '__MULTIOPS_HW_RESOURCE_END__';
-const HW_MEMORY_UB_BEGIN_MARKER = '__MULTIOPS_HW_MEMORY_UB_BEGIN__';
-const HW_MEMORY_UB_END_MARKER = '__MULTIOPS_HW_MEMORY_UB_END__';
-const HW_L2_BEGIN_MARKER = '__MULTIOPS_HW_L2_BEGIN__';
-const HW_L2_END_MARKER = '__MULTIOPS_HW_L2_END__';
-const HW_MEMORY_BEGIN_MARKER = '__MULTIOPS_HW_MEMORY_BEGIN__';
-const HW_MEMORY_END_MARKER = '__MULTIOPS_HW_MEMORY_END__';
-const HW_MEMORY_L0_BEGIN_MARKER = '__MULTIOPS_HW_MEMORY_L0_BEGIN__';
-const HW_MEMORY_L0_END_MARKER = '__MULTIOPS_HW_MEMORY_L0_END__';
-const HW_ARITHMETIC_BEGIN_MARKER = '__MULTIOPS_HW_ARITHMETIC_BEGIN__';
-const HW_ARITHMETIC_END_MARKER = '__MULTIOPS_HW_ARITHMETIC_END__';
-const SIM_INSTR_BEGIN_MARKER = '__MULTIOPS_SIM_INSTR_BEGIN__';
-const SIM_INSTR_END_MARKER = '__MULTIOPS_SIM_INSTR_END__';
-const SIM_CODE_BEGIN_MARKER = '__MULTIOPS_SIM_CODE_BEGIN__';
-const SIM_CODE_END_MARKER = '__MULTIOPS_SIM_CODE_END__';
-const SIM_TRACE_BEGIN_MARKER = '__MULTIOPS_SIM_TRACE_BEGIN__';
-const SIM_TRACE_END_MARKER = '__MULTIOPS_SIM_TRACE_END__';
 const SIM_TRACE_MAX_BYTES = 8 * 1024 * 1024;
 const SIM_UNSUPPORTED_REASON =
   'ascend_sim_profile 仅支持编译型 abi-so 内核（如 ascendc）；python-callable 内核请使用真机 ascend_profile。';
@@ -308,6 +286,90 @@ const BenchmarkOutputSchema = z.object({
   runtimeFingerprint: z.string().optional(),
   runtimeFingerprintValue: z.string().optional(),
 });
+
+interface RemoteRunnerFastProfileResponse {
+  ok?: boolean;
+  op?: string;
+  shaMismatch?: boolean;
+  soSha256?: string;
+  benchExitCode?: number;
+  benchStdout?: string;
+  benchStderr?: string;
+  benchJson?: unknown;
+  error?: string;
+}
+
+interface RemoteRunnerMsprofCaseResponse {
+  caseId?: string;
+  exitCode?: number;
+  stdout?: string;
+  stderr?: string;
+  summaryCsv?: string;
+}
+
+interface RemoteRunnerHardwareDetailResponse {
+  exitCode?: number;
+  stdout?: string;
+  stderr?: string;
+  opBasicInfoCsv?: string;
+  pipeUtilizationCsv?: string;
+  resourceConflictCsv?: string;
+  memoryUbCsv?: string;
+  l2CacheCsv?: string;
+  memoryCsv?: string;
+  memoryL0Csv?: string;
+  arithmeticCsv?: string;
+}
+
+interface RemoteRunnerVendorBaselineResponse {
+  available?: boolean;
+  label?: string;
+  caseId?: string;
+  vendorLatencyUs?: number;
+  samplesUs?: number[];
+  device?: string;
+  measurementMethod?: string;
+  reason?: string;
+}
+
+interface RemoteRunnerFullProfileResponse {
+  ok?: boolean;
+  op?: string;
+  shaMismatch?: boolean;
+  preSoSha256?: string;
+  postSoSha256?: string;
+  bench?: {
+    exitCode?: number;
+    stdout?: string;
+    stderr?: string;
+    json?: unknown;
+  };
+  msprofCases?: RemoteRunnerMsprofCaseResponse[];
+  hardwareDetail?: RemoteRunnerHardwareDetailResponse;
+  vendorBaseline?: RemoteRunnerVendorBaselineResponse;
+  error?: string;
+}
+
+interface RemoteRunnerSanitizerSuiteResponse {
+  ok?: boolean;
+  op?: string;
+  postSoSha256?: string;
+  tools?: Record<string, { exitCode?: number; output?: string } | undefined>;
+  error?: string;
+}
+
+interface RemoteRunnerSimProfileResponse {
+  ok?: boolean;
+  op?: string;
+  exitCode?: number;
+  stdout?: string;
+  stderr?: string;
+  instrExeCsv?: string;
+  codeExeCsv?: string;
+  traceJson?: string;
+  traceTruncated?: boolean;
+  error?: string;
+}
 
 function createAbortError(reason?: unknown): Error {
   if (reason instanceof Error && reason.name === 'AbortError') {
@@ -531,6 +593,25 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+function extractOuterMarkedJsonPayload(stdout: string): unknown {
+  const beginMarker = '__MULTIOPS_JSON_BEGIN__';
+  const endMarker = '__MULTIOPS_JSON_END__';
+  const beginIdx = stdout.indexOf(beginMarker);
+  if (beginIdx === -1) {
+    throw new Error(`Missing ${beginMarker} marker in runner stdout`);
+  }
+  const afterBegin = beginIdx + beginMarker.length;
+  const endIdx = stdout.lastIndexOf(endMarker);
+  if (endIdx === -1 || endIdx < afterBegin) {
+    throw new Error(`Missing ${endMarker} marker in runner stdout`);
+  }
+  const jsonText = stdout.slice(afterBegin, endIdx).trim();
+  if (jsonText.length === 0) {
+    throw new Error('Empty JSON payload between MultiOps markers');
+  }
+  return JSON.parse(jsonText) as unknown;
+}
+
 async function fileExists(targetPath: string): Promise<boolean> {
   try {
     await fs.access(targetPath);
@@ -573,19 +654,6 @@ async function copyWorkspaceCleanly(srcDir: string, destDir: string): Promise<vo
   };
 
   await copyRecursive(srcDir, destDir);
-}
-
-function extractMarkedBlock(stdout: string, beginMarker: string, endMarker: string): string {
-  const beginIdx = stdout.lastIndexOf(beginMarker);
-  if (beginIdx === -1) {
-    return '';
-  }
-  const afterBegin = beginIdx + beginMarker.length;
-  const endIdx = stdout.indexOf(endMarker, afterBegin);
-  if (endIdx === -1) {
-    return '';
-  }
-  return stdout.slice(afterBegin, endIdx).trim();
 }
 
 function buildA5CMakeLists(snakeName: string, socVersion: string): string {
@@ -1272,6 +1340,59 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
   /** CANN env + remote cwd are mandatory preconditions for every merged script. */
   private remotePrelude(remoteDir: string, deviceId?: string): string {
     return `${this.buildCannEnvPrefix(deviceId)} && cd ${shellQuote(remoteDir)} || exit $?`;
+  }
+
+  private async invokeRemoteRunner<T>(params: {
+    runnerPath: string;
+    request: Record<string, unknown>;
+    prelude: string;
+    cwd: string;
+    deviceMode: 'device' | 'cpu';
+    deviceId?: string;
+    remoteDir?: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    isolate?: boolean;
+    runnerSource?: string;
+  }): Promise<{ raw: SshExecResult; parsed: T | undefined; parseError?: string }> {
+    const qRunner = shellQuote(params.runnerPath);
+    const commands: string[] = [params.prelude];
+    if (params.runnerSource !== undefined) {
+      const qParent = shellQuote(path.posix.dirname(params.runnerPath));
+      commands.push(
+        `mkdir -p ${qParent}`,
+        `cat > ${qRunner} <<'__MULTIOPS_REMOTE_RUNNER_SRC__'\n${params.runnerSource}\n__MULTIOPS_REMOTE_RUNNER_SRC__`,
+      );
+    }
+    commands.push(
+      `${shellQuote(this.pythonBin)} ${qRunner} --stdin <<'__MULTIOPS_RUNNER_JSON__'\n${JSON.stringify(params.request)}\n__MULTIOPS_RUNNER_JSON__`,
+    );
+    const script = commands.join('\n');
+    const raw =
+      params.deviceMode === 'device'
+        ? await this.runDeviceJob(params.deviceId, script, {
+            cwd: params.cwd,
+            timeoutMs: params.timeoutMs,
+            signal: params.signal,
+            isolate: params.isolate ?? true,
+            remoteDir: params.remoteDir,
+          })
+        : await this.runRemoteBashSafe(script, {
+            cwd: params.cwd,
+            timeoutMs: params.timeoutMs,
+            signal: params.signal,
+            isolate: params.isolate ?? true,
+          });
+    try {
+      const parsed = extractOuterMarkedJsonPayload(raw.stdout) as T;
+      return { raw, parsed };
+    } catch (err) {
+      return {
+        raw,
+        parsed: undefined,
+        parseError: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   private resolveLanguageRuntime(
@@ -2038,7 +2159,7 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       `so_sha=$(sha256sum ${shellQuote(soPath)} 2>/dev/null | awk '{print $1}')`,
       `san_sha=$(sha256sum ${shellQuote(sanPath)} 2>/dev/null | awk '{print $1}')`,
       `printf '__MULTIOPS_CACHE_SHA__so=%s san=%s\n' "$so_sha" "$san_sha"`,
-      `if find ${shellQuote(remoteRoot)} -maxdepth 3 -name 'verify_double_golden.*' -print -quit | grep -q . && find ${shellQuote(remoteRoot)} -maxdepth 3 -name 'verify_worker.*' -print -quit | grep -q . && find ${shellQuote(remoteRoot)} -maxdepth 4 -name '*stream*sync*.py' -print -quit | grep -q . && test -x ${shellQuote(`${remoteRoot}/${layout.benchRel}`)} && test -x ${shellQuote(`${remoteRoot}/${layout.sanBenchRel}`)}; then printf '__MULTIOPS_CACHE_FILES__ready\n'; else printf '__MULTIOPS_CACHE_FILES__missing\n'; fi`,
+      `if find ${shellQuote(remoteRoot)} -maxdepth 3 -name 'verify_double_golden.*' -print -quit | grep -q . && find ${shellQuote(remoteRoot)} -maxdepth 3 -name 'verify_worker.*' -print -quit | grep -q . && find ${shellQuote(remoteRoot)} -maxdepth 4 -name '*stream*sync*.py' -print -quit | grep -q . && find ${shellQuote(remoteRoot)} -maxdepth 3 -name 'remote_runner.*' -print -quit | grep -q . && test -x ${shellQuote(`${remoteRoot}/${layout.benchRel}`)} && test -x ${shellQuote(`${remoteRoot}/${layout.sanBenchRel}`)}; then printf '__MULTIOPS_CACHE_FILES__ready\n'; else printf '__MULTIOPS_CACHE_FILES__missing\n'; fi`,
     ].join('; ');
     const res = await this.runRemoteBashSafe(script, {
       cwd: params.workDir,
@@ -4049,46 +4170,38 @@ ${sanCombined}`;
         error: suiteErrors.join('; '),
       };
     } else {
-      const casesCsv = expectedCaseIds.join(',');
-      const casesArg = /^[A-Za-z0-9_.,:-]+$/.test(casesCsv) ? casesCsv : shellQuote(casesCsv);
-      const benchArgs = `${layout.sanBenchRel} --warmup 0 --repeat 1 --case-ids ${casesArg} --artifact-path ${shellQuote(remoteSanSo)}`;
-      const sanitizerCommands: Array<{ tool: SanitizerToolName; cmd: string }> = [
-        {
-          tool: 'memcheck',
-          cmd: `mssanitizer -t memcheck --padding 64 -- ${benchArgs}`,
-        },
-        { tool: 'initcheck', cmd: `mssanitizer -t initcheck -- ${benchArgs}` },
-        {
-          tool: 'racecheck',
-          cmd: `mssanitizer -t racecheck --check-dcci yes -- ${benchArgs}`,
-        },
-        { tool: 'synccheck', cmd: `mssanitizer -t synccheck -- ${benchArgs}` },
+      const sanitizerTools: SanitizerToolName[] = [
+        'memcheck',
+        'initcheck',
+        'racecheck',
+        'synccheck',
       ];
-      const sanLines: string[] = [this.remotePrelude(remoteRoot, deviceId)];
-      for (const entry of sanitizerCommands) {
-        sanLines.push(
-          `printf '\\n__MULTIOPS_SAN_TOOL_BEGIN__${entry.tool}\\n'`,
-          `${entry.cmd} 2>&1`,
-          `__multiops_san_rc=$?`,
-          `printf '\\n__MULTIOPS_SAN_TOOL_RC__${entry.tool}=%s\\n' "$__multiops_san_rc"`,
-          `printf '__MULTIOPS_SAN_TOOL_END__${entry.tool}\\n'`,
-        );
-      }
-      sanLines.push(
-        `post_sha=$(sha256sum ${shellQuote(remoteSanSo)} 2>/dev/null | awk '{print $1}')`,
-        `printf '__MULTIOPS_SAN_POST_SHA__%s\\n' "$post_sha"`,
-        `exit 0`,
-      );
-      const sanScript = sanLines.join('\n');
-      let sanRes: SshExecResult | undefined;
+      const sanRequest: Record<string, unknown> = {
+        op: 'sanitizer_suite',
+        sanBenchRel: layout.sanBenchRel,
+        remoteSanSo,
+        expectedCaseIds,
+        tools: sanitizerTools,
+      };
+      let sanResponse: RemoteRunnerSanitizerSuiteResponse | undefined;
+      let sanParseError: string | undefined;
+      let sanRaw: SshExecResult | undefined;
       try {
-        sanRes = await this.runDeviceJob(deviceId, sanScript, {
+        const sanInvocation = await this.invokeRemoteRunner<RemoteRunnerSanitizerSuiteResponse>({
+          runnerPath: `${remoteRoot}/${layout.remoteRunnerRel}`,
+          request: sanRequest,
+          prelude: this.remotePrelude(remoteRoot, deviceId),
           cwd: req.workDir,
+          deviceMode: 'device',
+          deviceId,
+          remoteDir,
           timeoutMs: req.timeoutMs,
           signal: req.signal,
           isolate: true,
-          remoteDir,
         });
+        sanRaw = sanInvocation.raw;
+        sanResponse = sanInvocation.parsed;
+        sanParseError = sanInvocation.parseError;
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') throw err;
         suiteToolFailure = true;
@@ -4097,13 +4210,17 @@ ${sanCombined}`;
         );
       }
       throwIfAborted(req.signal);
-      const sanStdout = sanRes?.stdout ?? '';
-      const postMarker = /__MULTIOPS_SAN_POST_SHA__([a-f0-9]*)/i.exec(sanStdout);
-      const postSanSha = postMarker?.[1] ?? '';
-      if (sanRes !== undefined && postMarker === null) {
+      if (sanResponse === undefined) {
+        suiteToolFailure = true;
+        suiteErrors.push(
+          `msSanitizer suite emitted no valid JSON: ${sanParseError ?? sanRaw?.stderr.trim() ?? 'missing payload'}`,
+        );
+      }
+      const postSanSha = sanResponse?.postSoSha256 ?? '';
+      if (sanResponse !== undefined && postSanSha === '') {
         suiteToolFailure = true;
         suiteErrors.push('msSanitizer suite did not report a post-run artifact SHA-256');
-      } else if (sanRes !== undefined && postSanSha !== expectedSanShaForRun) {
+      } else if (sanResponse !== undefined && postSanSha !== expectedSanShaForRun) {
         suiteToolFailure = true;
         suiteErrors.push(
           `sanitizer loaded artifact SHA-256 ${postSanSha || 'unknown'} does not match the runner-built sanitizer library`,
@@ -4112,17 +4229,14 @@ ${sanCombined}`;
       const results: Record<string, SanitizerToolRunResult> = {};
       const failedTools: SanitizerToolName[] = [];
       let totalIssueCount = 0;
-      for (const entry of sanitizerCommands) {
-        const { tool } = entry;
-        const beginToken = `__MULTIOPS_SAN_TOOL_BEGIN__${tool}`;
-        const rcToken = `__MULTIOPS_SAN_TOOL_RC__${tool}=`;
-        const beginIdx = sanStdout.indexOf(beginToken);
-        const rcIdx =
-          beginIdx >= 0 ? sanStdout.indexOf(rcToken, beginIdx + beginToken.length) : -1;
-        if (beginIdx < 0 || rcIdx < 0) {
-          suiteToolFailure = true;
+      for (const tool of sanitizerTools) {
+        const toolEntry = sanResponse?.tools?.[tool];
+        if (toolEntry === undefined) {
           const message = `mssanitizer ${tool} produced no output section`;
-          suiteErrors.push(message);
+          if (sanResponse !== undefined) {
+            suiteToolFailure = true;
+            suiteErrors.push(message);
+          }
           results[tool] = {
             tool,
             passed: false,
@@ -4136,14 +4250,9 @@ ${sanCombined}`;
           totalIssueCount += 1;
           continue;
         }
-        const section = sanStdout
-          .slice(beginIdx + beginToken.length, rcIdx)
-          .replace(/^\r?\n/, '')
-          .replace(/\r?\n$/, '');
-        const rcLineRaw = sanStdout.slice(rcIdx + rcToken.length);
-        const rcLine = rcLineRaw.split(/\r?\n/, 1)[0]?.trim() ?? '';
-        const rcParsed = Number.parseInt(rcLine, 10);
-        const rc = Number.isFinite(rcParsed) ? rcParsed : 1;
+        const section = toolEntry.output ?? '';
+        const rcRaw = toolEntry.exitCode;
+        const rc = typeof rcRaw === 'number' && Number.isFinite(rcRaw) ? rcRaw : 1;
         const parsedSan = parseMsSanitizerReport(section);
         const parsedCases = extractExecutedCaseIds(section);
         const artifactLine = /multiops_bench ok .*?abi=(\d+)\s+artifact=(\S+)/.exec(section);
@@ -4219,7 +4328,7 @@ ${sanCombined}`;
       }
       sanitizerSuite = {
         passed: failedTools.length === 0 && !suiteToolFailure,
-        toolsRun: sanitizerCommands.map((entry) => entry.tool),
+        toolsRun: sanitizerTools,
         results,
         totalIssueCount,
         failedTools,
@@ -4347,27 +4456,6 @@ ${sanCombined}`;
     let debugBuildAvailable = false;
     let traceTooLarge = false;
     try {
-      const writeRes = await this.runRemoteBashSafe(
-        `mkdir -p ${shellQuote(simDir)} && cat > ${shellQuote(simCasesPath)}`,
-        {
-          cwd: req.workDir,
-          stdin: payload.reducedTestCasesJson,
-          timeoutMs: req.timeoutMs,
-          signal: req.signal,
-        },
-      );
-      if (writeRes.exitCode !== 0) {
-        return {
-          ok: false,
-          reason: `ascend_sim_profile 无法写入缩减用例：${writeRes.stderr.trim() || `exit ${writeRes.exitCode}`}`,
-          socVersion,
-          coreId,
-          caseId: payload.caseId,
-          simulatedShapeSummary: payload.simulatedShapeSummary,
-          outerDimReduced: payload.outerDimReduced,
-        };
-      }
-
       if (req.withDebugSymbols !== false) {
         let synced = false;
         try {
@@ -4400,48 +4488,36 @@ ${sanCombined}`;
 
       const benchPath = debugBuildAvailable ? debugBench : fallbackBench;
       const soPath = debugBuildAvailable ? debugSo : fallbackSo;
-      const simInstrPattern = `*core${coreId}*_instr_exe.csv`;
-      const simCodePattern = `*core${coreId}*_code_exe.csv`;
-      const simTracePattern = `*core${coreId}*/trace.json`;
-      const simScript = [
-        this.simulationPrelude(simDir),
-        `rm -rf ./sim_out && mkdir -p ./sim_out`,
-        `msprof op simulator --output=./sim_out --soc-version=${shellQuote(socVersion)} --aic-metrics=PipeUtilization,ResourceConflictRatio --core-id=${coreId} --launch-count=1 ${shellQuote(benchPath)} --warmup 1 --repeat 1 --cases-file ${shellQuote('sim_cases.json')} --case-ids ${shellQuote(payload.caseId)} --artifact-path ${shellQuote(soPath)}`,
-        'SIM_RC=$?',
-        `INSTR_CSV=$(find ./sim_out -type f -name '${simInstrPattern}' 2>/dev/null | sort | head -n 1)`,
-        `if [ -z "$INSTR_CSV" ]; then INSTR_CSV=$(find ./sim_out -type f -name '*_instr_exe.csv' 2>/dev/null | sort | head -n 1); fi`,
-        `CODE_CSV=$(find ./sim_out -type f -name '${simCodePattern}' 2>/dev/null | sort | head -n 1)`,
-        `if [ -z "$CODE_CSV" ]; then CODE_CSV=$(find ./sim_out -type f -name '*_code_exe.csv' 2>/dev/null | sort | head -n 1); fi`,
-        `TRACE_JSON=$(find ./sim_out -type f -path '${simTracePattern}' 2>/dev/null | sort | head -n 1)`,
-        `if [ -z "$TRACE_JSON" ]; then TRACE_JSON=$(find ./sim_out -type f -name 'trace.json' 2>/dev/null | sort | head -n 1); fi`,
-        `echo ${shellQuote(SIM_INSTR_BEGIN_MARKER)}`,
-        `if [ -n "$INSTR_CSV" ] && [ -f "$INSTR_CSV" ]; then cat "$INSTR_CSV"; fi`,
-        `echo ""`,
-        `echo ${shellQuote(SIM_INSTR_END_MARKER)}`,
-        `echo ${shellQuote(SIM_CODE_BEGIN_MARKER)}`,
-        `if [ -n "$CODE_CSV" ] && [ -f "$CODE_CSV" ]; then cat "$CODE_CSV"; fi`,
-        `echo ""`,
-        `echo ${shellQuote(SIM_CODE_END_MARKER)}`,
-        `echo ${shellQuote(SIM_TRACE_BEGIN_MARKER)}`,
-        `if [ -n "$TRACE_JSON" ] && [ -f "$TRACE_JSON" ]; then`,
-        `  TRACE_SIZE=$(stat -c%s "$TRACE_JSON" 2>/dev/null || wc -c < "$TRACE_JSON")`,
-        `  if [ "\${TRACE_SIZE:-0}" -le ${SIM_TRACE_MAX_BYTES} ]; then cat "$TRACE_JSON"; else echo '__MULTIOPS_SIM_TRACE_TOO_LARGE__'; fi`,
-        `fi`,
-        `echo ""`,
-        `echo ${shellQuote(SIM_TRACE_END_MARKER)}`,
-        'exit $SIM_RC',
-      ].join('\n');
-      const simRes = await this.runRemoteBashSafe(simScript, {
+      const simRunnerPath = `${simDir}/remote_runner.py`;
+      const simRequest: Record<string, unknown> = {
+        op: 'sim_profile',
+        socVersion,
+        coreId,
+        benchPath,
+        soPath,
+        caseId: payload.caseId,
+        simCasesJson: payload.reducedTestCasesJson,
+        maxTraceBytes: SIM_TRACE_MAX_BYTES,
+      };
+      const simInvocation = await this.invokeRemoteRunner<RemoteRunnerSimProfileResponse>({
+        runnerPath: simRunnerPath,
+        request: simRequest,
+        prelude: `mkdir -p ${shellQuote(simDir)} && ${this.simulationPrelude(simDir)}`,
         cwd: req.workDir,
+        deviceMode: 'cpu',
         timeoutMs: req.timeoutMs,
         signal: req.signal,
         isolate: true,
+        runnerSource: buildRemoteRunnerScript(),
       });
-      if (simRes.exitCode !== 0) {
-        const reasonDetail = simRes.stderr.trim() || simRes.stdout.trim();
+      const simResponse = simInvocation.parsed;
+      const simExitCode = simResponse?.exitCode ?? simInvocation.raw.exitCode;
+      if (simInvocation.parseError !== undefined || simResponse === undefined) {
+        const reasonDetail =
+          simInvocation.raw.stderr.trim() || simInvocation.raw.stdout.trim();
         return {
           ok: false,
-          reason: `msprof op simulator 执行失败（exit=${simRes.exitCode}）${reasonDetail ? `：${reasonDetail.slice(0, 400)}` : ''}`,
+          reason: `msprof op simulator 执行失败（exit=${simInvocation.raw.exitCode}）${reasonDetail ? `：${reasonDetail.slice(0, 400)}` : ''}`,
           socVersion,
           coreId,
           caseId: payload.caseId,
@@ -4450,22 +4526,28 @@ ${sanCombined}`;
           debugSymbolsAvailable: debugBuildAvailable,
         };
       }
-      const instrCsv = extractMarkedBlock(
-        simRes.stdout,
-        SIM_INSTR_BEGIN_MARKER,
-        SIM_INSTR_END_MARKER,
-      );
-      const codeCsv = extractMarkedBlock(
-        simRes.stdout,
-        SIM_CODE_BEGIN_MARKER,
-        SIM_CODE_END_MARKER,
-      );
-      let traceJson = extractMarkedBlock(
-        simRes.stdout,
-        SIM_TRACE_BEGIN_MARKER,
-        SIM_TRACE_END_MARKER,
-      );
-      if (traceJson.includes('__MULTIOPS_SIM_TRACE_TOO_LARGE__')) {
+      if (simInvocation.raw.exitCode !== 0 || simResponse.ok === false || simExitCode !== 0) {
+        const reasonDetail = (
+          simResponse.stderr ||
+          simResponse.stdout ||
+          simInvocation.raw.stderr ||
+          simInvocation.raw.stdout
+        ).trim();
+        return {
+          ok: false,
+          reason: `msprof op simulator 执行失败（exit=${simExitCode}）${reasonDetail ? `：${reasonDetail.slice(0, 400)}` : ''}`,
+          socVersion,
+          coreId,
+          caseId: payload.caseId,
+          simulatedShapeSummary: payload.simulatedShapeSummary,
+          outerDimReduced: payload.outerDimReduced,
+          debugSymbolsAvailable: debugBuildAvailable,
+        };
+      }
+      const instrCsv = simResponse.instrExeCsv ?? '';
+      const codeCsv = simResponse.codeExeCsv ?? '';
+      let traceJson = simResponse.traceJson ?? '';
+      if (simResponse.traceTruncated === true) {
         traceTooLarge = true;
         traceJson = '';
       }
@@ -4477,7 +4559,7 @@ ${sanCombined}`;
         ...(instrCsv.length > 0 ? { instrExeCsv: instrCsv } : {}),
         ...(codeCsv.length > 0 ? { codeExeCsv: codeCsv } : {}),
         ...(traceJson.length > 0 ? { traceJson } : {}),
-        stdout: simRes.stdout,
+        stdout: simResponse.stdout ?? simInvocation.raw.stdout,
         socVersion,
         coreId,
         caseId: payload.caseId,
@@ -4501,92 +4583,6 @@ ${sanCombined}`;
     }
   }
 
-  private async collectMsprofOpHardwareDetails(params: {
-    remoteRoot: string;
-    localWorkDir: string;
-    benchRel: string;
-    remoteSo: string;
-    primaryCaseId: string;
-    deviceId: string;
-    hostEventMedianUs?: number;
-    minBytes: number;
-    timeoutMs?: number;
-    signal?: AbortSignal;
-  }): Promise<{ details?: HardwareDiagnosticDetails; log: string; exitCode: number }> {
-    const msprofOpCmd =
-      `msprof op --output=./opprof_detail --aic-metrics=PipeUtilization,MemoryUB,Memory,MemoryL0,ResourceConflictRatio,L2Cache,ArithmeticUtilization,Roofline --launch-count=1 --warm-up=2 ${params.benchRel} --warmup 1 --repeat 1 --case-ids ${shellQuote(params.primaryCaseId)} --artifact-path ${shellQuote(params.remoteSo)}`;
-    const findCsv = (pattern: string): string =>
-      `$(find ./opprof_detail -type f -name '${pattern}' 2>/dev/null | sort | head -n 1)`;
-    const markerBlock = (begin: string, end: string, variable: string): string[] => [
-      `echo ${shellQuote(begin)}`,
-      `if [ -n "$${variable}" ] && [ -f "$${variable}" ]; then cat "$${variable}"; fi`,
-      `echo ""`,
-      `echo ${shellQuote(end)}`,
-    ];
-    const script = [
-      this.remotePrelude(params.remoteRoot, params.deviceId),
-      'rm -rf ./opprof_detail && mkdir -p ./opprof_detail',
-      msprofOpCmd,
-      'HW_RC=$?',
-      `OP_BASIC_CSV=${findCsv('OpBasicInfo*.csv')}`,
-      `PIPE_CSV=${findCsv('PipeUtilization*.csv')}`,
-      `RESOURCE_CSV=${findCsv('ResourceConflictRatio*.csv')}`,
-      `MEMORY_UB_CSV=${findCsv('MemoryUB*.csv')}`,
-      `L2_CSV=${findCsv('L2Cache*.csv')}`,
-      `MEMORY_CSV=${findCsv('Memory.csv')}`,
-      `MEMORY_L0_CSV=${findCsv('MemoryL0*.csv')}`,
-      `ARITHMETIC_CSV=${findCsv('ArithmeticUtilization*.csv')}`,
-      ...markerBlock(HW_OP_BASIC_BEGIN_MARKER, HW_OP_BASIC_END_MARKER, 'OP_BASIC_CSV'),
-      ...markerBlock(HW_PIPE_BEGIN_MARKER, HW_PIPE_END_MARKER, 'PIPE_CSV'),
-      ...markerBlock(HW_RESOURCE_BEGIN_MARKER, HW_RESOURCE_END_MARKER, 'RESOURCE_CSV'),
-      ...markerBlock(HW_MEMORY_UB_BEGIN_MARKER, HW_MEMORY_UB_END_MARKER, 'MEMORY_UB_CSV'),
-      ...markerBlock(HW_L2_BEGIN_MARKER, HW_L2_END_MARKER, 'L2_CSV'),
-      ...markerBlock(HW_MEMORY_BEGIN_MARKER, HW_MEMORY_END_MARKER, 'MEMORY_CSV'),
-      ...markerBlock(HW_MEMORY_L0_BEGIN_MARKER, HW_MEMORY_L0_END_MARKER, 'MEMORY_L0_CSV'),
-      ...markerBlock(HW_ARITHMETIC_BEGIN_MARKER, HW_ARITHMETIC_END_MARKER, 'ARITHMETIC_CSV'),
-      'exit $HW_RC',
-    ].join('\n');
-    const result = await this.runDeviceJob(params.deviceId, script, {
-      cwd: params.localWorkDir,
-      timeoutMs: params.timeoutMs,
-      signal: params.signal,
-      isolate: true,
-      remoteDir: params.remoteRoot,
-    });
-    const rawLog = [
-      `[ssh-msprof-op-detail NPU=${params.deviceId} exit=${result.exitCode}]`,
-      result.stdout,
-      result.stderr,
-    ]
-      .filter((line) => line.length > 0)
-      .join('\n');
-    const block = (begin: string, end: string): string | undefined => {
-      const text = extractMarkedBlock(result.stdout, begin, end);
-      return text.length > 0 ? text : undefined;
-    };
-    const details = parseMsprofOpDeviceDiagnostics({
-      opBasicInfoCsv: block(HW_OP_BASIC_BEGIN_MARKER, HW_OP_BASIC_END_MARKER),
-      pipeUtilizationCsv: block(HW_PIPE_BEGIN_MARKER, HW_PIPE_END_MARKER),
-      resourceConflictCsv: block(HW_RESOURCE_BEGIN_MARKER, HW_RESOURCE_END_MARKER),
-      memoryUbCsv: block(HW_MEMORY_UB_BEGIN_MARKER, HW_MEMORY_UB_END_MARKER),
-      l2CacheCsv: block(HW_L2_BEGIN_MARKER, HW_L2_END_MARKER),
-      memoryCsv: block(HW_MEMORY_BEGIN_MARKER, HW_MEMORY_END_MARKER),
-      memoryL0Csv: block(HW_MEMORY_L0_BEGIN_MARKER, HW_MEMORY_L0_END_MARKER),
-      arithmeticCsv: block(HW_ARITHMETIC_BEGIN_MARKER, HW_ARITHMETIC_END_MARKER),
-      stdout: result.stdout,
-      ...(params.hostEventMedianUs !== undefined
-        ? { hostEventMedianUs: params.hostEventMedianUs }
-        : {}),
-      minBytes: params.minBytes,
-    });
-    const hasDiagnostics = Object.keys(details).some((key) => key !== 'hostEventMedianUs');
-    return {
-      ...(hasDiagnostics ? { details } : {}),
-      log: rawLog,
-      exitCode: result.exitCode,
-    };
-  }
-
   async benchmarkAndProfile(req: ProfileRequest): Promise<ProfileResult> {
     throwIfAborted(req.signal);
     return this.withOperationDeadline(req.timeoutMs, () =>
@@ -4600,8 +4596,9 @@ ${sanCombined}`;
       return this.benchmarkPythonUnlocked(req, startedMs);
     }
     const deviceId = req.deviceEnv?.ASCEND_RT_VISIBLE_DEVICES ?? this.defaultDeviceId;
-    const warmupRuns = req.warmupRuns ?? 2;
-    const repeatRuns = req.repeatRuns ?? 5;
+    const isFastScreen = req.smokeOnly === true || req.maxRung === 'rung1_smoke';
+    const warmupRuns = req.warmupRuns ?? (isFastScreen ? 1 : 2);
+    const repeatRuns = req.repeatRuns ?? (isFastScreen ? 3 : 5);
     const localFrozen = req.frozenDirPath ?? path.join(req.workDir, 'frozen');
 
     const fallbackProfile = (
@@ -4624,7 +4621,7 @@ ${sanCombined}`;
         bPeakBytesPerSec: req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec,
       }),
       samplesUs: [1],
-      achievedRung: 'rung3_profile',
+      achievedRung: isFastScreen ? 'rung1_smoke' : 'rung3_profile',
       warmupRuns,
       repeatRuns,
       durationMs: Math.max(1, this.now() - startedMs),
@@ -4715,40 +4712,266 @@ ${sanCombined}`;
     const expectedManifestSha256 = await sha256OfFile(
       path.join(localFrozen, 'manifest.sha256'),
     );
-    const benchExpectations = [
-      expectedSoSha256 !== undefined ? ` --expect-so-sha256 ${expectedSoSha256}` : '',
-      expectedManifestSha256 !== undefined
-        ? ` --expect-frozen-sha256 ${expectedManifestSha256}`
-        : '',
-      ' --require-npu',
-    ].join('');
-    const benchScript = [
-      this.remotePrelude(remoteRoot, deviceId),
-      `${shellQuote(this.pythonBin)} ${layout.streamBenchRel} --work-dir . --frozen-dir ./frozen --so ${shellQuote(remoteSo)} --abi-version ${abiVersion} --warmup ${warmupRuns} --repeat ${repeatRuns}${benchExpectations}`,
-    ].join(' && ');
-    const benchRes = await this.runDeviceJob(deviceId, benchScript, {
+    const primaryCase = manifest.cases.find((c) => c.caseId === manifest.primaryCaseId);
+    const runnerPath = `${remoteRoot}/${layout.remoteRunnerRel}`;
+    const baseRunnerRequest: Record<string, unknown> = {
+      pythonBin: this.pythonBin,
+      workDir: '.',
+      frozenDir: './frozen',
+      soPath: remoteSo,
+      abiVersion,
+      ...(expectedSoSha256 !== undefined ? { expectSoSha256: expectedSoSha256 } : {}),
+      ...(expectedManifestSha256 !== undefined
+        ? { expectFrozenSha256: expectedManifestSha256 }
+        : {}),
+      requireNpu: true,
+    };
+
+    if (isFastScreen) {
+      const fastRequest: Record<string, unknown> = {
+        op: 'fast_profile',
+        ...baseRunnerRequest,
+        benchScriptRel: layout.streamBenchRel,
+        primaryCaseId: manifest.primaryCaseId,
+        warmup: warmupRuns,
+        repeat: repeatRuns,
+      };
+      const invocation = await this.invokeRemoteRunner<RemoteRunnerFastProfileResponse>({
+        runnerPath,
+        request: fastRequest,
+        prelude: this.remotePrelude(remoteRoot, deviceId),
+        cwd: req.workDir,
+        deviceMode: 'device',
+        deviceId,
+        remoteDir,
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+        isolate: true,
+      });
+      throwIfAborted(req.signal);
+      const artifactSha256 = await sha256OfFile(path.join(req.workDir, layout.soRel));
+      const sourceSha256 = await computeSourceSetSha256(req.workDir);
+      const response = invocation.parsed;
+      const benchExitCode = response?.benchExitCode ?? invocation.raw.exitCode;
+      const benchStdout = response?.benchStdout ?? invocation.raw.stdout;
+      const benchStderr = response?.benchStderr ?? invocation.raw.stderr;
+      let benchParsed: z.infer<typeof BenchmarkOutputSchema> | undefined;
+      let benchFailureReason: string | undefined;
+      if (response === undefined) {
+        benchFailureReason = `remote runner emitted no valid JSON: ${
+          invocation.parseError ?? (invocation.raw.stderr.trim() || 'missing payload')
+        }`;
+      } else if (response.shaMismatch === true) {
+        benchFailureReason = 'profiled artifact SHA-256 does not match the runner-built library';
+      } else if (benchExitCode !== 0) {
+        benchFailureReason = benchStderr.includes('quarantined')
+          ? benchStderr.trim()
+          : `Stream-sync benchmark exited with code ${benchExitCode}`;
+      } else {
+        try {
+          benchParsed = BenchmarkOutputSchema.parse(
+            response.benchJson !== undefined && response.benchJson !== null
+              ? response.benchJson
+              : extractMarkedJsonPayload(benchStdout),
+          );
+          const benchIdentityMissing =
+            benchParsed.soSha256 === undefined ||
+            benchParsed.manifestSha256 === undefined ||
+            benchParsed.abiVersion === undefined ||
+            benchParsed.device === undefined;
+          const benchArtifactMismatch =
+            (expectedSoSha256 !== undefined &&
+              benchParsed.soSha256 !== undefined &&
+              benchParsed.soSha256 !== expectedSoSha256) ||
+            (expectedManifestSha256 !== undefined &&
+              benchParsed.manifestSha256 !== undefined &&
+              benchParsed.manifestSha256 !== expectedManifestSha256) ||
+            (expectedSoSha256 !== undefined &&
+              response.soSha256 !== undefined &&
+              response.soSha256 !== expectedSoSha256);
+          if (benchIdentityMissing) {
+            benchFailureReason =
+              'benchmark did not report its actual loaded artifact SHA-256, ABI version and device';
+          } else if (benchArtifactMismatch) {
+            benchFailureReason =
+              'benchmark reported a different artifact/frozen manifest SHA-256 than the runner bound';
+          } else if (benchParsed.abiVersion !== undefined && benchParsed.abiVersion !== abiVersion) {
+            benchFailureReason = 'benchmark reported a different ABI version than the runner probed';
+          } else if (benchParsed.device === 'cpu') {
+            benchFailureReason = 'benchmark fell back to CPU; real-device profiling requires NPU';
+          } else if (benchParsed.timing?.protocolVersion !== '2') {
+            benchFailureReason = 'benchmark timing protocol is not version 2';
+          } else if (benchParsed.timing?.method !== 'npu_event') {
+            benchFailureReason = 'benchmark timing method is not an NPU device event';
+          } else if (benchParsed.timing?.primaryCaseId !== manifest.primaryCaseId) {
+            benchFailureReason = `benchmark primary case ${benchParsed.timing?.primaryCaseId ?? 'missing'} does not match manifest primary ${manifest.primaryCaseId}`;
+          } else if (
+            !Array.isArray(benchParsed.timing?.samplesUs) ||
+            benchParsed.timing.samplesUs.length === 0 ||
+            benchParsed.timing.samplesUs.some(
+              (sample) => !Number.isFinite(sample) || sample <= 0,
+            )
+          ) {
+            benchFailureReason =
+              'benchmark has no valid device-event samples for the manifest primary case';
+          }
+        } catch (err) {
+          benchFailureReason = `Stream-sync benchmark emitted no valid JSON: ${
+            err instanceof Error ? err.message : String(err)
+          }`;
+        }
+      }
+
+      const fallbackMedianUs =
+        benchParsed?.medianLatencyUs ??
+        (req.baselineLatencyUs !== undefined && req.baselineLatencyUs > 0
+          ? req.baselineLatencyUs
+          : 1);
+      let profiling = parseMsprofSummary('', fallbackMedianUs);
+      const pPeak = req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec;
+      const bPeak = req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec;
+      const devicePrimaryUs = benchParsed?.medianLatencyUs;
+      const deviceTimingValid =
+        devicePrimaryUs !== undefined &&
+        Number.isFinite(devicePrimaryUs) &&
+        devicePrimaryUs > 0 &&
+        benchParsed?.validMeasurements !== false &&
+        benchParsed?.timing?.protocolVersion === '2' &&
+        benchParsed?.timing?.method === 'npu_event' &&
+        benchParsed?.timing?.primaryCaseId === manifest.primaryCaseId &&
+        Array.isArray(benchParsed?.timing?.samplesUs) &&
+        benchParsed.timing.samplesUs.length > 0;
+      if (!deviceTimingValid && benchFailureReason === undefined) {
+        benchFailureReason = 'no valid device-event primary measurement';
+      }
+      if (deviceTimingValid) {
+        profiling = { ...profiling, medianLatencyUs: devicePrimaryUs };
+      }
+      const tBestUs = deviceTimingValid ? devicePrimaryUs : profiling.medianLatencyUs;
+      const tBaseUs = req.baselineLatencyUs ?? tBestUs;
+      const tFirstUs = req.firstCandidateLatencyUs ?? tBestUs;
+      const roofline = computeRooflineMetrics({
+        ops: req.contract.theoreticalCost.ops,
+        minBytes: req.contract.theoreticalCost.minBytes,
+        tBaseUs,
+        tFirstUs,
+        tBestUs,
+        pPeakOpsPerSec: pPeak,
+        bPeakBytesPerSec: bPeak,
+      });
+      const ok = benchFailureReason === undefined && benchParsed !== undefined;
+      const failureReason = benchFailureReason;
+      const expectedFastCaseIds = [manifest.primaryCaseId];
+      const measuredFastCaseIds = benchParsed !== undefined ? [manifest.primaryCaseId] : [];
+      const rawLog = [
+        `[ssh-stream-sync-bench NPU=${deviceId} abi=${abiVersion} exit=${benchExitCode}]`,
+        benchStdout,
+        benchStderr,
+      ]
+        .filter((s) => s.length > 0)
+        .join('\n');
+      return {
+        ok,
+        profiling,
+        roofline,
+        samplesUs: benchParsed?.samplesUs ?? [tBestUs],
+        ...(benchParsed?.perCaseLatenciesUs !== undefined
+          ? { perCaseLatenciesUs: benchParsed.perCaseLatenciesUs }
+          : {}),
+        ...(benchParsed?.timing !== undefined ? { timing: benchParsed.timing } : {}),
+        ...(benchParsed?.primaryShapeLatencyUs !== undefined
+          ? { primaryShapeLatencyUs: benchParsed.primaryShapeLatencyUs }
+          : {}),
+        ...(benchParsed?.geoMeanLatencyUs !== undefined
+          ? { geoMeanLatencyUs: benchParsed.geoMeanLatencyUs }
+          : {}),
+        achievedRung: 'rung1_smoke',
+        warmupRuns: benchParsed?.warmupRuns ?? warmupRuns,
+        repeatRuns: benchParsed?.repeatRuns ?? repeatRuns,
+        durationMs: Math.max(1, this.now() - startedMs),
+        rawLog,
+        failureSource: ok ? undefined : 'tool',
+        verificationEvidence: {
+          schemaVersion: '1.0',
+          profiling: {
+            status: ok ? 'passed' : 'unavailable',
+            expectedCaseIds: expectedFastCaseIds,
+            executedCaseIds: measuredFastCaseIds,
+            measurementMethod: 'npu_event_fast',
+            exitCode: benchExitCode,
+            device: deviceId,
+            abiVersion,
+            ...(artifactSha256 !== undefined ? { artifactSha256 } : {}),
+            ...(sourceSha256 !== undefined ? { sourceSha256 } : {}),
+            manifestSha256: expectedManifestSha256 ?? req.contract.frozenFiles.manifestSha256,
+            toolFailure: !ok,
+            ...(failureReason !== undefined ? { failureReason } : {}),
+            validMeasurements: ok,
+            measuredCaseIds: measuredFastCaseIds,
+          },
+        },
+        ...(!ok ? { toolFailure: { reason: failureReason ?? 'profiling unavailable' } } : {}),
+      };
+    }
+
+    const fullRequest: Record<string, unknown> = {
+      op: 'full_profile',
+      ...baseRunnerRequest,
+      benchScriptRel: layout.streamBenchRel,
+      benchRel: layout.benchRel,
+      expectedCaseIds,
+      primaryCaseId: manifest.primaryCaseId,
+      warmup: warmupRuns,
+      repeat: repeatRuns,
+      collectDetailedHardware: req.collectDetailedHardware !== false,
+      compareVendorBaseline: req.compareVendorBaseline !== false,
+      ...(req.contract.frozenFiles.goldenScriptRelPath !== undefined
+        ? { goldenRelPath: req.contract.frozenFiles.goldenScriptRelPath }
+        : {}),
+      ...(primaryCase !== undefined ? { manifestPrimaryCase: primaryCase } : {}),
+    };
+    const invocation = await this.invokeRemoteRunner<RemoteRunnerFullProfileResponse>({
+      runnerPath,
+      request: fullRequest,
+      prelude: this.remotePrelude(remoteRoot, deviceId),
       cwd: req.workDir,
+      deviceMode: 'device',
+      deviceId,
+      remoteDir,
       timeoutMs: req.timeoutMs,
       signal: req.signal,
       isolate: true,
-      remoteDir,
     });
     throwIfAborted(req.signal);
 
     const artifactSha256 = await sha256OfFile(path.join(req.workDir, layout.soRel));
     const sourceSha256 = await computeSourceSetSha256(req.workDir);
+    const response = invocation.parsed;
+    const benchExitCode = response?.bench?.exitCode ?? invocation.raw.exitCode;
+    const benchStdout = response?.bench?.stdout ?? invocation.raw.stdout;
+    const benchStderr = response?.bench?.stderr ?? invocation.raw.stderr;
     let benchParsed: z.infer<typeof BenchmarkOutputSchema> | undefined;
     let benchFailureReason: string | undefined;
-    let executedCaseIds = extractExecutedCaseIds(benchRes.stdout);
-    if (benchRes.exitCode !== 0) {
-      benchFailureReason = benchRes.stderr.includes('quarantined')
-        ? benchRes.stderr.trim()
-        : `Stream-sync benchmark exited with code ${benchRes.exitCode}`;
+    if (response === undefined) {
+      benchFailureReason = `remote runner emitted no valid JSON: ${
+        invocation.parseError ?? (invocation.raw.stderr.trim() || 'missing payload')
+      }`;
+    } else if (
+      response.shaMismatch === true ||
+      (expectedSoSha256 !== undefined && response.preSoSha256 !== expectedSoSha256)
+    ) {
+      benchFailureReason = 'profiled artifact SHA-256 does not match the runner-built library';
+    } else if (benchExitCode !== 0) {
+      benchFailureReason = benchStderr.includes('quarantined')
+        ? benchStderr.trim()
+        : `Stream-sync benchmark exited with code ${benchExitCode}`;
     } else {
       try {
-        benchParsed = BenchmarkOutputSchema.parse(extractMarkedJsonPayload(benchRes.stdout));
-        executedCaseIds =
-          benchParsed.executedCaseIds ?? Object.keys(benchParsed.perCaseLatenciesUs ?? {});
+        const rawBenchJson =
+          response.bench?.json !== undefined && response.bench?.json !== null
+            ? response.bench.json
+            : extractMarkedJsonPayload(benchStdout);
+        benchParsed = BenchmarkOutputSchema.parse(rawBenchJson);
         const benchIdentityMissing =
           benchParsed.soSha256 === undefined ||
           benchParsed.manifestSha256 === undefined ||
@@ -4784,7 +5007,8 @@ ${sanCombined}`;
             (sample) => !Number.isFinite(sample) || sample <= 0,
           )
         ) {
-          benchFailureReason = 'benchmark has no valid device-event samples for the manifest primary case';
+          benchFailureReason =
+            'benchmark has no valid device-event samples for the manifest primary case';
         }
       } catch (err) {
         benchFailureReason = `Stream-sync benchmark emitted no valid JSON: ${
@@ -4803,59 +5027,48 @@ ${sanCombined}`;
     let msprofFailureReason: string | undefined;
     const profExecutedCaseIds: string[] = [];
     const msprofMedianByCase: Record<string, number> = {};
+    if (
+      benchFailureReason === undefined &&
+      response !== undefined &&
+      expectedSoSha256 !== undefined &&
+      response.postSoSha256 !== expectedSoSha256
+    ) {
+      msprofFailureReason =
+        'profiled artifact SHA-256 does not match the runner-built library after profiling';
+    }
     if (benchFailureReason === undefined && msprofFailureReason === undefined) {
       // Profile every frozen case individually so each measured ID has its own valid CSV.
+      const msprofByCase = new Map<string, RemoteRunnerMsprofCaseResponse>();
+      for (const entry of response?.msprofCases ?? []) {
+        if (typeof entry.caseId === 'string' && !msprofByCase.has(entry.caseId)) {
+          msprofByCase.set(entry.caseId, entry);
+        }
+      }
       for (let index = 0; index < expectedCaseIds.length; index += 1) {
         const caseId = expectedCaseIds[index]!;
-        const outDir = `./prof_out_${index}`;
-        const profScript = [
-          this.remotePrelude(remoteRoot, deviceId),
-          ...(index === 0 && expectedSoSha256 !== undefined
-            ? [
-                `prof_sha=$(sha256sum ${shellQuote(remoteSo)} 2>/dev/null | awk '{print $1}')`,
-                `if [ "$prof_sha" != ${shellQuote(expectedSoSha256)} ]; then printf '__MULTIOPS_PROFILE_SHA_MISMATCH__\n' >&2; exit 42; fi`,
-              ]
-            : []),
-          `rm -rf ${outDir} && mkdir -p ${outDir}`,
-          `msprof --output=${outDir} --ai-core=on --aic-metrics=PipeUtilization --task-time=on --export=on --summary-format=csv ${layout.benchRel} --warmup ${warmupRuns} --repeat ${repeatRuns} --case-ids ${shellQuote(caseId)} --artifact-path ${shellQuote(remoteSo)}`,
-          `SUMMARY_CSV="$(find ${outDir} -type f -name 'op_summary*.csv' | sort | head -n 1)"`,
-          `echo ${shellQuote(PROF_BEGIN_MARKER)}`,
-          'if [ -n "$SUMMARY_CSV" ] && [ -f "$SUMMARY_CSV" ]; then cat "$SUMMARY_CSV"; fi',
-          `echo ${shellQuote(PROF_END_MARKER)}`,
-        ].join(' && ');
-        const profRes = await this.runDeviceJob(deviceId, profScript, {
-          cwd: req.workDir,
-          timeoutMs: req.timeoutMs,
-          signal: req.signal,
-          isolate: true,
-          remoteDir,
-        });
-        throwIfAborted(req.signal);
-        profExitCode = profRes.exitCode;
-        if (profRes.stderr.includes('__MULTIOPS_PROFILE_SHA_MISMATCH__')) {
-          msprofFailureReason = 'profiled artifact SHA-256 does not match the runner-built library';
+        const entry = msprofByCase.get(caseId);
+        if (entry === undefined) {
+          profExitCode = 1;
+          msprofFailureReason = `msprof produced no valid op_summary measurement for case ${caseId}`;
           break;
         }
-        const caseCsv = extractMarkedBlock(profRes.stdout, PROF_BEGIN_MARKER, PROF_END_MARKER);
-        const profileArtifact = /multiops_bench ok .*?abi=(\d+)\s+artifact=(\S+)/.exec(
-          profRes.stdout,
-        );
-        if (profRes.exitCode !== 0) {
-          msprofFailureReason = `msprof exited with code ${profRes.exitCode} for case ${caseId}`;
+        profExitCode = entry.exitCode ?? 1;
+        const profStdout = entry.stdout ?? '';
+        const caseCsv = entry.summaryCsv ?? '';
+        const profileArtifact = /multiops_bench ok .*?abi=(\d+)\s+artifact=(\S+)/.exec(profStdout);
+        if (profExitCode !== 0) {
+          msprofFailureReason = `msprof exited with code ${profExitCode} for case ${caseId}`;
           break;
         }
         if (profileArtifact === null) {
           msprofFailureReason = `profile binary did not report its loaded artifact for case ${caseId}`;
           break;
         }
-        if (
-          Number(profileArtifact[1]) !== abiVersion ||
-          profileArtifact[2] !== remoteSo
-        ) {
+        if (Number(profileArtifact[1]) !== abiVersion || profileArtifact[2] !== remoteSo) {
           msprofFailureReason = `profile binary reported ABI=${profileArtifact[1]} artifact=${profileArtifact[2]} for case ${caseId}`;
           break;
         }
-        const completion = /multiops_bench ok \((\d+) cases?: ([^)]*)\)/.exec(profRes.stdout);
+        const completion = /multiops_bench ok \((\d+) cases?: ([^)]*)\)/.exec(profStdout);
         const completedIds =
           completion === null
             ? []
@@ -4935,27 +5148,47 @@ ${sanCombined}`;
     const failureReason = benchFailureReason ?? msprofFailureReason;
     let hardwareDetails: HardwareDiagnosticDetails | undefined;
     let hardwareLog = '';
-    if (benchFailureReason === undefined && req.collectDetailedHardware !== false) {
+    const hwResponse = response?.hardwareDetail;
+    if (hwResponse !== undefined) {
+      const hwExitCode = hwResponse.exitCode ?? 0;
+      hardwareLog = [
+        `[ssh-msprof-op-detail NPU=${deviceId} exit=${hwExitCode}]`,
+        hwResponse.stdout ?? '',
+        hwResponse.stderr ?? '',
+      ]
+        .filter((s) => s.length > 0)
+        .join('\n');
+    }
+    if (
+      benchFailureReason === undefined &&
+      req.collectDetailedHardware !== false &&
+      hwResponse !== undefined
+    ) {
       try {
-        const hardware = await this.collectMsprofOpHardwareDetails({
-          remoteRoot,
-          localWorkDir: req.workDir,
-          benchRel: layout.benchRel,
-          remoteSo,
-          primaryCaseId: manifest.primaryCaseId,
-          deviceId,
-          hostEventMedianUs: devicePrimaryUs,
+        const details = parseMsprofOpDeviceDiagnostics({
+          ...(hwResponse.opBasicInfoCsv ? { opBasicInfoCsv: hwResponse.opBasicInfoCsv } : {}),
+          ...(hwResponse.pipeUtilizationCsv
+            ? { pipeUtilizationCsv: hwResponse.pipeUtilizationCsv }
+            : {}),
+          ...(hwResponse.resourceConflictCsv
+            ? { resourceConflictCsv: hwResponse.resourceConflictCsv }
+            : {}),
+          ...(hwResponse.memoryUbCsv ? { memoryUbCsv: hwResponse.memoryUbCsv } : {}),
+          ...(hwResponse.l2CacheCsv ? { l2CacheCsv: hwResponse.l2CacheCsv } : {}),
+          ...(hwResponse.memoryCsv ? { memoryCsv: hwResponse.memoryCsv } : {}),
+          ...(hwResponse.memoryL0Csv ? { memoryL0Csv: hwResponse.memoryL0Csv } : {}),
+          ...(hwResponse.arithmeticCsv ? { arithmeticCsv: hwResponse.arithmeticCsv } : {}),
+          ...(hwResponse.stdout ? { stdout: hwResponse.stdout } : {}),
+          ...(devicePrimaryUs !== undefined ? { hostEventMedianUs: devicePrimaryUs } : {}),
           minBytes: req.contract.theoreticalCost.minBytes,
-          timeoutMs: req.timeoutMs,
-          signal: req.signal,
         });
-        hardwareLog = hardware.log;
-        if (hardware.details !== undefined) {
-          hardwareDetails = hardware.details;
-          if (hardware.details.memoryDetails?.memoryAmplification !== undefined) {
+        const hasDiagnostics = Object.keys(details).some((key) => key !== 'hostEventMedianUs');
+        if (hasDiagnostics) {
+          hardwareDetails = details;
+          if (details.memoryDetails?.memoryAmplification !== undefined) {
             profiling = {
               ...profiling,
-              memoryAmplification: hardware.details.memoryDetails.memoryAmplification,
+              memoryAmplification: details.memoryDetails.memoryAmplification,
             };
           }
         }
@@ -4963,6 +5196,51 @@ ${sanCombined}`;
         if (err instanceof Error && err.name === 'AbortError') throw err;
         if (req.signal?.aborted) throw createAbortError(req.signal.reason);
         hardwareLog = `[ssh-msprof-op-detail error] ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+    let vendorBaseline: VendorBaselineComparison | undefined;
+    if (response?.vendorBaseline !== undefined) {
+      const vb = response.vendorBaseline;
+      const vendorLatency = vb.vendorLatencyUs;
+      if (
+        vb.available === true &&
+        typeof vendorLatency === 'number' &&
+        Number.isFinite(vendorLatency) &&
+        vendorLatency > 0 &&
+        Number.isFinite(tBestUs) &&
+        tBestUs > 0
+      ) {
+        const speedupVsVendor =
+          Math.round((vendorLatency / tBestUs) * 10000) / 10000;
+        const samples = Array.isArray(vb.samplesUs)
+          ? vb.samplesUs.filter(
+              (sample) => typeof sample === 'number' && Number.isFinite(sample) && sample > 0,
+            )
+          : [];
+        vendorBaseline = {
+          available: true,
+          ...(typeof vb.label === 'string' && vb.label.length > 0 ? { label: vb.label } : {}),
+          ...(typeof vb.caseId === 'string' && vb.caseId.length > 0
+            ? { caseId: vb.caseId }
+            : {}),
+          vendorLatencyUs: vendorLatency,
+          candidateLatencyUs: tBestUs,
+          ...(speedupVsVendor > 0 ? { speedupVsVendor } : {}),
+          ...(samples.length > 0 ? { samplesUs: samples } : {}),
+          measurementMethod: vb.measurementMethod ?? 'npu_event',
+        };
+      } else if (vb.available === true) {
+        vendorBaseline = {
+          available: false,
+          reason: vb.reason ?? 'vendor baseline returned invalid latency',
+        };
+      } else {
+        vendorBaseline = {
+          available: false,
+          ...(typeof vb.reason === 'string' && vb.reason.length > 0
+            ? { reason: vb.reason }
+            : {}),
+        };
       }
     }
     let baselineBenchmarks: BaselineBenchmarkResult[] | undefined;
@@ -4984,9 +5262,9 @@ ${sanCombined}`;
     }
 
     const rawLog = [
-      `[ssh-stream-sync-bench NPU=${deviceId} abi=${abiVersion} exit=${benchRes.exitCode}]`,
-      benchRes.stdout,
-      benchRes.stderr,
+      `[ssh-stream-sync-bench NPU=${deviceId} abi=${abiVersion} exit=${benchExitCode}]`,
+      benchStdout,
+      benchStderr,
       `[ssh-msprof NPU=${deviceId} exit=${profExitCode}]`,
       rawProfCsv,
       hardwareLog,
@@ -5024,6 +5302,7 @@ ${sanCombined}`;
       durationMs: Math.max(1, this.now() - startedMs),
       rawLog,
       ...(hardwareDetails !== undefined ? { hardwareDetails } : {}),
+      ...(vendorBaseline !== undefined ? { vendorBaseline } : {}),
       ...(baselineBenchmarks !== undefined ? { baselineBenchmarks } : {}),
       failureSource: ok ? undefined : 'tool',
       verificationEvidence: {

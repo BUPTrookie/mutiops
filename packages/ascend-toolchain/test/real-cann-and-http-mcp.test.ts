@@ -82,6 +82,31 @@ function extractArtifactPath(command: string): string {
   const match = /([A-Za-z]:[\\/][^'"\s]*?libmultiops_op\.so|\/[^'"\s]*?libmultiops_op\.so)/.exec(raw);
   return match?.[1] ?? '';
 }
+
+function decodeShellQuoteEscapes(command: string): string {
+  let current = command;
+  for (let depth = 0; depth < 10; depth += 1) {
+    const next = current.replace(/'\\''/g, "'");
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function parseRemoteRunnerRequest(command: string): Record<string, unknown> | undefined {
+  const decoded = decodeShellQuoteEscapes(command);
+  const match = /__MULTIOPS_RUNNER_JSON__'\n([\s\S]*?)\n__MULTIOPS_RUNNER_JSON__/.exec(decoded);
+  if (!match) return undefined;
+  try {
+    return JSON.parse(match[1]) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+
+function remoteRunnerMarker(payload: Record<string, unknown>): string {
+  return `${MULTIOPS_JSON_BEGIN_MARKER}\n${JSON.stringify(payload)}\n${MULTIOPS_JSON_END_MARKER}`;
+}
 function makeAccuracyResult(passed: boolean, caseIds: readonly string[] = ['normal_domain']): AccuracyResult {
   return {
     passed,
@@ -863,6 +888,153 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
       if (remoteCmd.includes('__MULTIOPS_ABI__')) {
         return { exitCode: 0, stdout: '__MULTIOPS_ABI__{"v":2}', stderr: '', durationMs: 1 };
       }
+      const runnerRequest = parseRemoteRunnerRequest(remoteCmd);
+      if (runnerRequest?.op === 'sanitizer_suite') {
+        const remoteSanSo = String(runnerRequest.remoteSanSo ?? '');
+        const toolNames = Array.isArray(runnerRequest.tools)
+          ? runnerRequest.tools.map(String)
+          : ['memcheck', 'initcheck', 'racecheck', 'synccheck'];
+        const toolsResult: Record<string, { exitCode: number; output: string }> = {};
+        for (const tool of toolNames) {
+          toolsResult[tool] = {
+            exitCode: 0,
+            output: `[mssanitizer] Sanitizer finished on kernel rms_norm_kernel. No error detected.\nmultiops_bench ok (2 cases: c0,c1) abi=2 artifact=${remoteSanSo}`,
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: remoteRunnerMarker({
+            ok: true,
+            op: 'sanitizer_suite',
+            postSoSha256: ELF_SHA,
+            tools: toolsResult,
+          }),
+          stderr: '',
+          durationMs: 5,
+        };
+      }
+      if (runnerRequest?.op === 'full_profile') {
+        const soPath = String(runnerRequest.soPath ?? '');
+        const manifestSha = createHash('sha256')
+          .update(['abc123', ''].join(String.fromCharCode(10)))
+          .digest('hex');
+        const benchJson = {
+          warmupRuns: 2,
+          repeatRuns: 5,
+          samplesUs: [7.1, 6.8, 6.9, 7.0, 7.2],
+          medianLatencyUs: 7.0,
+          timing: {
+            protocolVersion: '2',
+            method: 'npu_event',
+            primaryCaseId: 'c0',
+            samplesUs: [7.1, 6.8, 6.9, 7.0, 7.2],
+            warmupRuns: 2,
+            repeatRuns: 5,
+          },
+          executedCaseIds: ['c0', 'c1'],
+          abiVersion: 2,
+          device: 'npu:0',
+          soSha256: ELF_SHA,
+          manifestSha256: manifestSha,
+        };
+        const expectedCaseIds = Array.isArray(runnerRequest.expectedCaseIds)
+          ? runnerRequest.expectedCaseIds.map(String)
+          : ['c0', 'c1'];
+        const csv = [
+          'Op Name,Task Type,Task Duration(us),aicore_time(us),aiv_time(us),aiv_vec_ratio,aiv_scalar_ratio,aiv_mte2_ratio,aiv_mte3_ratio',
+          'rms_norm_kernel,AI_VECTOR_CORE,6.309,0.0,5.54,0.175,0.228,0.354,0.156',
+        ].join('\n');
+        const msprofCases = expectedCaseIds.map((caseId) => ({
+          caseId,
+          exitCode: 0,
+          stdout: `multiops_bench ok (1 cases: ${caseId}) abi=2 artifact=${soPath}`,
+          stderr: '',
+          summaryCsv: csv,
+        }));
+        let hardwareDetail: Record<string, unknown>;
+        if (hardwareDetailMode === 'fail') {
+          hardwareDetail = {
+            exitCode: 7,
+            stdout: '',
+            stderr: 'simulated msprof op detail failure',
+          };
+        } else {
+          const opBasic = [
+            'Op Name,Op Type,Task Duration(us),Block Dim,Current Freq(MHz),Rated Freq(MHz)',
+            'rms_norm_kernel,AI_VECTOR_CORE,6.0,32,1650,1800',
+          ].join('\n');
+          const pipe = [
+            'block_id,aiv_time_us,aiv_mte1_active_bw(GB/s),aiv_mte2_active_bw(GB/s),aic_fixpipe_active_bw(GB/s),aic_fixpipe_ratio,aiv_vec_ratio,aiv_scalar_wait_time(us)',
+            '0,6.0,25,120,18,0.15,0.6,1.2',
+            '1,7.5,35,140,22,0.25,0.7,1.8',
+          ].join('\n');
+          const resource = [
+            'block_id,aiv_vec_bank_cflt_ratio,aiv_vec_bankgroup_cflt_ratio,aiv_vec_wait_ratio',
+            '0,0.08,0.09,0.12',
+          ].join('\n');
+          const memoryUb = [
+            'block_id,aiv_ub_read_bw_vector(GB/s)',
+            '0,150',
+          ].join('\n');
+          const l2 = [
+            'block_id,aiv_read_hit_rate,aiv_write_hit_rate,aiv_total_hit_rate',
+            '0,82,61,72',
+          ].join('\n');
+          const memory = [
+            'block_id,gm_read_bytes,gm_write_bytes',
+            '0,8388608,4194304',
+          ].join('\n');
+          const memoryL0 = [
+            'block_id,aic_l1_read_bw_gb_s,aic_l1_write_bw_gb_s,aic_l0a_read_bw_gb_s,aic_l0b_read_bw_gb_s,aic_l0c_read_bw_gb_s,aic_l0c_write_bw_gb_s',
+            '0,180,90,240,220,60,75',
+          ].join('\n');
+          const arithmetic = [
+            'block_id,aiv_vec_fp16_ratio',
+            '0,0.55',
+          ].join('\n');
+          const hwStdout = [
+            `multiops_bench ok (1 cases: c0) abi=2 artifact=${soPath}`,
+            'RoofLine Summary Report:',
+            '  Memory Bandwidth: 55%',
+            '[INFO] done',
+            'Performance Summary Report:',
+            '1) Reduce GM traffic.',
+            '[INFO] end',
+          ].join('\n');
+          hardwareDetail = {
+            exitCode: 0,
+            stdout: hwStdout,
+            stderr: '',
+            opBasicInfoCsv: opBasic,
+            pipeUtilizationCsv: pipe,
+            resourceConflictCsv: resource,
+            memoryUbCsv: memoryUb,
+            l2CacheCsv: l2,
+            memoryCsv: memory,
+            memoryL0Csv: memoryL0,
+            arithmeticCsv: arithmetic,
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: remoteRunnerMarker({
+            ok: true,
+            op: 'full_profile',
+            preSoSha256: ELF_SHA,
+            postSoSha256: ELF_SHA,
+            bench: {
+              exitCode: 0,
+              stdout: `MULTIOPS_EXECUTED_CASES=c0,c1\n${MULTIOPS_JSON_BEGIN_MARKER}\n${JSON.stringify(benchJson)}\n${MULTIOPS_JSON_END_MARKER}`,
+              stderr: '',
+              json: benchJson,
+            },
+            msprofCases,
+            hardwareDetail,
+          }),
+          stderr: '',
+          durationMs: 5,
+        };
+      }
       if (remoteCmd.includes('verify_double_golden.py')) {
         return {
           exitCode: 0,
@@ -1095,32 +1267,28 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     expect(sshCalls.some((c) => (c.args.at(-1) ?? '').includes('ASCEND_RT_VISIBLE_DEVICES'))).toBe(true);
     expect(sshCalls.some((c) => (c.args.at(-1) ?? '').includes('Ascend950DT_9582'))).toBe(true);
 
-    const decodeQuoteEscapes = (command: string): string => {
-      let current = command;
-      for (let depth = 0; depth < 10; depth += 1) {
-        const next = current.replace(/'\\''/g, "'");
-        if (next === current) break;
-        current = next;
-      }
-      return current;
-    };
-    const decodedCommands = sshCalls.map((c) => decodeQuoteEscapes(c.args.at(-1) ?? ''));
-    const hardwareCommand = decodedCommands.find((cmd) => cmd.includes('opprof_detail'));
+    const decodedCommands = sshCalls.map((c) => decodeShellQuoteEscapes(c.args.at(-1) ?? ''));
+    const hardwareCommand = decodedCommands.find(
+      (cmd) => parseRemoteRunnerRequest(cmd)?.op === 'full_profile',
+    );
     expect(hardwareCommand).toBeDefined();
-    expect(hardwareCommand).toContain(
-      'msprof op --output=./opprof_detail --aic-metrics=PipeUtilization,MemoryUB,Memory,MemoryL0,ResourceConflictRatio,L2Cache,ArithmeticUtilization,Roofline --launch-count=1 --warm-up=2',
-    );
-    expect(hardwareCommand).toContain(
-      "MEMORY_CSV=$(find ./opprof_detail -type f -name 'Memory.csv' 2>/dev/null | sort | head -n 1)",
-    );
-    expect(hardwareCommand).toContain(
-      "MEMORY_L0_CSV=$(find ./opprof_detail -type f -name 'MemoryL0*.csv' 2>/dev/null | sort | head -n 1)",
-    );
-    expect(hardwareCommand).toContain('__MULTIOPS_HW_MEMORY_L0_BEGIN__');
-    expect(hardwareCommand).toContain("--case-ids 'c0'");
-    expect(hardwareCommand).toContain('--artifact-path');
-    const hardwareRequest = sshCalls.find((call) =>
-      (call.args.at(-1) ?? '').includes('opprof_detail'),
+    const hardwareReq = parseRemoteRunnerRequest(hardwareCommand ?? '');
+    expect(hardwareReq).toMatchObject({
+      op: 'full_profile',
+      benchRel: '.multiops-runner/driver/build/multiops_bench',
+      expectedCaseIds: ['c0', 'c1'],
+      primaryCaseId: 'c0',
+      warmup: 2,
+      repeat: 5,
+      collectDetailedHardware: true,
+      compareVendorBaseline: true,
+      goldenRelPath: 'golden_reference.py',
+    });
+    expect(String(hardwareReq?.benchScriptRel ?? '')).toContain('benchmark_stream_sync.py');
+    expect(hardwareCommand).not.toContain('opprof_detail');
+    expect(hardwareCommand).not.toContain('__MULTIOPS_HW_MEMORY_L0_BEGIN__');
+    const hardwareRequest = sshCalls.find(
+      (call) => parseRemoteRunnerRequest(call.args.at(-1) ?? '')?.op === 'full_profile',
     );
     expect(hardwareRequest).toBeDefined();
     expect(hardwareRequest?.cwd).toBe(cleanDir);
@@ -1196,6 +1364,43 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
         };
       }
       const remoteCmd = req.args[req.args.length - 1] ?? '';
+      const runnerRequest = parseRemoteRunnerRequest(remoteCmd);
+      if (runnerRequest?.op === 'sim_profile') {
+        simPayloads.push(String(runnerRequest.simCasesJson ?? ''));
+        const trace = JSON.stringify({
+          traceEvents: [
+            { ph: 'M', name: 'process_name', pid: 1, args: { name: 'SCALAR' } },
+            { ph: 'M', name: 'process_name', pid: 2, args: { name: 'VECTOR' } },
+            { ph: 'X', pid: 1, ts: 0, dur: 8 },
+            { ph: 'X', pid: 2, ts: 4, dur: 8.5 },
+          ],
+        });
+        const instrCsv = [
+          'instr,pipe,call_count,cycles,running_time_us,detail',
+          'WAIT_FLAG,SCALAR,2,100,0.5,wait flag',
+          'VMUL,VECTOR,56,100,0.2,vector compute',
+        ].join('\n');
+        const codeCsv = debugBuildSucceeds
+          ? ['code,cycles,pipe', 'rmsnorm_kernel.cpp:142,800,VECTOR'].join('\n')
+          : '';
+        return {
+          exitCode: 0,
+          stdout: remoteRunnerMarker({
+            ok: true,
+            op: 'sim_profile',
+            exitCode: 0,
+            stdout:
+              'core0.0 duration_time(us) 12.5 running_time(us) 9.25\nTotal tick: 20000',
+            stderr: '',
+            instrExeCsv: instrCsv,
+            codeExeCsv: codeCsv,
+            traceJson: trace,
+            traceTruncated: false,
+          }),
+          stderr: '',
+          durationMs: 5,
+        };
+      }
       if (
         typeof req.stdin === 'string' &&
         remoteCmd.includes('sim_cases.json') &&
@@ -1311,17 +1516,8 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     ]);
     expect(reducedPayload.cases[0]?.outputs).toMatchObject([{ name: 'y', shape: [6, 4096] }]);
 
-    const decodeQuoteEscapes = (command: string): string => {
-      let current = command;
-      for (let depth = 0; depth < 10; depth += 1) {
-        const next = current.replace(/'\\''/g, "'");
-        if (next === current) break;
-        current = next;
-      }
-      return current;
-    };
     const sshCalls = recorded.filter((c) => c.command === 'ssh');
-    const decoded = sshCalls.map((c) => decodeQuoteEscapes(c.args.at(-1) ?? ''));
+    const decoded = sshCalls.map((c) => decodeShellQuoteEscapes(c.args.at(-1) ?? ''));
     for (const cmd of decoded) {
       expect(cmd).not.toContain('ASCEND_RT_VISIBLE_DEVICES');
       expect(cmd).not.toContain('flock');
@@ -1331,19 +1527,26 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     expect(debugCommand).toContain('-DCMAKE_BUILD_TYPE=RelWithDebInfo');
     expect(debugCommand).toContain('-O2 -g');
     expect(debugCommand).not.toContain('-DCMAKE_BUILD_TYPE=Debug');
-    const simCommand = decoded.find((cmd) => cmd.includes('msprof op simulator'));
+    const simCommand = decoded.find(
+      (cmd) => parseRemoteRunnerRequest(cmd)?.op === 'sim_profile',
+    );
     expect(simCommand).toBeDefined();
+    expect(simCommand).toContain('__MULTIOPS_REMOTE_RUNNER_SRC__');
     expect(simCommand).toContain('--output=./sim_out');
-    expect(simCommand).toContain("--soc-version='Ascend950DT_9582'");
     expect(simCommand).toContain('--aic-metrics=PipeUtilization,ResourceConflictRatio');
-    expect(simCommand).toContain('--core-id=0');
-    expect(simCommand).toContain('--launch-count=1');
-    expect(simCommand).toContain("--cases-file 'sim_cases.json'");
-    expect(simCommand).toContain("--case-ids 'c0'");
+    expect(simCommand).toContain('sim_cases.json');
     expect(simCommand).not.toMatch(/--cases\s/);
-    expect(simCommand).toContain('/build/multiops_bench');
-    expect(simCommand).toContain('/build/libmultiops_op.so');
-    expect(simCommand).not.toContain('/src/build/multiops_bench');
+    const simRequest = parseRemoteRunnerRequest(simCommand ?? '');
+    expect(simRequest).toMatchObject({
+      op: 'sim_profile',
+      socVersion: 'Ascend950DT_9582',
+      coreId: 0,
+      caseId: 'c0',
+      maxTraceBytes: 8 * 1024 * 1024,
+    });
+    expect(String(simRequest?.benchPath ?? '')).toContain('/build/multiops_bench');
+    expect(String(simRequest?.soPath ?? '')).toContain('/build/libmultiops_op.so');
+    expect(String(simRequest?.benchPath ?? '')).not.toContain('/src/build/multiops_bench');
     const cleanupCommand = decoded.find(
       (cmd) => cmd.includes('rm -rf') && cmd.includes(`${runner.remoteWorkRoot}/.sim/`),
     );
@@ -1365,14 +1568,15 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
       { file: 'rmsnorm_kernel.cpp', line: 142, cycles: 800, cycleSharePct: 100, pipe: 'VECTOR' },
     ]);
     expect(debugResult.outerDimReduced).toBe(true);
-    const secondSimCommand = recorded
+    const secondSimRequest = recorded
       .filter((c) => c.command === 'ssh')
-      .map((c) => decodeQuoteEscapes(c.args.at(-1) ?? ''))
-      .filter((cmd) => cmd.includes('msprof op simulator'))
+      .map((c) => decodeShellQuoteEscapes(c.args.at(-1) ?? ''))
+      .map((cmd) => parseRemoteRunnerRequest(cmd))
+      .filter((request) => request?.op === 'sim_profile')
       .at(-1);
-    expect(secondSimCommand).toBeDefined();
-    expect(secondSimCommand).toContain('/src/build/multiops_bench');
-    expect(secondSimCommand).toContain('/src/build/libmultiops_op.so');
+    expect(secondSimRequest).toBeDefined();
+    expect(String(secondSimRequest?.benchPath ?? '')).toContain('/src/build/multiops_bench');
+    expect(String(secondSimRequest?.soPath ?? '')).toContain('/src/build/libmultiops_op.so');
   });
 
   it('returns the abi-so hint for python-callable contracts without issuing SSH commands', async () => {

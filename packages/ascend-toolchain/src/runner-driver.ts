@@ -11,8 +11,9 @@ import {
   buildA5StreamSyncBenchScript,
 } from './generic-a5-harness.js';
 import { buildVerifyWorkerScript } from './verify-worker.js';
+import { buildRemoteRunnerScript } from './remote-runner-script.js';
 
-export const RUNNER_DRIVER_GENERATOR_VERSION = '8';
+export const RUNNER_DRIVER_GENERATOR_VERSION = '9';
 
 export const RUNNER_DRIVER_REL = '.multiops-runner/driver';
 
@@ -28,6 +29,7 @@ export interface RunnerDriverLayout {
   workerRel: string;
   verifierRel: string;
   streamBenchRel: string;
+  remoteRunnerRel: string;
 }
 
 export function runnerDriverLayout(workDir: string): RunnerDriverLayout {
@@ -44,6 +46,7 @@ export function runnerDriverLayout(workDir: string): RunnerDriverLayout {
     workerRel: `${relRoot}/verify_worker.py`,
     verifierRel: `${relRoot}/verify_double_golden.py`,
     streamBenchRel: `${relRoot}/benchmark_stream_sync.py`,
+    remoteRunnerRel: `${relRoot}/remote_runner.py`,
   };
 }
 
@@ -175,6 +178,11 @@ export async function assembleRunnerDriver(params: {
   await fs.writeFile(
     path.join(layout.absRoot, 'verify_worker.py'),
     buildVerifyWorkerScript(contract),
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(layout.absRoot, 'remote_runner.py'),
+    buildRemoteRunnerScript(),
     'utf8',
   );
   return layout;
@@ -341,6 +349,7 @@ export async function computeDriverHarnessSha256(
     'bench_main.cpp',
     'verify_double_golden.py',
     'verify_worker.py',
+    'remote_runner.py',
   ]) {
     try {
       const content = await fs.readFile(path.join(layout.absRoot, rel));

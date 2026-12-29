@@ -85,6 +85,31 @@ function extractArtifactPath(command: string): string {
   return match?.[1] ?? '';
 }
 
+function decodeQuoteEscapes(command: string): string {
+  let current = command;
+  for (let i = 0; i < 10; i += 1) {
+    const next = current.replace(/'\\''/g, "'");
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function parseRemoteRunnerRequest(command: string): Record<string, unknown> | undefined {
+  const decoded = decodeQuoteEscapes(command);
+  const match = /__MULTIOPS_RUNNER_JSON__'\n([\s\S]*?)\n__MULTIOPS_RUNNER_JSON__/.exec(decoded);
+  if (!match) return undefined;
+  try {
+    return JSON.parse(match[1]) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+
+function remoteRunnerMarker(payload: Record<string, unknown>): string {
+  return `${MULTIOPS_JSON_BEGIN_MARKER}\n${JSON.stringify(payload)}\n${MULTIOPS_JSON_END_MARKER}`;
+}
+
 function makeAccuracy(overrides: Partial<AccuracyResult> = {}): AccuracyResult {
   return {
     passed: true,
@@ -407,6 +432,7 @@ describe('SshRemoteCannToolchainRunner.runFinalAcceptanceTriad', () => {
     determinismPassed?: boolean;
     failingSanTool?: 'memcheck' | 'initcheck' | 'racecheck' | 'synccheck';
     preSanSha?: string;
+    postSanSha?: string;
     goldenDriverFailure?: {
       exitCode?: number;
       stdout?: string;
@@ -471,6 +497,42 @@ describe('SshRemoteCannToolchainRunner.runFinalAcceptanceTriad', () => {
       if (remoteCmd.includes('__MULTIOPS_ABI__')) {
         return { exitCode: 0, stdout: '__MULTIOPS_ABI__{"v":2}', stderr: '', durationMs: 1 };
       }
+      const runnerRequest = parseRemoteRunnerRequest(remoteCmd);
+      if (runnerRequest?.op === 'sanitizer_suite') {
+        const remoteSanSo = String(runnerRequest.remoteSanSo ?? '');
+        const tools = (Array.isArray(runnerRequest.tools)
+          ? runnerRequest.tools.map(String)
+          : ['memcheck', 'initcheck', 'racecheck', 'synccheck']) as Array<
+          'memcheck' | 'initcheck' | 'racecheck' | 'synccheck'
+        >;
+        const toolResults: Record<string, { exitCode: number; output: string }> = {};
+        for (const tool of tools) {
+          const failed = scenario.failingSanTool === tool;
+          const body = failed
+            ? [
+                `====== ERROR: Illegal write of size 16 bytes at 0x124008000 in kernel rms_norm_kernel`,
+                '====== ERROR SUMMARY: 1 errors from 1 contexts',
+                `multiops_bench ok (2 cases: c0,c1) abi=2 artifact=${remoteSanSo}`,
+              ].join('\n')
+            : [
+                `[mssanitizer] Start ${tool} sanitizer on kernel rms_norm_kernel`,
+                `[mssanitizer] Sanitizer finished on kernel rms_norm_kernel. No error detected.`,
+                `multiops_bench ok (2 cases: c0,c1) abi=2 artifact=${remoteSanSo}`,
+              ].join('\n');
+          toolResults[tool] = { exitCode: failed ? 1 : 0, output: body };
+        }
+        return {
+          exitCode: 0,
+          stdout: remoteRunnerMarker({
+            ok: true,
+            op: 'sanitizer_suite',
+            postSoSha256: scenario.postSanSha ?? ELF_SHA,
+            tools: toolResults,
+          }),
+          stderr: '',
+          durationMs: 2,
+        };
+      }
       if (remoteCmd.includes('verify_double_golden.py') && !remoteCmd.includes('mssanitizer')) {
         if (scenario.goldenDriverFailure !== undefined) {
           return {
@@ -524,30 +586,6 @@ describe('SshRemoteCannToolchainRunner.runFinalAcceptanceTriad', () => {
           durationMs: 2,
         };
       }
-      if (remoteCmd.includes('mssanitizer')) {
-        const artifact = extractArtifactPath(remoteCmd);
-        const tools = ['memcheck', 'initcheck', 'racecheck', 'synccheck'] as const;
-        const parts: string[] = [];
-        for (const tool of tools) {
-          const failed = scenario.failingSanTool === tool;
-          const body = failed
-            ? [
-                `====== ERROR: Illegal write of size 16 bytes at 0x124008000 in kernel rms_norm_kernel`,
-                '====== ERROR SUMMARY: 1 errors from 1 contexts',
-                `multiops_bench ok (2 cases: c0,c1) abi=2 artifact=${artifact}`,
-              ].join('\n')
-            : [
-                `[mssanitizer] Start ${tool} sanitizer on kernel rms_norm_kernel`,
-                `[mssanitizer] Sanitizer finished on kernel rms_norm_kernel. No error detected.`,
-                `multiops_bench ok (2 cases: c0,c1) abi=2 artifact=${artifact}`,
-              ].join('\n');
-          parts.push(
-            `\n__MULTIOPS_SAN_TOOL_BEGIN__${tool}\n${body}\n__MULTIOPS_SAN_TOOL_RC__${tool}=${failed ? 1 : 0}\n__MULTIOPS_SAN_TOOL_END__${tool}\n`,
-          );
-        }
-        parts.push(`__MULTIOPS_SAN_POST_SHA__${ELF_SHA}\n`);
-        return { exitCode: 0, stdout: parts.join(''), stderr: '', durationMs: 2 };
-      }
       return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 1 };
     };
     const runner = new SshRemoteCannToolchainRunner({
@@ -592,15 +630,15 @@ describe('SshRemoteCannToolchainRunner.runFinalAcceptanceTriad', () => {
     expect(goldenCmd).toContain('--determinism-runs 5');
     expect(goldenCmd).toContain('--determinism-patterns');
     expect(goldenCmd).toContain(DEFAULT_PATTERNS.join(','));
-    const sanCmd = commands.find((cmd) => cmd.includes('mssanitizer'));
+    const sanCmd = commands.find((cmd) => parseRemoteRunnerRequest(cmd)?.op === 'sanitizer_suite');
     expect(sanCmd).toBeDefined();
-    expect(sanCmd).toContain('-t memcheck --padding 64 -- ');
-    expect(sanCmd).not.toContain('--check-device-heap');
-    expect(sanCmd).toContain('-t initcheck');
-    expect(sanCmd).toContain('-t racecheck --check-dcci yes');
-    expect(sanCmd).toContain('-t synccheck');
-    expect(sanCmd).toContain('__MULTIOPS_SAN_TOOL_BEGIN__memcheck');
-    expect(sanCmd).toContain('__MULTIOPS_SAN_TOOL_END__synccheck');
+    const sanReq = parseRemoteRunnerRequest(sanCmd ?? '');
+    expect(sanReq?.sanBenchRel).toContain('build_san');
+    expect(String(sanReq?.remoteSanSo ?? '')).toContain('libmultiops_op.so');
+    expect(sanReq?.expectedCaseIds).toEqual(['c0', 'c1']);
+    expect(sanReq?.tools).toEqual(['memcheck', 'initcheck', 'racecheck', 'synccheck']);
+    expect(sanCmd).not.toContain('__MULTIOPS_SAN_TOOL_BEGIN__');
+    expect(sanCmd).not.toContain('__MULTIOPS_SAN_POST_SHA__');
   });
 
   it('reports all four tools when a single tool fails', async () => {
@@ -732,5 +770,28 @@ describe('SshRemoteCannToolchainRunner.runFinalAcceptanceTriad', () => {
     expect(preRes.failureSource).toBe('tool');
     expect(preRes.sanitizerSuite.passed).toBe(false);
     expect(preRes.sanitizerSuite.toolsRun).toEqual([]);
+
+    const postMismatch = await createSshFixture({ postSanSha: '1'.repeat(64) });
+    const postRes = await postMismatch.runner.runFinalAcceptanceTriad({
+      workDir: postMismatch.workDir,
+      contract: postMismatch.contract,
+      frozenDirPath: postMismatch.frozenDir,
+      determinismRuns: 5,
+    });
+    expect(postRes.ok).toBe(false);
+    expect(postRes.passed).toBe(false);
+    expect(postRes.failureSource).toBe('tool');
+    expect(postRes.error).toContain('sanitizer loaded artifact SHA-256');
+
+    const postMissing = await createSshFixture({ postSanSha: '' });
+    const missingRes = await postMissing.runner.runFinalAcceptanceTriad({
+      workDir: postMissing.workDir,
+      contract: postMissing.contract,
+      frozenDirPath: postMissing.frozenDir,
+      determinismRuns: 5,
+    });
+    expect(missingRes.ok).toBe(false);
+    expect(missingRes.failureSource).toBe('tool');
+    expect(missingRes.error).toContain('did not report a post-run artifact SHA-256');
   });
 });

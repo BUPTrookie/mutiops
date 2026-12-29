@@ -15,6 +15,7 @@ import type {
   SealedBuildResult,
   SealedRef,
   SimulatorProfileResult,
+  VendorBaselineComparison,
   VerificationEvidence,
 } from '@multiops/contracts';
 
@@ -176,6 +177,8 @@ export interface ProfileRequest {
   baselineAccuracyCache?: Readonly<Record<string, { status: 'verified' | 'failed'; note?: string }>>;
   /** Best-effort collect fine-grained `msprof op` hardware diagnostics (default true). */
   collectDetailedHardware?: boolean;
+  /** Best-effort compare candidate latency against an official vendor baseline (default true for r2_full). */
+  compareVendorBaseline?: boolean;
   signal?: AbortSignal;
 }
 
@@ -196,6 +199,8 @@ export interface ProfileResult {
   verificationEvidence?: VerificationEvidence;
   /** Fine-grained hardware diagnostics from `msprof op` when available. */
   hardwareDetails?: HardwareDiagnosticDetails;
+  /** Optional official vendor baseline comparison when available. */
+  vendorBaseline?: VendorBaselineComparison;
   /** Competitor comparison results measured (or recorded) during profiling. */
   baselineBenchmarks?: BaselineBenchmarkResult[];
   /** Set when profiling tooling failed or produced no usable measurement. */

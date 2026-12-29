@@ -4130,6 +4130,32 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _select_cases(cases: list, *, smoke_only: bool, max_cases: int, requested_ids):
+    if requested_ids:
+        wanted = [cid for cid in str(requested_ids).split(",") if cid]
+        known = {c["caseId"]: c for c in cases}
+        missing = [cid for cid in wanted if cid not in known]
+        if missing:
+            raise ValueError(f"Requested verification case ID(s) not found in manifest: {missing}")
+        return [known[cid] for cid in wanted]
+    if not smoke_only and max_cases <= 0:
+        return list(cases)
+    limit = max_cases if max_cases > 0 else 2
+    selected = []
+    for cid in (MANIFEST.get("primaryCaseId"), MANIFEST.get("tailCaseId"), MANIFEST.get("boundaryCaseId")):
+        if cid is None:
+            continue
+        for c in cases:
+            if c["caseId"] == cid and c not in selected and len(selected) < limit:
+                selected.append(c)
+    for c in cases:
+        if len(selected) >= limit:
+            break
+        if c not in selected:
+            selected.append(c)
+    return selected[:limit]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--work-dir", required=True)
@@ -4138,6 +4164,7 @@ def main():
     parser.add_argument("--abi-version", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=DEFAULT_WARMUP_RUNS)
     parser.add_argument("--repeat", type=int, default=DEFAULT_REPEAT_RUNS)
+    parser.add_argument("--case-ids", default="")
     parser.add_argument("--expect-so-sha256", default="")
     parser.add_argument("--expect-frozen-sha256", default="")
     parser.add_argument("--require-npu", action="store_true")
@@ -4190,7 +4217,13 @@ def main():
     primary_latency_us = None
     primary_samples_us = []
 
-    for case_spec in CASES:
+    selected_cases = _select_cases(
+        CASES,
+        smoke_only=False,
+        max_cases=0,
+        requested_ids=args.case_ids,
+    )
+    for case_spec in selected_cases:
         case_id = case_spec["caseId"]
         case_attrs = dict(case_spec.get("attrs") or {})
         torch.manual_seed(int(case_spec.get("seed", MANIFEST.get("randomSeed", 2026))))

@@ -17,6 +17,7 @@ import {
   type ProfileRequest,
   type ProfileResult,
   type SimulateProfileRequest,
+  type VerifyRequest,
 } from '@multiops/ascend-toolchain';
 import type {
   AgentExecutionResult,
@@ -363,11 +364,17 @@ async function createFixture(options: OperatorFixtureOptions = {}): Promise<Oper
 async function freezeSpec(
   mesh: ProjectAgentMesh,
   projectId: string,
-  overrides: { mathSpec?: string; cases?: Record<string, unknown> } = {},
+  overrides: {
+    mathSpec?: string;
+    cases?: Record<string, unknown>;
+    goldenScriptContent?: string;
+  } = {},
 ) {
   return (await mesh.invokeTool('spec', 'op_spec_freeze', {
     contract: makeContract(projectId, overrides.mathSpec),
-    goldenScriptContent: 'import numpy as np\n\ndef golden(x, y):\n    return x + y\n',
+    goldenScriptContent:
+      overrides.goldenScriptContent ??
+      'import numpy as np\n\ndef golden(x, y):\n    return x + y\n',
     testCasesContent: overrides.cases ?? makeTestCases(),
   })) as Record<string, unknown>;
 }
@@ -2330,5 +2337,227 @@ describe('operator gates: consolidated MCP tool convergence', () => {
       unknown
     >;
     expect(legacyLeaderboard.ok).toBe(true);
+  });
+});
+
+
+describe('operator gates: multi-fidelity fast screening and vendor baseline', () => {
+  function createCaptureToolchain(base = new MockAscendToolchainRunner()): {
+    toolchain: AscendToolchainPort;
+    verifyRequests: VerifyRequest[];
+    profileRequests: ProfileRequest[];
+  } {
+    const verifyRequests: VerifyRequest[] = [];
+    const profileRequests: ProfileRequest[] = [];
+    const toolchain = new Proxy(base, {
+      get(target, prop, receiver) {
+        if (prop === 'verifyAccuracyAndMemory') {
+          return async (request: VerifyRequest) => {
+            verifyRequests.push(request);
+            return target.verifyAccuracyAndMemory(request);
+          };
+        }
+        if (prop === 'benchmarkAndProfile') {
+          return async (request: ProfileRequest) => {
+            profileRequests.push(request);
+            return target.benchmarkAndProfile(request);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as unknown as AscendToolchainPort;
+    return { toolchain, verifyRequests, profileRequests };
+  }
+
+  it('forwards verify fidelity flags, computes verifyOk per tier, and rejects op_deliver until r2_full', async () => {
+    const capture = createCaptureToolchain();
+    const fixture = await createFixture({
+      projectId: 'ops-fidelity-forward',
+      toolchain: capture.toolchain,
+    });
+    const { mesh, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    expect(
+      ((await mesh.invokeTool('executor', 'ascend_run', { action: 'init' })) as Record<
+        string,
+        unknown
+      >).ok,
+    ).toBe(true);
+    expect(
+      ((await mesh.invokeTool('executor', 'ascend_run', { action: 'build', clean: true })) as Record<
+        string,
+        unknown
+      >).ok,
+    ).toBe(true);
+
+    const r0 = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'verify',
+      fidelityTier: 'r0_smoke',
+    })) as Record<string, unknown>;
+    expect(capture.verifyRequests.at(-1)).toMatchObject({
+      smokeOnly: true,
+      maxRung: 'rung1_smoke',
+      skipSanitizer: true,
+    });
+    expect(r0).toMatchObject({
+      ok: true,
+      verifyOk: true,
+      candidateId: 'cand-executor-v1',
+    });
+    await expect(
+      mesh.invokeTool('spec', 'op_deliver', { candidateId: 'cand-executor-v1' }),
+    ).rejects.toThrow(/fidelityTier=r0_smoke/);
+
+    const r1 = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'verify',
+      fidelityTier: 'r1_fast',
+    })) as Record<string, unknown>;
+    expect(capture.verifyRequests.at(-1)).toMatchObject({
+      smokeOnly: false,
+      maxRung: 'rung2_full_verify',
+      skipSanitizer: true,
+    });
+    expect(r1).toMatchObject({
+      ok: true,
+      verifyOk: true,
+      candidateId: 'cand-executor-v1',
+    });
+    await expect(
+      mesh.invokeTool('spec', 'op_deliver', { candidateId: 'cand-executor-v1' }),
+    ).rejects.toThrow(/fidelityTier=r1_fast/);
+
+    const r2 = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'verify',
+      fidelityTier: 'r2_full',
+    })) as Record<string, unknown>;
+    expect(capture.verifyRequests.at(-1)).toMatchObject({
+      smokeOnly: false,
+      maxRung: 'rung2_full_verify',
+      skipSanitizer: false,
+    });
+    expect(r2).toMatchObject({
+      ok: true,
+      verifyOk: true,
+      candidateId: 'cand-executor-v1',
+    });
+    const delivered = (await mesh.invokeTool('spec', 'op_deliver', {
+      candidateId: 'cand-executor-v1',
+    })) as Record<string, unknown>;
+    expect(delivered).toMatchObject({ ok: true, delivered: true });
+  });
+
+  it('profile r1_fast forwards smokeOnly/hardware/vendor flags and default warmup/repeat', async () => {
+    const capture = createCaptureToolchain();
+    const fixture = await createFixture({
+      projectId: 'ops-profile-fast-flags',
+      toolchain: capture.toolchain,
+    });
+    const { mesh, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'init' });
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'build', clean: true });
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'verify' });
+
+    const fast = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'profile',
+      fidelityTier: 'r1_fast',
+      compareVendorBaseline: true,
+    })) as Record<string, unknown>;
+    const request = capture.profileRequests.at(-1);
+    expect(request).toMatchObject({
+      smokeOnly: true,
+      maxRung: 'rung1_smoke',
+      collectDetailedHardware: false,
+      compareVendorBaseline: false,
+      warmupRuns: 1,
+      repeatRuns: 3,
+    });
+    expect(fast).toMatchObject({
+      ok: true,
+      achievedRung: 'rung1_smoke',
+      candidate: { fidelityTier: 'r1_fast' },
+    });
+    expect('hardwareDetails' in fast).toBe(false);
+    expect('vendorBaseline' in fast).toBe(false);
+  });
+
+  it('passes vendorBaseline through r2_full profile and dual_profile only when available', async () => {
+    const capture = createCaptureToolchain();
+    const fixture = await createFixture({
+      projectId: 'ops-profile-vendor-present',
+      toolchain: capture.toolchain,
+    });
+    const { mesh, projectId } = fixture;
+    await freezeSpec(mesh, projectId, {
+      goldenScriptContent:
+        'VENDOR_BASELINE_LABEL = "torch_npu.npu_vector_add"\n\ndef compute_vendor_baseline(x, y):\n    return x + y\n',
+    });
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'init' });
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'build', clean: true });
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'verify' });
+
+    const profile = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'profile',
+    })) as Record<string, unknown>;
+    expect(capture.profileRequests.at(-1)).toMatchObject({
+      collectDetailedHardware: true,
+      compareVendorBaseline: true,
+    });
+    expect(capture.profileRequests.at(-1)?.smokeOnly).toBeUndefined();
+    expect(profile.ok).toBe(true);
+    expect(profile.hardwareDetails).toBeDefined();
+    expect(profile.vendorBaseline).toMatchObject({
+      available: true,
+      label: 'torch_npu.npu_vector_add',
+      measurementMethod: 'mock_npu_event',
+    });
+    const vendor = profile.vendorBaseline as Record<string, unknown>;
+    expect(vendor.speedupVsVendor).toBeCloseTo(1.25, 2);
+    expect(vendor.candidateLatencyUs).toBeCloseTo(profile.medianLatencyUs as number, 4);
+
+    const dual = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'dual_profile',
+    })) as {
+      ok: boolean;
+      device: Record<string, unknown>;
+      simulator: Record<string, unknown>;
+    };
+    expect(capture.profileRequests.at(-1)).toMatchObject({
+      collectDetailedHardware: true,
+      compareVendorBaseline: true,
+    });
+    expect(capture.profileRequests.at(-1)?.smokeOnly).toBeUndefined();
+    expect(dual.ok).toBe(true);
+    expect(dual.device.ok).toBe(true);
+    expect(dual.device.hardwareDetails).toBeDefined();
+    expect(dual.device.vendorBaseline).toMatchObject({
+      available: true,
+      label: 'torch_npu.npu_vector_add',
+    });
+  });
+
+  it('omits vendorBaseline from r2_full profile response when golden_reference.py has no vendor implementation', async () => {
+    const capture = createCaptureToolchain();
+    const fixture = await createFixture({
+      projectId: 'ops-profile-vendor-absent',
+      toolchain: capture.toolchain,
+    });
+    const { mesh, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'init' });
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'build', clean: true });
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'verify' });
+
+    const profile = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'profile',
+    })) as Record<string, unknown>;
+    expect(capture.profileRequests.at(-1)).toMatchObject({
+      collectDetailedHardware: true,
+      compareVendorBaseline: true,
+    });
+    expect(profile.ok).toBe(true);
+    expect('vendorBaseline' in profile).toBe(false);
+    expect(profile.hardwareDetails).toBeDefined();
   });
 });

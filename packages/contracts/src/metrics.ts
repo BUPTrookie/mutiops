@@ -502,6 +502,20 @@ export const ProfilingBottleneckSummarySchema = z.object({
 
 export type ProfilingBottleneckSummary = z.infer<typeof ProfilingBottleneckSummarySchema>;
 
+export const VendorBaselineComparisonSchema = z.object({
+  available: z.boolean(),
+  label: z.string().optional(),
+  caseId: z.string().optional(),
+  vendorLatencyUs: z.number().positive().optional(),
+  candidateLatencyUs: z.number().positive().optional(),
+  speedupVsVendor: z.number().positive().optional(),
+  samplesUs: z.array(z.number().positive()).optional(),
+  measurementMethod: z.string().optional(),
+  reason: z.string().optional(),
+});
+
+export type VendorBaselineComparison = z.infer<typeof VendorBaselineComparisonSchema>;
+
 /**
  * Fine-grained hardware diagnostics parsed from `msprof op` tables (real device)
  * or related profiling output. All fields are optional because CANN versions vary

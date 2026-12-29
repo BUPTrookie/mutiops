@@ -725,6 +725,10 @@ function buildAscendRunDescriptor(allowedActions: readonly string[]): MeshToolDe
           enum: [...FIDELITY_TIER_ENUM],
           description: '多保真层级，默认 r2_full；r0_smoke/r1_fast 不能直接交付。',
         },
+        compareVendorBaseline: {
+          type: 'boolean',
+          description: '可选：r2_full profile 时是否尝试官方标杆对拍（默认 true，无官方实现时自动省略）。',
+        },
         hypothesis: { type: 'string' },
         parentCandidateId: { type: 'string' },
         iterationLayer: { type: 'string', enum: [...ITERATION_LAYER_ENUM] },
@@ -1074,9 +1078,10 @@ export class OperatorToolService implements OperatorToolProvider {
     input: Record<string, unknown>,
   ): Promise<unknown> {
     const startedMs = Date.now();
+    const dualInput = { ...input, fidelityTier: input.fidelityTier ?? 'r2_full' };
     const [deviceResult, simulatorResult] = await Promise.all([
-      this.profile(member, input),
-      this.simulateProfile(member, input),
+      this.profile(member, dualInput),
+      this.simulateProfile(member, dualInput),
     ]);
     const devObj = isRecord(deviceResult) ? deviceResult : {};
     const simObj = isRecord(simulatorResult) ? simulatorResult : {};
@@ -2126,6 +2131,12 @@ export class OperatorToolService implements OperatorToolProvider {
 
     const languageOptions = this.kernelLanguageOptions();
     const timeoutMs = positiveInt(args.timeoutMs);
+    const verifyFidelityFlags =
+      fidelityTier === 'r0_smoke'
+        ? ({ smokeOnly: true, maxRung: 'rung1_smoke', skipSanitizer: true } as const)
+        : fidelityTier === 'r1_fast'
+          ? ({ smokeOnly: false, maxRung: 'rung2_full_verify', skipSanitizer: true } as const)
+          : ({ smokeOnly: false, maxRung: 'rung2_full_verify', skipSanitizer: false } as const);
     const runVerify = async (
       deviceEnv?: Readonly<Record<string, string>>,
     ): Promise<VerifyResult> =>
@@ -2133,6 +2144,7 @@ export class OperatorToolService implements OperatorToolProvider {
         workDir: member.worktreePath,
         contract,
         frozenDirPath: layout.frozenDir,
+        ...verifyFidelityFlags,
         ...(deviceEnv ? { deviceEnv } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         ...(languageOptions !== undefined ? { languageOptions } : {}),
@@ -2230,12 +2242,22 @@ export class OperatorToolService implements OperatorToolProvider {
       plan: contract.executionPlan,
     });
     const verifyOk =
-      result.ok &&
-      result.accuracy.passed &&
-      result.sanitizer.passed &&
-      !result.toolFailure &&
-      gateOutcome.additionalGates.length === 0 &&
-      gateOutcome.toolFailureReason === undefined;
+      fidelityTier === 'r0_smoke'
+        ? result.ok &&
+          result.accuracy.passed &&
+          !result.toolFailure &&
+          result.accuracy.cases.length > 0
+        : fidelityTier === 'r1_fast'
+          ? result.ok &&
+            result.accuracy.passed &&
+            !result.toolFailure &&
+            result.accuracy.cases.length >= expectedCaseIds.length
+          : result.ok &&
+            result.accuracy.passed &&
+            result.sanitizer.passed &&
+            !result.toolFailure &&
+            gateOutcome.additionalGates.length === 0 &&
+            gateOutcome.toolFailureReason === undefined;
     const hadVerifiedBefore = this.store
       .listCandidates({ specVersion })
       .some((entry) => entry.verifyOk && entry.antiCheatClean);
@@ -2467,6 +2489,7 @@ export class OperatorToolService implements OperatorToolProvider {
     const warmupRuns = positiveInt(args.warmupRuns);
     const repeatRuns = positiveInt(args.repeatRuns);
     const timeoutMs = positiveInt(args.timeoutMs);
+    const isFastTier = fidelityTier === 'r0_smoke' || fidelityTier === 'r1_fast';
     const request: ProfileRequest = {
       workDir,
       contract,
@@ -2474,10 +2497,23 @@ export class OperatorToolService implements OperatorToolProvider {
       pPeakOpsPerSec: this.runtime.taskMeta.environment.pPeakOpsPerSec,
       bPeakBytesPerSec: this.runtime.taskMeta.environment.bPeakBytesPerSec,
       ...(baselineLatencyUs !== undefined ? { baselineLatencyUs } : {}),
-      ...(warmupRuns !== undefined ? { warmupRuns } : {}),
-      ...(repeatRuns !== undefined ? { repeatRuns } : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       ...(languageOptions !== undefined ? { languageOptions } : {}),
+      ...(isFastTier
+        ? {
+            smokeOnly: true,
+            maxRung: 'rung1_smoke' as const,
+            collectDetailedHardware: false,
+            compareVendorBaseline: false,
+            warmupRuns: warmupRuns ?? 1,
+            repeatRuns: repeatRuns ?? 3,
+          }
+        : {
+            collectDetailedHardware: true,
+            compareVendorBaseline: args.compareVendorBaseline !== false,
+            ...(warmupRuns !== undefined ? { warmupRuns } : {}),
+            ...(repeatRuns !== undefined ? { repeatRuns } : {}),
+          }),
     };
     type ProfileOutcome = ProfileResult & { paired?: PairedBenchmarkResult };
     const runProfile = async (
@@ -2597,6 +2633,9 @@ export class OperatorToolService implements OperatorToolProvider {
       ...(profileResult.paired ? { paired: profileResult.paired } : {}),
       ...(profileResult.hardwareDetails
         ? { hardwareDetails: profileResult.hardwareDetails }
+        : {}),
+      ...(profileResult.vendorBaseline?.available === true
+        ? { vendorBaseline: profileResult.vendorBaseline }
         : {}),
       ...(latestSealed ? { sealedRefGenId: latestSealed.genId } : {}),
       profiling: profileResult.profiling,

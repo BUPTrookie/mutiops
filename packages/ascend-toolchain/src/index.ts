@@ -3,6 +3,7 @@ export * from './msprof-op-parsers.js';
 export * from './case-manifest.js';
 export * from './admission.js';
 export * from './runner-driver.js';
+export * from './remote-runner-script.js';
 export * from './verify-worker.js';
 export * from './npu-lease.js';
 export * from './mcp-relay.js';

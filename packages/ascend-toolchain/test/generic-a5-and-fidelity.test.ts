@@ -81,6 +81,31 @@ function extractArtifactPath(command: string): string {
   const match = /([A-Za-z]:[\\/][^'"\s]*?libmultiops_op\.so|\/[^'"\s]*?libmultiops_op\.so)/.exec(raw);
   return match?.[1] ?? '';
 }
+function decodeShellQuoteEscapes(command: string): string {
+  let current = command;
+  for (let depth = 0; depth < 10; depth += 1) {
+    const next = current.replace(/'\\''/g, "'");
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function parseRemoteRunnerRequest(command: string): Record<string, unknown> | undefined {
+  const decoded = decodeShellQuoteEscapes(command);
+  const match = /__MULTIOPS_RUNNER_JSON__'\n([\s\S]*?)\n__MULTIOPS_RUNNER_JSON__/.exec(decoded);
+  if (!match) return undefined;
+  try {
+    return JSON.parse(match[1]) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+
+function remoteRunnerMarker(payload: Record<string, unknown>): string {
+  return `${MULTIOPS_JSON_BEGIN_MARKER}\n${JSON.stringify(payload)}\n${MULTIOPS_JSON_END_MARKER}`;
+}
+
 function makeAccuracyResult(passed: boolean, caseIds = ['normal_0', 'boundary_1']): AccuracyResult {
   return {
     passed,
@@ -385,6 +410,67 @@ __MULTIOPS_CACHE_FILES__ready
       if (cmd.includes('__MULTIOPS_ABI__')) {
         return { exitCode: 0, stdout: '__MULTIOPS_ABI__{"v":2}', stderr: '', durationMs: 1 };
       }
+      const runnerRequest = parseRemoteRunnerRequest(cmd);
+      if (runnerRequest?.op === 'full_profile') {
+        const soPath = String(runnerRequest.soPath ?? '');
+        const benchJson = {
+          warmupRuns: 2,
+          repeatRuns: 3,
+          samplesUs: [10.0, 10.2, 10.1, 4.0, 4.2, 4.1],
+          medianLatencyUs: 7.1,
+          timing: {
+            protocolVersion: '2',
+            method: 'npu_event',
+            primaryCaseId: 'normal_main',
+            samplesUs: [10.0, 10.2, 10.1],
+            warmupRuns: 2,
+            repeatRuns: 3,
+          },
+          geoMeanLatencyUs: 6.435,
+          primaryShapeLatencyUs: 10.1,
+          executedCaseIds: ['normal_main', 'mid_shape', 'boundary_min_1x1', 'tail_odd_37'],
+          abiVersion: 2,
+          device: 'npu:0',
+          soSha256: ELF_SHA,
+          manifestSha256: 'manifest-sha',
+          perCaseLatenciesUs: {
+            normal_main: 10.1,
+            boundary_min_1x1: 4.1,
+          },
+        };
+        const expectedCaseIds = Array.isArray(runnerRequest.expectedCaseIds)
+          ? runnerRequest.expectedCaseIds.map(String)
+          : ['normal_main', 'mid_shape', 'boundary_min_1x1', 'tail_odd_37'];
+        const caseCsv = [
+          'Op Name,Task Type,Task Duration(us),aicore_time(us),aiv_time(us),aiv_vec_ratio,aiv_scalar_ratio,aiv_mte2_ratio,aiv_mte3_ratio',
+          'rms_norm_kernel,AI_VECTOR_CORE,7.1,0.0,6.0,0.4,0.3,0.05,0.05',
+        ].join('\n');
+        const msprofCases = expectedCaseIds.map((caseId) => ({
+          caseId,
+          exitCode: 0,
+          stdout: `multiops_bench ok (1 cases: ${caseId}) abi=2 artifact=${soPath}`,
+          stderr: '',
+          summaryCsv: caseCsv,
+        }));
+        return {
+          exitCode: 0,
+          stdout: remoteRunnerMarker({
+            ok: true,
+            op: 'full_profile',
+            preSoSha256: ELF_SHA,
+            postSoSha256: ELF_SHA,
+            bench: {
+              exitCode: 0,
+              stdout: `${MULTIOPS_JSON_BEGIN_MARKER}\n${JSON.stringify(benchJson)}\n${MULTIOPS_JSON_END_MARKER}`,
+              stderr: '',
+              json: benchJson,
+            },
+            msprofCases,
+          }),
+          stderr: '',
+          durationMs: 2,
+        };
+      }
       if (
         cmd.includes('sha256sum') &&
         !cmd.includes('verify_double_golden') &&
@@ -509,7 +595,9 @@ __MULTIOPS_CACHE_FILES__ready
     expect(profRes.achievedRung).toBe('rung3_profile');
     expect(profRes.perCaseLatenciesUs).toEqual({
       normal_main: 10.1,
+      mid_shape: 7.1,
       boundary_min_1x1: 4.1,
+      tail_odd_37: 7.1,
     });
     expect(profRes.primaryShapeLatencyUs).toBeCloseTo(10.1, 3);
     expect(profRes.geoMeanLatencyUs).toBeCloseTo(6.435, 3);

@@ -30,6 +30,7 @@ import {
   type SealedBuildResult,
   type SealedRef,
   type SimulatorProfileResult,
+  type VendorBaselineComparison,
   type VerificationEvidence,
 } from '@multiops/contracts';
 import {
@@ -1836,8 +1837,9 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
       bPeakBytesPerSec: bPeak,
     });
 
-    const warmupRuns = req.warmupRuns ?? 2;
-    const repeatRuns = req.repeatRuns ?? 5;
+    const isFastScreen = req.smokeOnly === true || req.maxRung === 'rung1_smoke';
+    const warmupRuns = req.warmupRuns ?? (isFastScreen ? 1 : 2);
+    const repeatRuns = req.repeatRuns ?? (isFastScreen ? 3 : 5);
     const jitterPattern = [-0.015, -0.005, 0, 0.008, 0.02];
     const samplesUs: number[] = [];
     for (let i = 0; i < repeatRuns; i += 1) {
@@ -1863,6 +1865,51 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
       req.contract.executionPlan?.language.id ?? 'ascendc',
       profiling.medianLatencyUs,
     );
+    let vendorBaseline: VendorBaselineComparison | undefined;
+    if (!isFastScreen && req.compareVendorBaseline !== false) {
+      const frozenDir = req.frozenDirPath ?? path.join(req.workDir, 'frozen');
+      const goldenRel =
+        req.contract.frozenFiles.goldenScriptRelPath ?? 'golden_reference.py';
+      let goldenText = '';
+      try {
+        goldenText = await fs.readFile(path.join(frozenDir, goldenRel), 'utf8');
+      } catch {
+        goldenText = '';
+      }
+      const hasVendorBaseline = /(?:^|\n)\s*def\s+(?:compute_vendor_baseline|vendor_baseline)\s*\(/.test(
+        goldenText,
+      );
+      const caseId = primaryCaseId ?? 'case_0';
+      if (hasVendorBaseline) {
+        const labelMatch = /VENDOR_BASELINE_LABEL\s*=\s*['"]([^'"]+)['"]/.exec(goldenText);
+        const label = labelMatch?.[1] ?? 'compute_vendor_baseline';
+        const candidateLatencyUs = profiling.medianLatencyUs;
+        const vendorLatencyUs = Math.max(
+          0.001,
+          Math.round(candidateLatencyUs * 1.25 * 1000) / 1000,
+        );
+        const speedupVsVendor = Math.max(
+          0.0001,
+          Math.round((vendorLatencyUs / candidateLatencyUs) * 10000) / 10000,
+        );
+        const samplesUs = Array.from({ length: repeatRuns }, () => vendorLatencyUs);
+        vendorBaseline = {
+          available: true,
+          label,
+          caseId,
+          vendorLatencyUs,
+          candidateLatencyUs,
+          speedupVsVendor,
+          samplesUs,
+          measurementMethod: 'mock_npu_event',
+        };
+      } else {
+        vendorBaseline = {
+          available: false,
+          reason: 'compute_vendor_baseline not defined in golden_reference.py',
+        };
+      }
+    }
     return {
       ok: true,
       profiling,
@@ -1879,14 +1926,15 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
         warmupRuns,
         repeatRuns,
       },
-      achievedRung: 'rung3_profile',
+      achievedRung: isFastScreen ? 'rung1_smoke' : 'rung3_profile',
       warmupRuns,
       repeatRuns,
       durationMs: Math.max(1, this.now() - startedMs),
       rawLog,
-      ...(req.collectDetailedHardware !== false
+      ...(!isFastScreen && req.collectDetailedHardware !== false
         ? { hardwareDetails: computeMockHardwareDetails(profiling, req.contract) }
         : {}),
+      ...(vendorBaseline !== undefined ? { vendorBaseline } : {}),
       ...(baselineBenchmarks !== undefined ? { baselineBenchmarks } : {}),
       verificationEvidence: {
         schemaVersion: '1.0',
