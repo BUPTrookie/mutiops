@@ -35,18 +35,18 @@ import {
   ASCEND_EXTENDED_STATIC_SPECS,
   ASCEND_SEED_ANTI_PATTERNS,
 } from './seeds/ascend-a5-extended-specs.js';
-import { CANN_8_5_STATIC_SPECS } from './seeds/cann-8.5-specs.js';
-import { ASCEND_A5_HARDWARE_MECHANISMS } from './seeds/ascend-a5-mechanisms.js';
+import {
+  ASCEND_A2_VERIFIED_ANTI_PATTERNS,
+  ASCEND_A2_VERIFIED_EXPERIENCES,
+  ASCEND_A2_VERIFIED_HW_MECHANISMS,
+  ASCEND_A2_VERIFIED_STATIC_SPECS,
+} from './seeds/ascend-a2-verified-practices.js';
 import { ASCEND_EXTENDED_HARDWARE_MECHANISMS } from './seeds/ascend-hw-mechanisms-extended.js';
 import { CURATED_CANN_TILELANG_STATIC_SPECS } from './seeds/curated-cann-tilelang-specs.js';
 import {
   CURATED_REFACTOR_EXPERIENCES,
   CURATED_SEED_ANTI_PATTERNS,
 } from './seeds/curated-experiences-antipatterns.js';
-import {
-  TILELANG_SEED_ANTI_PATTERNS,
-  TILELANG_STATIC_SPECS,
-} from './seeds/tilelang-specs.js';
 import {
   buildHardwareMechanismReviewPrompt,
   isCertifyingReview,
@@ -147,19 +147,18 @@ const ALL_COLLECTIONS: readonly RagCollectionName[] = RagCollectionNameSchema.op
 const SEED_ANTI_PATTERN_IDS = new Set<string>(
   [
     ...ASCEND_SEED_ANTI_PATTERNS,
-    ...TILELANG_SEED_ANTI_PATTERNS,
     ...CURATED_SEED_ANTI_PATTERNS,
+    ...ASCEND_A2_VERIFIED_ANTI_PATTERNS,
   ].map((doc) => doc.id),
 );
 const SEED_REFACTOR_EXPERIENCE_IDS = new Set<string>(
-  CURATED_REFACTOR_EXPERIENCES.map((doc) => doc.id),
+  [...CURATED_REFACTOR_EXPERIENCES, ...ASCEND_A2_VERIFIED_EXPERIENCES].map((doc) => doc.id),
 );
 const SEED_STATIC_SPEC_IDS = new Set<string>(
   [
-    ...CANN_8_5_STATIC_SPECS,
     ...ASCEND_EXTENDED_STATIC_SPECS,
-    ...TILELANG_STATIC_SPECS,
     ...CURATED_CANN_TILELANG_STATIC_SPECS,
+    ...ASCEND_A2_VERIFIED_STATIC_SPECS,
   ].map((doc) => doc.id),
 );
 
@@ -710,10 +709,9 @@ export class LocalHybridRagEngine {
         let seededAny = false;
 
         for (const seed of [
-          ...CANN_8_5_STATIC_SPECS,
           ...ASCEND_EXTENDED_STATIC_SPECS,
-          ...TILELANG_STATIC_SPECS,
           ...CURATED_CANN_TILELANG_STATIC_SPECS,
+          ...ASCEND_A2_VERIFIED_STATIC_SPECS,
         ]) {
           if (!staticMap.has(seed.id)) {
             const parsed = RagDocumentSchema.parse(seed);
@@ -733,8 +731,8 @@ export class LocalHybridRagEngine {
 
         for (const seed of [
           ...ASCEND_SEED_ANTI_PATTERNS,
-          ...TILELANG_SEED_ANTI_PATTERNS,
           ...CURATED_SEED_ANTI_PATTERNS,
+          ...ASCEND_A2_VERIFIED_ANTI_PATTERNS,
         ]) {
           if (!antiMap.has(seed.id)) {
             const parsed = RagDocumentSchema.parse(seed);
@@ -752,7 +750,10 @@ export class LocalHybridRagEngine {
         const expBm25 = this.bm25Indexes.get('refactor_experiences')!;
         let expSeededAny = false;
 
-        for (const seed of CURATED_REFACTOR_EXPERIENCES) {
+        for (const seed of [
+          ...CURATED_REFACTOR_EXPERIENCES,
+          ...ASCEND_A2_VERIFIED_EXPERIENCES,
+        ]) {
           if (!expMap.has(seed.id)) {
             const parsed = RagDocumentSchema.parse(seed);
             expMap.set(parsed.id, parsed);
@@ -802,8 +803,8 @@ export class LocalHybridRagEngine {
     let seeded = false;
     if (seed) {
       for (const entry of [
-        ...ASCEND_A5_HARDWARE_MECHANISMS,
         ...ASCEND_EXTENDED_HARDWARE_MECHANISMS,
+        ...ASCEND_A2_VERIFIED_HW_MECHANISMS,
       ]) {
         if (!this.hardwareMechanisms.has(entry.id)) {
           this.hardwareMechanisms.set(entry.id, HardwareMechanismEntrySchema.parse(entry));

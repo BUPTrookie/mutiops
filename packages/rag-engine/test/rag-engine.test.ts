@@ -3,10 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  ASCEND_A2_VERIFIED_ANTI_PATTERNS,
+  ASCEND_A2_VERIFIED_EXPERIENCES,
+  ASCEND_A2_VERIFIED_STATIC_SPECS,
   ASCEND_EXTENDED_STATIC_SPECS,
   ASCEND_SEED_ANTI_PATTERNS,
   Bm25Index,
-  CANN_8_5_STATIC_SPECS,
   CURATED_CANN_TILELANG_STATIC_SPECS,
   CURATED_REFACTOR_EXPERIENCES,
   CURATED_SEED_ANTI_PATTERNS,
@@ -15,8 +17,6 @@ import {
   LocalHybridRagEngine,
   OllamaEmbeddingProvider,
   OpenAICompatibleEmbeddingProvider,
-  TILELANG_SEED_ANTI_PATTERNS,
-  TILELANG_STATIC_SPECS,
   cosineSimilarity,
   createEmbeddingProviderFromEnv,
   tokenizeAscendText,
@@ -253,18 +253,18 @@ describe('LocalHybridRagEngine', () => {
     const engine = new LocalHybridRagEngine({ storeDir });
     await engine.initialize({ seedDefaultSpecs: true });
 
-    expect(CANN_8_5_STATIC_SPECS).toHaveLength(12);
-    expect(ASCEND_EXTENDED_STATIC_SPECS).toHaveLength(30);
-    expect(TILELANG_STATIC_SPECS).toHaveLength(8);
-    expect(CURATED_CANN_TILELANG_STATIC_SPECS).toHaveLength(32);
-    expect(ASCEND_SEED_ANTI_PATTERNS).toHaveLength(14);
-    expect(TILELANG_SEED_ANTI_PATTERNS).toHaveLength(6);
-    expect(CURATED_SEED_ANTI_PATTERNS).toHaveLength(20);
-    expect(CURATED_REFACTOR_EXPERIENCES).toHaveLength(15);
+    expect(ASCEND_EXTENDED_STATIC_SPECS).toHaveLength(10);
+    expect(CURATED_CANN_TILELANG_STATIC_SPECS).toHaveLength(24);
+    expect(ASCEND_SEED_ANTI_PATTERNS).toHaveLength(2);
+    expect(CURATED_SEED_ANTI_PATTERNS).toHaveLength(11);
+    expect(CURATED_REFACTOR_EXPERIENCES).toHaveLength(8);
+    expect(ASCEND_A2_VERIFIED_STATIC_SPECS).toHaveLength(6);
+    expect(ASCEND_A2_VERIFIED_ANTI_PATTERNS).toHaveLength(1);
+    expect(ASCEND_A2_VERIFIED_EXPERIENCES).toHaveLength(2);
 
-    const expectedStaticSpecs = 82;
-    const expectedAntiPatterns = 40;
-    const expectedRefactorExperiences = 15;
+    const expectedStaticSpecs = 40;
+    const expectedAntiPatterns = 14;
+    const expectedRefactorExperiences = 10;
 
     const stats = engine.getStats();
     expect(stats.collections.cann_static_specs).toBe(expectedStaticSpecs);
@@ -285,7 +285,7 @@ describe('LocalHybridRagEngine', () => {
       topK: 3,
     });
     expect(ubHits.length).toBeGreaterThan(0);
-    expect(ubHits.slice(0, 3).map((h) => h.id)).toContain('cann-spec-ub-32b-align');
+    expect(ubHits.slice(0, 3).map((h) => h.id)).toContain('ascend-ub-datacopy-fastpath-vs-pad');
     expect(ubHits[0]?.score).toBeGreaterThan(0);
     expect(ubHits[0]?.matchReasons.length).toBeGreaterThan(0);
 
@@ -293,25 +293,25 @@ describe('LocalHybridRagEngine', () => {
       queryText: '非整除 尾块 HostTiling TilingData',
       topK: 3,
     });
-    expect(tilingHits[0]?.id).toBe('cann-spec-host-tiling-tail');
+    expect(tilingHits.map((h) => h.id)).toContain('curated-ascendc-tilingdata-abi');
 
     const mteHits = await engine.queryStaticSpecs({
-      queryText: 'msprof MTE 搬运瓶颈 搬运墙 bubbleRatio',
+      queryText: 'DataCopy MTE2 搬运 带宽 饱和 chunk',
       topK: 3,
     });
-    expect(mteHits.slice(0, 3).map((h) => h.id)).toContain('cann-spec-msprof-mte-bubble');
+    expect(mteHits.slice(0, 3).map((h) => h.id)).toContain('ascend-a2-datacopy-chunk-saturation');
 
     const doubleBufHits = await engine.queryStaticSpecs({
       queryText: 'TQue 双缓冲 CopyIn Compute CopyOut BUFFER_NUM',
       topK: 3,
     });
-    expect(doubleBufHits[0]?.id).toBe('cann-spec-tque-double-buffer');
+    expect(doubleBufHits.map((h) => h.id)).toContain('curated-ascendc-tensor-queue-lifecycle');
 
     const sanitizerHits = await engine.queryStaticSpecs({
-      queryText: 'msSanitizer illegal_write 内存越界 非对齐',
+      queryText: 'msSanitizer debug 调试 内存越界',
       topK: 3,
     });
-    expect(sanitizerHits[0]?.id).toBe('cann-spec-mssanitizer-debug');
+    expect(sanitizerHits.map((h) => h.id)).toContain('curated-tilelang-debug-diagnostics');
 
     const a5Hits = await engine.queryStaticSpecs({
       queryText: 'Ascend 950DT dav-3510 SIMT 216KB NDDMA',
@@ -327,28 +327,35 @@ describe('LocalHybridRagEngine', () => {
     const engine = new LocalHybridRagEngine({ storeDir });
     await engine.initialize({ seedDefaultSpecs: true });
 
-    // FP16/BF16 precision spec only supports ['FP16', 'BF16'], so querying INT8 must filter it out
+    // The A2 counter-mask spec supports FP16/BF16/FP32 but not INT8.
     const int8Hits = await engine.queryStaticSpecs({
-      queryText: 'Cast CAST_NONE 双标杆精度 FP32 累加',
+      queryText: 'SetMaskCount SetVectorMask COUNTER 尾块 15000 half',
       dtypes: ['INT8'],
       topK: 12,
     });
-    expect(int8Hits.map((h) => h.id)).not.toContain('cann-spec-fp16-bf16-fp32-acc');
+    expect(int8Hits.map((h) => h.id)).not.toContain('ascend-a2-counter-vector-mask-tail');
 
-    // Cube Matmul spec has operatorCategory: 'matmul', so elementwise filter excludes it
-    const elemHits = await engine.queryStaticSpecs({
-      queryText: 'Cube Matmul L0A L0B L0C Fixpipe',
-      operatorCategory: 'elementwise',
+    const fp16Hits = await engine.queryStaticSpecs({
+      queryText: 'SetMaskCount SetVectorMask COUNTER 尾块 15000 half',
+      dtypes: ['FP16'],
       topK: 12,
     });
-    expect(elemHits.map((h) => h.id)).not.toContain('cann-spec-cube-matmul-l0');
+    expect(fp16Hits.map((h) => h.id)).toContain('ascend-a2-counter-vector-mask-tail');
 
+    // The A2 counter-mask spec has operatorCategory: 'general', so matmul excludes it.
     const matmulHits = await engine.queryStaticSpecs({
-      queryText: 'Cube Matmul L0A L0B L0C Fixpipe',
+      queryText: 'SetMaskCount SetVectorMask COUNTER 尾块 15000 half',
       operatorCategory: 'matmul',
+      topK: 12,
+    });
+    expect(matmulHits.map((h) => h.id)).not.toContain('ascend-a2-counter-vector-mask-tail');
+
+    const generalHits = await engine.queryStaticSpecs({
+      queryText: 'SetMaskCount SetVectorMask COUNTER 尾块 15000 half',
+      operatorCategory: 'general',
       topK: 3,
     });
-    expect(matmulHits[0]?.id).toBe('cann-spec-cube-matmul-l0');
+    expect(generalHits[0]?.id).toBe('ascend-a2-counter-vector-mask-tail');
   });
 
   it('persists refactor experiences & anti-patterns to JSONL and reloads from disk', async () => {
@@ -405,9 +412,9 @@ describe('LocalHybridRagEngine', () => {
     await engine2.initialize({ seedDefaultSpecs: true });
 
     const reloadedStats = engine2.getStats();
-    expect(reloadedStats.collections.cann_static_specs).toBe(82);
-    expect(reloadedStats.collections.refactor_experiences).toBe(15 + 2);
-    expect(reloadedStats.collections.anti_patterns).toBe(40 + 1);
+    expect(reloadedStats.collections.cann_static_specs).toBe(40);
+    expect(reloadedStats.collections.refactor_experiences).toBe(10 + 2);
+    expect(reloadedStats.collections.anti_patterns).toBe(14 + 1);
 
     // Query refactor cases filtered by bottleneckType with includeAntiPatterns: true
     const cases = await engine2.queryRefactorCases({

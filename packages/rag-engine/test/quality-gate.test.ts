@@ -323,7 +323,7 @@ describe('RAG semantic dedup and deleteDocument', () => {
 
     const seedDoc = engine
       .getCollectionDocuments('anti_patterns')
-      .find((doc) => doc.id === 'ascend-ap-ub-oob-unaligned-sanitizer')!;
+      .find((doc) => doc.id === 'ascend-ap-datacopypad-mainpath-half-bw')!;
     const lines = seedDoc.content.split(/\r?\n/);
     const field = (label: string) =>
       lines.find((line) => line.startsWith(`${label}:`))!.slice(label.length + 1).trim();

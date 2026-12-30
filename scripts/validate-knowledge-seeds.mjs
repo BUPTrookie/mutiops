@@ -33,19 +33,9 @@ const { lintHardwareMechanism } = rag;
 
 const docGroups = [
   {
-    name: 'cann_static_specs (CANN 8.5)',
-    expectedCollection: 'cann_static_specs',
-    items: rag.CANN_8_5_STATIC_SPECS ?? [],
-  },
-  {
     name: 'cann_static_specs (Ascend A5 extended)',
     expectedCollection: 'cann_static_specs',
     items: rag.ASCEND_EXTENDED_STATIC_SPECS ?? [],
-  },
-  {
-    name: 'cann_static_specs (TileLang)',
-    expectedCollection: 'cann_static_specs',
-    items: rag.TILELANG_STATIC_SPECS ?? [],
   },
   {
     name: 'cann_static_specs (curated CANN + TileLang)',
@@ -53,14 +43,15 @@ const docGroups = [
     items: rag.CURATED_CANN_TILELANG_STATIC_SPECS ?? [],
   },
   {
+    name: 'cann_static_specs (Ascend A2 verified)',
+    expectedCollection: 'cann_static_specs',
+    items: rag.ASCEND_A2_VERIFIED_STATIC_SPECS ?? [],
+    requireA2VerifiedMetadata: true,
+  },
+  {
     name: 'anti_patterns (Ascend C)',
     expectedCollection: 'anti_patterns',
     items: rag.ASCEND_SEED_ANTI_PATTERNS ?? [],
-  },
-  {
-    name: 'anti_patterns (TileLang)',
-    expectedCollection: 'anti_patterns',
-    items: rag.TILELANG_SEED_ANTI_PATTERNS ?? [],
   },
   {
     name: 'anti_patterns (curated)',
@@ -68,22 +59,35 @@ const docGroups = [
     items: rag.CURATED_SEED_ANTI_PATTERNS ?? [],
   },
   {
+    name: 'anti_patterns (Ascend A2 verified)',
+    expectedCollection: 'anti_patterns',
+    items: rag.ASCEND_A2_VERIFIED_ANTI_PATTERNS ?? [],
+    requireA2VerifiedMetadata: true,
+  },
+  {
     name: 'refactor_experiences (curated)',
     expectedCollection: 'refactor_experiences',
     items: rag.CURATED_REFACTOR_EXPERIENCES ?? [],
+  },
+  {
+    name: 'refactor_experiences (Ascend A2 verified)',
+    expectedCollection: 'refactor_experiences',
+    items: rag.ASCEND_A2_VERIFIED_EXPERIENCES ?? [],
+    requireA2VerifiedMetadata: true,
   },
 ];
 
 const hwGroups = [
   {
-    name: 'hw_mechanisms (Ascend A5)',
-    items: rag.ASCEND_A5_HARDWARE_MECHANISMS ?? [],
-    enforceMinimalExample80: false,
-  },
-  {
     name: 'hw_mechanisms (curated extended)',
     items: rag.ASCEND_EXTENDED_HARDWARE_MECHANISMS ?? [],
     enforceMinimalExample80: true,
+  },
+  {
+    name: 'hw_mechanisms (Ascend A2 verified)',
+    items: rag.ASCEND_A2_VERIFIED_HW_MECHANISMS ?? [],
+    enforceMinimalExample80: true,
+    requireA2Probe: true,
   },
 ];
 
@@ -213,6 +217,21 @@ for (const group of docGroups) {
     }
     const doc = parsed.data;
     registerId('rag_doc', doc.id, group.name);
+    if (group.requireA2VerifiedMetadata) {
+      const metadata = doc.metadata ?? {};
+      if (metadata.verifiedOnSilicon !== true) {
+        failures.push(`A2 doc "${doc.id}" in ${group.name} missing metadata.verifiedOnSilicon=true`);
+      }
+      if (metadata.verifiedSoc !== 'Ascend910B3') {
+        failures.push(`A2 doc "${doc.id}" in ${group.name} has invalid metadata.verifiedSoc`);
+      }
+      if (metadata.verifiedCannVersion !== '9.2.0') {
+        failures.push(`A2 doc "${doc.id}" in ${group.name} has invalid metadata.verifiedCannVersion`);
+      }
+      if (typeof metadata.measuredEvidence !== 'string' || metadata.measuredEvidence.trim().length === 0) {
+        failures.push(`A2 doc "${doc.id}" in ${group.name} missing metadata.measuredEvidence`);
+      }
+    }
     if (doc.collection !== group.expectedCollection) {
       failures.push(
         `collection mismatch in ${group.name} id="${doc.id}": expected ${group.expectedCollection}, got ${doc.collection}`,
@@ -269,6 +288,19 @@ for (const group of hwGroups) {
       const lineCount = entry.minimalExample.split(/\r?\n/).length;
       if (lineCount > 80) {
         failures.push(`hw mechanism "${entry.id}" minimalExample has ${lineCount} lines (> 80)`);
+      }
+    }
+    if (group.requireA2Probe) {
+      if (entry.soc !== 'Ascend910B3' || entry.arch !== 'dav-c220' || entry.cannVersion !== '9.2.0') {
+        failures.push(
+          `A2 hw mechanism "${entry.id}" in ${group.name} must target Ascend910B3/dav-c220/9.2.0`,
+        );
+      }
+      if (!entry.probeResult || entry.probeResult.passed !== true) {
+        failures.push(`A2 hw mechanism "${entry.id}" in ${group.name} missing passing probeResult`);
+      }
+      if (!entry.measuredEvidence) {
+        failures.push(`A2 hw mechanism "${entry.id}" in ${group.name} missing measuredEvidence`);
       }
     }
     hwChipDistribution[entry.soc] = (hwChipDistribution[entry.soc] ?? 0) + 1;

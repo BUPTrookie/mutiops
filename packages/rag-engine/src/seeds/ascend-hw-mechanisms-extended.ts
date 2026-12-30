@@ -73,8 +73,9 @@ function seed(
 }
 
 /**
- * 22 operator-agnostic hardware mechanism entries extracted from first-party
- * Ascend architecture references and cross-checked across generations:
+ * 18 operator-agnostic hardware mechanism entries retained after the 2026-12
+ * seed review, extracted from first-party Ascend architecture references and
+ * cross-checked across generations:
  * Ascend910B (dav-c220), Ascend910C / Ascend910_93 (dav-c220), and
  * Ascend950DT (dav-3510).
  */
@@ -191,27 +192,6 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
       metrics: { l0c2ubSupported: 1, ub2l1Supported: 1, l12ubSupported: 1, sparsity42: 0 },
       logExcerpt: 'Ascend950DT_9582 intrinsic map lists fix_pipe_l0c2ub, data_move_ub2l1 and data_move_l12ub with sparsity=0 (no 4:2 sparse); Ascend910B3 lacks l0c2ub/ub2l1 and reports sparsity=1.',
     }
-  ),
-  seed(
-    'hw-mte-engine-paths',
-    'dav-c220',
-    'Ascend910B',
-    'CANN 8.5+',
-    'MTE1/MTE2/MTE3 搬运引擎分工与异步并发',
-    'DaVinci 架构的片上数据搬运由三类 MTE 引擎承担：MTE1 负责 L1 与 L0A/L0B/L0C 之间以及 L1 与 UB 之间的搬运；MTE2 负责 GM 到 L1/UB 的搬入；MTE3 负责 UB 到 GM 或 L1 的搬出。MTE 是异步 DMA 流水，与 Vector（V）、Cube（M）和 Scalar（S）流水并行执行，但彼此之间不会自动保证数据依赖，必须通过 TQue 的 EnQue/DeQue 或显式 HardEvent SetFlag/WaitFlag 建立同步。GM→UB→GM 往返次数越多，MTE 带宽与延迟越容易成为瓶颈；应尽量增大单次搬运粒度、复用片上缓冲并在 UB/L1 内融合中间步骤。',
-    ['流水线编排', '搬运瓶颈诊断', '多级缓存规划'],
-    [
-      'mte2 利用率高但算力空闲',
-      '搬运与计算完全串行',
-      '重复 GM-UB 往返导致 memoryAmplification 升高',
-      '误以为 DataCopy 同步完成',
-    ],
-    'GM --MTE2--> UB --V--> UB --MTE3--> GM\n// async: MTE2/V/MTE3 run in parallel\n// sync each cross-pipe dependency:\n// MTE2->V, V->MTE3, MTE3->MTE2 for buffer reuse',
-    [
-      '具体可用的 MTE 路径随架构代际变化，dav-3510 删除了部分旧通路',
-      '各流水线队列深度与调度细节需以目标平台文档为准',
-    ],
-    ['mte1', 'mte2', 'mte3', 'async-dma', 'pipeline', 'gm-ub'],
   ),
   seed(
     'hw-32b-alignment-burst',
@@ -557,75 +537,5 @@ export const ASCEND_EXTENDED_HARDWARE_MECHANISMS: readonly HardwareMechanismEntr
       '随机读的局部性优化属于设计级布局问题，非单点 API 可解决',
     ],
     ['ascend950dt', 'dav-3510', 'simt', 'gm', '128b', 'sector', 'random-access', 'atomic'],
-  ),
-  seed(
-    'hw-scalar-pipeline-bottleneck',
-    'dav-c220',
-    'Ascend910B',
-    'CANN 8.5+',
-    '标量流水（PIPE_S）瓶颈与标量循环退化',
-    'DaVinci 的标量单元（PIPE_S）吞吐远低于 Vector（每拍可处理 256B 级向量数据），且标量指令会阻塞后续向量与搬运指令的发射。在核内热循环中用 for 循环逐元素 GetValue/SetValue、逐元素算术、排序或频繁执行整数除法/取模与地址计算，会导致 scalarRatio 显著升高、vector 与 MTE 利用率低迷，性能可能退化数倍到数十倍。优化方向：将坐标计算、分块边界、除法取模下沉到 Host Tiling；把逐元素循环改写为 Add/Sub/Mul/Div/Exp/Cast/Reduce/Compare/Select/GatherMask 等向量 API；用 BroadCast 批量广播替代逐行标量 Muls/Adds；用 Sort/TopK 等专用指令替代标量排序。在 950 上虽然 Vector 支持 Regbase 与双发，VF 内地址与 mask 准备仍会占用标量流水，需保持标量准备简洁。',
-    ['标量瓶颈诊断', '逐元素循环向量化', 'scalarRatio 优化'],
-    [
-      'scalarRatio 偏高且算力利用率低',
-      '热循环内逐元素 GetValue/SetValue',
-      '整数除法取模在核内高频执行',
-      '向量化改写后收益不明显',
-    ],
-    '// anti-pattern:\nfor (int i = 0; i < n; ++i) {\n  y.SetValue(i, x.GetValue(i) + 1.0f);\n}\n// vectorized:\nAdds<float>(y, x, 1.0f, n);\n// move div/mod and coordinate math to host tiling',
-    [
-      '小规模算子或标量准备本身占比高的场景需单独评估',
-      '向量化改写需确保尾块与对齐语义不变',
-    ],
-    ['scalar', 'pipe-s', 'scalar-ratio', 'vectorization', 'pipeline-bubble'],
-  ),
-  seed(
-    'hw-l2-cache-swizzle',
-    'dav-c220',
-    'Ascend910B',
-    'CANN 8.5+',
-    'L2 Cache 亲和分核（Swizzle）与跨核数据复用',
-    'L2 Cache 为多核共享缓存，典型容量随芯片与 SKU 变化（例如 910B2 为 192MB，950 档位为 128MB 或 112MB），用于降低对 GM 的重复访问。若按行主序简单线性分配二维 tile，同一时刻活跃的多个核可能访问相距很远的地址，导致 L2 命中率低与缓存抖动。采用块级光栅化/亲和分核（swizzle）把空间相邻的 tile 调度给相邻核或同一核连续处理，可显著提高 L2 命中率；结合 Persistent 循环按 wave 映射任务也能保持跨轮次局部性。对于只消费一次的大块流式数据，可考虑绕过 L2 或使用流式提示，避免污染缓存中的可复用数据。L2 是跨核共享资源，Swizzle 与分块大小需配合实测的 L2 命中率与 MTE2 带宽验证。',
-    ['二维分块调度', 'L2 命中率优化', 'Persistent 任务映射'],
-    [
-      '相邻核访问分散导致 L2 命中率低',
-      '大块流式数据挤占 L2',
-      '同一权重被重复从 GM 读取',
-      '核间负载均衡但缓存局部性差',
-    ],
-    '// naive: linear tile id -> poor locality\n// swizzled: group tiles by 2D panel\npanel = groupSize;\nswizzledId = swizzle(tileId, panel);\n// Persistent wave mapping keeps nearby tiles on same core\n// one-shot streaming: bypass/streaming cache hint',
-    [
-      'L2 容量与 cacheline 参数随 SKU 变化',
-      'Swizzle 收益依赖算子访存模式与 shape，需要实测验证',
-    ],
-    ['l2-cache', 'swizzle', 'locality', 'persistent', 'reuse', 'memory_gm_ub'],
-    {
-      command: 'real-npu-platform-probe',
-      device: 'Ascend910B3',
-      cannVersion: 'CANN 9.2.0',
-      metrics: { l2Mb910B3: 192, l2Mb950DT: 128 },
-      logExcerpt: 'Ascend910B3 platform config: L2 192MB; Ascend950DT_9582: L2 128MB.',
-    }
-  ),
-  seed(
-    'hw-roofline-arithmetic-intensity',
-    'dav-c220',
-    'Ascend910B',
-    'CANN 8.5+',
-    'Roofline 算术强度拐点：访存受限、计算受限与平衡态判定',
-    'Roofline 模型以算术强度（FLOPs / Byte）判断算子主导瓶颈：算术强度低于约 10 FLOPs/byte 的逐元素、归约、归一化类算子通常为访存受限，优先优化双缓冲、增大 tile、减少 GM 往返与提升搬运效率；高于约 100 FLOPs/byte 的矩阵乘与注意力类算子通常为计算受限，应优先做算法级优化、混合精度与 Cube 利用率提升；当 MTE2 与 Vector 利用率接近（差值约 10% 以内）时处于平衡态，指令级微调收益递减，需要算法级突破。实际判定应结合 msprof 的 vector/mte2/mte3/scalar 利用率、aiv_time 与重叠因子，并注意 950 上 Vector 双发与 Regbase 会改变算力上界。理论峰值可由 Cube 阵列尺寸 × 核数 × 频率 × 2 估算，用于设定目标而非替代实测。',
-    ['性能目标建模', '优化方向选择', '瓶颈分类'],
-    [
-      '低算术强度算子盲目做指令级调优',
-      '高算术强度算子只优化搬运',
-      'mte2 与 vector 利用率接近但收益停滞',
-      '缺少理论峰值参照',
-    ],
-    '// arithmetic intensity = FLOPs / bytes\n// < 10  -> memory-bound: double buffer, larger tile\n// > 100 -> compute-bound: algorithm, precision, cube util\n// MTE2 ~= VECTOR (within ~10%) -> balanced\n// peak ~= M * K * N * cores * freq * 2 / 1e6',
-    [
-      '阈值是经验启发式，需结合实测 profiling 判定',
-      '不同 dtype 与架构的峰值算力差异很大',
-    ],
-    ['roofline', 'arithmetic-intensity', 'memory-bound', 'compute-bound', 'balanced', 'msprof'],
   ),
 ];

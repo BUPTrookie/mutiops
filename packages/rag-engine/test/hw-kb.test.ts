@@ -8,7 +8,7 @@ import type {
   MechanismProbeResult,
 } from '@multiops/contracts';
 import {
-  ASCEND_A5_HARDWARE_MECHANISMS,
+  ASCEND_A2_VERIFIED_HW_MECHANISMS,
   LocalHybridRagEngine,
   lintHardwareMechanism,
   parseHardwareMechanismReviewOutput,
@@ -167,10 +167,14 @@ describe('hardware mechanism KB', () => {
     );
   });
 
-  it('ships five clean, operator-agnostic A5 mechanism seeds', () => {
-    expect(ASCEND_A5_HARDWARE_MECHANISMS).toHaveLength(5);
-    for (const seed of ASCEND_A5_HARDWARE_MECHANISMS) {
+  it('ships three clean, silicon-verified A2 mechanism seeds', () => {
+    expect(ASCEND_A2_VERIFIED_HW_MECHANISMS).toHaveLength(3);
+    for (const seed of ASCEND_A2_VERIFIED_HW_MECHANISMS) {
       expect(seed.status).toBe('certified');
+      expect(seed.soc).toBe('Ascend910B3');
+      expect(seed.arch).toBe('dav-c220');
+      expect(seed.cannVersion).toBe('9.2.0');
+      expect(seed.probeResult?.passed).toBe(true);
       expect(lintHardwareMechanism(seed)).toEqual({ passed: true, violations: [] });
     }
   });

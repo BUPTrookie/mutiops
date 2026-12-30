@@ -3,15 +3,16 @@ import type { RagDocument } from '@multiops/contracts';
 const SEED_TIMESTAMP = '2026-12-22T00:00:00.000Z';
 
 /**
- * 32 curated static engineering specifications:
- * - 16 Ascend C / CANN specs (metadata.kernelLanguage = 'ascendc')
- * - 16 TileLang Ascend specs (metadata.kernelLanguage = 'tilelang')
+ * 24 curated static engineering specifications retained after the 2026-12
+ * seed review:
+ * - 11 Ascend C / CANN specs (metadata.kernelLanguage = 'ascendc')
+ * - 13 TileLang Ascend specs (metadata.kernelLanguage = 'tilelang')
  * Cross-checked against first-party Ascend architecture references, TileLang
  * Ascend source code, and real Ascend kernel implementations.
  */
 export const CURATED_CANN_TILELANG_STATIC_SPECS: readonly RagDocument[] = [
   // =========================================================================
-  // Ascend C / CANN (16)
+  // Ascend C / CANN (11)
   // =========================================================================
   {
     id: 'curated-ascendc-tilingdata-abi',
@@ -64,61 +65,6 @@ export const CURATED_CANN_TILELANG_STATIC_SPECS: readonly RagDocument[] = [
     metadata: {
       kernelLanguage: 'ascendc',
       topic: 'tensor_queue_lifecycle',
-      targetSoc: 'Ascend 910B / 950DT (dav-c220 / dav-3510)',
-      cannVersion: '8.5+',
-    },
-  },
-  {
-    id: 'curated-ascendc-high-precision-reduction',
-    collection: 'cann_static_specs',
-    title: 'Ascend C 高精度归约与归一化标准：FP32 累加、两遍/在线算法与混合容差',
-    content:
-      '【数值规范】FP16 仅 10-bit 尾数、最大正数 65504，BF16 仅 7-bit 尾数，长序列归约、归一化与指数运算若直接用低精度累加会出现大数吃小数、ErrorBalance 偏置、RMSE 超标或 Inf/NaN。实现上应在 UB 内通过 Cast(..., RoundMode::CAST_NONE) 升精度到 FP32，所有均值/方差/最大值/指数归一化在 FP32 完成，写回前再用 CAST_RINT 或 CAST_ROUND 降回输出 dtype。归约算法：当归约轴能完整驻留 UB 时两遍扫描即可；当归约轴超过 UB 容量时使用在线单遍算法（如 Welford 维护 running mean/M2，或在线 softmax 维护 running max 与 rescale sum），避免两次读取 GM。归约优先调用 ReduceSum/ReduceMax/WholeReduceSum 等树形归约指令，减少顺序累加误差。精度验收采用混合容差 |actual-golden| ≤ atol + rtol*|golden|，典型 FP16 rtol/atol 约 2^-9、BF16 约 2^-6、FP32 约 2^-10/2^-16，并要求 matched_ratio ≥ 0.99 与最大绝对误差上限；容差必须外部给定，禁止默认。',
-    dtypes: ['FP16', 'BF16', 'FP32'],
-    bottleneckType: 'compute_vector',
-    failureClass: 'systematic_accuracy',
-    tags: ['ascendc', 'FP32累加', '归约', 'Welford', '在线Softmax', 'Cast', 'CAST_NONE', 'CAST_RINT', '混合容差', '精度'],
-    source: 'CANN Ascend C Precision Best Practices & Precision Standard',
-    createdAt: SEED_TIMESTAMP,
-    metadata: {
-      kernelLanguage: 'ascendc',
-      topic: 'high_precision_reduction',
-      targetSoc: 'Ascend 910B / 950DT (dav-c220 / dav-3510)',
-      cannVersion: '8.5+',
-    },
-  },
-  {
-    id: 'curated-ascendc-msprof-bottleneck-diagnosis',
-    collection: 'cann_static_specs',
-    title: 'msprof 瓶颈诊断规范：四类 Bound 枚举、重叠因子与流水线观察',
-    content:
-      '【诊断规范】msprof 采集的核心指标包括 aiv_time（单 case 执行耗时）、aiv_vec_ratio、aiv_mte2_ratio、aiv_mte3_wait_ratio、aiv_scalar_ratio 以及 PipeUtilization/ResourceConflict 等表。诊断必须先完整枚举四类 Bound 再写排除依据：Scalar Bound（scalar 耗时占比高或计算量小）、访存 Bound（MTE2/访存单元利用率高、计算单元等待数据）、Vec Bound（Vector 利用率高且访存带宽充足）、无 Bound（各单元利用率均不高、流水并行不足）。重叠因子 = Σ(aiv_vec + aiv_scalar + aiv_mte2 + aiv_mte3) / aiv_time，理想上界 = Σ / max(各 ratio)，达成率接近 100% 说明流水已排满，50% 量级说明存在相互等待，应下钻依赖链与 buffer 复用。观察 trace 时：MTE2 与 VECTOR 交替出现说明双缓冲生效；MTE2 全在前、VECTOR 全在后说明串行；VECTOR 周期性空泡且 MTE 不忙说明依赖链或寄存器压力；成对 spill/reload 说明寄存器溢出。性能结论以优化前后同口径 aiv_time 对比为准，不用绝对阈值替代实测。',
-    dtypes: ['FP16', 'BF16', 'FP32', 'INT8'],
-    bottleneckType: 'pipeline_bubble',
-    tags: ['ascendc', 'msprof', 'aiv_time', '重叠因子', 'Bound', 'scalar', 'MTE2', 'VECTOR', 'bubble', '诊断'],
-    source: 'CANN msprof Performance Analysis Guide & cannbot-skills perf-optimize',
-    createdAt: SEED_TIMESTAMP,
-    metadata: {
-      kernelLanguage: 'ascendc',
-      topic: 'msprof_diagnosis',
-      targetSoc: 'Ascend 910B / 950DT (dav-c220 / dav-3510)',
-      cannVersion: '8.5+',
-    },
-  },
-  {
-    id: 'curated-ascendc-code-review-redlines',
-    collection: 'cann_static_specs',
-    title: 'Ascend C 代码审查红线 RED-1 至 RED-10 与安全编码规范',
-    content:
-      '【审查红线】RED-1 除零保护：Host 侧硬件参数与 Tiling 字段作除数前必须确认非零，Kernel 侧遵循 Host 已校验约定；CeilDiv 等函数不天然带除零保护。RED-2 索引越界：外部索引、GetBlockIdx 核索引、batch 累积差值访问与动态偏移必须校验范围；同时核对单条向量/搬运指令实际访问字节数是否超出源/目的 Tensor 分配范围。RED-3/RED-4 整数溢出与回绕：有符号溢出是未定义行为，无符号减法下界回绕会产生极大长度；应在乘法发生前把操作数提升到 int64_t/uint64_t，而不是赋值给宽类型后再转换。RED-5 未初始化变量与缓冲：LocalTensor/GlobalTensor 绑定不代表数据已初始化，尾块、填充区与复用缓冲在读取前必须有有效写入或中性元填充。RED-6 指针判空与生命周期。RED-7 数据竞争：多核输出区间不得重叠，atomic 与普通读写/初始化之间需同步，共享缓冲复用需确认全部读取完成后才覆盖。RED-8 资源泄漏：正常、异常与提前退出路径均需释放申请的资源。RED-9 GM 偏移或大小必须用 int64 表示，多维乘法第一个操作数显式强转 int64_t。RED-10 superKernel 场景禁止通过裸指针读写 GM，标量访问使用 GlobalTensor::GetValue/SetValue。',
-    dtypes: ['FP16', 'BF16', 'FP32', 'INT8', 'INT32', 'INT64'],
-    bottleneckType: 'balanced',
-    tags: ['ascendc', '代码审查', '红线', 'RED-1', 'RED-9', 'int64', '除零', '越界', '数据竞争', '资源泄漏'],
-    source: 'cannbot-skills ascendc-code-review Red Line Rules',
-    createdAt: SEED_TIMESTAMP,
-    metadata: {
-      kernelLanguage: 'ascendc',
-      topic: 'code_review_redlines',
       targetSoc: 'Ascend 910B / 950DT (dav-c220 / dav-3510)',
       cannVersion: '8.5+',
     },
@@ -234,44 +180,6 @@ export const CURATED_CANN_TILELANG_STATIC_SPECS: readonly RagDocument[] = [
     },
   },
   {
-    id: 'curated-ascendc-mssanitizer-errors',
-    collection: 'cann_static_specs',
-    title: 'msSanitizer 检测项与错误类型：illegal access、memory leak、race 与 uninitialized',
-    content:
-      '【工具规范】msSanitizer 提供 memcheck、racecheck、initcheck、synccheck 等检测项，验证标准为退出码 0 且结构化错误条目为 0；非零退出码表示检测未完成，即使日志为空也不能标记通过。严重错误：illegal_write（向非法地址写，常见于 DataCopy 参数单位错误、指针计算错误、缓冲区不足）、illegal_read（越界读或 mask 缺失）、illegal_free（释放未分配或已释放内存，常与越界写破坏内存管理结构相关）。中等错误：memory_leak（AllocTensor 后忘记 FreeTensor 或异常路径未释放），可用 --check-device-heap=yes 与 --check-cann-heap=yes 分阶段定位。轻微错误：uninitialized_read（未初始化局部变量或 buffer，需 Duplicate/初始化）、race_condition（多核同时访问同一内存位置，需 atomic 或同步）。日志字段 serialNo 需配合 -g 编译定位源码，size 可辅助判断 dtype（1/2/4/8 字节），in block N on device M 定位并行问题。修复顺序：先修 illegal_write 等根因，再处理 illegal_free 等次生问题。',
-    dtypes: ['FP16', 'BF16', 'FP32', 'INT8', 'INT32', 'INT64'],
-    bottleneckType: 'memory_gm_ub',
-    failureClass: 'memory_violation',
-    tags: ['ascendc', 'msSanitizer', 'memcheck', 'racecheck', 'initcheck', 'synccheck', 'illegal_read', 'illegal_write', 'memory_leak', 'uninitialized_read'],
-    source: 'cannbot-skills ops-mssanitizer Error Types Reference',
-    createdAt: SEED_TIMESTAMP,
-    metadata: {
-      kernelLanguage: 'ascendc',
-      topic: 'mssanitizer_errors',
-      targetSoc: 'Ascend 910B / 950DT (dav-c220 / dav-3510)',
-      cannVersion: '8.5+',
-    },
-  },
-  {
-    id: 'curated-ascendc-precision-debug-patterns',
-    collection: 'cann_static_specs',
-    title: 'Ascend C 精度调试形态指纹与根因模式：溢出、同步、双缓冲踩踏与尾块',
-    content:
-      '【调试规范】精度问题先固定口径（golden 来源、容差、输入分布与随机种子）再改代码，误差形态结论必须来自机读比对而非肉眼观察。形态指纹：输入绝对值越大误差越大或出现 inf（FP16 最大 65504）→ FP16 中间计算溢出/精度不足，应升 FP32 计算；同一输入多次运行偶发不一致 → pipe 同步缺失（MTE2→V、V→MTE3 等）或双缓冲数据踩踏，检查复用 UB 的跨流水访问与乒乓 eventID；小 shape 通过、大 shape 多轮 tile 才错且错误集中在 tile 边界 → double buffer 踩踏；误差集中尾部或非对齐 shape 才错 → tail block 掩码/对齐错误或 broadcast 错位；结果不可复现、输入全 0 输出非 0 → 未初始化内存或 buffer 残留；均匀小误差随 reduce 维增长 → 归约累加顺序或低精度累加；多核结果漂移 → 多核原子加顺序非确定性；单独跑通过、批量跑失败 → 缓存/属性污染。修复后必须由指定验证工具回归原失败用例、最小复现与边界集（极值、NaN/Inf、0、非对齐、多 shape），仅原用例通过不算完成。',
-    dtypes: ['FP16', 'BF16', 'FP32', 'INT8', 'INT32'],
-    bottleneckType: 'compute_vector',
-    failureClass: 'near_miss_accuracy',
-    tags: ['ascendc', '精度调试', 'fp16-overflow', 'pipe-sync-missing', 'double-buffer-stomp', 'tail-block', 'uninitialized-memory', 'reduce-accumulation-order', '多核原子'],
-    source: 'cannbot-skills ascendc-precision-debug Patterns',
-    createdAt: SEED_TIMESTAMP,
-    metadata: {
-      kernelLanguage: 'ascendc',
-      topic: 'precision_debug_patterns',
-      targetSoc: 'Ascend 910B / 950DT (dav-c220 / dav-3510)',
-      cannVersion: '8.5+',
-    },
-  },
-  {
     id: 'curated-ascendc-arch-generations-compile',
     collection: 'cann_static_specs',
     title: 'Ascend NPU 架构代际映射、编译目标与运行时资源探测规范',
@@ -309,7 +217,7 @@ export const CURATED_CANN_TILELANG_STATIC_SPECS: readonly RagDocument[] = [
   },
 
   // =========================================================================
-  // TileLang Ascend (16)
+  // TileLang Ascend (13)
   // =========================================================================
   {
     id: 'curated-tilelang-programming-modes',
@@ -442,25 +350,6 @@ export const CURATED_CANN_TILELANG_STATIC_SPECS: readonly RagDocument[] = [
     },
   },
   {
-    id: 'curated-tilelang-reduce-ops',
-    collection: 'cann_static_specs',
-    title: 'TileLang T.reduce_sum / reduce_max / reduce_min 归约语义与高精度累加',
-    content:
-      '【核心 API】T.reduce_sum(buffer, out, dim=-1, clear=True, real_shape=None, tmp=None)、T.reduce_max、T.reduce_min 是 Ascend UB tile/slice 的快速归约原语，源码位于 tilelang/language/reduce_ascend.py。支持范围：1D buffer 支持 dim 0/-1；2D 支持 0/1/-1/-2；3D 仅支持 trailing-tile 轴 0/1/-1/-2。clear=True 先初始化输出再写入结果；clear=False 将结果 merge 到已有输出（sum 相加、max 取大、min 取小），可用于分块归约或在线统计。输出 shape：2D 输入 [M,N] 在 dim=-1 时可为 [M] 或 [M,1]，dim=0 时可为 [N] 或 [1,N]。real_shape 用于 2D slice buffer 的逻辑有效范围，未设置时按物理 buffer 形状。tmp 是可选 UB scratch arena，普通 kernel 应省略交由编译器管理。注意源码文档说明当前快速路径在 Ascend A2/A3 上支持 float16 与 float32，且明确提示 float16 sum 结果超过 65504 会溢出；高精度归约应先用 T.tile.cast 或 T.Parallel 将数据转 fp32（或使用 fp32 buffer）再归约，写回前再 cast 回低精度。TileLang 新世代还提供 reduce_abssum、reduce_absmax、reduce_bitand/bitor/bitxor 以及 SIMT 的 T.alloc_reducer/reducer_update/finalize_reducer。',
-    dtypes: ['FP16', 'BF16', 'FP32', 'INT8', 'INT32'],
-    bottleneckType: 'compute_vector',
-    failureClass: 'systematic_accuracy',
-    tags: ['tilelang', 'T.reduce_sum', 'T.reduce_max', 'T.reduce_min', 'reduce_ascend', 'clear', 'real_shape', 'tmp', 'fp32', '65504', '归约'],
-    source: 'tilelang/language/reduce_ascend.py',
-    createdAt: SEED_TIMESTAMP,
-    metadata: {
-      kernelLanguage: 'tilelang',
-      topic: 'reduce_ops',
-      targetSoc: 'Ascend 910B / 950DT (dav-2201 / dav-3510)',
-      cannVersion: '8.5+',
-    },
-  },
-  {
     id: 'curated-tilelang-ascend-constraints',
     collection: 'cann_static_specs',
     title: 'TileLang Ascend 后端硬性约束：一维 Kernel、静态循环、Host 零物理拷贝',
@@ -566,44 +455,6 @@ export const CURATED_CANN_TILELANG_STATIC_SPECS: readonly RagDocument[] = [
     metadata: {
       kernelLanguage: 'tilelang',
       topic: 'ub_budget_alignment',
-      targetSoc: 'Ascend 910B / 950DT (dav-2201 / dav-3510)',
-      cannVersion: '8.5+',
-    },
-  },
-  {
-    id: 'curated-tilelang-dtype-cast-support',
-    collection: 'cann_static_specs',
-    title: 'TileLang Ascend dtype 支持、精度转换与 fp32 累加规范',
-    content:
-      '【dtype 规范】TileLang 张量支持 float16、float32、bfloat16、int8/16/32/64、uint8/16/32/64；新世代 Ascend 方言还支持 float8_e4m3fn、float4_e2m1fn 等低精度类型与 T.dtype 抽象。精度转换使用 T.tile.cast(dst, src, mode, count)，mode 取 CAST_NONE（升精度/无损）、CAST_RINT、CAST_ROUND、CAST_FLOOR、CAST_CEIL、CAST_TRUNC、CAST_ODD 等；低精度到 FP32 用 CAST_NONE，FP32 降回 FP16/BF16 用 CAST_RINT 或 CAST_ROUND。FP16 最大正数 65504、10-bit 尾数，BF16 7-bit 尾数：矩阵乘、归约、归一化、softmax 统计量与累加器必须使用 FP32（L0C float32、fragment/UB float32），仅在最终写回前降精度；T.reduce_sum 在 float16 下可能溢出 65504，应先在 fp32 buffer 中归约。禁止在 host 侧对 NPU 张量调用 .to(dtype)（触发 aclnnCast 并产生搬运），dtype 转换必须在 kernel 内完成。注意 int32 的 compare 只有 EQ 有效，推荐 cast 到 fp32 再比较；transpose 的硬件加速仅支持 2/4 字节类型，bf16 可在 host 侧零拷贝 view 为 int16 后处理，int8 可在 kernel 内 cast 到 fp16 后转置。',
-    dtypes: ['FP16', 'BF16', 'FP32', 'INT8', 'INT32', 'INT64'],
-    bottleneckType: 'compute_vector',
-    failureClass: 'systematic_accuracy',
-    tags: ['tilelang', 'dtype', 'T.tile.cast', 'CAST_NONE', 'CAST_RINT', 'fp32', 'FP16溢出', 'bfloat16', 'int32 compare', 'aclnnCast'],
-    source: 'TileLang Ascend API Compute Reference & TileLang Source',
-    createdAt: SEED_TIMESTAMP,
-    metadata: {
-      kernelLanguage: 'tilelang',
-      topic: 'dtype_cast_support',
-      targetSoc: 'Ascend 910B / 950DT (dav-2201 / dav-3510)',
-      cannVersion: '8.5+',
-    },
-  },
-  {
-    id: 'curated-tilelang-tail-handling',
-    collection: 'cann_static_specs',
-    title: 'TileLang Ascend 尾块处理：valid extent 切片、pad_value 与尾块 mask',
-    content:
-      '【工程规范】非整除 shape 的最后一个 tile 只包含部分有效元素，必须在 GM 输入、UB 有效区与 GM 输出三处显式携带 valid extent。推荐写法：valid_m = T.min(block_M, M - m_start)、valid_n = T.min(block_N, N - n_start)，T.copy(x[b, m_start:m_start+valid_m, n_start:n_start+valid_n], a_ub[0:valid_m, 0:valid_n])，写回时同样按 valid extent 切片，避免不同尾块写入重叠区域或覆盖相邻数据。T.copy 的 BufferRegion 端点可使用运行期动态值，无需 host zero-padding；若走 T.copy(..., pad_value=...) 路径，UB 未用区会被填充为指定中性值（默认 0），但需确保下游归约/比较只统计有效区域或配合尾块 mask pass（如 TL_ASCEND_TAIL_MASK），否则填充值可能进入 mean/max 等统计。尾块应尽量并入主 T.Pipelined 循环，避免循环外的独立 tail 分支与双缓冲版本跟踪冲突。布局变换的多 stage 场景每个 stage 都要单独验证尾块。验证应覆盖奇素数与非 2 次幂 shape（如 N=17、129、1023、[7,33]）及极小/极大 shape，并用 msSanitizer 检查零越界。',
-    dtypes: ['FP16', 'BF16', 'FP32', 'INT8', 'INT32'],
-    bottleneckType: 'memory_gm_ub',
-    failureClass: 'near_miss_accuracy',
-    tags: ['tilelang', '尾块', 'tail', 'T.min', 'BufferRegion', 'valid extent', 'pad_value', 'TL_ASCEND_TAIL_MASK', 'mask', '非对齐'],
-    source: 'TileLang Ascend Copy Guide & Tail Handling Practice',
-    createdAt: SEED_TIMESTAMP,
-    metadata: {
-      kernelLanguage: 'tilelang',
-      topic: 'tail_handling',
       targetSoc: 'Ascend 910B / 950DT (dav-2201 / dav-3510)',
       cannVersion: '8.5+',
     },

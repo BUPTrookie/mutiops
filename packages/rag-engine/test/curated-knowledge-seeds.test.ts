@@ -4,17 +4,17 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { HardwareMechanismEntrySchema, RagDocumentSchema } from '@multiops/contracts';
 import {
+  ASCEND_A2_VERIFIED_ANTI_PATTERNS,
+  ASCEND_A2_VERIFIED_EXPERIENCES,
+  ASCEND_A2_VERIFIED_HW_MECHANISMS,
+  ASCEND_A2_VERIFIED_STATIC_SPECS,
   ASCEND_EXTENDED_HARDWARE_MECHANISMS,
   ASCEND_EXTENDED_STATIC_SPECS,
   ASCEND_SEED_ANTI_PATTERNS,
-  ASCEND_A5_HARDWARE_MECHANISMS,
-  CANN_8_5_STATIC_SPECS,
   CURATED_CANN_TILELANG_STATIC_SPECS,
   CURATED_REFACTOR_EXPERIENCES,
   CURATED_SEED_ANTI_PATTERNS,
   LocalHybridRagEngine,
-  TILELANG_SEED_ANTI_PATTERNS,
-  TILELANG_STATIC_SPECS,
   lintHardwareMechanism,
 } from '../src/index.js';
 
@@ -69,26 +69,29 @@ function seedText(value: unknown): string {
 
 describe('curated knowledge seeds integrity', () => {
   it('validates schemas, uniqueness, hardware lint, chip tagging and redaction', () => {
-    expect(ASCEND_EXTENDED_HARDWARE_MECHANISMS.length).toBeGreaterThanOrEqual(15);
-    expect(ASCEND_EXTENDED_HARDWARE_MECHANISMS.length).toBeLessThanOrEqual(22);
-    expect(CURATED_CANN_TILELANG_STATIC_SPECS.length).toBeGreaterThanOrEqual(25);
-    expect(CURATED_CANN_TILELANG_STATIC_SPECS.length).toBeLessThanOrEqual(35);
-    expect(CURATED_SEED_ANTI_PATTERNS.length).toBeGreaterThanOrEqual(15);
-    expect(CURATED_SEED_ANTI_PATTERNS.length).toBeLessThanOrEqual(20);
-    expect(CURATED_REFACTOR_EXPERIENCES.length).toBeGreaterThanOrEqual(12);
-    expect(CURATED_REFACTOR_EXPERIENCES.length).toBeLessThanOrEqual(16);
+    expect(ASCEND_EXTENDED_HARDWARE_MECHANISMS).toHaveLength(18);
+    expect(ASCEND_A2_VERIFIED_HW_MECHANISMS).toHaveLength(3);
+    expect(CURATED_CANN_TILELANG_STATIC_SPECS).toHaveLength(24);
+    expect(CURATED_SEED_ANTI_PATTERNS).toHaveLength(11);
+    expect(CURATED_REFACTOR_EXPERIENCES).toHaveLength(8);
+    expect(ASCEND_A2_VERIFIED_STATIC_SPECS).toHaveLength(6);
+    expect(ASCEND_A2_VERIFIED_ANTI_PATTERNS).toHaveLength(1);
+    expect(ASCEND_A2_VERIFIED_EXPERIENCES).toHaveLength(2);
 
     const allDocs = [
-      ...CANN_8_5_STATIC_SPECS,
       ...ASCEND_EXTENDED_STATIC_SPECS,
-      ...TILELANG_STATIC_SPECS,
       ...CURATED_CANN_TILELANG_STATIC_SPECS,
       ...ASCEND_SEED_ANTI_PATTERNS,
-      ...TILELANG_SEED_ANTI_PATTERNS,
       ...CURATED_SEED_ANTI_PATTERNS,
       ...CURATED_REFACTOR_EXPERIENCES,
+      ...ASCEND_A2_VERIFIED_STATIC_SPECS,
+      ...ASCEND_A2_VERIFIED_ANTI_PATTERNS,
+      ...ASCEND_A2_VERIFIED_EXPERIENCES,
     ];
-    const allMechanisms = [...ASCEND_A5_HARDWARE_MECHANISMS, ...ASCEND_EXTENDED_HARDWARE_MECHANISMS];
+    const allMechanisms = [
+      ...ASCEND_EXTENDED_HARDWARE_MECHANISMS,
+      ...ASCEND_A2_VERIFIED_HW_MECHANISMS,
+    ];
 
     const seenIds = new Set<string>();
     for (const raw of allDocs) {
@@ -111,8 +114,8 @@ describe('curated knowledge seeds integrity', () => {
     const tilelangSpecs = CURATED_CANN_TILELANG_STATIC_SPECS.filter(
       (doc) => doc.metadata?.['kernelLanguage'] === 'tilelang',
     );
-    expect(ascendcSpecs.length).toBe(16);
-    expect(tilelangSpecs.length).toBe(16);
+    expect(ascendcSpecs.length).toBe(11);
+    expect(tilelangSpecs.length).toBe(13);
     for (const doc of CURATED_CANN_TILELANG_STATIC_SPECS) {
       expect(doc.collection).toBe('cann_static_specs');
       expect(doc.metadata?.['kernelLanguage']).toBeTypeOf('string');
@@ -146,8 +149,31 @@ describe('curated knowledge seeds integrity', () => {
     }
     expect(arches).toEqual(new Set(['dav-c220', 'dav-3510']));
     expect(socs).toEqual(new Set(['Ascend910B', 'Ascend910C', 'Ascend950DT']));
-    for (const entry of ASCEND_A5_HARDWARE_MECHANISMS) {
-      expect(lintHardwareMechanism(entry)).toEqual({ passed: true, violations: [] });
+    // Silicon-verified Atlas A2 seeds carry explicit measured evidence metadata.
+    for (const doc of [
+      ...ASCEND_A2_VERIFIED_STATIC_SPECS,
+      ...ASCEND_A2_VERIFIED_ANTI_PATTERNS,
+      ...ASCEND_A2_VERIFIED_EXPERIENCES,
+    ]) {
+      expect(doc.metadata?.['verifiedOnSilicon']).toBe(true);
+      expect(doc.metadata?.['verifiedSoc']).toBe('Ascend910B3');
+      expect(doc.metadata?.['verifiedCannVersion']).toBe('9.2.0');
+      expect(doc.metadata?.['measuredEvidence']).toBeTypeOf('string');
+      expect(doc.metadata?.['measuredEvidence']).not.toBe('');
+      assertRedacted(seedText(doc), `A2 verified doc ${doc.id}`);
+    }
+    for (const entry of ASCEND_A2_VERIFIED_HW_MECHANISMS) {
+      const parsed = HardwareMechanismEntrySchema.parse(entry);
+      expect(parsed.status).toBe('certified');
+      expect(parsed.soc).toBe('Ascend910B3');
+      expect(parsed.arch).toBe('dav-c220');
+      expect(parsed.cannVersion).toBe('9.2.0');
+      expect(parsed.provenance).toEqual({ derivedFrom: 'human', author: 'multiops-curated-kb' });
+      expect(parsed.probeResult?.passed).toBe(true);
+      expect(parsed.probeResult?.device).toBe('Ascend910B3');
+      expect(lintHardwareMechanism(parsed)).toEqual({ passed: true, violations: [] });
+      expect(parsed.minimalExample.split(/\r?\n/).length).toBeLessThanOrEqual(80);
+      assertRedacted(seedText(parsed), `A2 hardware mechanism ${parsed.id}`);
     }
   });
 
@@ -156,11 +182,11 @@ describe('curated knowledge seeds integrity', () => {
     const engine = new LocalHybridRagEngine({ storeDir });
     await engine.initialize({ seedDefaultSpecs: true });
     const first = engine.getStats();
-    expect(first.collections.cann_static_specs).toBe(82);
-    expect(first.collections.anti_patterns).toBe(40);
-    expect(first.collections.refactor_experiences).toBe(15);
-    expect(first.collections.hw_mechanisms).toBe(27);
-    expect(engine.listHardwareMechanisms({ status: 'certified' })).toHaveLength(27);
+    expect(first.collections.cann_static_specs).toBe(40);
+    expect(first.collections.anti_patterns).toBe(14);
+    expect(first.collections.refactor_experiences).toBe(10);
+    expect(first.collections.hw_mechanisms).toBe(21);
+    expect(engine.listHardwareMechanisms({ status: 'certified' })).toHaveLength(21);
 
     await engine.initialize({ seedDefaultSpecs: true });
     const second = engine.getStats();
@@ -171,7 +197,7 @@ describe('curated knowledge seeds integrity', () => {
     const reloaded = new LocalHybridRagEngine({ storeDir });
     await reloaded.initialize({ seedDefaultSpecs: true });
     expect(reloaded.getStats().collections).toEqual(first.collections);
-    expect(reloaded.listHardwareMechanisms({ status: 'certified' })).toHaveLength(27);
+    expect(reloaded.listHardwareMechanisms({ status: 'certified' })).toHaveLength(21);
   });
 });
 
@@ -274,13 +300,13 @@ describe('curated knowledge retrieval quality', () => {
     const engine = new LocalHybridRagEngine({ storeDir: await createTempStoreDir() });
     await engine.initialize({ seedDefaultSpecs: true });
 
-    const doubleBufferHits = await engine.queryRefactorCases({
-      queryText: 'MTE2 搬运延迟 双缓冲 隐藏访存 ping-pong',
+    const fixpipeHits = await engine.queryRefactorCases({
+      queryText: 'Fixpipe Epilogue 融合 消除 GM 写回往返 融合',
       bottleneckType: 'memory_gm_ub',
       includeAntiPatterns: false,
       topK: 3,
     });
-    expect(doubleBufferHits.map((hit) => hit.id)).toContain('curated-exp-double-buffer-mte2');
+    expect(fixpipeHits.map((hit) => hit.id)).toContain('curated-exp-fixpipe-epilogue-fusion');
 
     const pipelineHits = await engine.queryRefactorCases({
       queryText: 'T.Pipelined 多级流水 buffer versions 重叠 MTE2 计算',
@@ -290,13 +316,13 @@ describe('curated knowledge retrieval quality', () => {
     });
     expect(pipelineHits.map((hit) => hit.id)).toContain('curated-exp-tilelang-multistage-pipeline');
 
-    const ubReuseHits = await engine.queryRefactorCases({
-      queryText: 'UB 缓冲复用 生命周期 内存放大 扩大 tile',
-      bottleneckType: 'memory_gm_ub',
+    const a2ReduceHits = await engine.queryRefactorCases({
+      queryText: '256 元素 FP32 归约 BlockReduceSum WholeReduceSum',
+      bottleneckType: 'compute_vector',
       includeAntiPatterns: false,
       topK: 3,
     });
-    expect(ubReuseHits.map((hit) => hit.id)).toContain('curated-exp-ub-buffer-reuse');
+    expect(a2ReduceHits.map((hit) => hit.id)).toContain('ascend-a2-exp-block-whole-reduce');
 
     const cvSyncHits = await engine.queryRefactorCases({
       queryText: 'CV 融合 threads=2 消除 workspace vid 跨核同步',
@@ -341,11 +367,18 @@ describe('curated knowledge retrieval quality', () => {
     });
     expect(fixpipe950.map((entry) => entry.id)).toContain('hw-l0c-fp32-fixpipe');
 
-    const l2Mechanism = await engine.queryMechanisms({
+    const deadlockMechanism = await engine.queryMechanisms({
       arch: 'dav-c220',
-      symptom: 'swizzle',
+      symptom: 'deadlock',
       topK: 3,
     });
-    expect(l2Mechanism.map((entry) => entry.id)).toContain('hw-l2-cache-swizzle');
+    expect(deadlockMechanism.map((entry) => entry.id)).toContain('hw-event-deadlock-rootcauses');
+
+    const a2ReduceMechanism = await engine.queryMechanisms({
+      soc: 'Ascend910B3',
+      symptom: 'vector',
+      topK: 3,
+    });
+    expect(a2ReduceMechanism.map((entry) => entry.id)).toContain('hw-a2-vector-reduce-tree');
   });
 });

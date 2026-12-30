@@ -21,16 +21,16 @@ export {
   type VectorSearchOptions,
   type VectorSearchResult,
 } from './vector-index.js';
-export { CANN_8_5_STATIC_SPECS } from './seeds/cann-8.5-specs.js';
 export {
   ASCEND_EXTENDED_STATIC_SPECS,
   ASCEND_SEED_ANTI_PATTERNS,
 } from './seeds/ascend-a5-extended-specs.js';
 export {
-  TILELANG_SEED_ANTI_PATTERNS,
-  TILELANG_STATIC_SPECS,
-} from './seeds/tilelang-specs.js';
-export { ASCEND_A5_HARDWARE_MECHANISMS } from './seeds/ascend-a5-mechanisms.js';
+  ASCEND_A2_VERIFIED_ANTI_PATTERNS,
+  ASCEND_A2_VERIFIED_EXPERIENCES,
+  ASCEND_A2_VERIFIED_HW_MECHANISMS,
+  ASCEND_A2_VERIFIED_STATIC_SPECS,
+} from './seeds/ascend-a2-verified-practices.js';
 export { ASCEND_EXTENDED_HARDWARE_MECHANISMS } from './seeds/ascend-hw-mechanisms-extended.js';
 export { CURATED_CANN_TILELANG_STATIC_SPECS } from './seeds/curated-cann-tilelang-specs.js';
 export {

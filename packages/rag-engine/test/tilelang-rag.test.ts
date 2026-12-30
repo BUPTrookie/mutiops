@@ -6,8 +6,6 @@ import {
   CURATED_CANN_TILELANG_STATIC_SPECS,
   CURATED_SEED_ANTI_PATTERNS,
   LocalHybridRagEngine,
-  TILELANG_SEED_ANTI_PATTERNS,
-  TILELANG_STATIC_SPECS,
 } from '../src/index.js';
 
 const curatedTilelangSpecs = CURATED_CANN_TILELANG_STATIC_SPECS.filter(
@@ -38,13 +36,13 @@ describe('TileLang built-in RAG seeds and kernel-language filtering', () => {
     const engine = new LocalHybridRagEngine({ storeDir });
     await engine.initialize({ seedDefaultSpecs: true });
 
-    expect(TILELANG_STATIC_SPECS.length).toBeGreaterThanOrEqual(6);
-    expect(TILELANG_SEED_ANTI_PATTERNS.length).toBeGreaterThanOrEqual(6);
+    expect(curatedTilelangSpecs).toHaveLength(13);
+    expect(curatedTilelangAntiPatterns).toHaveLength(6);
 
     const staticDocs = engine.getCollectionDocuments('cann_static_specs');
     const tilelangDocs = staticDocs.filter((doc) => doc.metadata?.['kernelLanguage'] === 'tilelang');
-    expect(tilelangDocs).toHaveLength(TILELANG_STATIC_SPECS.length + curatedTilelangSpecs.length);
-    for (const doc of [...TILELANG_STATIC_SPECS, ...curatedTilelangSpecs]) {
+    expect(tilelangDocs).toHaveLength(curatedTilelangSpecs.length);
+    for (const doc of curatedTilelangSpecs) {
       expect(doc.tags).toContain('tilelang');
       expect(doc.metadata?.['kernelLanguage']).toBe('tilelang');
       expect(staticDocs.some((stored) => stored.id === doc.id)).toBe(true);
@@ -62,24 +60,20 @@ describe('TileLang built-in RAG seeds and kernel-language filtering', () => {
     expect(tilelangDocs.some((doc) => /32B/.test(doc.content))).toBe(true);
     expect(tilelangDocs.some((doc) => /mask|尾块/i.test(doc.content))).toBe(true);
     expect(tilelangDocs.some((doc) => /FP32/.test(doc.content))).toBe(true);
-    expect(tilelangDocs.some((doc) => /torch_npu/.test(doc.content) && /aclnn/.test(doc.content))).toBe(
-      true,
-    );
+    expect(tilelangDocs.some((doc) => /aclnn/.test(doc.content))).toBe(true);
 
     const antiDocs = engine.getCollectionDocuments('anti_patterns');
     const tilelangAnti = antiDocs.filter((doc) => doc.metadata?.['kernelLanguage'] === 'tilelang');
-    expect(tilelangAnti).toHaveLength(
-      TILELANG_SEED_ANTI_PATTERNS.length + curatedTilelangAntiPatterns.length,
-    );
-    for (const doc of [...TILELANG_SEED_ANTI_PATTERNS, ...curatedTilelangAntiPatterns]) {
+    expect(tilelangAnti).toHaveLength(curatedTilelangAntiPatterns.length);
+    for (const doc of curatedTilelangAntiPatterns) {
       expect(doc.tags).toContain('tilelang');
       expect(doc.metadata?.['kernelLanguage']).toBe('tilelang');
       expect(antiDocs.some((stored) => stored.id === doc.id)).toBe(true);
     }
     // Existing Ascend C seeds remain available.
     expect(antiDocs.some((doc) => !doc.metadata?.['kernelLanguage'])).toBe(true);
-    expect(engine.getStats().collections.cann_static_specs).toBe(82);
-    expect(engine.getStats().collections.anti_patterns).toBe(40);
+    expect(engine.getStats().collections.cann_static_specs).toBe(40);
+    expect(engine.getStats().collections.anti_patterns).toBe(14);
   });
 
   it('filters static specs and anti-patterns by kernelLanguage and leaves omitted queries unfiltered', async () => {
@@ -93,12 +87,8 @@ describe('TileLang built-in RAG seeds and kernel-language filtering', () => {
       topK: 5,
     });
     expect(tilelangSpecs.length).toBeGreaterThan(0);
-    expect(
-      tilelangSpecs.every(
-        (hit) => hit.id.startsWith('tilelang-') || hit.id.startsWith('curated-tilelang-'),
-      ),
-    ).toBe(true);
-    expect(tilelangSpecs.map((hit) => hit.id)).toContain('tilelang-alloc-shared-ub-budget');
+    expect(tilelangSpecs.every((hit) => hit.id.startsWith('curated-tilelang-'))).toBe(true);
+    expect(tilelangSpecs.map((hit) => hit.id)).toContain('curated-tilelang-ub-budget-alignment');
     expect(tilelangSpecs.every((hit) => hit.matchReasons.includes('filter:kernelLanguage=tilelang'))).toBe(
       true,
     );
@@ -109,44 +99,46 @@ describe('TileLang built-in RAG seeds and kernel-language filtering', () => {
       topK: 5,
     });
     expect(ascendcSpecs.length).toBeGreaterThan(0);
-    expect(ascendcSpecs.every((hit) => !hit.id.startsWith('tilelang-'))).toBe(true);
-    expect(ascendcSpecs.some((hit) => hit.id === 'cann-spec-ub-32b-align')).toBe(true);
+    expect(ascendcSpecs.every((hit) => !hit.id.startsWith('curated-tilelang-'))).toBe(true);
+    expect(
+      ascendcSpecs.some(
+        (hit) =>
+          hit.id === 'ascend-ub-datacopy-fastpath-vs-pad' ||
+          hit.id === 'curated-ascendc-tilingdata-abi',
+      ),
+    ).toBe(true);
 
     const unfilteredSpecs = await engine.queryStaticSpecs({
       queryText: 'T.alloc_shared UB 32B 对齐 T.gemm T.Pipelined',
       topK: 20,
     });
-    expect(unfilteredSpecs.some((hit) => hit.id.startsWith('tilelang-'))).toBe(true);
-    expect(unfilteredSpecs.some((hit) => !hit.id.startsWith('tilelang-'))).toBe(true);
+    expect(unfilteredSpecs.some((hit) => hit.id.startsWith('curated-tilelang-'))).toBe(true);
+    expect(unfilteredSpecs.some((hit) => !hit.id.startsWith('curated-tilelang-'))).toBe(true);
 
     const tilelangAnti = await engine.queryAntiPatterns({
-      queryText: '尾块越界 msSanitizer illegal_write torch_npu FP16 溢出 NaN',
-      failureClass: 'memory_violation',
+      queryText: 'TileLang 跨核同步 缺失 set_cross_flag 挂死',
+      failureClass: 'timeout',
       kernelLanguage: 'tilelang',
       topK: 5,
     });
     expect(tilelangAnti.length).toBeGreaterThan(0);
-    expect(
-      tilelangAnti.every(
-        (hit) => hit.id.startsWith('tilelang-ap-') || hit.id.startsWith('curated-ap-tilelang-'),
-      ),
-    ).toBe(true);
-    expect(tilelangAnti.map((hit) => hit.id)).toContain('tilelang-ap-tail-oob');
+    expect(tilelangAnti.every((hit) => hit.id.startsWith('curated-ap-tilelang-'))).toBe(true);
+    expect(tilelangAnti.map((hit) => hit.id)).toContain('curated-ap-tilelang-crosscore-sync');
 
     const ascAnti = await engine.queryAntiPatterns({
-      queryText: '尾块越界 msSanitizer illegal_write torch_npu FP16 溢出 NaN',
-      failureClass: 'memory_violation',
+      queryText: 'TileLang 跨核同步 缺失 set_cross_flag 挂死',
+      failureClass: 'timeout',
       kernelLanguage: 'ascendc',
       topK: 5,
     });
-    expect(ascAnti.every((hit) => !hit.id.startsWith('tilelang-ap-') && !hit.id.startsWith('curated-ap-tilelang-'))).toBe(true);
+    expect(ascAnti.every((hit) => !hit.id.startsWith('curated-ap-tilelang-'))).toBe(true);
 
     const unfilteredAnti = await engine.queryAntiPatterns({
-      queryText: '尾块越界 msSanitizer illegal_write 精度 溢出',
+      queryText: 'TileLang 跨核同步 挂死 精度 溢出 illegal_write',
       topK: 20,
     });
-    expect(unfilteredAnti.some((hit) => hit.id.startsWith('tilelang-ap-'))).toBe(true);
-    expect(unfilteredAnti.some((hit) => !hit.id.startsWith('tilelang-ap-'))).toBe(true);
+    expect(unfilteredAnti.some((hit) => hit.id.startsWith('curated-ap-tilelang-'))).toBe(true);
+    expect(unfilteredAnti.some((hit) => !hit.id.startsWith('curated-ap-tilelang-'))).toBe(true);
   });
 
   it('filters refactor experiences by kernelLanguage after write-back and keeps operationId idempotent', async () => {
@@ -200,7 +192,8 @@ describe('TileLang built-in RAG seeds and kernel-language filtering', () => {
       includeAntiPatterns: false,
       topK: 5,
     });
-    expect(ascendcCases.map((hit) => hit.id)).toEqual([ascExp.id]);
+    expect(ascendcCases.map((hit) => hit.id)).toEqual(expect.arrayContaining([ascExp.id]));
+    expect(ascendcCases.some((hit) => hit.id === tileExp.id)).toBe(false);
 
     const allCases = await engine.queryRefactorCases({
       queryText: 'Pipelined fragment 累加 矩阵乘 分块',
