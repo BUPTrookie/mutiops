@@ -1,6 +1,6 @@
 # 实施进度（按模块）— 可扩展内核语言（TileLang 优先）+ 竞品基线
 
-> 最后更新：2026-12-30 09:24（每完成一个模块改动就追加「更新日志」并改状态，避免上下文丢失）
+> 最后更新：2026-12-30 10:02（每完成一个模块改动就追加「更新日志」并改状态，避免上下文丢失）
 > 协作约定见 `agents.md` 第四节：**每次跑完测试必须更新本文档**。
 > 方案来源：本仓库既有设计与阶段性评审记录（不复写本机绝对路径）
 > 工作范围：Phase M1 / M2 / M3 / M4 / M5 已全部完成并提交到 `main`（分支 `main`）
@@ -60,6 +60,7 @@
 | 41 | 4 角色收口与 3–6 MCP 工具大收敛（2026-12-29） | ✅ | `packages/agent-mesh/src/{defaults,tools,operator-tools,router,templates,playbooks}.ts`、`apps/daemon/src/{config,mesh-service,server,cli}.ts`、`apps/desktop/src/renderer/lib/task-create-payload.ts`、`apps/desktop/src/renderer/components/{CreateTaskModal,MeshWorkbench,MeshSpawnModal}.tsx`、相关单测 | 默认班底收口为 coordinator/spec/leader/executor 4 角色（spec 合并验收与交付，workspaceWrite=false/read_only；verifier/stage3_verify 仅保留枚举与历史读库回退）；Agent 暴露工具收敛为 6 个（team_msg/team_manage/ascend_run/op_context/op_spec_freeze/op_deliver），按角色为 executor 3 / leader 4 / spec 5 / coordinator 6；旧平铺工具名仅供内部兼容路由，不出现在 tools/list 与 allowedTools；新增 ascend_run(action="dual_profile") 并行真机+CPU 仿真；全量 47 files / 477 tests 全绿。 |
 | 42 | 远端统一 `remote_runner.py` + 多保真快筛漏斗 + 可选官方标杆对拍（2026-12-29） | ✅ | `packages/ascend-toolchain/src/{remote-runner-script,ssh-cann-runner,mock-runner,ports,runner-driver,generic-a5-harness}.ts`、`packages/contracts/src/metrics.ts`、`packages/agent-mesh/src/{operator-tools,playbooks}.ts`、`packages/ascend-toolchain/test/{remote-runner,verification-evidence,final-acceptance-triad,real-cann-and-http-mcp,generic-a5-and-fidelity}.test.ts`、`packages/agent-mesh/test/operator-gates.test.ts` | 单一 Python 标准库 `remote_runner.py` 承载 `fast_profile/full_profile/vendor_baseline/sanitizer_suite/sim_profile` 五类操作并单次 JSON 轮询返回；`r0_smoke/r1_fast/r2_full` 分级转发 `smokeOnly/maxRung/skipSanitizer/collectDetailedHardware/compareVendorBaseline`，`op_deliver` 仅接受 `r2_full`；官方标杆对拍为可选零噪声（缺失/失败不影响 `ok`，响应仅在 `available:true` 时携带 `vendorBaseline`）；嵌套 stdout marker 用外层首 BEGIN/末 END 解析 |
 | 43 | 端到端热修：`sim_profile` stdin 传输 + `verify` 候选自动递增与谱系保留（2026-12-30） | ✅ | `packages/ascend-toolchain/src/ssh-cann-runner.ts`、`packages/ascend-toolchain/test/{remote-runner,real-cann-and-http-mcp}.test.ts`、`packages/agent-mesh/src/operator-tools.ts`、`packages/agent-mesh/test/{operator-gates,self-iteration-m4}.test.ts` | `sim_profile`/`dual_profile` 的 `remote_runner.py` 上传与 CPU 请求 JSON 改为 stdin 两步传输（所有 SSH 命令行 < 4096 字符，规避 Windows 32KB 命令行上限），device 模式保持原 heredoc 路径；`ascend_run(action="verify")` 省略 `candidateId` 时首版仍为 `cand-<agent>-v<spec>`，仅同源码、已通过且未 profile 的更高保真度升级原地复用，其余自动分配 `-r2/-r3` 并继承 `parentCandidateId`，排行榜保留历史；显式 `candidateId` 行为不变；全量 `48 files / 491 tests` 全绿 |
+| 44 | RAG 经验沉淀「宁缺毋滥」质量闸 + 语义去重 + 脏数据清理（2026-12-30） | ✅ | `packages/rag-engine/src/{quality-gate,rag-engine,index}.ts`、`packages/agent-mesh/src/{operator-tools,playbooks,templates}.ts`、`scripts/prune-rag-noise.mjs`、`packages/rag-engine/test/quality-gate.test.ts`、`packages/agent-mesh/test/{operator-gates,self-iteration-m4}.test.ts` | 三道闸（基础设施/工具噪声、低信息、影响不足）拦截；`verify` 失败不再自动写 anti_pattern，`profile` 仅保留提示并记录真机指标供 `deliver` 使用，`experiment_annotate(dead_end)` 与 `rag_record` 受闸门约束，`deliver` 被拒返回 `ragSkipped` 但交付成功；非种子同类别同语言 Jaccard ≥0.78 语义去重原地更新；`deleteDocument` 支持清理并刷新索引；本机清理 15 扫 11 删 4 留（剩余 anti 43 / refactor 16），全量 `49 files / 505 tests` 全绿 |
 
 ### Stage 2 Leader ↔ Student 直接通信与结构化产物（2026-12-18）
 
@@ -509,6 +510,16 @@
 
 ## 验证记录
 
+- 2026-12-30 10:02 — **RAG 经验沉淀「宁缺毋滥」三道闸 + 语义去重 + 本机脏数据清理完成并全量验证通过（提交 `main`，不 push）**：
+  - 实现：新增 `packages/rag-engine/src/quality-gate.ts` 与导出（`isInfraOrToolNoise`、`evaluateAntiPatternQuality`、`evaluateRefactorExperienceQuality`、`computeTextTokenJaccard`）；`recordRefactorExperience`/`recordAntiPattern` 对非种子文档按同 `operatorCategory`、同 `kernelLanguage` 且 `targetSoc`/`cannVersion` 匹配做 Jaccard ≥ 0.78 语义去重并原地更新；新增 `deleteDocument(collection, id)` 同步清理 JSONL、BM25 与向量索引。
+  - 写入收紧（`packages/agent-mesh/src/operator-tools.ts`）：删除 `recordVerifyFailureAntiPattern`，`verify` 失败仅返回 `ragHints`；删除 `profile` 过程中自动 `recordRefactorForCandidate`，新增 `candidateDeviceMetrics` 采集真机 `deviceTaskDurationUs`、`deviceEtaHw`、`speedupVsVendor`、`hardwareSummary`；`deliver` 经 `evaluateRefactorExperienceQuality` 门禁，被拒返回 `ragSkipped:{code,reason}` 但交付仍成功；`experiment_annotate(dead_end)` 被拒返回 `ragSkipped` 且不写库；`rag_record` 对两类记录均返回 `{ok:false,recorded:false,rejectedByQualityGate:true,kind,code,reason}`。
+  - 规则与断言决策：抗噪正则覆盖网络/磁盘/工具退出/标记缺失/子代理超时等，额外收敛 `ssh timeout/timed out` 与 `execution timed out during subagent or toolchain`；反模式要求 `attemptedChange`（去标签后）≥12 字、`rootCause` ≥16 字且不得仅重复症状；重构经验要求动作 ≥16 字、摘要 ≥24 字，并至少满足 `etaHwAfter≥0.7`、`speedupVsVendor≥1.05`、`deviceSpeedupVsBase≥1.1`、`gainOpt≥1.1`、`speedupVsBase≥1.1` 之一；去重相似度计算前剥离中文字段标签，避免样板字段名抬高 Jaccard。测试同步：`self-iteration-m4.test.ts` 移除自动写入预期、新增低信息交付/dead_end 的 `ragSkipped` 用例并以重复提示 `deduplicated:true` 断言；`operator-gates.test.ts` 新增噪声与影响不足拒绝用例。
+  - 清理与严格阈值决策：`scripts/prune-rag-noise.mjs` 仅扫描非种子条目、不输出绝对路径/敏感信息，支持 `--home`/`--dry-run` 并刷新索引；本机执行 dry-run 与真实清理结果均为 `{scanned:15,removed:11,kept:4}`，删除 7 条工具/环境噪声型 anti_pattern 与 4 条未达硬阈值的非种子重构经验（严格按方案阈值判定，仅保留 1 条 `gainOpt`/`speedupVsBase` 达标的 `por` 经验及 3 条高信息 anti_pattern）；清理后库计数 `anti_patterns 43 / refactor_experiences 16 / cann_static_specs 82 / hw_mechanisms 27`、`vectorCount 141`、`pendingVectorCount 0`。
+  - 验证：`npm run typecheck` ✅；`npm run build` ✅（renderer `assets/index-CPs1VEB_.js`）；`node scripts/validate-knowledge-seeds.mjs` ✅（`failureCount: 0`）；`npm test -- --maxWorkers=3` ✅ **49 files / 505 tests 全部通过**（无 skipped）；`git diff --check` ✅；敏感信息扫描零命中。
+  - `npm run restart:daemon` ✅：端口 4210，`oldPid: 14980 → newPid: 55884`，启动参数 `serve --port 4210`，`/health` 返回 `ok:true, status:"ready", toolchainMode:"ssh-cann"`，`/` 服务最新 `assets/index-CPs1VEB_.js`；直连 `/rpc` `rag.stats` 复核上述干净计数。
+  - 文档同步：`packages/agent-mesh/src/{playbooks,templates}.ts` 更新「宁缺毋滥」策略、关闭自动写入、显式 `op_context(action="rag_record")` 门槛与 `op_deliver` 门禁说明。
+  - 下一步：观察真实任务多轮实验下 `deliver`/`dead_end` 的 `ragSkipped` 命中率与显式 `rag_record` 沉淀质量，按需补充高信息经验。
+
 - 2026-12-30 09:24 — **SiLU 端到端实测暴露的 2 项热修（`sim_profile` stdin 传输 + `verify` 省略 `candidateId` 自动递增与谱系保留）完成并全量验证通过（提交 `main`，不 push）**：
   - 根因（真实 A2 910B3 端到端实跑 `task-silu_e2e-f962f1`）：① `sim_profile` 调用 `invokeRemoteRunner` 时传入了约 30 KB 的 `buildRemoteRunnerScript()` 源码，旧实现将其内联进 `cat > ... <<'__MULTIOPS_REMOTE_RUNNER_SRC__'` 并通过 `bash -lc ${shellQuote(script)}` 作为 Windows `ssh` 命令行参数传入，触发 Windows `CreateProcess` 32,767 字符上限/引号截断；`fast_profile`/`full_profile`/`sanitizer_suite` 均使用远端已同步的 `remote_runner.py`，真机正常。② `verify()` 省略 `candidateId` 时旧 `candidateIdFor` 恒定返回 `cand-<agent>-v<spec>`，后一轮验证会覆盖排行榜前序实验记录，失去延迟对照与自动 lineage。
   - 修复 1（`packages/ascend-toolchain/src/ssh-cann-runner.ts`）：`invokeRemoteRunner` 在 `runnerSource` 存在时先执行一次极短的 `mkdir -p ${qParent} && cat > ${qRunner}`，通过 `stdin: Buffer.from(runnerSource, 'utf8')` 上传远端运行器，写入失败（`exitCode !== 0`）直接返回该 `raw` 与 `parseError`；`deviceMode === 'cpu'`（`sim_profile`）将请求 JSON 通过 `stdin: Buffer.from(JSON.stringify(request), 'utf8')` 管道传入 `runRemoteBashSafe(`${prelude}\n${pythonBin} ${qRunner} --stdin`, ...)`；`deviceMode === 'device'`（`fast_profile`/`full_profile`/`sanitizer_suite`）保持原有 `--stdin <<'__MULTIOPS_RUNNER_JSON__'` 路径不变。
@@ -839,6 +850,12 @@
 6. 补测试（计划 §验证 2 剩余清单：python worker/benchmark/paired 脚本生成、证据协议、基线存储）。
 
 ## 更新日志
+
+- 2026-12-30 10:02 — **RAG 经验沉淀「宁缺毋滥」三道闸 + 语义去重 + 脏数据清理完成、全量验证通过并 daemon 重启（提交 `main`，不 push）**：
+  - 改动摘要：新增 `quality-gate.ts` 与 `deleteDocument`；`recordRefactorExperience`/`recordAntiPattern` 支持非种子同类别同语言（并匹配 SoC/CANN 版本）Jaccard ≥0.78 语义去重原地更新；`operator-tools.ts` 关闭 verify 失败自动写反模式与 profile 中途自动写重构经验，profile 记录真机指标供 deliver 门禁；`deliver`/`experiment_annotate(dead_end)`/`rag_record` 按质量闸拒绝并返回 `ragSkipped`/`rejectedByQualityGate`；新增 `scripts/prune-rag-noise.mjs` 并更新 playbooks/templates 与单测。
+  - 关键决策：严格采用方案硬阈值，本机清理 `scanned:15 / removed:11 / kept:4`（移除 7 条工具/环境噪声与 4 条低增益非种子重构经验，仅保留达标 `por` 与 3 条高信息反模式）；去重比较前剥离中文字段标签并增加 SoC/CANN 归一化匹配，避免样板标签误合并与跨 SoC 折叠；额外纳入窄匹配 `ssh timeout`/子代理超时噪声。
+  - 验证：`npm run typecheck` ✅、`npm run build` ✅（`assets/index-CPs1VEB_.js`）、`validate-knowledge-seeds` ✅（failureCount 0）、全量 `npm test -- --maxWorkers=3` ✅ **49 files / 505 tests**、`git diff --check` ✅、敏感扫描零命中；`npm run restart:daemon` ✅（端口 4210，`/health` ready，`/` 服务 `assets/index-CPs1VEB_.js`，`rag.stats`：anti 43 / refactor 16 / vectorCount 141 / pending 0）。
+  - 下一步：观察真实任务 `ragSkipped` 命中分布与显式 `rag_record` 沉淀效果，必要时迭代阈值。
 
 - 2026-12-30 09:24 — **2 项端到端热修（`sim_profile` stdin 传输 + `verify` 候选自动递增与谱系保留）完成、全量验证通过并 daemon 重启（提交 `main`，不 push）**：
   - 改动摘要：`ssh-cann-runner.ts` 的 `invokeRemoteRunner` 改为先以短 SSH 命令 `mkdir -p && cat >` 经 stdin 上传 `remote_runner.py`（失败即返回 `raw + parseError`），CPU 模式经 stdin 向 `--stdin` 传请求 JSON，device 模式保持原 heredoc 不变；`operator-tools.ts` 新增 `resolveVerifyCandidateId` 替代 `candidateIdFor`，省略 `candidateId` 时仅允许同源码、已通过、未 profile 的更高保真度升级原地复用，其余自动递增 `-r2/-r3` 并继承 `parentCandidateId`，显式 `candidateId` 保持兼容。

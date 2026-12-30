@@ -49,6 +49,16 @@ export {
   type MechanismProbeRunner,
 } from './hw-kb.js';
 export {
+  computeTextTokenJaccard,
+  evaluateAntiPatternQuality,
+  evaluateRefactorExperienceQuality,
+  isInfraOrToolNoise,
+  type AntiPatternQualityInput,
+  type RagQualityGateCode,
+  type RagQualityGateVerdict,
+  type RefactorExperienceQualityInput,
+} from './quality-gate.js';
+export {
   LocalHybridRagEngine,
   type AntiPatternDraftInput,
   type InitializeRagOptions,

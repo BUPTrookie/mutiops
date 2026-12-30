@@ -20,6 +20,7 @@ import {
   type HardwareValidity,
   type PrimaryBottleneck,
   type RagBottleneckQuery,
+  type RagCollection,
   type RagCollectionName,
   type RagDocument,
   type RagKnowledgeSnippet,
@@ -57,6 +58,7 @@ import {
   type MechanismProbeRunner,
 } from './hw-kb.js';
 import { InMemoryVectorIndex, writeFileAtomic } from './vector-index.js';
+import { computeTextTokenJaccard } from './quality-gate.js';
 
 export type RagSpecQueryInput = z.input<typeof RagSpecQuerySchema>;
 export type RagBottleneckQueryInput = z.input<typeof RagBottleneckQuerySchema>;
@@ -142,6 +144,43 @@ const ALL_COLLECTIONS: readonly RagCollectionName[] = RagCollectionNameSchema.op
   (name) => name !== 'hw_mechanisms',
 );
 
+const SEED_ANTI_PATTERN_IDS = new Set<string>(
+  [
+    ...ASCEND_SEED_ANTI_PATTERNS,
+    ...TILELANG_SEED_ANTI_PATTERNS,
+    ...CURATED_SEED_ANTI_PATTERNS,
+  ].map((doc) => doc.id),
+);
+const SEED_REFACTOR_EXPERIENCE_IDS = new Set<string>(
+  CURATED_REFACTOR_EXPERIENCES.map((doc) => doc.id),
+);
+const SEED_STATIC_SPEC_IDS = new Set<string>(
+  [
+    ...CANN_8_5_STATIC_SPECS,
+    ...ASCEND_EXTENDED_STATIC_SPECS,
+    ...TILELANG_STATIC_SPECS,
+    ...CURATED_CANN_TILELANG_STATIC_SPECS,
+  ].map((doc) => doc.id),
+);
+
+function isBuiltinSeedDocument(doc: RagDocument): boolean {
+  if (doc.id.startsWith('seed-') || doc.id.startsWith('curated-')) {
+    return true;
+  }
+  if (doc.collection === 'anti_patterns') {
+    return SEED_ANTI_PATTERN_IDS.has(doc.id);
+  }
+  if (doc.collection === 'refactor_experiences') {
+    return SEED_REFACTOR_EXPERIENCE_IDS.has(doc.id);
+  }
+  if (doc.collection === 'cann_static_specs') {
+    return SEED_STATIC_SPEC_IDS.has(doc.id);
+  }
+  return false;
+}
+
+const SEMANTIC_DEDUP_JACCARD_THRESHOLD = 0.78;
+
 interface FilterCriteria {
   operatorCategory?: string;
   dtypes?: readonly Dtype[];
@@ -206,6 +245,13 @@ function getDocKernelLanguage(doc: RagDocument): string | undefined {
 function resolveDocKernelLanguage(doc: RagDocument): string {
   // Legacy seeded CANN/Ascend C documents predate explicit kernelLanguage metadata.
   return getDocKernelLanguage(doc) ?? 'ascendc';
+}
+
+function stripFieldLabelsForSimilarity(text: string): string {
+  return text.replace(
+    /^(?:算子|初始瓶颈|重构动作|架构摘要|性能收益|症状|尝试改动|根因分析|修复建议)\s*[:：]\s*/gm,
+    '',
+  );
 }
 
 function extractSocFamilies(raw: string): Set<string> {
@@ -1393,18 +1439,6 @@ export class LocalHybridRagEngine {
       ...(draft.gainOpt !== undefined ? { gainOpt: draft.gainOpt } : {}),
       ...(draft.speedupVsBase !== undefined ? { speedupVsBase: draft.speedupVsBase } : {}),
     });
-    const existingById = [...this.collections.get('refactor_experiences')!.values()].find(
-      (doc) => draft.operationId !== undefined && doc.operationId === draft.operationId,
-    );
-    const id =
-      existingById?.id ??
-      (draft.operationId !== undefined
-        ? `exp_${crypto
-            .createHash('sha256')
-            .update(`refactor_experiences|${draft.operationId}`)
-            .digest('hex')}`
-        : `exp_${sanitizeIdPart(draft.taskId)}_${crypto.randomBytes(4).toString('hex')}`);
-
     const metricParts: string[] = [];
     if (draft.etaHwBefore !== undefined && draft.etaHwAfter !== undefined) {
       metricParts.push(
@@ -1425,6 +1459,45 @@ export class LocalHybridRagEngine {
       `架构摘要: ${draft.architectureSummary}`,
       ...(metricParts.length > 0 ? [`性能收益: ${metricParts.join(', ')}`] : []),
     ];
+
+    const existingById = [...this.collections.get('refactor_experiences')!.values()].find(
+      (doc) => draft.operationId !== undefined && doc.operationId === draft.operationId,
+    );
+    let semanticMatch: RagDocument | undefined;
+    if (existingById === undefined) {
+      const draftLang =
+        draft.kernelLanguage !== undefined
+          ? normalizeKernelLanguage(draft.kernelLanguage)
+          : undefined;
+      const draftText = contentLines.join('\n');
+      const draftSoc = (draft.targetSoc ?? '').trim().toLowerCase();
+      const draftCann = (draft.cannVersion ?? '').trim().toLowerCase();
+      let bestScore = 0;
+      for (const existing of this.collections.get('refactor_experiences')!.values()) {
+        if (isBuiltinSeedDocument(existing)) continue;
+        if ((existing.operatorCategory ?? '') !== draft.operatorCategory) continue;
+        if (getDocKernelLanguage(existing) !== draftLang) continue;
+        if ((existing.targetSoc ?? '').trim().toLowerCase() !== draftSoc) continue;
+        if ((getDocCannVersion(existing) ?? '').trim().toLowerCase() !== draftCann) continue;
+        const score = computeTextTokenJaccard(
+          stripFieldLabelsForSimilarity(draftText),
+          stripFieldLabelsForSimilarity(existing.content),
+        );
+        if (score >= SEMANTIC_DEDUP_JACCARD_THRESHOLD && score > bestScore) {
+          bestScore = score;
+          semanticMatch = existing;
+        }
+      }
+    }
+    const id =
+      existingById?.id ??
+      semanticMatch?.id ??
+      (draft.operationId !== undefined
+        ? `exp_${crypto
+            .createHash('sha256')
+            .update(`refactor_experiences|${draft.operationId}`)
+            .digest('hex')}`
+        : `exp_${sanitizeIdPart(draft.taskId)}_${crypto.randomBytes(4).toString('hex')}`);
 
     const doc = RagDocumentSchema.parse({
       id,
@@ -1497,24 +1570,50 @@ export class LocalHybridRagEngine {
         ? (draftInput as { operatorName: string }).operatorName.trim()
         : undefined;
     const draft = AntiPatternDraftSchema.parse(draftInput);
-    const existingById = [...this.collections.get('anti_patterns')!.values()].find(
-      (doc) => draft.operationId !== undefined && doc.operationId === draft.operationId,
-    );
-    const id =
-      existingById?.id ??
-      (draft.operationId !== undefined
-        ? `ap_${crypto
-            .createHash('sha256')
-            .update(`anti_patterns|${draft.operationId}`)
-            .digest('hex')}`
-        : `ap_${sanitizeIdPart(draft.taskId)}_${sanitizeIdPart(draft.branchId)}_${crypto.randomBytes(4).toString('hex')}`);
-
     const contentLines = [
       `症状: ${draft.symptom}`,
       `尝试改动: ${draft.attemptedChange}`,
       `根因分析: ${draft.rootCause}`,
       ...(draft.remediation !== undefined ? [`修复建议: ${draft.remediation}`] : []),
     ];
+    const existingById = [...this.collections.get('anti_patterns')!.values()].find(
+      (doc) => draft.operationId !== undefined && doc.operationId === draft.operationId,
+    );
+    let semanticMatch: RagDocument | undefined;
+    if (existingById === undefined) {
+      const draftLang =
+        draft.kernelLanguage !== undefined
+          ? normalizeKernelLanguage(draft.kernelLanguage)
+          : undefined;
+      const draftText = contentLines.join('\n');
+      const draftSoc = (draft.targetSoc ?? '').trim().toLowerCase();
+      const draftCann = (draft.cannVersion ?? '').trim().toLowerCase();
+      let bestScore = 0;
+      for (const existing of this.collections.get('anti_patterns')!.values()) {
+        if (isBuiltinSeedDocument(existing)) continue;
+        if ((existing.operatorCategory ?? '') !== (draft.operatorCategory ?? '')) continue;
+        if (getDocKernelLanguage(existing) !== draftLang) continue;
+        if ((existing.targetSoc ?? '').trim().toLowerCase() !== draftSoc) continue;
+        if ((getDocCannVersion(existing) ?? '').trim().toLowerCase() !== draftCann) continue;
+        const score = computeTextTokenJaccard(
+          stripFieldLabelsForSimilarity(draftText),
+          stripFieldLabelsForSimilarity(existing.content),
+        );
+        if (score >= SEMANTIC_DEDUP_JACCARD_THRESHOLD && score > bestScore) {
+          bestScore = score;
+          semanticMatch = existing;
+        }
+      }
+    }
+    const id =
+      existingById?.id ??
+      semanticMatch?.id ??
+      (draft.operationId !== undefined
+        ? `ap_${crypto
+            .createHash('sha256')
+            .update(`anti_patterns|${draft.operationId}`)
+            .digest('hex')}`
+        : `ap_${sanitizeIdPart(draft.taskId)}_${sanitizeIdPart(draft.branchId)}_${crypto.randomBytes(4).toString('hex')}`);
 
     const doc = RagDocumentSchema.parse({
       id,
@@ -1596,6 +1695,46 @@ export class LocalHybridRagEngine {
     });
     this.queueVectorRefresh(doc);
     return doc;
+  }
+
+  /**
+   * Delete a single record from a collection and synchronously refresh JSONL,
+   * BM25, and vector cache indexes. Returns true only when the record existed.
+   */
+  async deleteDocument(collection: RagCollection, id: string): Promise<boolean> {
+    await this.ensureInitialized();
+    if (collection === 'hw_mechanisms') {
+      let removed = false;
+      await this.withWriteLock(async () => {
+        removed = this.hardwareMechanisms.delete(id);
+        if (removed) {
+          await this.persistHardwareMechanismsUnlocked();
+        }
+      });
+      return removed;
+    }
+    let removed = false;
+    await this.withWriteLock(async () => {
+      const docsMap = this.collections.get(collection);
+      const bm25 = this.bm25Indexes.get(collection);
+      if (!docsMap || !bm25 || !docsMap.has(id)) {
+        return;
+      }
+      const snapshot = new Map(docsMap);
+      snapshot.delete(id);
+      await this.persistCollectionSnapshot(collection, snapshot.values());
+      docsMap.delete(id);
+      bm25.removeDocument(id);
+      this.vectorIndex.remove(vectorKey(collection, id));
+      removed = true;
+    });
+    if (removed) {
+      await this.vectorIndex.saveToFile(this.vectorsFilePath, {
+        providerId: this.embeddingProvider.id,
+        dimension: this.embeddingProvider.dimension,
+      });
+    }
+    return removed;
   }
 
   private queueVectorRefresh(doc: RagDocument): void {

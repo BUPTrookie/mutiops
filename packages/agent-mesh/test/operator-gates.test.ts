@@ -2262,14 +2262,54 @@ describe('operator gates: consolidated MCP tool convergence', () => {
       reason: 'manual_knowledge',
       draft: {
         initialBottleneck: 'memory_gm_ub',
-        hypothesis: '使用双缓冲流水隐藏全局内存搬运',
-        architectureSummary: 'TQue 双缓冲 + 分块搬运',
+        hypothesis: '使用 TQue 双缓冲流水与 128 元素分块隐藏 GM 搬运延迟并减少空泡',
+        architectureSummary:
+          '通过 TQue 双缓冲与 DataCopy 分块将 Vector 计算和 GM 搬运重叠，消除 MTE2 等待',
+        speedupVsBase: 1.25,
       },
     })) as Record<string, unknown>;
     expect(ragRecord).toMatchObject({
       ok: true,
       recorded: true,
       kind: 'refactor_experience',
+    });
+
+    const ragRecordNoise = (await mesh.invokeTool('spec', 'op_context', {
+      action: 'rag_record',
+      kind: 'anti_pattern',
+      reason: 'manual_anti',
+      draft: {
+        symptom: 'build failed: No space left on device',
+        attemptedChange: 'increase tileLength to 128 and rerun compile step',
+        rootCause: 'disk full on the build host while writing object files',
+      },
+    })) as Record<string, unknown>;
+    expect(ragRecordNoise).toMatchObject({
+      ok: false,
+      recorded: false,
+      rejectedByQualityGate: true,
+      kind: 'anti_pattern',
+      code: 'infra_or_tool_noise',
+    });
+
+    const ragRecordLowImpact = (await mesh.invokeTool('spec', 'op_context', {
+      action: 'rag_record',
+      kind: 'refactor_experience',
+      reason: 'manual_knowledge',
+      draft: {
+        initialBottleneck: 'memory_gm_ub',
+        hypothesis: '使用 TQue 双缓冲流水与 128 元素分块隐藏 GM 搬运延迟并减少空泡',
+        architectureSummary:
+          '通过 TQue 双缓冲与 DataCopy 分块将 Vector 计算和 GM 搬运重叠，消除 MTE2 等待',
+        speedupVsBase: 1.05,
+      },
+    })) as Record<string, unknown>;
+    expect(ragRecordLowImpact).toMatchObject({
+      ok: false,
+      recorded: false,
+      rejectedByQualityGate: true,
+      kind: 'refactor_experience',
+      code: 'insufficient_impact',
     });
 
     const hwSubmit = (await mesh.invokeTool('spec', 'op_context', {

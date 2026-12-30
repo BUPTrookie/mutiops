@@ -530,7 +530,7 @@ class AlarmMarkerToolchain extends MockAscendToolchainRunner {
 }
 
 describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => {
-  it('returns verify failure ragHints and idempotently records anti_patterns for accuracy and memory failures', async () => {
+  it('returns verify failure ragHints without auto-recording anti_patterns', async () => {
     const rag = await createSeededRagEngine();
     const fixture = await createFixture({
       projectId: 'm4-verify-rag',
@@ -562,44 +562,21 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     expect((hints.staticSpecs as unknown[]).length).toBeGreaterThan(0);
     expect((hints.staticSpecs as unknown[]).length).toBeLessThanOrEqual(3);
     expect((hints.antiPatterns as unknown[]).length).toBeLessThanOrEqual(3);
-
-    const accuracyRecord = obj(accuracyFail.ragRecorded);
-    expect(accuracyRecord).toMatchObject({
-      collection: 'anti_patterns',
-      operationId: `mesh|anti|${projectId}|cand-executor-v1|systematic_accuracy`,
-      eventEmitted: true,
-    });
-    const accuracyDocId = String(accuracyRecord.docId);
+    expect(accuracyFail.ragRecorded).toBeUndefined();
     expect(
       rag.engine
         .getCollectionDocuments('anti_patterns')
-        .filter((doc) => doc.operationId === accuracyRecord.operationId),
-    ).toHaveLength(1);
-    expect(eventsOfKind(fixture.events, 'gate.rag_recorded')).toEqual([
-      expect.objectContaining({
-        collection: 'anti_patterns',
-        docId: accuracyDocId,
-        reason: 'verify_failure:systematic_accuracy',
-        agentId: 'executor',
-        candidateId: 'cand-executor-v1',
-      }),
-    ]);
+        .filter((doc) => doc.operationId === `mesh|anti|${projectId}|cand-executor-v1|systematic_accuracy`),
+    ).toHaveLength(0);
+    expect(eventsOfKind(fixture.events, 'gate.rag_recorded')).toHaveLength(0);
 
     const accuracyReplay = await meshInvoke(fixture, 'executor', 'ascend_verify', {
       candidateId: 'cand-executor-v1',
       hypothesis: 'FP16 直接累加导致精度失败',
     });
-    expect(accuracyReplay.ragRecorded).toMatchObject({
-      operationId: `mesh|anti|${projectId}|cand-executor-v1|systematic_accuracy`,
-      docId: accuracyDocId,
-      eventEmitted: false,
-    });
-    expect(
-      rag.engine
-        .getCollectionDocuments('anti_patterns')
-        .filter((doc) => doc.operationId === accuracyRecord.operationId),
-    ).toHaveLength(1);
-    expect(eventsOfKind(fixture.events, 'gate.rag_recorded')).toHaveLength(1);
+    expect(accuracyReplay.ragRecorded).toBeUndefined();
+    expect(obj(accuracyReplay.ragHints).failureClass).toBe('systematic_accuracy');
+    expect(eventsOfKind(fixture.events, 'gate.rag_recorded')).toHaveLength(0);
 
     await writeKernel(fixture, `${baseSource}\n// MOCK_SANITIZER_FAIL: illegal_write\n`);
     const memoryFail = await meshInvoke(fixture, 'executor', 'ascend_verify', {
@@ -613,27 +590,26 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     expect(obj(memoryFail.ragHints).querySummary).toContain(
       'failureClass=memory_violation; kernelLanguage=ascendc;',
     );
-    const memoryRecord = obj(memoryFail.ragRecorded);
-    expect(memoryRecord).toMatchObject({
-      collection: 'anti_patterns',
-      operationId: `mesh|anti|${projectId}|cand-executor-v1-r2|memory_violation`,
-      eventEmitted: true,
-    });
-    expect(eventsOfKind(fixture.events, 'gate.rag_recorded')).toHaveLength(2);
+    expect(memoryFail.ragRecorded).toBeUndefined();
+    expect(
+      rag.engine
+        .getCollectionDocuments('anti_patterns')
+        .filter((doc) => doc.operationId === `mesh|anti|${projectId}|cand-executor-v1-r2|memory_violation`),
+    ).toHaveLength(0);
+    expect(eventsOfKind(fixture.events, 'gate.rag_recorded')).toHaveLength(0);
     const snapshot = mesh.snapshot();
-    expect(snapshot.recentRagEvents.map((event) => event.reason)).toEqual([
-      'verify_failure:systematic_accuracy',
-      'verify_failure:memory_violation',
-    ]);
+    expect(snapshot.recentRagEvents).toHaveLength(0);
   });
 
-  it('returns profile hints with mechanisms, auto-records refactor experiences on speedup/delivery, and dedupes events', async () => {
+  it('returns profile hints with mechanisms, skips intermediate profile writes, and records high-value delivery after quality gate', async () => {
     const rag = await createSeededRagEngine();
     const fixture = await createFixture({
       projectId: 'm4-profile-rag',
       ragEngine: rag.engine,
     });
     const { mesh, projectId } = fixture;
+    const hypothesis =
+      '使用 TQue 双缓冲与 DataCopy 分块掩盖 MTE2 搬运延迟并减少流水空泡';
     await freezeSpec(mesh, projectId);
     await meshInvoke(fixture, 'executor', 'op_init_workspace', {});
     await meshInvoke(fixture, 'executor', 'ascend_build', {});
@@ -642,7 +618,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     expect(verified).toMatchObject({ ok: true, verifyOk: true });
 
     const profile1 = await meshInvoke(fixture, 'executor', 'ascend_profile', {
-      hypothesis: '双缓冲掩盖 MTE2 搬运延迟',
+      hypothesis,
       iterationLayer: 'm1_tune',
     });
     expect(profile1).toMatchObject({ ok: true, candidateId: 'cand-executor-v1' });
@@ -668,7 +644,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
       candidateId: 'cand-executor-v1',
     });
     expect(reverified).toMatchObject({ ok: true, verifyOk: true });
-    expect(obj(reverified.candidate).hypothesis).toBe('双缓冲掩盖 MTE2 搬运延迟');
+    expect(obj(reverified.candidate).hypothesis).toBe(hypothesis);
 
     const profile2 = await meshInvoke(fixture, 'executor', 'ascend_profile', {
       candidateId: 'cand-executor-v1',
@@ -676,33 +652,21 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     const speedup2 = Number(profile2.speedupVsBase);
     expect(profile2.ok).toBe(true);
     expect(speedup2).toBeGreaterThanOrEqual(1.1);
-    const profileRecord = obj(profile2.ragRecorded);
-    expect(profileRecord).toMatchObject({
-      collection: 'refactor_experiences',
-      operationId: `mesh|refactor|${projectId}|cand-executor-v1|profile_speedup`,
-      eventEmitted: true,
-    });
-    const profileDocId = String(profileRecord.docId);
+    expect(profile2.ragRecorded).toBeUndefined();
     expect(
       rag.engine
         .getCollectionDocuments('refactor_experiences')
-        .filter((doc) => doc.operationId === profileRecord.operationId),
-    ).toHaveLength(1);
+        .filter((doc) => doc.operationId === `mesh|refactor|${projectId}|cand-executor-v1|profile_speedup`),
+    ).toHaveLength(0);
+    expect(
+      eventsOfKind(fixture.events, 'gate.rag_recorded').map((event) => event.reason),
+    ).not.toContain('profile_speedup');
 
     const profile3 = await meshInvoke(fixture, 'executor', 'ascend_profile', {
       candidateId: 'cand-executor-v1',
     });
-    expect((obj(profile3.ragHints).refactorCases as unknown[]).length).toBeGreaterThan(0);
-    expect(profile3.ragRecorded).toMatchObject({
-      docId: profileDocId,
-      operationId: profileRecord.operationId,
-      eventEmitted: false,
-    });
-    expect(
-      rag.engine
-        .getCollectionDocuments('refactor_experiences')
-        .filter((doc) => doc.operationId === profileRecord.operationId),
-    ).toHaveLength(1);
+    expect(obj(profile3.ragHints)).toMatchObject({ deduplicated: true });
+    expect(profile3.ragRecorded).toBeUndefined();
 
     const delivered = await meshInvoke(fixture, 'spec', 'op_deliver', {
       candidateId: 'cand-executor-v1',
@@ -712,14 +676,19 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
       delivered: true,
       candidateId: 'cand-executor-v1',
     });
+    expect(delivered.ragSkipped).toBeUndefined();
     const deliverRecord = obj(delivered.ragRecorded);
     expect(deliverRecord).toMatchObject({
       collection: 'refactor_experiences',
       operationId: `mesh|refactor|${projectId}|cand-executor-v1|deliver`,
       eventEmitted: true,
     });
-    expect(deliverRecord.docId).not.toBe(profileDocId);
     const deliverDocId = String(deliverRecord.docId);
+    expect(
+      rag.engine
+        .getCollectionDocuments('refactor_experiences')
+        .filter((doc) => doc.operationId === deliverRecord.operationId),
+    ).toHaveLength(1);
 
     const deliveredAgain = await meshInvoke(fixture, 'spec', 'op_deliver', {
       candidateId: 'cand-executor-v1',
@@ -736,12 +705,45 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     ).toHaveLength(1);
 
     const ragEvents = eventsOfKind(fixture.events, 'gate.rag_recorded');
-    expect(ragEvents.map((event) => event.reason)).toEqual(['profile_speedup', 'delivery']);
+    expect(ragEvents.map((event) => event.reason)).toEqual(['delivery']);
     const snapshot = mesh.snapshot();
-    expect(snapshot.recentRagEvents.map((event) => event.reason)).toEqual([
-      'profile_speedup',
-      'delivery',
-    ]);
+    expect(snapshot.recentRagEvents.map((event) => event.reason)).toEqual(['delivery']);
+  });
+
+  it('skips low-value delivery RAG writes with ragSkipped while delivery still succeeds', async () => {
+    const rag = await createSeededRagEngine();
+    const fixture = await createFixture({
+      projectId: 'm4-deliver-rag-skip',
+      ragEngine: rag.engine,
+    });
+    const { mesh, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    await initBuildVerify(fixture, 'executor', { hypothesis: '只用小分块' });
+    const profiled = await meshInvoke(fixture, 'executor', 'ascend_profile', {
+      candidateId: 'cand-executor-v1',
+    });
+    expect(profiled.ok).toBe(true);
+
+    const delivered = await meshInvoke(fixture, 'spec', 'op_deliver', {
+      candidateId: 'cand-executor-v1',
+    });
+    expect(delivered).toMatchObject({
+      ok: true,
+      delivered: true,
+      candidateId: 'cand-executor-v1',
+    });
+    expect(delivered.ragRecorded).toBeUndefined();
+    expect(delivered.ragSkipped).toMatchObject({ code: 'low_information' });
+    expect(
+      rag.engine
+        .getCollectionDocuments('refactor_experiences')
+        .filter((doc) => doc.operationId === `mesh|refactor|${projectId}|cand-executor-v1|deliver`),
+    ).toHaveLength(0);
+    expect(
+      eventsOfKind(fixture.events, 'gate.rag_recorded').filter(
+        (event) => event.reason === 'delivery',
+      ),
+    ).toHaveLength(0);
   });
 
   it('supports manual op_rag_record with auto-filled metadata and respects disable flags', async () => {
@@ -758,8 +760,9 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
       reason: 'manual_knowledge',
       draft: {
         initialBottleneck: 'memory_gm_ub',
-        hypothesis: '使用双缓冲流水隐藏全局内存搬运',
-        architectureSummary: 'TQue 双缓冲 + 分块搬运',
+        hypothesis: '使用 TQue 双缓冲流水与 128 元素分块隐藏 GM 搬运延迟并减少空泡',
+        architectureSummary:
+          '通过 TQue 双缓冲与 DataCopy 分块将 Vector 计算和 GM 搬运重叠，消除 MTE2 等待',
         inputShapeSummary: 'x:FP16[1024] y:FP16[1024]',
         speedupVsBase: 1.25,
         tags: ['manual-extra'],
@@ -804,10 +807,10 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
       reason: 'manual_anti',
       draft: {
         failureClass: 'memory_violation',
-        symptom: '尾块未加 mask 导致越界写',
-        attemptedChange: '整块搬运覆盖尾块',
-        rootCause: '未计算有效元素个数',
-        remediation: '按有效长度启用 masked copy',
+        symptom: '尾块未加 mask 导致越界写并触发 msSanitizer illegal_write',
+        attemptedChange: '整块按对齐长度搬运覆盖尾块，未按有效长度截断并启用 masked copy',
+        rootCause: '尾块剩余有效元素个数未计算，DataCopy 按对齐块读取越界踩踏相邻 UB 缓冲',
+        remediation: '按有效长度截断并改用 DataCopyPad 或 masked copy',
       },
     });
     expect(manualAnti).toMatchObject({
@@ -826,10 +829,10 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
       reason: 'manual_anti',
       draft: {
         failureClass: 'memory_violation',
-        symptom: '尾块未加 mask 导致越界写',
-        attemptedChange: '整块搬运覆盖尾块',
-        rootCause: '未计算有效元素个数',
-        remediation: '按有效长度启用 masked copy',
+        symptom: '尾块未加 mask 导致越界写并触发 msSanitizer illegal_write',
+        attemptedChange: '整块按对齐长度搬运覆盖尾块，未按有效长度截断并启用 masked copy',
+        rootCause: '尾块剩余有效元素个数未计算，DataCopy 按对齐块读取越界踩踏相邻 UB 缓冲',
+        remediation: '按有效长度截断并改用 DataCopyPad 或 masked copy',
       },
     });
     expect(manualAntiReplay).toMatchObject({
@@ -838,6 +841,65 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
       eventEmitted: false,
     });
     expect(eventsOfKind(fixture.events, 'gate.rag_recorded')).toHaveLength(2);
+
+    const rejectedRefactor = await meshInvoke(fixture, 'spec', 'op_rag_record', {
+      kind: 'refactor_experience',
+      reason: 'manual_knowledge',
+      draft: {
+        initialBottleneck: 'memory_gm_ub',
+        hypothesis: '使用 TQue 双缓冲流水与 128 元素分块隐藏 GM 搬运延迟并减少空泡',
+        architectureSummary:
+          '通过 TQue 双缓冲与 DataCopy 分块将 Vector 计算和 GM 搬运重叠，消除 MTE2 等待',
+        speedupVsBase: 1.05,
+      },
+    });
+    expect(rejectedRefactor).toMatchObject({
+      ok: false,
+      recorded: false,
+      rejectedByQualityGate: true,
+      kind: 'refactor_experience',
+      code: 'insufficient_impact',
+    });
+
+    const rejectedNoise = await meshInvoke(fixture, 'coordinator', 'op_rag_record', {
+      kind: 'anti_pattern',
+      reason: 'manual_anti',
+      draft: {
+        symptom: 'build failed: No space left on device',
+        attemptedChange: 'increase tileLength to 128 and rerun compile step',
+        rootCause: 'disk full on the build host while writing object files',
+      },
+    });
+    expect(rejectedNoise).toMatchObject({
+      ok: false,
+      recorded: false,
+      rejectedByQualityGate: true,
+      kind: 'anti_pattern',
+      code: 'infra_or_tool_noise',
+    });
+
+    const rejectedLowInfo = await meshInvoke(fixture, 'coordinator', 'op_rag_record', {
+      kind: 'anti_pattern',
+      reason: 'manual_anti',
+      draft: {
+        symptom: '尾块越界写入相邻 UB 缓冲',
+        attemptedChange: '提交候选 c-1 至 ascend_verify',
+        rootCause: '尾块剩余有效元素个数未计算，DataCopy 按对齐块读取越界',
+      },
+    });
+    expect(rejectedLowInfo).toMatchObject({
+      ok: false,
+      recorded: false,
+      rejectedByQualityGate: true,
+      kind: 'anti_pattern',
+      code: 'low_information',
+    });
+    expect(eventsOfKind(fixture.events, 'gate.rag_recorded')).toHaveLength(2);
+    expect(
+      rag.engine
+        .getCollectionDocuments('anti_patterns')
+        .some((doc) => String(doc.content).includes('No space left on device')),
+    ).toBe(false);
 
     const disabledByConfigRag = await createSeededRagEngine();
     const disabledByConfig = await createFixture({
@@ -1001,22 +1063,25 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       }),
     ).rejects.toThrow(/statusTag must be one of/);
 
+    const deadEndHypothesis = '激进循环展开 8 次并移除尾块判断以减少分支指令';
+    const deadEndNotes =
+      '展开后寄存器压力升高导致 UB 溢出并回退到单缓冲，实测延迟从 1100us 恶化到 1170us';
     const annotated = await meshInvoke(fixture, 'executor', 'op_experiment_annotate', {
       candidateId: 'cand-c5',
       parentCandidateId: 'cand-c2',
-      hypothesis: '激进展开减少循环开销',
+      hypothesis: deadEndHypothesis,
       iterationLayer: 'm1_tune',
       statusTag: 'dead_end',
-      notes: '寄存器压力与流水气泡导致延迟回退',
+      notes: deadEndNotes,
     });
     expect(annotated.ok).toBe(true);
     expect(annotated.candidate).toMatchObject({
       candidateId: 'cand-c5',
       parentCandidateId: 'cand-c2',
-      hypothesis: '激进展开减少循环开销',
+      hypothesis: deadEndHypothesis,
       iterationLayer: 'm1_tune',
       statusTag: 'dead_end',
-      notes: '寄存器压力与流水气泡导致延迟回退',
+      notes: deadEndNotes,
     });
     const deadEndRecord = obj(annotated.ragRecorded);
     expect(deadEndRecord).toMatchObject({
@@ -1051,7 +1116,7 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       statusTag: 'dead_end',
       lineage: {
         parentCandidateId: 'cand-c2',
-        hypothesis: '激进展开减少循环开销',
+        hypothesis: deadEndHypothesis,
         iterationLayer: 'm1_tune',
       },
     });
@@ -1078,6 +1143,43 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
       recommendedAction: 'seal_and_promote',
     });
     expect(snapshot.recentRagEvents.map((event) => event.reason)).toContain('dead_end');
+  });
+
+  it('marks low-information dead ends without writing anti_patterns and returns ragSkipped', async () => {
+    const rag = await createSeededRagEngine();
+    const fixture = await createFixture({
+      projectId: 'm4-deadend-rag-skip',
+      ragEngine: rag.engine,
+    });
+    const { mesh, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    await initBuildVerify(fixture, 'executor', { hypothesis: '只用小分块' });
+
+    const annotated = await meshInvoke(fixture, 'executor', 'op_experiment_annotate', {
+      candidateId: 'cand-executor-v1',
+      hypothesis: '展开 4 次',
+      statusTag: 'dead_end',
+      notes: '寄存器压力大导致变慢',
+    });
+    expect(annotated.ok).toBe(true);
+    expect(annotated.candidate).toMatchObject({
+      candidateId: 'cand-executor-v1',
+      hypothesis: '展开 4 次',
+      statusTag: 'dead_end',
+      notes: '寄存器压力大导致变慢',
+    });
+    expect(annotated.ragRecorded).toBeUndefined();
+    expect(annotated.ragSkipped).toMatchObject({ code: 'low_information' });
+    expect(
+      rag.engine
+        .getCollectionDocuments('anti_patterns')
+        .filter((doc) => doc.operationId === `mesh|anti-deadend|${projectId}|cand-executor-v1`),
+    ).toHaveLength(0);
+    expect(
+      eventsOfKind(fixture.events, 'gate.rag_recorded').filter(
+        (event) => event.reason === 'dead_end',
+      ),
+    ).toHaveLength(0);
   });
 
   it('produces standard source diffs and keeps forgekernel-blackbox diffs source-free', async () => {
