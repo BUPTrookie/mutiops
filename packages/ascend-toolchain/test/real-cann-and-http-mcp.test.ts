@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildA5BenchMain,
   buildDoubleGoldenDriverScript,
+  buildRemoteRunnerScript,
   buildStreamSyncBenchmarkScript,
   HttpMcpRelayServer,
   MockAscendToolchainRunner,
@@ -99,6 +100,18 @@ function parseRemoteRunnerRequest(command: string): Record<string, unknown> | un
   if (!match) return undefined;
   try {
     return JSON.parse(match[1]) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseRemoteRunnerStdin(
+  stdin: Buffer | string | undefined,
+): Record<string, unknown> | undefined {
+  const raw = Buffer.isBuffer(stdin) ? stdin.toString('utf8') : stdin;
+  if (typeof raw !== 'string' || raw.trim().length === 0) return undefined;
+  try {
+    return JSON.parse(raw) as Record<string, unknown>;
   } catch {
     return undefined;
   }
@@ -1351,6 +1364,8 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
 
     const recorded: SshExecRequest[] = [];
     const simPayloads: string[] = [];
+    const simRequests: Record<string, unknown>[] = [];
+    const runnerUploads: string[] = [];
     let debugBuildSucceeds = false;
     const fakeExec: SshCommandExecutor = async (req) => {
       recorded.push(req);
@@ -1364,8 +1379,20 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
         };
       }
       const remoteCmd = req.args[req.args.length - 1] ?? '';
-      const runnerRequest = parseRemoteRunnerRequest(remoteCmd);
+      if (
+        remoteCmd.includes('remote_runner.py') &&
+        remoteCmd.includes('cat >') &&
+        !remoteCmd.includes('--stdin')
+      ) {
+        runnerUploads.push(
+          Buffer.isBuffer(req.stdin) ? req.stdin.toString('utf8') : String(req.stdin ?? ''),
+        );
+        return { exitCode: 0, stdout: '', stderr: '', durationMs: 1 };
+      }
+      const runnerRequest =
+        parseRemoteRunnerRequest(remoteCmd) ?? parseRemoteRunnerStdin(req.stdin);
       if (runnerRequest?.op === 'sim_profile') {
+        simRequests.push(runnerRequest);
         simPayloads.push(String(runnerRequest.simCasesJson ?? ''));
         const trace = JSON.stringify({
           traceEvents: [
@@ -1519,6 +1546,7 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     const sshCalls = recorded.filter((c) => c.command === 'ssh');
     const decoded = sshCalls.map((c) => decodeShellQuoteEscapes(c.args.at(-1) ?? ''));
     for (const cmd of decoded) {
+      expect(cmd.length).toBeLessThan(4096);
       expect(cmd).not.toContain('ASCEND_RT_VISIBLE_DEVICES');
       expect(cmd).not.toContain('flock');
     }
@@ -1527,16 +1555,25 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     expect(debugCommand).toContain('-DCMAKE_BUILD_TYPE=RelWithDebInfo');
     expect(debugCommand).toContain('-O2 -g');
     expect(debugCommand).not.toContain('-DCMAKE_BUILD_TYPE=Debug');
+    const simUploadCommand = decoded.find(
+      (cmd) => cmd.includes('cat >') && cmd.includes('remote_runner.py'),
+    );
+    expect(simUploadCommand).toBeDefined();
     const simCommand = decoded.find(
-      (cmd) => parseRemoteRunnerRequest(cmd)?.op === 'sim_profile',
+      (cmd) => cmd.includes('--stdin') && cmd.includes('remote_runner.py'),
     );
     expect(simCommand).toBeDefined();
-    expect(simCommand).toContain('__MULTIOPS_REMOTE_RUNNER_SRC__');
-    expect(simCommand).toContain('--output=./sim_out');
-    expect(simCommand).toContain('--aic-metrics=PipeUtilization,ResourceConflictRatio');
-    expect(simCommand).toContain('sim_cases.json');
-    expect(simCommand).not.toMatch(/--cases\s/);
-    const simRequest = parseRemoteRunnerRequest(simCommand ?? '');
+    expect(simCommand).not.toContain('__MULTIOPS_REMOTE_RUNNER_SRC__');
+    expect(simCommand).not.toContain('def _op_sim_profile(req):');
+    expect(runnerUploads).toHaveLength(1);
+    const uploadedRunner = runnerUploads[0]!;
+    expect(uploadedRunner).toBe(buildRemoteRunnerScript());
+    expect(uploadedRunner).toContain('--output=./sim_out');
+    expect(uploadedRunner).toContain('--aic-metrics=PipeUtilization,ResourceConflictRatio');
+    expect(uploadedRunner).toContain('sim_cases.json');
+    expect(uploadedRunner).not.toMatch(/--cases\s/);
+    expect(simRequests).toHaveLength(1);
+    const simRequest = simRequests[0];
     expect(simRequest).toMatchObject({
       op: 'sim_profile',
       socVersion: 'Ascend950DT_9582',
@@ -1568,12 +1605,8 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
       { file: 'rmsnorm_kernel.cpp', line: 142, cycles: 800, cycleSharePct: 100, pipe: 'VECTOR' },
     ]);
     expect(debugResult.outerDimReduced).toBe(true);
-    const secondSimRequest = recorded
-      .filter((c) => c.command === 'ssh')
-      .map((c) => decodeShellQuoteEscapes(c.args.at(-1) ?? ''))
-      .map((cmd) => parseRemoteRunnerRequest(cmd))
-      .filter((request) => request?.op === 'sim_profile')
-      .at(-1);
+    expect(runnerUploads).toHaveLength(2);
+    const secondSimRequest = simRequests.at(-1);
     expect(secondSimRequest).toBeDefined();
     expect(String(secondSimRequest?.benchPath ?? '')).toContain('/src/build/multiops_bench');
     expect(String(secondSimRequest?.soPath ?? '')).toContain('/src/build/libmultiops_op.so');

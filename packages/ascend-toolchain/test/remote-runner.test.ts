@@ -85,6 +85,18 @@ function parseRemoteRunnerRequest(command: string): Record<string, unknown> | un
   }
 }
 
+function parseRemoteRunnerStdin(
+  stdin: Buffer | string | undefined,
+): Record<string, unknown> | undefined {
+  const raw = Buffer.isBuffer(stdin) ? stdin.toString('utf8') : stdin;
+  if (typeof raw !== 'string' || raw.trim().length === 0) return undefined;
+  try {
+    return JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+
 function remoteRunnerMarker(payload: unknown): string {
   return `${MULTIOPS_JSON_BEGIN_MARKER}\n${JSON.stringify(payload)}\n${MULTIOPS_JSON_END_MARKER}`;
 }
@@ -148,6 +160,7 @@ async function createFixture(options: FixtureOptions): Promise<{
   runner: SshRemoteCannToolchainRunner;
   sshCommands: string[];
   runnerRequests: Record<string, unknown>[];
+  uploadedRunnerSources: string[];
 }> {
   const workDir = await createTempDir('multiops-remote-runner-work-');
   const frozenDir = await createTempDir('multiops-remote-runner-frozen-');
@@ -173,6 +186,7 @@ async function createFixture(options: FixtureOptions): Promise<{
   const contract = makeContract();
   const sshCommands: string[] = [];
   const runnerRequests: Record<string, unknown>[] = [];
+  const uploadedRunnerSources: string[] = [];
   const executor: SshCommandExecutor = async (req: SshExecRequest) => {
     if (req.command === 'tar') {
       return {
@@ -206,7 +220,13 @@ async function createFixture(options: FixtureOptions): Promise<{
       return { exitCode: 0, stdout: '__MULTIOPS_ABI__{"v":2}', stderr: '', durationMs: 1 };
     }
     if (cmd.includes('remote_runner.py')) {
-      const request = parseRemoteRunnerRequest(cmd);
+      if (cmd.includes('cat >') && !cmd.includes('--stdin')) {
+        uploadedRunnerSources.push(
+          Buffer.isBuffer(req.stdin) ? req.stdin.toString('utf8') : String(req.stdin ?? ''),
+        );
+        return { exitCode: 0, stdout: '', stderr: '', durationMs: 1 };
+      }
+      const request = parseRemoteRunnerRequest(cmd) ?? parseRemoteRunnerStdin(req.stdin);
       if (request === undefined) {
         return { exitCode: 1, stdout: '', stderr: 'invalid remote runner request', durationMs: 1 };
       }
@@ -257,7 +277,15 @@ async function createFixture(options: FixtureOptions): Promise<{
     workerIsolationCommand: ['true'],
     commandExecutor: executor,
   });
-  return { workDir, frozenDir, contract, runner, sshCommands, runnerRequests };
+  return {
+    workDir,
+    frozenDir,
+    contract,
+    runner,
+    sshCommands,
+    runnerRequests,
+    uploadedRunnerSources,
+  };
 }
 
 const HARDWARE_CSVS = {
@@ -704,6 +732,80 @@ describe('SshRemoteCannToolchainRunner remote_runner operations', () => {
     expect(truncated.warning).toBe(
       'trace.json 超过 8 MB，已跳过时间线解析，仅保留指令/源码宽表统计。',
     );
+  });
+
+  it('sim_profile uploads remote_runner.py and request JSON via stdin without inflating SSH command lines', async () => {
+    const runnerScript = buildRemoteRunnerScript();
+    let seenRequest: Record<string, unknown> | undefined;
+    const fixture = await createFixture({
+      onRemoteRunner: (request) => {
+        seenRequest = request;
+        const trace = JSON.stringify({
+          traceEvents: [
+            { ph: 'M', name: 'process_name', pid: 1, args: { name: 'SCALAR' } },
+            { ph: 'M', name: 'process_name', pid: 2, args: { name: 'VECTOR' } },
+            { ph: 'X', pid: 1, ts: 0, dur: 8 },
+            { ph: 'X', pid: 2, ts: 4, dur: 8.5 },
+          ],
+        });
+        const instrCsv = [
+          'instr,pipe,call_count,cycles,running_time_us,detail',
+          'WAIT_FLAG,SCALAR,2,100,0.5,wait flag',
+          'VMUL,VECTOR,56,100,0.2,vector compute',
+        ].join('\n');
+        return {
+          ok: true,
+          op: 'sim_profile',
+          exitCode: 0,
+          stdout: 'core0.0 duration_time(us) 12.5 running_time(us) 9.25\nTotal tick: 20000',
+          stderr: '',
+          instrExeCsv: instrCsv,
+          codeExeCsv: '',
+          traceJson: trace,
+          traceTruncated: false,
+        };
+      },
+    });
+    const result = await fixture.runner.simulateProfile({
+      workDir: fixture.workDir,
+      contract: fixture.contract,
+      frozenDirPath: fixture.frozenDir,
+      maxOuterRows: 6,
+      withDebugSymbols: false,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.topInstructions).toHaveLength(2);
+    expect(result.syncBreakdown?.[0]).toMatchObject({
+      instr: 'WAIT_FLAG',
+      pipe: 'SCALAR',
+      callCount: 2,
+      cycles: 100,
+      cycleSharePct: 50,
+    });
+    expect(result.asciiTimeline).toContain('Steady-State Pipe Timeline (');
+    expect(seenRequest?.op).toBe('sim_profile');
+    expect(typeof seenRequest?.simCasesJson).toBe('string');
+
+    expect(fixture.uploadedRunnerSources).toEqual([runnerScript]);
+    const decoded = fixture.sshCommands.map(decodeShellQuoteEscapes);
+    expect(decoded.length).toBeGreaterThanOrEqual(2);
+    for (const cmd of decoded) {
+      expect(cmd.length).toBeLessThan(4096);
+      expect(cmd).not.toContain('__MULTIOPS_REMOTE_RUNNER_SRC__');
+      expect(cmd).not.toContain('def _op_sim_profile(req):');
+      expect(cmd).not.toContain('DEFAULT_SIM_TRACE_MAX_BYTES');
+    }
+    const uploadCmd = decoded.find(
+      (cmd) => cmd.includes('cat >') && cmd.includes('remote_runner.py'),
+    );
+    expect(uploadCmd).toBeDefined();
+    expect(uploadCmd).not.toContain('--stdin');
+    expect(uploadCmd!.length).toBeLessThan(512);
+    const runCmd = decoded.find(
+      (cmd) => cmd.includes('--stdin') && cmd.includes('remote_runner.py'),
+    );
+    expect(runCmd).toBeDefined();
+    expect(runCmd).not.toContain('simCasesJson');
   });
 });
 

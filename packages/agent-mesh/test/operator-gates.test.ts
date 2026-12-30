@@ -924,7 +924,7 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
       ok: true,
       verifyOk: true,
       antiCheatClean: true,
-      candidateId: 'cand-executor-v1',
+      candidateId: 'cand-executor-v1-r2',
       specVersion: 1,
     });
     const profile = (await mesh.invokeTool('executor', 'ascend_profile', {})) as Record<
@@ -940,7 +940,7 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
     >;
     expect(sealed).toMatchObject({
       ok: true,
-      genId: 'gen-cand-executor-v1',
+      genId: 'gen-cand-executor-v1-r2',
       disasmVerdict: 'ASM-OK',
       sourceLeakFree: true,
     });
@@ -948,24 +948,24 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
     expect(String(sealed.summary)).toContain('指令数=');
     const sealedRef = sealed.sealedRef as Record<string, unknown>;
     expect(sealedRef).toMatchObject({
-      genId: 'gen-cand-executor-v1',
-      sourceCandidateRef: 'cand-executor-v1',
+      genId: 'gen-cand-executor-v1-r2',
+      sourceCandidateRef: 'cand-executor-v1-r2',
       disasmStatus: 'ASM-OK',
     });
     expect((sealed.candidate as Record<string, unknown>).sealedGenId).toBe(
-      'gen-cand-executor-v1',
+      'gen-cand-executor-v1-r2',
     );
-    const sealedCandidate = store.getCandidate('cand-executor-v1');
+    const sealedCandidate = store.getCandidate('cand-executor-v1-r2');
     expect(sealedCandidate).toMatchObject({
-      sealedGenId: 'gen-cand-executor-v1',
+      sealedGenId: 'gen-cand-executor-v1-r2',
       disasmVerdict: 'ASM-OK',
     });
     expect(
       events.some(
         (event) =>
           event.kind === 'gate.sealed' &&
-          event.candidateId === 'cand-executor-v1' &&
-          event.genId === 'gen-cand-executor-v1',
+          event.candidateId === 'cand-executor-v1-r2' &&
+          event.genId === 'gen-cand-executor-v1-r2',
       ),
     ).toBe(true);
 
@@ -975,10 +975,10 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
       unknown
     >;
     expect(paired.ok).toBe(true);
-    expect(paired.sealedRefGenId).toBe('gen-cand-executor-v1');
+    expect(paired.sealedRefGenId).toBe('gen-cand-executor-v1-r2');
     expect(typeof paired.ratioVsSealedRef).toBe('number');
     expect(Number(paired.ratioVsSealedRef)).toBeGreaterThan(0);
-    expect(store.getCandidate('cand-executor-v1')?.ratioVsSealedRef).toBeGreaterThan(0);
+    expect(store.getCandidate('cand-executor-v1-r2')?.ratioVsSealedRef).toBeGreaterThan(0);
 
     // Verifier can deliver the sealed candidate and the blackbox board summary is visible.
     const delivered = (await mesh.invokeTool('spec', 'op_deliver', {})) as Record<
@@ -988,7 +988,7 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
     expect(delivered).toMatchObject({
       ok: true,
       delivered: true,
-      candidateId: 'cand-executor-v1',
+      candidateId: 'cand-executor-v1-r2',
     });
   });
 });
@@ -2445,6 +2445,86 @@ describe('operator gates: multi-fidelity fast screening and vendor baseline', ()
       candidateId: 'cand-executor-v1',
     })) as Record<string, unknown>;
     expect(delivered).toMatchObject({ ok: true, delivered: true });
+  });
+
+  it('auto-increments omitted verify candidateId while preserving lineage and reusing only same-source fidelity upgrades', async () => {
+    const fixture = await createFixture({ projectId: 'ops-verify-auto-id' });
+    const { mesh, projectId, store } = fixture;
+    await freezeSpec(mesh, projectId);
+    expect(
+      ((await mesh.invokeTool('executor', 'ascend_run', { action: 'init' })) as Record<
+        string,
+        unknown
+      >).ok,
+    ).toBe(true);
+    expect(
+      ((await mesh.invokeTool('executor', 'ascend_run', { action: 'build', clean: true })) as Record<
+        string,
+        unknown
+      >).ok,
+    ).toBe(true);
+
+    const first = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'verify',
+      fidelityTier: 'r0_smoke',
+    })) as Record<string, unknown>;
+    expect(first).toMatchObject({
+      ok: true,
+      verifyOk: true,
+      candidateId: 'cand-executor-v1',
+      candidate: { candidateId: 'cand-executor-v1', fidelityTier: 'r0_smoke' },
+    });
+
+    const upgraded = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'verify',
+      fidelityTier: 'r2_full',
+    })) as Record<string, unknown>;
+    expect(upgraded).toMatchObject({
+      ok: true,
+      verifyOk: true,
+      candidateId: 'cand-executor-v1',
+      candidate: { candidateId: 'cand-executor-v1', fidelityTier: 'r2_full' },
+    });
+    expect(store.getCandidate('cand-executor-v1')?.fidelityTier).toBe('r2_full');
+
+    const kernelPath = path.join(
+      store.getMember('executor')!.worktreePath,
+      'op_kernel',
+      'vector_add.cpp',
+    );
+    const source = await fs.readFile(kernelPath, 'utf8');
+    await fs.writeFile(kernelPath, `${source}\n// AUTO_INCREMENT_SOURCE_CHANGE\n`, 'utf8');
+
+    const second = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'verify',
+    })) as Record<string, unknown>;
+    expect(second).toMatchObject({
+      ok: true,
+      verifyOk: true,
+      candidateId: 'cand-executor-v1-r2',
+      candidate: {
+        candidateId: 'cand-executor-v1-r2',
+        parentCandidateId: 'cand-executor-v1',
+      },
+    });
+
+    const board = (await mesh.invokeTool('leader', 'op_leaderboard', {})) as {
+      leaderboard: Array<Record<string, unknown>>;
+      counts: Record<string, unknown>;
+    };
+    const listedIds = board.leaderboard.map((entry) => entry.candidateId);
+    expect(listedIds).toEqual(expect.arrayContaining(['cand-executor-v1', 'cand-executor-v1-r2']));
+    expect(listedIds).toHaveLength(2);
+    expect(board.counts).toMatchObject({ total: 2, verified: 2 });
+
+    const profiled = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'profile',
+    })) as Record<string, unknown>;
+    expect(profiled).toMatchObject({
+      ok: true,
+      candidateId: 'cand-executor-v1-r2',
+      candidate: { candidateId: 'cand-executor-v1-r2' },
+    });
   });
 
   it('profile r1_fast forwards smokeOnly/hardware/vendor flags and default warmup/repeat', async () => {

@@ -1356,33 +1356,51 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
     runnerSource?: string;
   }): Promise<{ raw: SshExecResult; parsed: T | undefined; parseError?: string }> {
     const qRunner = shellQuote(params.runnerPath);
-    const commands: string[] = [params.prelude];
+    const isolate = params.isolate ?? true;
     if (params.runnerSource !== undefined) {
+      // Upload via stdin so the Python runner source never inflates the SSH command line
+      // (Windows CreateProcess caps command lines at 32,767 chars and truncates long quoting).
       const qParent = shellQuote(path.posix.dirname(params.runnerPath));
-      commands.push(
-        `mkdir -p ${qParent}`,
-        `cat > ${qRunner} <<'__MULTIOPS_REMOTE_RUNNER_SRC__'\n${params.runnerSource}\n__MULTIOPS_REMOTE_RUNNER_SRC__`,
-      );
+      const upload = await this.runRemoteBashSafe(`mkdir -p ${qParent} && cat > ${qRunner}`, {
+        cwd: params.cwd,
+        stdin: Buffer.from(params.runnerSource, 'utf8'),
+        timeoutMs: params.timeoutMs,
+        signal: params.signal,
+        isolate,
+      });
+      if (upload.exitCode !== 0) {
+        const detail = (upload.stderr || upload.stdout).trim().slice(0, 400);
+        return {
+          raw: upload,
+          parsed: undefined,
+          parseError: `remote_runner.py upload failed (exit=${upload.exitCode})${detail ? `: ${detail}` : ''}`,
+        };
+      }
     }
-    commands.push(
-      `${shellQuote(this.pythonBin)} ${qRunner} --stdin <<'__MULTIOPS_RUNNER_JSON__'\n${JSON.stringify(params.request)}\n__MULTIOPS_RUNNER_JSON__`,
-    );
-    const script = commands.join('\n');
-    const raw =
-      params.deviceMode === 'device'
-        ? await this.runDeviceJob(params.deviceId, script, {
-            cwd: params.cwd,
-            timeoutMs: params.timeoutMs,
-            signal: params.signal,
-            isolate: params.isolate ?? true,
-            remoteDir: params.remoteDir,
-          })
-        : await this.runRemoteBashSafe(script, {
-            cwd: params.cwd,
-            timeoutMs: params.timeoutMs,
-            signal: params.signal,
-            isolate: params.isolate ?? true,
-          });
+    let raw: SshExecResult;
+    if (params.deviceMode === 'device') {
+      const script = [
+        params.prelude,
+        `${shellQuote(this.pythonBin)} ${qRunner} --stdin <<'__MULTIOPS_RUNNER_JSON__'\n${JSON.stringify(params.request)}\n__MULTIOPS_RUNNER_JSON__`,
+      ].join('\n');
+      raw = await this.runDeviceJob(params.deviceId, script, {
+        cwd: params.cwd,
+        timeoutMs: params.timeoutMs,
+        signal: params.signal,
+        isolate,
+        remoteDir: params.remoteDir,
+      });
+    } else {
+      // CPU jobs (e.g. sim_profile) can carry large request JSON; pipe it through stdin.
+      const script = `${params.prelude}\n${shellQuote(this.pythonBin)} ${qRunner} --stdin`;
+      raw = await this.runRemoteBashSafe(script, {
+        cwd: params.cwd,
+        stdin: Buffer.from(JSON.stringify(params.request), 'utf8'),
+        timeoutMs: params.timeoutMs,
+        signal: params.signal,
+        isolate,
+      });
+    }
     try {
       const parsed = extractOuterMarkedJsonPayload(raw.stdout) as T;
       return { raw, parsed };

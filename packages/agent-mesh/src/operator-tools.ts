@@ -40,9 +40,12 @@ import {
 } from '@multiops/workspace-manager';
 import {
   buildCaseManifest,
+  computePythonSourceSha256,
+  computeSourceSetSha256,
   CorrectnessMonitor,
   detectSourceForwardingAntiCheat,
   evaluateVerificationEvidence,
+  isPythonCallableContract,
   VERIFICATION_REPORT_FILENAME,
   type AscendToolchainPort,
   type CorrectnessMonitorStatus,
@@ -1675,10 +1678,62 @@ export class OperatorToolService implements OperatorToolProvider {
     return summary?.version ?? 1;
   }
 
-  private candidateIdFor(agentId: string, specVersion: number, explicit?: unknown): string {
+  private async resolveVerifyCandidateId(
+    member: ProjectMember,
+    specVersion: number,
+    fidelityTier: NonNullable<MeshCandidateRecord['fidelityTier']>,
+    contract: FrozenSpecContract,
+    explicit?: unknown,
+  ): Promise<{ candidateId: string; autoParentCandidateId?: string }> {
     const requested = nonEmptyString(explicit);
-    if (requested) return requested;
-    return `cand-${agentId}-v${specVersion}`;
+    if (requested) return { candidateId: requested };
+
+    const baseId = `cand-${member.agentId}-v${specVersion}`;
+    const familyPattern = new RegExp(
+      `^${baseId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:-r\\d+)?$`,
+    );
+    const latest = this.store
+      .listCandidates({ specVersion, agentId: member.agentId })
+      .filter((entry) => familyPattern.test(entry.candidateId))
+      .at(-1);
+    if (latest === undefined) {
+      return { candidateId: baseId };
+    }
+
+    let currentSourceSha: string | undefined;
+    try {
+      currentSourceSha = isPythonCallableContract(contract)
+        ? await computePythonSourceSha256(member.worktreePath)
+        : await computeSourceSetSha256(member.worktreePath);
+    } catch {
+      currentSourceSha = undefined;
+    }
+    const latestSourceSha = (
+      latest.verificationEvidence as unknown as VerificationEvidence | undefined
+    )?.accuracy?.sourceSha256;
+    const tierRank = (tier: MeshCandidateRecord['fidelityTier']): number =>
+      tier === 'r0_smoke' ? 0 : tier === 'r1_fast' ? 1 : 2;
+    const sourceUnchanged =
+      currentSourceSha === undefined ||
+      latestSourceSha === undefined ||
+      currentSourceSha === latestSourceSha;
+    if (
+      tierRank(fidelityTier) > tierRank(latest.fidelityTier ?? 'r2_full') &&
+      latest.verifyOk === true &&
+      latest.medianLatencyUs === undefined &&
+      sourceUnchanged
+    ) {
+      return { candidateId: latest.candidateId };
+    }
+
+    let nextNum = 2;
+    while (this.store.getCandidate(`${baseId}-r${nextNum}`) !== undefined) {
+      nextNum += 1;
+    }
+    return {
+      candidateId: `${baseId}-r${nextNum}`,
+      autoParentCandidateId: latest.candidateId,
+    };
   }
 
   private async runWithLease<T>(
@@ -2055,11 +2110,25 @@ export class OperatorToolService implements OperatorToolProvider {
     const specVersion = this.specVersionOf(summary);
     const kernelLanguage =
       contract.executionPlan?.language.id ?? this.runtime.taskMeta.config.kernelLanguage ?? 'ascendc';
-    const candidateId = this.candidateIdFor(member.agentId, specVersion, args.candidateId);
+    const fidelityTier =
+      this.parseFidelityTier(args.fidelityTier, 'ascend_verify', 'r2_full') ?? 'r2_full';
+    const resolvedCandidate = await this.resolveVerifyCandidateId(
+      member,
+      specVersion,
+      fidelityTier,
+      contract,
+      args.candidateId,
+    );
+    const candidateId = resolvedCandidate.candidateId;
     const branchId = member.branchId ?? `mesh/${this.store.projectId}/${member.agentId}`;
     const existingCandidate = this.store.getCandidate(candidateId);
     const lineage = this.resolveCandidateLineage(args, existingCandidate, 'ascend_verify');
-    const fidelityTier = this.parseFidelityTier(args.fidelityTier, 'ascend_verify', 'r2_full');
+    if (
+      resolvedCandidate.autoParentCandidateId !== undefined &&
+      nonEmptyString(args.parentCandidateId) === undefined
+    ) {
+      lineage.parentCandidateId = resolvedCandidate.autoParentCandidateId;
+    }
     const operatorCategory = contract.operatorCategory;
     const inheritedCandidateFields: Partial<MeshCandidateRecord> = existingCandidate
       ? {

@@ -586,6 +586,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     ]);
 
     const accuracyReplay = await meshInvoke(fixture, 'executor', 'ascend_verify', {
+      candidateId: 'cand-executor-v1',
       hypothesis: 'FP16 直接累加导致精度失败',
     });
     expect(accuracyReplay.ragRecorded).toMatchObject({
@@ -615,7 +616,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     const memoryRecord = obj(memoryFail.ragRecorded);
     expect(memoryRecord).toMatchObject({
       collection: 'anti_patterns',
-      operationId: `mesh|anti|${projectId}|cand-executor-v1|memory_violation`,
+      operationId: `mesh|anti|${projectId}|cand-executor-v1-r2|memory_violation`,
       eventEmitted: true,
     });
     expect(eventsOfKind(fixture.events, 'gate.rag_recorded')).toHaveLength(2);
