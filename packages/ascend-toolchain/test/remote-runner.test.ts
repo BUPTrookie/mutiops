@@ -318,7 +318,7 @@ const HARDWARE_CSVS = {
 describe('remote_runner.py script', () => {
   it('is valid Python syntax when an interpreter is available and covers all five ops', async () => {
     const script = buildRemoteRunnerScript();
-    expect(REMOTE_RUNNER_VERSION).toBe('10');
+    expect(REMOTE_RUNNER_VERSION).toBe('11');
     for (const op of [
       'fast_profile',
       'full_profile',
@@ -353,6 +353,116 @@ describe('remote_runner.py script', () => {
       await fs.writeFile(scriptPath, script, 'utf8');
       execFileSync(pythonBin, ['-m', 'py_compile', scriptPath], { stdio: 'pipe' });
     }
+  });
+
+  it('fast_profile runs one lightweight primary-case msprof and keeps ok when msprof fails', async () => {
+    const script = buildRemoteRunnerScript();
+    const fastBody = script.slice(
+      script.indexOf('def _op_fast_profile(req):'),
+      script.indexOf('def _op_full_profile(req):'),
+    );
+    expect(fastBody).toContain('"msprof"');
+    expect(fastBody).toContain('"--output=" + fast_dir');
+    expect(fastBody).toContain('"--aic-metrics=PipeUtilization"');
+    expect(fastBody).toContain('"--task-time=on"');
+    expect(fastBody).toContain('"--export=on"');
+    expect(fastBody).toContain('"--summary-format=csv"');
+    expect(fastBody).toContain('"fastMsprof"');
+    expect(fastBody).not.toContain('"op",');
+    expect(fastBody).not.toContain('vendor_baseline');
+    expect(fastBody).not.toContain('compareVendorBaseline');
+    expect(fastBody).not.toContain('"Source"');
+
+    let pythonBin: string | undefined;
+    for (const candidate of ['python', 'python3']) {
+      try {
+        execFileSync(candidate, ['--version'], { stdio: 'ignore' });
+        pythonBin = candidate;
+        break;
+      } catch {
+        // Try next interpreter.
+      }
+    }
+    if (pythonBin === undefined) {
+      return;
+    }
+    const tmpDir = await createTempDir('multiops-remote-runner-fast-');
+    const scriptPath = path.join(tmpDir, 'remote_runner.py');
+    await fs.writeFile(scriptPath, script, 'utf8');
+    const soPath = path.join(tmpDir, 'libmultiops_op.so');
+    await fs.writeFile(soPath, 'fake-so-binary', 'utf8');
+    const driverPath = path.join(tmpDir, 'run_fast_profile.py');
+    const py = (value: string) => JSON.stringify(value.replaceAll('\\', '/'));
+    const driver = [
+      'import importlib.util',
+      'import json',
+      `spec = importlib.util.spec_from_file_location("remote_runner_under_test", ${py(scriptPath)})`,
+      'mod = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(mod)',
+      'calls = []',
+      'mode = {"msprof": "ok"}',
+      'bench_payload = {"warmupRuns": 1, "repeatRuns": 3, "samplesUs": [10.0], "medianLatencyUs": 10.0}',
+      'def fake_run(argv):',
+      '    calls.append(list(argv))',
+      '    if argv and argv[0] == "msprof":',
+      '        if mode["msprof"] == "raise":',
+      '            raise RuntimeError("msprof exploded")',
+      '        if mode["msprof"] == "nonzero":',
+      '            return 1, "", "msprof failed"',
+      '        return 0, "multiops_bench ok (1 cases: c0)", ""',
+      '    return 0, mod.JSON_BEGIN + chr(10) + json.dumps(bench_payload) + chr(10) + mod.JSON_END, ""',
+      'mod._run_command = fake_run',
+      'mod._read_first = lambda root, pattern: "Op Name,Task Type,Task Duration(us)" + chr(10) + "softmax_kernel,AI_VECTOR_CORE,24.26" if root == "./prof_fast" else ""',
+      `req = {`,
+      '    "op": "fast_profile",',
+      `    "soPath": ${py(soPath)},`,
+      '    "pythonBin": "python3",',
+      '    "workDir": ".",',
+      '    "frozenDir": "./frozen",',
+      '    "benchScriptRel": "benchmark_stream_sync.py",',
+      '    "benchRel": ".multiops-runner/driver/build/multiops_bench",',
+      '    "primaryCaseId": "c0",',
+      '    "warmup": 1,',
+      '    "repeat": 3,',
+      '    "requireNpu": True,',
+      '}',
+      'res = mod._op_fast_profile(req)',
+      'assert res["ok"] is True, res',
+      'assert len(calls) == 2, calls',
+      'msprof_argv = calls[1]',
+      'assert msprof_argv[0] == "msprof", msprof_argv',
+      'assert "op" not in msprof_argv, msprof_argv',
+      'assert "--output=./prof_fast" in msprof_argv, msprof_argv',
+      'assert "--aic-metrics=PipeUtilization" in msprof_argv, msprof_argv',
+      'assert "--case-ids" in msprof_argv, msprof_argv',
+      'assert msprof_argv[msprof_argv.index("--case-ids") + 1] == "c0", msprof_argv',
+      'assert msprof_argv[msprof_argv.index("--artifact-path") + 1].endswith("libmultiops_op.so"), msprof_argv',
+      'fm = res["fastMsprof"]',
+      'assert fm["caseId"] == "c0", fm',
+      'assert fm["exitCode"] == 0, fm',
+      'assert "24.26" in fm["summaryCsv"], fm',
+      'calls.clear()',
+      'res_no_msprof = mod._op_fast_profile(dict(req, benchRel=""))',
+      'assert res_no_msprof["ok"] is True and "fastMsprof" not in res_no_msprof, res_no_msprof',
+      'assert len(calls) == 1, calls',
+      'calls.clear()',
+      'mode["msprof"] = "raise"',
+      'res_raised = mod._op_fast_profile(req)',
+      'assert res_raised["ok"] is True, res_raised',
+      'assert res_raised["fastMsprof"]["exitCode"] == -1, res_raised',
+      'assert res_raised["fastMsprof"]["summaryCsv"] == "", res_raised',
+      'mode["msprof"] = "nonzero"',
+      'res_nonzero = mod._op_fast_profile(req)',
+      'assert res_nonzero["ok"] is True, res_nonzero',
+      'assert res_nonzero["fastMsprof"]["exitCode"] == 1, res_nonzero',
+      'print("FAST_PROFILE_MSROF_OK")',
+    ].join('\n');
+    await fs.writeFile(driverPath, driver, 'utf8');
+    const out = execFileSync(pythonBin, [driverPath], {
+      cwd: tmpDir,
+      stdio: 'pipe',
+    }).toString('utf8');
+    expect(out).toContain('FAST_PROFILE_MSROF_OK');
   });
 });
 
@@ -415,6 +525,7 @@ describe('SshRemoteCannToolchainRunner remote_runner operations', () => {
     expect(fixture.runnerRequests).toHaveLength(1);
     expect(fixture.runnerRequests[0]).toMatchObject({
       op: 'fast_profile',
+      benchRel: '.multiops-runner/driver/build/multiops_bench',
       primaryCaseId: 'c0',
       warmup: 1,
       repeat: 3,
@@ -1059,7 +1170,7 @@ describe('MockAscendToolchainRunner vendor baseline and smoke fast screening', (
     });
   });
 
-  it('smokeOnly fast screening returns rung1_smoke with warmup=1/repeat=3 and skips hardware/vendor baselines', async () => {
+  it('smokeOnly fast screening returns rung1_smoke with warmup=1/repeat=3, lightweight hardwareDetails, and skips vendor baselines', async () => {
     const { workDir, frozenDir, contract, runner } = await prepareMock(
       'def compute_vendor_baseline(x, y):\n    return x + y\n',
     );
@@ -1077,7 +1188,13 @@ describe('MockAscendToolchainRunner vendor baseline and smoke fast screening', (
     expect(result.warmupRuns).toBe(1);
     expect(result.repeatRuns).toBe(3);
     expect(result.samplesUs).toHaveLength(3);
-    expect(result.hardwareDetails).toBeUndefined();
+    expect(result.hardwareDetails?.deviceTaskDurationUs).toBeGreaterThan(0);
+    expect(result.hardwareDetails?.deviceTaskDurationUs).toBeLessThan(
+      result.hardwareDetails?.hostEventMedianUs ?? 0,
+    );
+    expect(result.hardwareDetails?.launchOverheadUs).toBeGreaterThanOrEqual(0);
+    expect(result.hardwareDetails?.pipeDetails).toBeDefined();
+    expect(result.hardwareDetails).not.toHaveProperty('coreImbalance');
     expect(result.vendorBaseline).toBeUndefined();
   });
 });

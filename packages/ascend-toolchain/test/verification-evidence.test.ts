@@ -148,8 +148,11 @@ interface FixtureOptions {
   remoteSanShaOverride?: string;
   sanPreflightShaOverride?: string;
   abortVerifierWith?: () => void;
-  recoveryExit?: number;
-  verifyTransportFailure?: 'timeout' | 'disconnect';
+  recoveryExit?: number | (() => number);
+  verifyTransportFailure?:
+    | 'timeout'
+    | 'disconnect'
+    | ((attempt: number) => 'timeout' | 'disconnect' | undefined);
   benchTimingMethod?: string;
   benchTimingPrimaryCaseId?: string;
   contract?: FrozenSpecContract;
@@ -183,6 +186,7 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
   const executed = options.executed ?? ['c0', 'c1'];
   const sshCommands: string[] = [];
   let sanShaCalls = 0;
+  let verifyAttempts = 0;
 
   const executor: SshCommandExecutor = async (req: SshExecRequest) => {
     if (req.command === 'tar') {
@@ -375,10 +379,19 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
       return { exitCode: 0, stdout: `${sha}\n`, stderr: '', durationMs: 1 };
     }
     if (cmd.includes('flock -n') && options.recoveryExit !== undefined) {
-      return { exitCode: options.recoveryExit, stdout: '', stderr: 'not confirmed', durationMs: 1 };
+      const exitCode =
+        typeof options.recoveryExit === 'function'
+          ? options.recoveryExit()
+          : options.recoveryExit;
+      return { exitCode, stdout: '', stderr: 'not confirmed', durationMs: 1 };
     }
     if (cmd.includes('verify_double_golden.py') && options.verifyTransportFailure !== undefined) {
-      if (options.verifyTransportFailure === 'disconnect') {
+      const attempt = ++verifyAttempts;
+      const mode =
+        typeof options.verifyTransportFailure === 'function'
+          ? options.verifyTransportFailure(attempt)
+          : options.verifyTransportFailure;
+      if (mode === 'disconnect') {
         return {
           exitCode: 255,
           stdout: '',
@@ -386,7 +399,9 @@ async function setupFixture(options: FixtureOptions = {}): Promise<Fixture> {
           durationMs: 1,
         };
       }
-      return { exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: true };
+      if (mode === 'timeout') {
+        return { exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: true };
+      }
     }
     if (cmd.includes('verify_double_golden.py') && options.abortVerifierWith !== undefined) {
       options.abortVerifierWith();
@@ -1192,6 +1207,77 @@ describe('remote device job deadline and cancellation quarantine (recheck G5 #5)
       ).toHaveLength(verifierCommandsBefore);
     },
   );
+
+  it('self-heals a stale dead-PID marker and clears device/directory quarantine once recovery reports idle', async () => {
+    let recoveryCalls = 0;
+    const fx = await setupFixture({
+      verifyTransportFailure: (attempt) => (attempt === 1 ? 'timeout' : undefined),
+      recoveryExit: () => {
+        recoveryCalls += 1;
+        return recoveryCalls === 1 ? 42 : 0;
+      },
+    });
+    const first = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+    });
+    expect(first.ok).toBe(false);
+    expect(first.failureSource).toBe('tool');
+
+    const recoveryCommands = fx.sshCommands.filter((cmd) => cmd.includes('flock -n'));
+    expect(recoveryCommands.length).toBeGreaterThanOrEqual(1);
+    const recoveryScript = decodeQuoteEscapes(recoveryCommands[0]!);
+    const killIdx = recoveryScript.indexOf('kill -KILL');
+    const killZeroIdx = recoveryScript.indexOf('kill -0 "-$pid"');
+    const flockIdx = recoveryScript.indexOf('flock -n', killZeroIdx);
+    const rmIdx = recoveryScript.indexOf('rm -f', flockIdx);
+    expect(killIdx).toBeGreaterThan(-1);
+    expect(killZeroIdx).toBeGreaterThan(killIdx);
+    expect(recoveryScript).toContain('kill -0 "$pid"');
+    expect(flockIdx).toBeGreaterThan(killZeroIdx);
+    expect(rmIdx).toBeGreaterThan(flockIdx);
+    expect(recoveryScript).toContain('exit 42');
+    expect(recoveryScript).toContain('exit 43');
+    expect(recoveryScript).toContain(
+      'if [ -z "$pid" ] || ( ! kill -0 "-$pid" 2>/dev/null && ! kill -0 "$pid" 2>/dev/null ); then',
+    );
+    expect(recoveryScript.slice(flockIdx, rmIdx)).toContain('then');
+
+    const second = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+    });
+    expect(second.ok).toBe(true);
+    expect(
+      fx.sshCommands.filter((cmd) => cmd.includes('verify_double_golden.py')),
+    ).toHaveLength(2);
+    expect(recoveryCalls).toBeGreaterThanOrEqual(3);
+  });
+
+  it('keeps the device quarantined when the dead-PID recovery still reports a busy lock', async () => {
+    const fx = await setupFixture({
+      verifyTransportFailure: 'timeout',
+      recoveryExit: 43,
+    });
+    const first = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+    });
+    expect(first.ok).toBe(false);
+    const second = await fx.runner.verifyAccuracyAndMemory({
+      workDir: fx.workDir,
+      contract: makeContract(),
+      frozenDirPath: fx.frozenDir,
+    });
+    expect(second.ok).toBe(false);
+    expect(second.toolFailure?.reason).toContain('quarantined');
+    expect(
+      fx.sshCommands.filter((cmd) => cmd.includes('verify_double_golden.py')),
+    ).toHaveLength(1);
+  });
 });
 
 describe('profiling coverage / CPU fallback / legacy contract failure (recheck #4/#8)', () => {

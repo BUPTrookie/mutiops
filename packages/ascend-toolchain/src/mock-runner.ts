@@ -601,6 +601,38 @@ function round4(value: number): number {
 const MOCK_SIM_UNSUPPORTED_REASON =
   'ascend_sim_profile 仅支持编译型 abi-so 内核（如 ascendc）；python-callable 内核请使用真机 ascend_profile。';
 
+function computeMockFastHardwareDetails(
+  profiling: ProfilingBottleneckSummary,
+  contract: FrozenSpecContract,
+): HardwareDiagnosticDetails {
+  const full = computeMockHardwareDetails(profiling, contract);
+  const pipeDetails: NonNullable<HardwareDiagnosticDetails['pipeDetails']> = {};
+  if (full.pipeDetails?.vecRatio !== undefined && full.pipeDetails.vecRatio > 0) {
+    pipeDetails.vecRatio = full.pipeDetails.vecRatio;
+  }
+  if (full.pipeDetails?.cubeRatio !== undefined && full.pipeDetails.cubeRatio > 0) {
+    pipeDetails.cubeRatio = full.pipeDetails.cubeRatio;
+  }
+  if (full.pipeDetails?.scalarRatio !== undefined && full.pipeDetails.scalarRatio > 0) {
+    pipeDetails.scalarRatio = full.pipeDetails.scalarRatio;
+  }
+  if (full.pipeDetails?.mte2Ratio !== undefined && full.pipeDetails.mte2Ratio > 0) {
+    pipeDetails.mte2Ratio = full.pipeDetails.mte2Ratio;
+  }
+  return {
+    ...(full.deviceTaskDurationUs !== undefined
+      ? { deviceTaskDurationUs: full.deviceTaskDurationUs }
+      : {}),
+    ...(full.hostEventMedianUs !== undefined
+      ? { hostEventMedianUs: full.hostEventMedianUs }
+      : {}),
+    ...(full.launchOverheadUs !== undefined
+      ? { launchOverheadUs: full.launchOverheadUs }
+      : {}),
+    ...(Object.keys(pipeDetails).length > 0 ? { pipeDetails } : {}),
+  };
+}
+
 function computeMockHardwareDetails(
   profiling: ProfilingBottleneckSummary,
   contract: FrozenSpecContract,
@@ -1963,14 +1995,16 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
       repeatRuns,
       durationMs: Math.max(1, this.now() - startedMs),
       rawLog,
-      ...(!isFastScreen && req.collectDetailedHardware !== false
-        ? {
-            hardwareDetails: computeMockHardwareDetails(profiling, req.contract, {
-              coldCache: req.coldCache === true,
-              collectSource: req.collectSource === true,
-            }),
-          }
-        : {}),
+      ...(isFastScreen
+        ? { hardwareDetails: computeMockFastHardwareDetails(profiling, req.contract) }
+        : req.collectDetailedHardware !== false
+          ? {
+              hardwareDetails: computeMockHardwareDetails(profiling, req.contract, {
+                coldCache: req.coldCache === true,
+                collectSource: req.collectSource === true,
+              }),
+            }
+          : {}),
       ...(vendorBaseline !== undefined ? { vendorBaseline } : {}),
       ...(baselineBenchmarks !== undefined ? { baselineBenchmarks } : {}),
       verificationEvidence: {

@@ -2767,7 +2767,12 @@ describe('operator gates: multi-fidelity fast screening and vendor baseline', ()
       achievedRung: 'rung1_smoke',
       candidate: { fidelityTier: 'r1_fast' },
     });
-    expect('hardwareDetails' in fast).toBe(false);
+    const fastHardware = fast.hardwareDetails as Record<string, unknown> | undefined;
+    expect(fastHardware).toBeDefined();
+    expect(typeof fastHardware?.deviceTaskDurationUs).toBe('number');
+    expect(fastHardware?.deviceTaskDurationUs as number).toBeGreaterThan(0);
+    expect(fastHardware?.pipeDetails).toBeDefined();
+    expect(fastHardware).not.toHaveProperty('coreImbalance');
     expect('vendorBaseline' in fast).toBe(false);
   });
 

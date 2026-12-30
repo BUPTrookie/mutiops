@@ -296,6 +296,7 @@ interface RemoteRunnerFastProfileResponse {
   benchStdout?: string;
   benchStderr?: string;
   benchJson?: unknown;
+  fastMsprof?: RemoteRunnerMsprofCaseResponse;
   error?: string;
 }
 
@@ -604,6 +605,11 @@ function toKernelClassName(name: string): string {
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function roundTo(value: number, digits: number): number {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
 }
 
 function extractOuterMarkedJsonPayload(stdout: string): unknown {
@@ -967,7 +973,10 @@ export class SshRemoteCannToolchainRunner implements AscendToolchainPort {
       `if [ -f ${marker} ]; then ` +
       `if [ -n "$pid" ]; then kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; fi; ` +
       `sleep 0.2; fi; ` +
-      `[ ! -f ${marker} ] || exit 42; ` +
+      `if [ -f ${marker} ]; then ` +
+      `if [ -z "$pid" ] || ( ! kill -0 "-$pid" 2>/dev/null && ! kill -0 "$pid" 2>/dev/null ); then ` +
+      `if flock -n ${lock} -c true 2>/dev/null; then rm -f ${marker}; else exit 43; fi; ` +
+      `else exit 42; fi; fi; ` +
       `flock -n ${lock} -c true 2>/dev/null || exit 43; exit 0`;
     try {
       const res = await this.commandExecutor({
@@ -4783,6 +4792,7 @@ ${sanCombined}`;
         op: 'fast_profile',
         ...baseRunnerRequest,
         benchScriptRel: layout.streamBenchRel,
+        benchRel: layout.benchRel,
         primaryCaseId: manifest.primaryCaseId,
         warmup: warmupRuns,
         repeat: repeatRuns,
@@ -4878,7 +4888,15 @@ ${sanCombined}`;
         (req.baselineLatencyUs !== undefined && req.baselineLatencyUs > 0
           ? req.baselineLatencyUs
           : 1);
+      let fastMsprofParsed: ReturnType<typeof parseMsprofSummary> | undefined;
+      const fastCsv = response?.fastMsprof?.summaryCsv ?? '';
+      if (fastCsv.length > 0 && hasValidMsprofMeasurement(fastCsv)) {
+        fastMsprofParsed = parseMsprofSummary(fastCsv, fallbackMedianUs);
+      }
       let profiling = parseMsprofSummary('', fallbackMedianUs);
+      if (fastMsprofParsed !== undefined) {
+        profiling = { ...fastMsprofParsed, medianLatencyUs: profiling.medianLatencyUs };
+      }
       const pPeak = req.pPeakOpsPerSec ?? this.defaultPPeakOpsPerSec;
       const bPeak = req.bPeakBytesPerSec ?? this.defaultBPeakBytesPerSec;
       const devicePrimaryUs = benchParsed?.medianLatencyUs;
@@ -4897,6 +4915,43 @@ ${sanCombined}`;
       }
       if (deviceTimingValid) {
         profiling = { ...profiling, medianLatencyUs: devicePrimaryUs };
+      }
+      let hardwareDetails: HardwareDiagnosticDetails | undefined;
+      if (
+        benchFailureReason === undefined &&
+        benchParsed !== undefined &&
+        fastMsprofParsed !== undefined
+      ) {
+        const deviceTaskDurationUs = roundTo(fastMsprofParsed.medianLatencyUs, 3);
+        const hostEventMedianUs = benchParsed.medianLatencyUs;
+        const pipeDetails: NonNullable<HardwareDiagnosticDetails['pipeDetails']> = {};
+        if (fastMsprofParsed.vectorUtil > 0) {
+          pipeDetails.vecRatio = roundTo(fastMsprofParsed.vectorUtil, 3);
+        }
+        if (fastMsprofParsed.cubeUtil > 0) {
+          pipeDetails.cubeRatio = roundTo(fastMsprofParsed.cubeUtil, 3);
+        }
+        if (fastMsprofParsed.scalarRatio > 0) {
+          pipeDetails.scalarRatio = roundTo(fastMsprofParsed.scalarRatio, 3);
+        }
+        if (fastMsprofParsed.mteRatio > 0) {
+          pipeDetails.mte2Ratio = roundTo(fastMsprofParsed.mteRatio, 3);
+        }
+        hardwareDetails = {
+          deviceTaskDurationUs,
+          ...(Number.isFinite(hostEventMedianUs)
+            ? { hostEventMedianUs: roundTo(hostEventMedianUs, 3) }
+            : {}),
+          ...(Number.isFinite(hostEventMedianUs)
+            ? {
+                launchOverheadUs: Math.max(
+                  0,
+                  roundTo(hostEventMedianUs - deviceTaskDurationUs, 3),
+                ),
+              }
+            : {}),
+          ...(Object.keys(pipeDetails).length > 0 ? { pipeDetails } : {}),
+        };
       }
       const tBestUs = deviceTimingValid ? devicePrimaryUs : profiling.medianLatencyUs;
       const tBaseUs = req.baselineLatencyUs ?? tBestUs;
@@ -4941,6 +4996,7 @@ ${sanCombined}`;
         repeatRuns: benchParsed?.repeatRuns ?? repeatRuns,
         durationMs: Math.max(1, this.now() - startedMs),
         rawLog,
+        ...(hardwareDetails !== undefined ? { hardwareDetails } : {}),
         failureSource: ok ? undefined : 'tool',
         verificationEvidence: {
           schemaVersion: '1.0',

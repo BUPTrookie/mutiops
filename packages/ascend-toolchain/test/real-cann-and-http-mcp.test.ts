@@ -859,6 +859,7 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
 
     const recorded: SshExecRequest[] = [];
     let hardwareDetailMode: 'ok' | 'fail' = 'ok';
+    let fastMsprofMode: 'valid' | 'missing' | 'invalid' = 'valid';
     let sourceBuildFails = false;
     const fakeExec: SshCommandExecutor = async (req) => {
       recorded.push(req);
@@ -933,6 +934,62 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
             op: 'sanitizer_suite',
             postSoSha256: ELF_SHA,
             tools: toolsResult,
+          }),
+          stderr: '',
+          durationMs: 5,
+        };
+      }
+      if (runnerRequest?.op === 'fast_profile') {
+        const manifestSha = createHash('sha256')
+          .update(['abc123', ''].join(String.fromCharCode(10)))
+          .digest('hex');
+        const benchJson = {
+          warmupRuns: Number(runnerRequest.warmup ?? 1),
+          repeatRuns: Number(runnerRequest.repeat ?? 3),
+          samplesUs: [7.1, 6.8, 6.9],
+          medianLatencyUs: 7.0,
+          timing: {
+            protocolVersion: '2',
+            method: 'npu_event',
+            primaryCaseId: 'c0',
+            samplesUs: [7.1, 6.8, 6.9],
+            warmupRuns: 1,
+            repeatRuns: 3,
+          },
+          executedCaseIds: ['c0'],
+          abiVersion: 2,
+          device: 'npu:0',
+          soSha256: ELF_SHA,
+          manifestSha256: manifestSha,
+        };
+        const fastCsv = [
+          'Op Name,Task Type,Task Duration(us),aicore_time(us),aiv_time(us),aiv_vec_ratio,aiv_scalar_ratio,aiv_mte2_ratio,aiv_mte3_ratio',
+          'rms_norm_kernel,AI_VECTOR_CORE,6.309,0.0,5.54,0.175,0.228,0.354,0.156',
+        ].join('\n');
+        return {
+          exitCode: 0,
+          stdout: remoteRunnerMarker({
+            ok: true,
+            op: 'fast_profile',
+            soSha256: ELF_SHA,
+            benchExitCode: 0,
+            benchStdout: `${MULTIOPS_JSON_BEGIN_MARKER}\n${JSON.stringify(benchJson)}\n${MULTIOPS_JSON_END_MARKER}`,
+            benchStderr: '',
+            benchJson,
+            ...(fastMsprofMode === 'missing'
+              ? {}
+              : {
+                  fastMsprof: {
+                    caseId: String(runnerRequest.primaryCaseId ?? 'c0'),
+                    exitCode: fastMsprofMode === 'invalid' ? 1 : 0,
+                    stdout: 'multiops_bench ok (1 cases: c0)',
+                    stderr: '',
+                    summaryCsv:
+                      fastMsprofMode === 'invalid'
+                        ? 'Op Name,Task Type\nrms_norm_kernel,AI_VECTOR_CORE'
+                        : fastCsv,
+                  },
+                }),
           }),
           stderr: '',
           durationMs: 5,
@@ -1309,6 +1366,85 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     expect(degradedProfile.profiling.medianLatencyUs).toBeCloseTo(7.0, 4);
     expect(degradedProfile.hardwareDetails).toBeUndefined();
     expect(degradedProfile.rawLog).toContain('[ssh-msprof-op-detail NPU=0 exit=7]');
+
+    // r1_fast: lightweight single-primary-case msprof attaches device diagnostics
+    // while npu_event remains the sole timing authority.
+    const fastProfile = await runner.benchmarkAndProfile({
+      workDir: cleanDir,
+      contract,
+      frozenDirPath: frozenDir,
+      deviceEnv: { ASCEND_RT_VISIBLE_DEVICES: '0' },
+      smokeOnly: true,
+      maxRung: 'rung1_smoke',
+      collectDetailedHardware: false,
+      compareVendorBaseline: false,
+      warmupRuns: 1,
+      repeatRuns: 3,
+    });
+    expect(fastProfile.ok).toBe(true);
+    expect(fastProfile.achievedRung).toBe('rung1_smoke');
+    expect(fastProfile.profiling.medianLatencyUs).toBeCloseTo(7.0, 4);
+    expect(fastProfile.profiling.vectorUtil).toBeCloseTo(0.175, 4);
+    expect(fastProfile.profiling.scalarRatio).toBeCloseTo(0.228, 4);
+    expect(fastProfile.profiling.mteRatio).toBeCloseTo(0.354, 4);
+    expect(fastProfile.profiling.primaryBottleneck).toBe('memory_gm_ub');
+    expect(fastProfile.profiling.memoryAmplification).toBeCloseTo(1, 4);
+    expect(fastProfile.hardwareDetails).toEqual({
+      deviceTaskDurationUs: 6.309,
+      hostEventMedianUs: 7,
+      launchOverheadUs: 0.691,
+      pipeDetails: {
+        vecRatio: 0.175,
+        scalarRatio: 0.228,
+        mte2Ratio: 0.354,
+      },
+    });
+    const fastRunnerRequest = recorded
+      .filter((call) => call.command === 'ssh')
+      .map((call) => parseRemoteRunnerRequest(call.args.at(-1) ?? ''))
+      .find((parsed) => parsed?.op === 'fast_profile');
+    expect(fastRunnerRequest).toMatchObject({
+      op: 'fast_profile',
+      benchRel: '.multiops-runner/driver/build/multiops_bench',
+      primaryCaseId: 'c0',
+      warmup: 1,
+      repeat: 3,
+    });
+
+    // Missing or invalid fastMsprof degrades smoothly: bench result still succeeds.
+    fastMsprofMode = 'missing';
+    const fastMissingMsprof = await runner.benchmarkAndProfile({
+      workDir: cleanDir,
+      contract,
+      frozenDirPath: frozenDir,
+      deviceEnv: { ASCEND_RT_VISIBLE_DEVICES: '0' },
+      smokeOnly: true,
+      maxRung: 'rung1_smoke',
+      collectDetailedHardware: false,
+      compareVendorBaseline: false,
+      warmupRuns: 1,
+      repeatRuns: 3,
+    });
+    expect(fastMissingMsprof.ok).toBe(true);
+    expect(fastMissingMsprof.profiling.medianLatencyUs).toBeCloseTo(7.0, 4);
+    expect(fastMissingMsprof.hardwareDetails).toBeUndefined();
+
+    fastMsprofMode = 'invalid';
+    const fastInvalidMsprof = await runner.benchmarkAndProfile({
+      workDir: cleanDir,
+      contract,
+      frozenDirPath: frozenDir,
+      deviceEnv: { ASCEND_RT_VISIBLE_DEVICES: '0' },
+      smokeOnly: true,
+      maxRung: 'rung1_smoke',
+      collectDetailedHardware: false,
+      compareVendorBaseline: false,
+      warmupRuns: 1,
+      repeatRuns: 3,
+    });
+    expect(fastInvalidMsprof.ok).toBe(true);
+    expect(fastInvalidMsprof.profiling.medianLatencyUs).toBeCloseTo(7.0, 4);
+    expect(fastInvalidMsprof.hardwareDetails).toBeUndefined();
 
     const sshCalls = recorded.filter((c) => c.command === 'ssh');
     expect(sshCalls.some((c) => (c.args.at(-1) ?? '').includes('ASCEND_RT_VISIBLE_DEVICES'))).toBe(true);

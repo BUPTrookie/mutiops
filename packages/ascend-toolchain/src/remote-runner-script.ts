@@ -1,4 +1,4 @@
-export const REMOTE_RUNNER_VERSION = '10';
+export const REMOTE_RUNNER_VERSION = '11';
 
 /**
  * Auto-generated pure Python 3 remote runner driver. It executes one JSON request
@@ -22,7 +22,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-REMOTE_RUNNER_VERSION = "10"
+REMOTE_RUNNER_VERSION = "11"
 JSON_BEGIN = "__MULTIOPS_JSON_BEGIN__"
 JSON_END = "__MULTIOPS_JSON_END__"
 DEFAULT_VENDOR_WARMUP = 3
@@ -392,8 +392,51 @@ def _op_fast_profile(req):
         argv.append("--require-npu")
     exit_code, stdout, stderr = _run_command(argv)
     bench_json = _parse_marked_json(stdout)
-    return {
-        "ok": bool(exit_code == 0 and bench_json is not None),
+    bench_ok = bool(exit_code == 0 and bench_json is not None)
+    fast_msprof = None
+    bench_rel = str(req.get("benchRel") or "")
+    primary_case = str(req.get("primaryCaseId") or "")
+    if bench_ok and bench_rel and primary_case:
+        fast_dir = "./prof_fast"
+        try:
+            shutil.rmtree(fast_dir, ignore_errors=True)
+            os.makedirs(fast_dir, exist_ok=True)
+            fast_argv = [
+                "msprof",
+                "--output=" + fast_dir,
+                "--ai-core=on",
+                "--aic-metrics=PipeUtilization",
+                "--task-time=on",
+                "--export=on",
+                "--summary-format=csv",
+                bench_rel,
+                "--warmup",
+                str(warmup),
+                "--repeat",
+                str(repeat),
+                "--case-ids",
+                primary_case,
+                "--artifact-path",
+                so_path,
+            ]
+            fast_exit, fast_stdout, fast_stderr = _run_command(fast_argv)
+            fast_msprof = {
+                "caseId": primary_case,
+                "exitCode": fast_exit,
+                "stdout": fast_stdout,
+                "stderr": fast_stderr,
+                "summaryCsv": _read_first(fast_dir, "op_summary*.csv"),
+            }
+        except Exception as exc:
+            fast_msprof = {
+                "caseId": primary_case,
+                "exitCode": -1,
+                "stdout": "",
+                "stderr": str(exc),
+                "summaryCsv": "",
+            }
+    result = {
+        "ok": bench_ok,
         "op": "fast_profile",
         "soSha256": actual_so,
         "benchExitCode": exit_code,
@@ -401,6 +444,9 @@ def _op_fast_profile(req):
         "benchStderr": stderr,
         "benchJson": bench_json,
     }
+    if fast_msprof is not None:
+        result["fastMsprof"] = fast_msprof
+    return result
 
 
 def _op_full_profile(req):
