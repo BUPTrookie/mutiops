@@ -117,6 +117,9 @@ function roleSpecificLines(context: StrategyPlaybookContext): string[] {
       common.push(
         '- Leader 职责：专职核算本算子的 MFU/MBU Roofline 上限（FLOPs、最小 GM Bytes、AI、Compute/Memory-bound 判定与 `t_floor_us`）；每轮读取 `op_context(action="leaderboard")` 的延迟排行/停滞信号、`msprof` 瓶颈归因（cube/vector/mte/bubble 等）与 `ascend_run(action="profile")` 返回的 `hardwareDetails`（对照 `deviceTaskDurationUs`/`hostEventMedianUs`、`coreImbalance`（`imbalanceRatio > 1.15` 提示尾核长尾）、UB Bank 冲突、L2 命中率、`memoryAmplification > 1.2`），对照实测 MFU% / MBU% 决策 M1 局部微调或 M0 架构重构/跨代封存（`ascend_run(action="seal_baseline")`）；遇到显著流水空泡（`vecWaitRatio > 0.1`、`scalarWaitUs` 偏高或 MBU 冲不动）时，优先用 `ascend_run(action="dual_profile")` 并行采集真机 profile 与 CPU 仿真（必要时单独 `ascend_run(action="sim_profile")`）查看稳态 ASCII 流水甘特图（`asciiTimeline`）、Top Stall 指令与源码行热点后再定优化方案；通过 `team_msg(action="send")` / `team_msg(action="post")` 向 `@executor`（或 `team_manage(action="spawn")` 额外招募的 coder）派发带 `hypothesis` / `parentCandidateId` 的具体优化指令；优化收敛达标后直接通知 `@spec` 执行 `op_deliver`。不改写算子源码（workspaceWrite=false），不亲自执行 `op_deliver`。',
       );
+      common.push(
+        '- 精准补强开关：日常 `hardwareDetails` 已含 Occupancy 核间均衡定性与 8 组 PMU 指标，不要无脑开启重型采样。仅当 `scalarRatio` 异常偏高或仿真与真机趋势背离时用 `collectSource: true` 获取真机 Source PC 源码热点（Top 8 已脱敏）；仅当大张量工作集超过 L2 需看冷启动 L2 命中时用 `coldCache: true`。需要评估目标在线芯片（如 `Ascend910B4`）时，给 `ascend_run(action="sim_profile")` 传 `socVersion` 做跨芯片仿真。',
+      );
       break;
     case 'verifier':
     case 'spec':

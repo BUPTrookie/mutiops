@@ -1,4 +1,4 @@
-export const REMOTE_RUNNER_VERSION = '1';
+export const REMOTE_RUNNER_VERSION = '10';
 
 /**
  * Auto-generated pure Python 3 remote runner driver. It executes one JSON request
@@ -22,12 +22,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-REMOTE_RUNNER_VERSION = "1"
+REMOTE_RUNNER_VERSION = "10"
 JSON_BEGIN = "__MULTIOPS_JSON_BEGIN__"
 JSON_END = "__MULTIOPS_JSON_END__"
 DEFAULT_VENDOR_WARMUP = 3
 DEFAULT_VENDOR_REPEAT = 10
 DEFAULT_SIM_TRACE_MAX_BYTES = 8 * 1024 * 1024
+DEFAULT_SIM_TIMEOUT_SEC = 90
+MAX_SOURCE_FDATA_BYTES = 512 * 1024
+MAX_SOURCE_SYMBOLIZER_BYTES = 1024 * 1024
+MAX_SOURCE_OFFSETS = 160
 
 
 def _int_arg(value, default):
@@ -496,31 +500,37 @@ def _op_full_profile(req):
         )
 
     hardware_detail = None
+    primary_case = str(
+        req.get("primaryCaseId") or (expected_ids[0] if expected_ids else "")
+    )
+    cold_cache = req.get("coldCache") is True
     if req.get("collectDetailedHardware") is True:
         hw_dir = "./opprof_detail"
         try:
             shutil.rmtree(hw_dir, ignore_errors=True)
             os.makedirs(hw_dir, exist_ok=True)
-            primary_case = str(
-                req.get("primaryCaseId") or (expected_ids[0] if expected_ids else "")
-            )
             hw_argv = [
                 "msprof",
                 "op",
                 "--output=" + hw_dir,
-                "--aic-metrics=PipeUtilization,MemoryUB,Memory,MemoryL0,ResourceConflictRatio,L2Cache,ArithmeticUtilization,Roofline",
+                "--aic-metrics=PipeUtilization,MemoryUB,Memory,MemoryL0,ResourceConflictRatio,L2Cache,ArithmeticUtilization,Roofline,Occupancy,MemoryDetail",
                 "--launch-count=1",
-                "--warm-up=2",
+            ]
+            if cold_cache:
+                hw_argv.extend(["--replay-mode=application", "--warm-up=0"])
+            else:
+                hw_argv.append("--warm-up=2")
+            hw_argv.extend([
                 bench_rel,
                 "--warmup",
-                "1",
+                "0" if cold_cache else "1",
                 "--repeat",
                 "1",
                 "--case-ids",
                 primary_case,
                 "--artifact-path",
                 so_path,
-            ]
+            ])
             hw_exit, hw_stdout, hw_stderr = _run_command(hw_argv)
             hardware_detail = {
                 "exitCode": hw_exit,
@@ -549,6 +559,133 @@ def _op_full_profile(req):
                 "memoryL0Csv": "",
                 "arithmeticCsv": "",
             }
+
+    source_detail = None
+    if req.get("collectSource") is True:
+        source_detail = {
+            "sourceFdata": "",
+            "sourceSymbolizer": "",
+            "sourceOpName": "",
+            "sourceExitCode": 1,
+            "sourceError": "",
+            "sourceTruncated": False,
+        }
+        try:
+            source_dir = "./opprof_source"
+            shutil.rmtree(source_dir, ignore_errors=True)
+            os.makedirs(source_dir, exist_ok=True)
+            source_bench = str(req.get("sourceBenchRel") or bench_rel)
+            source_so = str(req.get("sourceSoRel") or so_path)
+            if req.get("sourceDebugReady") is True:
+                src_argv = [
+                    "msprof",
+                    "op",
+                    "--output=" + source_dir,
+                    "--aic-metrics=Source",
+                    "--launch-count=1",
+                    "--warm-up=2",
+                    source_bench,
+                    "--warmup",
+                    "1",
+                    "--repeat",
+                    "1",
+                    "--case-ids",
+                    primary_case,
+                    "--artifact-path",
+                    source_so,
+                ]
+                src_exit, src_stdout, src_stderr = _run_command(src_argv)
+                source_detail["sourceExitCode"] = src_exit
+                if src_exit != 0:
+                    source_detail["sourceError"] = (src_stderr or src_stdout)[:500]
+                basic_info = _read_first(source_dir, "op_basic_info.txt")
+                op_name = ""
+                for raw_line in basic_info.splitlines():
+                    line = raw_line.strip()
+                    if line.startswith("Op Name="):
+                        op_name = line.split("=", 1)[1].strip()
+                    elif line.startswith("Op Name:"):
+                        op_name = line.split(":", 1)[1].strip()
+                    if op_name:
+                        break
+                source_detail["sourceOpName"] = op_name
+                fdata_path = _find_first(source_dir, "fdata")
+                fdata_text = ""
+                if fdata_path is not None and fdata_path.is_file():
+                    try:
+                        if fdata_path.stat().st_size > MAX_SOURCE_FDATA_BYTES:
+                            source_detail["sourceTruncated"] = True
+                            raw_bytes = fdata_path.read_bytes()[:MAX_SOURCE_FDATA_BYTES]
+                            fdata_text = raw_bytes.decode("utf-8", errors="replace")
+                        else:
+                            fdata_text = _read_file_text(fdata_path)
+                    except Exception:
+                        fdata_text = ""
+                filtered_lines = []
+                offset_counts = {}
+                total_lines = 0
+                for raw_line in fdata_text.splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("no_lbr"):
+                        continue
+                    tokens = line.split()
+                    if len(tokens) < 4:
+                        continue
+                    func = " ".join(tokens[1:-2])
+                    offset_token = tokens[-2]
+                    count_token = tokens[-1]
+                    if not count_token.isdigit():
+                        continue
+                    try:
+                        count_value = int(count_token)
+                        offset_value = int(offset_token, 16)
+                    except Exception:
+                        continue
+                    if count_value <= 0:
+                        continue
+                    if op_name and func != op_name:
+                        continue
+                    total_lines += 1
+                    if total_lines > 4000:
+                        source_detail["sourceTruncated"] = True
+                        break
+                    filtered_lines.append(line)
+                    offset_counts[offset_value] = offset_counts.get(offset_value, 0) + count_value
+                source_detail["sourceFdata"] = chr(10).join(filtered_lines)[:MAX_SOURCE_FDATA_BYTES]
+                binary_path = _find_first(source_dir, "aicore_binary.o")
+                if binary_path is not None and binary_path.is_file() and offset_counts:
+                    ordered_offsets = [
+                        key
+                        for key, _ in sorted(
+                            offset_counts.items(),
+                            key=lambda item: (-item[1], item[0]),
+                        )
+                    ][:MAX_SOURCE_OFFSETS]
+                    parts = []
+                    used_bytes = 0
+                    for offset_value in ordered_offsets:
+                        offset_hex = "0x%x" % offset_value
+                        sym_exit, sym_out, _sym_err = _run_command(
+                            [
+                                "llvm-symbolizer",
+                                "--obj=" + str(binary_path),
+                                offset_hex,
+                            ]
+                        )
+                        if sym_exit != 0 or not sym_out.strip():
+                            continue
+                        chunk = "@@OFFSET " + offset_hex + chr(10) + sym_out.strip() + chr(10)
+                        chunk_bytes = len(chunk.encode("utf-8"))
+                        if used_bytes + chunk_bytes > MAX_SOURCE_SYMBOLIZER_BYTES:
+                            source_detail["sourceTruncated"] = True
+                            break
+                        parts.append(chunk)
+                        used_bytes += chunk_bytes
+                    source_detail["sourceSymbolizer"] = "".join(parts)
+                elif binary_path is None:
+                    source_detail["sourceError"] = "Source dump missing aicore_binary.o debug symbols"
+        except Exception as exc:
+            source_detail["sourceError"] = str(exc)[:500]
 
     vendor_baseline = None
     if req.get("compareVendorBaseline") is True:
@@ -582,6 +719,8 @@ def _op_full_profile(req):
     }
     if hardware_detail is not None:
         result["hardwareDetail"] = hardware_detail
+    if source_detail is not None:
+        result["sourceDetail"] = source_detail
     if vendor_baseline is not None:
         result["vendorBaseline"] = vendor_baseline
     return result
@@ -668,6 +807,16 @@ def _op_sim_profile(req):
             separators=(",", ":"),
         )
     max_trace_bytes = _int_arg(req.get("maxTraceBytes"), DEFAULT_SIM_TRACE_MAX_BYTES)
+    sim_timeout_sec = _int_arg(
+        req.get("simTimeoutSec"),
+        DEFAULT_SIM_TIMEOUT_SEC,
+    )
+    sim_timeout_sec = max(15, min(300, sim_timeout_sec))
+    sim_timeout_minutes = max(1, min(2880, (sim_timeout_sec + 59) // 60))
+    if req.get("collectOverhead") is True:
+        sim_metrics_arg = "--aic-metrics=PipeUtilization,ResourceConflictRatio,PMSampling,Overhead"
+    else:
+        sim_metrics_arg = "--aic-metrics=PipeUtilization,ResourceConflictRatio"
     try:
         with open("sim_cases.json", "w", encoding="utf-8") as handle:
             handle.write(cases_text)
@@ -679,8 +828,9 @@ def _op_sim_profile(req):
             "simulator",
             "--output=./sim_out",
             "--soc-version=" + soc_version,
-            "--aic-metrics=PipeUtilization,ResourceConflictRatio",
+            sim_metrics_arg,
             "--core-id=" + core_id,
+            "--timeout=" + str(sim_timeout_minutes),
             "--launch-count=1",
             bench_path,
             "--warmup",
@@ -715,6 +865,9 @@ def _op_sim_profile(req):
         return {
             "ok": True,
             "op": "sim_profile",
+            "socVersion": soc_version,
+            "simTimeoutSec": sim_timeout_sec,
+            "timeoutMinutes": sim_timeout_minutes,
             "exitCode": exit_code,
             "stdout": stdout,
             "stderr": stderr,
@@ -727,6 +880,9 @@ def _op_sim_profile(req):
         return {
             "ok": False,
             "op": "sim_profile",
+            "socVersion": soc_version,
+            "simTimeoutSec": sim_timeout_sec,
+            "timeoutMinutes": sim_timeout_minutes,
             "exitCode": 127,
             "stdout": "",
             "stderr": str(exc),

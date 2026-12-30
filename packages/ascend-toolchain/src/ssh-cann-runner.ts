@@ -332,6 +332,15 @@ interface RemoteRunnerVendorBaselineResponse {
   reason?: string;
 }
 
+interface RemoteRunnerSourceDetailResponse {
+  sourceFdata?: string;
+  sourceSymbolizer?: string;
+  sourceOpName?: string;
+  sourceExitCode?: number;
+  sourceError?: string;
+  sourceTruncated?: boolean;
+}
+
 interface RemoteRunnerFullProfileResponse {
   ok?: boolean;
   op?: string;
@@ -346,6 +355,7 @@ interface RemoteRunnerFullProfileResponse {
   };
   msprofCases?: RemoteRunnerMsprofCaseResponse[];
   hardwareDetail?: RemoteRunnerHardwareDetailResponse;
+  sourceDetail?: RemoteRunnerSourceDetailResponse;
   vendorBaseline?: RemoteRunnerVendorBaselineResponse;
   error?: string;
 }
@@ -361,6 +371,9 @@ interface RemoteRunnerSanitizerSuiteResponse {
 interface RemoteRunnerSimProfileResponse {
   ok?: boolean;
   op?: string;
+  socVersion?: string;
+  simTimeoutSec?: number;
+  timeoutMinutes?: number;
   exitCode?: number;
   stdout?: string;
   stderr?: string;
@@ -4459,7 +4472,21 @@ ${sanCombined}`;
     }
 
     const coreId = Math.max(0, Math.trunc(req.coreId ?? 0));
-    const socVersion = req.socVersion ?? this.socVersion;
+    const rawSocVersion = (req.socVersion ?? this.socVersion).trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(rawSocVersion)) {
+      return {
+        ok: false,
+        reason: `ascend_sim_profile socVersion 非法：仅允许芯片型号字符（如 Ascend910B4），收到 "${rawSocVersion}"`,
+      };
+    }
+    const socVersion = rawSocVersion;
+    const requestedSimTimeoutSec =
+      req.simTimeoutSec !== undefined && Number.isFinite(req.simTimeoutSec)
+        ? Math.round(req.simTimeoutSec)
+        : req.timeoutMs !== undefined && Number.isFinite(req.timeoutMs)
+          ? Math.floor((req.timeoutMs - 10_000) / 1000)
+          : 90;
+    const simTimeoutSec = Math.min(300, Math.max(15, requestedSimTimeoutSec));
     const remoteDir = this.getRemoteWorkDir(req.workDir);
     const worktreeKey = createHash('sha256')
       .update(path.resolve(req.workDir))
@@ -4516,6 +4543,8 @@ ${sanCombined}`;
         caseId: payload.caseId,
         simCasesJson: payload.reducedTestCasesJson,
         maxTraceBytes: SIM_TRACE_MAX_BYTES,
+        simTimeoutSec,
+        collectOverhead: req.collectOverhead === true,
       };
       const simInvocation = await this.invokeRemoteRunner<RemoteRunnerSimProfileResponse>({
         runnerPath: simRunnerPath,
@@ -4573,12 +4602,16 @@ ${sanCombined}`;
         traceTooLarge = true;
         traceJson = '';
       }
+      const effectiveSocVersion =
+        typeof simResponse.socVersion === 'string' && simResponse.socVersion.length > 0
+          ? simResponse.socVersion
+          : socVersion;
       const parsed = parseSimulatorOutputs({
         ...(instrCsv.length > 0 ? { instrExeCsv: instrCsv } : {}),
         ...(codeCsv.length > 0 ? { codeExeCsv: codeCsv } : {}),
         ...(traceJson.length > 0 ? { traceJson } : {}),
         stdout: simResponse.stdout ?? simInvocation.raw.stdout,
-        socVersion,
+        socVersion: effectiveSocVersion,
         coreId,
         caseId: payload.caseId,
         simulatedShapeSummary: payload.simulatedShapeSummary,
@@ -4932,6 +4965,34 @@ ${sanCombined}`;
       };
     }
 
+    const collectDetailedHardware = req.collectDetailedHardware !== false;
+    const collectSource = req.collectSource === true && collectDetailedHardware;
+    const sourceBuildRel = `${layout.relRoot}/build_source_g`;
+    const sourceBenchRel = `${sourceBuildRel}/multiops_bench`;
+    const sourceSoRel = `${sourceBuildRel}/libmultiops_op.so`;
+    let sourceDebugReady = false;
+    if (collectSource) {
+      try {
+        const sourceBuildScript = [
+          this.remotePrelude(remoteRoot, deviceId),
+          `rm -rf ${shellQuote(sourceBuildRel)}`,
+          `cmake -S ${shellQuote(layout.relRoot)} -B ${shellQuote(sourceBuildRel)} -DSOC_VERSION=${shellQuote(this.socVersion)} -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS=${shellQuote('-O2 -g')} -DCMAKE_ASC_FLAGS=${shellQuote('-O2 -g')}`,
+          `cmake --build ${shellQuote(sourceBuildRel)} -j`,
+          `test -f ${shellQuote(sourceSoRel)} && test -x ${shellQuote(sourceBenchRel)}`,
+        ].join(' && ');
+        const sourceBuildRes = await this.runRemoteBashSafe(sourceBuildScript, {
+          cwd: req.workDir,
+          timeoutMs: req.timeoutMs,
+          signal: req.signal,
+          isolate: true,
+        });
+        sourceDebugReady = sourceBuildRes.exitCode === 0;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+        if (req.signal?.aborted) throw createAbortError(req.signal.reason);
+        sourceDebugReady = false;
+      }
+    }
     const fullRequest: Record<string, unknown> = {
       op: 'full_profile',
       ...baseRunnerRequest,
@@ -4941,25 +5002,48 @@ ${sanCombined}`;
       primaryCaseId: manifest.primaryCaseId,
       warmup: warmupRuns,
       repeat: repeatRuns,
-      collectDetailedHardware: req.collectDetailedHardware !== false,
+      collectDetailedHardware,
       compareVendorBaseline: req.compareVendorBaseline !== false,
+      coldCache: req.coldCache === true,
+      collectSource,
+      ...(collectSource
+        ? {
+            sourceDebugReady,
+            sourceBenchRel,
+            sourceSoRel,
+          }
+        : {}),
       ...(req.contract.frozenFiles.goldenScriptRelPath !== undefined
         ? { goldenRelPath: req.contract.frozenFiles.goldenScriptRelPath }
         : {}),
       ...(primaryCase !== undefined ? { manifestPrimaryCase: primaryCase } : {}),
     };
-    const invocation = await this.invokeRemoteRunner<RemoteRunnerFullProfileResponse>({
-      runnerPath,
-      request: fullRequest,
-      prelude: this.remotePrelude(remoteRoot, deviceId),
-      cwd: req.workDir,
-      deviceMode: 'device',
-      deviceId,
-      remoteDir,
-      timeoutMs: req.timeoutMs,
-      signal: req.signal,
-      isolate: true,
-    });
+    let invocation: {
+      raw: SshExecResult;
+      parsed: RemoteRunnerFullProfileResponse | undefined;
+      parseError?: string;
+    };
+    try {
+      invocation = await this.invokeRemoteRunner<RemoteRunnerFullProfileResponse>({
+        runnerPath,
+        request: fullRequest,
+        prelude: this.remotePrelude(remoteRoot, deviceId),
+        cwd: req.workDir,
+        deviceMode: 'device',
+        deviceId,
+        remoteDir,
+        timeoutMs: req.timeoutMs,
+        signal: req.signal,
+        isolate: true,
+      });
+    } finally {
+      if (collectSource) {
+        await this.runRemoteBashSafe(
+          `rm -rf ${shellQuote(`${remoteRoot}/${sourceBuildRel}`)}`,
+          { cwd: req.workDir, timeoutMs: 30_000 },
+        ).catch(() => undefined);
+      }
+    }
     throwIfAborted(req.signal);
 
     const artifactSha256 = await sha256OfFile(path.join(req.workDir, layout.soRel));
@@ -5177,6 +5261,21 @@ ${sanCombined}`;
         .filter((s) => s.length > 0)
         .join('\n');
     }
+    const sourceDetail = response?.sourceDetail;
+    if (collectSource && sourceDetail !== undefined) {
+      const sourceExit = sourceDetail.sourceExitCode ?? 0;
+      const sourceNote = sourceDetail.sourceError
+        ? `error=${sourceDetail.sourceError}`
+        : sourceDetail.sourceTruncated
+          ? 'truncated=true'
+          : 'ok';
+      hardwareLog = [
+        hardwareLog,
+        `[ssh-msprof-source NPU=${deviceId} exit=${sourceExit} ${sourceNote}]`,
+      ]
+        .filter((s) => s.length > 0)
+        .join('\n');
+    }
     if (
       benchFailureReason === undefined &&
       req.collectDetailedHardware !== false &&
@@ -5199,8 +5298,20 @@ ${sanCombined}`;
           ...(hwResponse.stdout ? { stdout: hwResponse.stdout } : {}),
           ...(devicePrimaryUs !== undefined ? { hostEventMedianUs: devicePrimaryUs } : {}),
           minBytes: req.contract.theoreticalCost.minBytes,
+          replayMode: req.coldCache === true ? 'application_cold' : 'kernel_warm',
+          ...(collectSource && sourceDetail?.sourceFdata
+            ? { sourceFdata: sourceDetail.sourceFdata }
+            : {}),
+          ...(collectSource && sourceDetail?.sourceSymbolizer
+            ? { sourceSymbolizer: sourceDetail.sourceSymbolizer }
+            : {}),
+          ...(collectSource && sourceDetail?.sourceOpName
+            ? { sourceOpName: sourceDetail.sourceOpName }
+            : {}),
         });
-        const hasDiagnostics = Object.keys(details).some((key) => key !== 'hostEventMedianUs');
+        const hasDiagnostics = Object.keys(details).some(
+          (key) => key !== 'hostEventMedianUs' && key !== 'replayMode',
+        );
         if (hasDiagnostics) {
           hardwareDetails = details;
           if (details.memoryDetails?.memoryAmplification !== undefined) {

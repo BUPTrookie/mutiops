@@ -13,7 +13,7 @@ import {
 import { buildVerifyWorkerScript } from './verify-worker.js';
 import { buildRemoteRunnerScript } from './remote-runner-script.js';
 
-export const RUNNER_DRIVER_GENERATOR_VERSION = '9';
+export const RUNNER_DRIVER_GENERATOR_VERSION = '10';
 
 export const RUNNER_DRIVER_REL = '.multiops-runner/driver';
 

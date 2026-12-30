@@ -279,6 +279,103 @@ describe('parseMsprofOpDeviceDiagnostics', () => {
     expect(parseMsprofOpDeviceDiagnostics({})).toEqual({});
     expect(parseMsprofOpDeviceDiagnostics({ opBasicInfoCsv: 'Op Name,Op Type\n,NA\n' })).toEqual({});
   });
+
+  it('parses Occupancy summary into advice and sanitizes Source PC hotspots', () => {
+    const fdata = [
+      'no_lbr bbcount:',
+      '1 vector_add_kernel 304 4096',
+      '1 vector_add_kernel 13c 1024',
+      '1 vector_add_kernel 400 0',
+      '1 other_kernel 304 9999',
+      '1 vector_add_kernel 500 512',
+    ].join('\n');
+    const symbolizer = [
+      '@@OFFSET 0x13c',
+      'KernelVectorAdd<half>::Init(...) (.vector)',
+      '/sandbox/workspace/op_kernel/vector_add_kernel.cpp:23:45',
+      '',
+      '@@OFFSET 0x304',
+      'AscendC::GlobalTensor<half>::operator[](...)',
+      '/opt/toolchain/include/kernel_tensor_impl.h:1273:27',
+      'KernelVectorAdd<half>::Process() (.vector)',
+      '/sandbox/isolated-worktree/op_kernel/vector_add_kernel.cpp:60:19',
+      '',
+      '@@OFFSET 0x500',
+      'KernelVectorAdd<half>::Process() (.vector)',
+      '/sandbox/isolated-worktree/op_kernel/vector_add_kernel.cpp:60:20',
+    ].join('\n');
+    const details = parseMsprofOpDeviceDiagnostics({
+      stdout: [
+        'Performance Summary Report:',
+        '1) Reduce GM traffic.',
+        '[INFO] section end',
+        'Occupancy Summary Report:',
+        '1) vector0, vector1 of core[1] take more time than other vector cores.',
+        '2) scalar pipe is balanced.',
+        '[INFO] done',
+      ].join('\n'),
+      replayMode: 'application_cold',
+      sourceFdata: fdata,
+      sourceSymbolizer: symbolizer,
+      sourceOpName: 'vector_add_kernel',
+    });
+    expect(details.replayMode).toBe('application_cold');
+    expect(details.performanceAdvice).toEqual([
+      'Reduce GM traffic.',
+      '[Occupancy] vector0, vector1 of core[1] take more time than other vector cores.',
+      '[Occupancy] scalar pipe is balanced.',
+    ]);
+    expect(details.deviceSourceHotspots).toEqual([
+      {
+        location: 'vector_add_kernel.cpp:60',
+        cycles: 4608,
+        sharePct: 81.82,
+        instruction: 'KernelVectorAdd<half>::Process() (.vector)',
+      },
+      {
+        location: 'vector_add_kernel.cpp:23',
+        cycles: 1024,
+        sharePct: 18.18,
+        instruction: 'KernelVectorAdd<half>::Init(...) (.vector)',
+      },
+    ]);
+    expect(JSON.stringify(details.deviceSourceHotspots)).not.toContain('/sandbox/');
+    expect(JSON.stringify(details.deviceSourceHotspots)).not.toContain('/sandbox/');
+  });
+
+  it('caps Source PC hotspots at Top 8 and omits hotspots when no symbolizer frame matches', () => {
+    const fdataLines = ['no_lbr bbcount:'];
+    const symbolizerLines: string[] = [];
+    for (let i = 1; i <= 12; i += 1) {
+      const offset = (i * 0x10).toString(16);
+      fdataLines.push(`1 vector_add_kernel ${offset} ${100 + i}`);
+      symbolizerLines.push(
+        `@@OFFSET 0x${offset}`,
+        'KernelVectorAdd<half>::Process() (.vector)',
+        `/workspace/op_kernel/vector_add_kernel.cpp:${i}:7`,
+        '',
+      );
+    }
+    const capped = parseMsprofOpDeviceDiagnostics({
+      sourceFdata: fdataLines.join('\n'),
+      sourceSymbolizer: symbolizerLines.join('\n'),
+      sourceOpName: 'vector_add_kernel',
+    });
+    expect(capped.deviceSourceHotspots).toHaveLength(8);
+    expect(capped.deviceSourceHotspots?.[0]).toMatchObject({
+      location: 'vector_add_kernel.cpp:12',
+      cycles: 112,
+    });
+    expect(capped.deviceSourceHotspots?.[7]).toMatchObject({
+      location: 'vector_add_kernel.cpp:5',
+    });
+
+    const unmatched = parseMsprofOpDeviceDiagnostics({
+      sourceFdata: '1 vector_add_kernel 304 4096\n',
+      sourceSymbolizer: '??\n??:0\n',
+    });
+    expect(unmatched.deviceSourceHotspots).toBeUndefined();
+  });
 });
 
 describe('parseSimulatorOutputs', () => {
@@ -586,6 +683,45 @@ describe('parseSimulatorOutputs', () => {
     });
     expect(noLines.debugSymbolsAvailable).toBe(false);
     expect(noLines.topSourceLines).toBeUndefined();
+  });
+
+  it('aggregates simulator PMSampling/Overhead events without polluting pipe timelines', () => {
+    const baseTrace = {
+      traceEvents: [
+        { ph: 'M', name: 'process_name', pid: 1, args: { name: 'SCALAR' } },
+        { ph: 'M', name: 'process_name', pid: 2, args: { name: 'VECTOR' } },
+        { ph: 'X', pid: 1, ts: 0, dur: 4, name: 'WAIT_FLAG' },
+        { ph: 'X', pid: 2, ts: 2, dur: 8, name: 'VMUL' },
+      ],
+    };
+    const baseline = parseSimulatorOutputs({
+      traceJson: JSON.stringify(baseTrace),
+      stdout: 'core0.0 duration_time(us) 10 running_time(us) 8\nTotal tick: 18000',
+    });
+    expect(baseline.overheadSummary).toBeUndefined();
+    expect(baseline.pipes?.map((pipe) => pipe.pipe)).toEqual(['VECTOR', 'SCALAR']);
+
+    const withOverhead = parseSimulatorOutputs({
+      traceJson: JSON.stringify({
+        traceEvents: [
+          ...baseTrace.traceEvents,
+          { ph: 'X', pid: 3, ts: 1, dur: 2, name: 'cache_time' },
+          { ph: 'X', pid: 3, ts: 5, dur: 1, name: 'ccu_time' },
+          { ph: 'X', pid: 3, ts: 7, dur: 1.5, name: 'Cache_Time' },
+        ],
+      }),
+      stdout: 'core0.0 duration_time(us) 10 running_time(us) 8\nTotal tick: 18000',
+    });
+    expect(withOverhead.pipes).toEqual(baseline.pipes);
+    expect(withOverhead.asciiTimeline).toBe(baseline.asciiTimeline);
+    expect(withOverhead.overheadSummary).toEqual({
+      cacheTimeTotalUs: 3.5,
+      ccuTimeTotalUs: 1,
+      cacheTimeEvents: 2,
+      ccuTimeEvents: 1,
+      cacheTimeSharePct: 21.21,
+      ccuTimeSharePct: 6.06,
+    });
   });
 });
 

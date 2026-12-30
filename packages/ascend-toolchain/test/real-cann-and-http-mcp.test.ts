@@ -859,6 +859,7 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
 
     const recorded: SshExecRequest[] = [];
     let hardwareDetailMode: 'ok' | 'fail' = 'ok';
+    let sourceBuildFails = false;
     const fakeExec: SshCommandExecutor = async (req) => {
       recorded.push(req);
       if (req.command === 'tar') {
@@ -900,6 +901,17 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
       }
       if (remoteCmd.includes('__MULTIOPS_ABI__')) {
         return { exitCode: 0, stdout: '__MULTIOPS_ABI__{"v":2}', stderr: '', durationMs: 1 };
+      }
+      if (remoteCmd.includes('cmake --build') && remoteCmd.includes('build_source_g')) {
+        if (sourceBuildFails) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: 'simulated source debug build failure',
+            durationMs: 2,
+          };
+        }
+        return { exitCode: 0, stdout: 'source debug build ok', stderr: '', durationMs: 2 };
       }
       const runnerRequest = parseRemoteRunnerRequest(remoteCmd);
       if (runnerRequest?.op === 'sanitizer_suite') {
@@ -1013,6 +1025,9 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
             'Performance Summary Report:',
             '1) Reduce GM traffic.',
             '[INFO] end',
+            'Occupancy Summary Report:',
+            '1) vector0 of core[1] takes more time than other vector cores.',
+            '[INFO] occupancy end',
           ].join('\n');
           hardwareDetail = {
             exitCode: 0,
@@ -1043,6 +1058,22 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
             },
             msprofCases,
             hardwareDetail,
+            ...(runnerRequest.collectSource === true && runnerRequest.sourceDebugReady === true
+              ? {
+                  sourceDetail: {
+                    sourceFdata: '1 rms_norm_kernel 304 4096\n',
+                    sourceSymbolizer: [
+                      '@@OFFSET 0x304',
+                      'KernelRmsNorm<float>::Process() (.vector)',
+                      '/workspace/op_kernel/rms_norm_kernel.cpp:60:19',
+                    ].join('\n'),
+                    sourceOpName: 'rms_norm_kernel',
+                    sourceExitCode: 0,
+                    sourceError: '',
+                    sourceTruncated: false,
+                  },
+                }
+              : {}),
           }),
           stderr: '',
           durationMs: 5,
@@ -1257,7 +1288,10 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
         memoryAmplification: 2,
       },
       arithmeticDetails: { vecFp16Ratio: 0.55 },
-      performanceAdvice: ['Reduce GM traffic.'],
+      performanceAdvice: [
+        'Reduce GM traffic.',
+        '[Occupancy] vector0 of core[1] takes more time than other vector cores.',
+      ],
     });
     expect(cleanRes.profile?.hardwareDetails?.rooflineSummary).toContain('Memory Bandwidth: 55%');
     expect(cleanRes.profile?.profiling.memoryAmplification).toBeCloseTo(2, 4);
@@ -1295,6 +1329,8 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
       repeat: 5,
       collectDetailedHardware: true,
       compareVendorBaseline: true,
+      coldCache: false,
+      collectSource: false,
       goldenRelPath: 'golden_reference.py',
     });
     expect(String(hardwareReq?.benchScriptRel ?? '')).toContain('benchmark_stream_sync.py');
@@ -1318,6 +1354,83 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
         `export TMPDIR='${remoteTmp}' TEMP='${remoteTmp}' TMP='${remoteTmp}'`,
       );
     }
+
+    hardwareDetailMode = 'ok';
+    const coldSourceProfile = await runner.benchmarkAndProfile({
+      workDir: cleanDir,
+      contract,
+      frozenDirPath: frozenDir,
+      deviceEnv: { ASCEND_RT_VISIBLE_DEVICES: '0' },
+      coldCache: true,
+      collectSource: true,
+    });
+    expect(coldSourceProfile.ok).toBe(true);
+    expect(coldSourceProfile.hardwareDetails?.replayMode).toBe('application_cold');
+    expect(coldSourceProfile.hardwareDetails?.deviceSourceHotspots).toEqual([
+      {
+        location: 'rms_norm_kernel.cpp:60',
+        cycles: 4096,
+        sharePct: 100,
+        instruction: 'KernelRmsNorm<float>::Process() (.vector)',
+      },
+    ]);
+    expect(coldSourceProfile.rawLog).toContain('[ssh-msprof-source NPU=0 exit=0 ok]');
+    const allDecoded = recorded
+      .filter((c) => c.command === 'ssh')
+      .map((c) => decodeShellQuoteEscapes(c.args.at(-1) ?? ''));
+    const coldSourceReq = parseRemoteRunnerRequest(
+      allDecoded.find((cmd) => parseRemoteRunnerRequest(cmd)?.op === 'full_profile' && parseRemoteRunnerRequest(cmd)?.coldCache === true) ?? '',
+    );
+    expect(coldSourceReq).toMatchObject({
+      op: 'full_profile',
+      coldCache: true,
+      collectSource: true,
+      sourceDebugReady: true,
+    });
+    expect(String(coldSourceReq?.sourceBenchRel ?? '')).toContain(
+      'build_source_g/multiops_bench',
+    );
+    expect(String(coldSourceReq?.sourceSoRel ?? '')).toContain(
+      'build_source_g/libmultiops_op.so',
+    );
+    const sourceBuildCmd = allDecoded.find(
+      (cmd) =>
+        cmd.includes('cmake --build') &&
+        cmd.includes('build_source_g') &&
+        cmd.includes('CMAKE_BUILD_TYPE=RelWithDebInfo'),
+    );
+    expect(sourceBuildCmd).toBeDefined();
+    expect(sourceBuildCmd).toContain('-O2 -g');
+    expect(
+      allDecoded.some(
+        (cmd) => cmd.includes('rm -rf') && cmd.includes('build_source_g'),
+      ),
+    ).toBe(true);
+
+    sourceBuildFails = true;
+    const degradedSource = await runner.benchmarkAndProfile({
+      workDir: cleanDir,
+      contract,
+      frozenDirPath: frozenDir,
+      deviceEnv: { ASCEND_RT_VISIBLE_DEVICES: '0' },
+      collectSource: true,
+    });
+    expect(degradedSource.ok).toBe(true);
+    expect(degradedSource.hardwareDetails?.replayMode).toBe('kernel_warm');
+    expect(degradedSource.hardwareDetails?.deviceSourceHotspots).toBeUndefined();
+    expect(degradedSource.rawLog).not.toContain('[ssh-msprof-source');
+    const finalDecoded = recorded
+      .filter((c) => c.command === 'ssh')
+      .map((c) => decodeShellQuoteEscapes(c.args.at(-1) ?? ''));
+    const degradedSourceReq = parseRemoteRunnerRequest(
+      finalDecoded
+        .filter((cmd) => parseRemoteRunnerRequest(cmd)?.op === 'full_profile')
+        .at(-1) ?? '',
+    );
+    expect(degradedSourceReq).toMatchObject({
+      collectSource: true,
+      sourceDebugReady: false,
+    });
   });
 
   it('runs ascend_sim_profile on CPU without device locks and falls back when the debug build fails', async () => {
@@ -1394,14 +1507,19 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
       if (runnerRequest?.op === 'sim_profile') {
         simRequests.push(runnerRequest);
         simPayloads.push(String(runnerRequest.simCasesJson ?? ''));
-        const trace = JSON.stringify({
-          traceEvents: [
-            { ph: 'M', name: 'process_name', pid: 1, args: { name: 'SCALAR' } },
-            { ph: 'M', name: 'process_name', pid: 2, args: { name: 'VECTOR' } },
-            { ph: 'X', pid: 1, ts: 0, dur: 8 },
-            { ph: 'X', pid: 2, ts: 4, dur: 8.5 },
-          ],
-        });
+        const traceEvents: Array<Record<string, unknown>> = [
+          { ph: 'M', name: 'process_name', pid: 1, args: { name: 'SCALAR' } },
+          { ph: 'M', name: 'process_name', pid: 2, args: { name: 'VECTOR' } },
+          { ph: 'X', pid: 1, ts: 0, dur: 8 },
+          { ph: 'X', pid: 2, ts: 4, dur: 8.5 },
+        ];
+        if (runnerRequest.collectOverhead === true) {
+          traceEvents.push(
+            { ph: 'X', pid: 3, ts: 1, dur: 2, name: 'cache_time' },
+            { ph: 'X', pid: 3, ts: 5, dur: 1, name: 'ccu_time' },
+          );
+        }
+        const trace = JSON.stringify({ traceEvents });
         const instrCsv = [
           'instr,pipe,call_count,cycles,running_time_us,detail',
           'WAIT_FLAG,SCALAR,2,100,0.5,wait flag',
@@ -1416,6 +1534,7 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
             ok: true,
             op: 'sim_profile',
             exitCode: 0,
+            socVersion: runnerRequest.socVersion,
             stdout:
               'core0.0 duration_time(us) 12.5 running_time(us) 9.25\nTotal tick: 20000',
             stderr: '',
@@ -1610,6 +1729,58 @@ describe('CANN 9.3.0 parsers & SshRemoteCannToolchainRunner', () => {
     expect(secondSimRequest).toBeDefined();
     expect(String(secondSimRequest?.benchPath ?? '')).toContain('/src/build/multiops_bench');
     expect(String(secondSimRequest?.soPath ?? '')).toContain('/src/build/libmultiops_op.so');
+    expect(simRequests[0]).toMatchObject({ simTimeoutSec: 90, collectOverhead: false });
+
+    const crossChip = await runner.simulateProfile({
+      workDir,
+      contract,
+      frozenDirPath: frozenDir,
+      maxOuterRows: 6,
+      withDebugSymbols: false,
+      socVersion: 'Ascend910B4',
+      timeoutMs: 55_000,
+      collectOverhead: true,
+    });
+    expect(crossChip.ok).toBe(true);
+    expect(crossChip.socVersion).toBe('Ascend910B4');
+    expect(crossChip.overheadSummary).toMatchObject({
+      cacheTimeTotalUs: 2,
+      ccuTimeTotalUs: 1,
+      cacheTimeEvents: 1,
+      ccuTimeEvents: 1,
+    });
+    expect(crossChip.pipes?.map((pipe) => pipe.pipe).sort()).toEqual(['SCALAR', 'VECTOR']);
+    expect(simRequests.at(-1)).toMatchObject({
+      op: 'sim_profile',
+      socVersion: 'Ascend910B4',
+      simTimeoutSec: 45,
+      collectOverhead: true,
+    });
+
+    const clampedTimeout = await runner.simulateProfile({
+      workDir,
+      contract,
+      frozenDirPath: frozenDir,
+      withDebugSymbols: false,
+      simTimeoutSec: 5,
+    });
+    expect(clampedTimeout.ok).toBe(true);
+    expect(simRequests.at(-1)).toMatchObject({
+      simTimeoutSec: 15,
+      collectOverhead: false,
+    });
+
+    const beforeInvalidCount = simRequests.length;
+    const invalidSoc = await runner.simulateProfile({
+      workDir,
+      contract,
+      frozenDirPath: frozenDir,
+      withDebugSymbols: false,
+      socVersion: 'Ascend910B4;rm -rf /',
+    });
+    expect(invalidSoc.ok).toBe(false);
+    expect(invalidSoc.reason).toContain('socVersion 非法');
+    expect(simRequests).toHaveLength(beforeInvalidCount);
   });
 
   it('returns the abi-so hint for python-callable contracts without issuing SSH commands', async () => {

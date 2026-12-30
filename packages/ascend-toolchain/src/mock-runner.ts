@@ -604,6 +604,7 @@ const MOCK_SIM_UNSUPPORTED_REASON =
 function computeMockHardwareDetails(
   profiling: ProfilingBottleneckSummary,
   contract: FrozenSpecContract,
+  options: { coldCache?: boolean; collectSource?: boolean } = {},
 ): HardwareDiagnosticDetails {
   const median = profiling.medianLatencyUs;
   const deviceDuration = Math.max(0.1, round4(median * 0.82));
@@ -616,8 +617,14 @@ function computeMockHardwareDetails(
   const vecWait = round4(Math.min(1, profiling.bubbleRatio * 0.8));
   const mteWait = round4(Math.min(1, profiling.mteRatio * 0.45 + profiling.bubbleRatio * 0.25));
   const bankConflict = round4(Math.min(0.5, profiling.bubbleRatio * 0.12));
-  const l2ReadHit = round4(Math.min(100, 68 + (1 - profiling.memoryAmplification / 3) * 24));
-  const l2WriteHit = round4(Math.min(100, 52 + (1 - profiling.memoryAmplification / 3) * 18));
+  const coldCache = options.coldCache === true;
+  const coldFactor = coldCache ? 0.35 : 1;
+  const l2ReadHit = round4(
+    Math.min(100, (68 + (1 - profiling.memoryAmplification / 3) * 24) * coldFactor),
+  );
+  const l2WriteHit = round4(
+    Math.min(100, (52 + (1 - profiling.memoryAmplification / 3) * 18) * coldFactor),
+  );
   const minBytes = Math.max(1, contract.theoreticalCost.minBytes);
   const totalBytes = Math.round(minBytes * profiling.memoryAmplification);
   const readBytes = Math.round(totalBytes * 0.58);
@@ -702,6 +709,31 @@ function computeMockHardwareDetails(
         ? '多核存在尾核长尾，检查 blockDim 与分块均衡。'
         : '多核负载较均衡，可聚焦单核内流水排布。',
     ],
+    replayMode: coldCache ? 'application_cold' : 'kernel_warm',
+    ...(options.collectSource === true
+      ? {
+          deviceSourceHotspots: [
+            {
+              location: `${toSnakeCase(contract.operatorName)}_kernel.cpp:60`,
+              cycles: Math.round(deviceDuration * 0.31 * 18) / 10,
+              sharePct: 31.2,
+              instruction: `${contract.operatorName}::Process()`,
+            },
+            {
+              location: `${toSnakeCase(contract.operatorName)}_kernel.cpp:42`,
+              cycles: Math.round(deviceDuration * 0.22 * 18) / 10,
+              sharePct: 22.4,
+              instruction: `${contract.operatorName}::Init()`,
+            },
+            {
+              location: `${toSnakeCase(contract.operatorName)}_kernel.cpp:128`,
+              cycles: Math.round(deviceDuration * 0.13 * 18) / 10,
+              sharePct: 12.6,
+              instruction: `${contract.operatorName}::Process()`,
+            },
+          ],
+        }
+      : {}),
   };
 }
 
@@ -1932,7 +1964,12 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
       durationMs: Math.max(1, this.now() - startedMs),
       rawLog,
       ...(!isFastScreen && req.collectDetailedHardware !== false
-        ? { hardwareDetails: computeMockHardwareDetails(profiling, req.contract) }
+        ? {
+            hardwareDetails: computeMockHardwareDetails(profiling, req.contract, {
+              coldCache: req.coldCache === true,
+              collectSource: req.collectSource === true,
+            }),
+          }
         : {}),
       ...(vendorBaseline !== undefined ? { vendorBaseline } : {}),
       ...(baselineBenchmarks !== undefined ? { baselineBenchmarks } : {}),
@@ -2148,6 +2185,18 @@ export class MockAscendToolchainRunner implements AscendToolchainPort {
           }
         : {}),
       asciiTimeline,
+      ...(req.collectOverhead === true
+        ? {
+            overheadSummary: {
+              cacheTimeTotalUs: round4((wall * 0.18) / 1650),
+              ccuTimeTotalUs: round4((wall * 0.04) / 1650),
+              cacheTimeEvents: 24,
+              ccuTimeEvents: 12,
+              cacheTimeSharePct: 14.2,
+              ccuTimeSharePct: 3.1,
+            },
+          }
+        : {}),
     };
   }
 

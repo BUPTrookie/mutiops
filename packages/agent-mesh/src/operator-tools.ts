@@ -754,8 +754,27 @@ function buildAscendRunDescriptor(allowedActions: readonly string[]): MeshToolDe
         maxOuterRows: { type: 'number' },
         reduceOuterDim: { type: 'boolean' },
         coreId: { type: 'number' },
-        socVersion: { type: 'string' },
+        socVersion: {
+          type: 'string',
+          description:
+            '可选：仿真目标芯片型号；跨芯片评估（如在 A2/A3 宿主机评估 Ascend910B4）时显式传入，缺省沿用运行器默认芯片。',
+        },
         withDebugSymbols: { type: 'boolean' },
+        coldCache: {
+          type: 'boolean',
+          description:
+            '可选重型开关（默认 false）：r2_full 真机 profile 使用冷缓存口径（msprof op --warm-up=0 --replay-mode=application），适用于大张量超过 L2 的冷启动命中评估。',
+        },
+        collectSource: {
+          type: 'boolean',
+          description:
+            '可选重型开关（默认 false）：真机 profile 追加 Source PC 采样（隔离 -g 构建，仅返回 Top 8 脱敏源码行热点）。',
+        },
+        collectOverhead: {
+          type: 'boolean',
+          description:
+            '可选重型开关（默认 false）：sim_profile 追加 PMSampling,Overhead 指标并汇总 cache/ccu 时间开销。',
+        },
         genId: { type: 'string' },
         referenceLatencyUs: { type: 'number' },
         sourceGenId: { type: 'string', description: '封存代际 ID（从 sealed/<genId>/src/ 拉取上一代源码热启动；forgekernel-blackbox 隔离成员禁用）。' },
@@ -767,7 +786,11 @@ function buildAscendRunDescriptor(allowedActions: readonly string[]): MeshToolDe
           description: '可选：仅迁移这些相对路径（缺省迁移受控源码全集）。',
         },
         reason: { type: 'string' },
-        timeoutMs: { type: 'number' },
+        timeoutMs: {
+          type: 'number',
+          description:
+            '可选：动作整体超时（毫秒）；sim_profile 会据此推导仿真器 --timeout 分钟级上限（默认约 90s，约束在 15–300s）防挂死。',
+        },
       },
     },
   };
@@ -2475,6 +2498,8 @@ export class OperatorToolService implements OperatorToolProvider {
         : {
             collectDetailedHardware: true,
             compareVendorBaseline: args.compareVendorBaseline !== false,
+            ...(args.coldCache === true ? { coldCache: true } : {}),
+            ...(args.collectSource === true ? { collectSource: true } : {}),
             ...(warmupRuns !== undefined ? { warmupRuns } : {}),
             ...(repeatRuns !== undefined ? { repeatRuns } : {}),
           }),
@@ -2560,6 +2585,9 @@ export class OperatorToolService implements OperatorToolProvider {
       profileResult.vendorBaseline?.available === true
         ? positiveNumber(profileResult.vendorBaseline.speedupVsVendor)
         : undefined;
+    const visibleHardwareDetails = profileResult.hardwareDetails
+      ? this.sanitizeHardwareDetailsForMember(member, profileResult.hardwareDetails)
+      : undefined;
     const memoryAmplification =
       profileResult.hardwareDetails?.memoryDetails?.memoryAmplification ??
       profileResult.profiling.memoryAmplification;
@@ -2640,8 +2668,8 @@ export class OperatorToolService implements OperatorToolProvider {
       ...(ratioVsSealedRef !== undefined ? { ratioVsSealedRef } : {}),
       ...(ragHints ? { ragHints } : {}),
       ...(profileResult.paired ? { paired: profileResult.paired } : {}),
-      ...(profileResult.hardwareDetails
-        ? { hardwareDetails: profileResult.hardwareDetails }
+      ...(visibleHardwareDetails
+        ? { hardwareDetails: visibleHardwareDetails }
         : {}),
       ...(profileResult.vendorBaseline?.available === true
         ? { vendorBaseline: profileResult.vendorBaseline }
@@ -2651,6 +2679,28 @@ export class OperatorToolService implements OperatorToolProvider {
       roofline: profileResult.roofline,
       samplesUs: profileResult.samplesUs,
       ...(profileResult.achievedRung ? { achievedRung: profileResult.achievedRung } : {}),
+    };
+  }
+
+  private sanitizeHardwareDetailsForMember(
+    member: ProjectMember,
+    details: NonNullable<ProfileResult['hardwareDetails']>,
+  ): NonNullable<ProfileResult['hardwareDetails']> {
+    const blackboxIsolated =
+      this.template.id === 'forgekernel-blackbox' && isIsolatedWorkerAgent(member);
+    if (!blackboxIsolated || !Array.isArray(details.deviceSourceHotspots)) {
+      return details;
+    }
+    return {
+      ...details,
+      deviceSourceHotspots: details.deviceSourceHotspots.slice(0, 8).map((entry) => {
+        const normalized = entry.location.replace(/\\/g, '/');
+        const base = normalized.split('/').filter((part) => part.length > 0).pop();
+        return {
+          ...entry,
+          location: base !== undefined && base.length > 0 ? base : 'source',
+        };
+      }),
     };
   }
 
@@ -2713,6 +2763,7 @@ export class OperatorToolService implements OperatorToolProvider {
       ...(typeof args.withDebugSymbols === 'boolean'
         ? { withDebugSymbols: args.withDebugSymbols }
         : {}),
+      ...(args.collectOverhead === true ? { collectOverhead: true } : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       ...(languageOptions !== undefined ? { languageOptions } : {}),
     };

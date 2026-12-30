@@ -205,6 +205,19 @@ function extractStdoutReports(stdout: string): ExtractedStdoutReports {
       }
     }
   }
+  const occupancyMatch =
+    /Occupancy Summary Report:\s*([\s\S]*?)(?:\n\[INFO\]|\n===|$)/i.exec(stdout);
+  if (occupancyMatch !== null) {
+    const lines = (occupancyMatch[1] ?? '')
+      .split(/\r?\n/)
+      .map((line) => line.trim().replace(/^\d+\)\s*/, ''))
+      .filter((line) => line.length > 0 && !/^Occupancy Summary Report/i.test(line));
+    for (const line of lines.slice(0, 4)) {
+      if (!result.performanceAdvice.includes(line)) {
+        result.performanceAdvice.push(`[Occupancy] ${line}`);
+      }
+    }
+  }
   type BasicKey =
     | 'opName'
     | 'opType'
@@ -339,6 +352,230 @@ export interface MsprofOpDeviceDiagnosticsInput {
   stdout?: string;
   hostEventMedianUs?: number;
   minBytes?: number;
+  replayMode?: 'kernel_warm' | 'application_cold';
+  /** Raw `dump/fdata` text from a debug `msprof op --aic-metrics=Source` run. */
+  sourceFdata?: string;
+  /** Batched `llvm-symbolizer` output for the fdata offsets. */
+  sourceSymbolizer?: string;
+  /** Optional kernel symbol filter matching `op_basic_info.txt` Op Name. */
+  sourceOpName?: string;
+}
+
+export interface SourceHotspotParseInput {
+  fdata?: string;
+  symbolizer?: string;
+  opName?: string;
+  limit?: number;
+}
+
+interface ParsedSourceFrame {
+  instruction?: string;
+  file?: string;
+  line?: number;
+}
+
+function looksLikeSourceLocation(line: string): boolean {
+  if (line === '??' || line === '??:?' || line === '?:?') return true;
+  return /^.+:\d*(?::\d+)?$/.test(line) && !/::/.test(line.replace(/^[A-Za-z]:[\\/].*/, ''));
+}
+
+function parseSymbolizerFrames(block: string): ParsedSourceFrame[] {
+  const frames: ParsedSourceFrame[] = [];
+  let pendingFunction: string | undefined;
+  let lastFunction: string | undefined;
+  for (const rawLine of block.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    if (looksLikeSourceLocation(line) && !line.startsWith('@@OFFSET')) {
+      let file: string | undefined;
+      let lineNum: number | undefined;
+      const locMatch = /^(.*?):(\d+)(?::\d+)?$/.exec(line);
+      if (locMatch !== null) {
+        const rawFile = (locMatch[1] ?? '').trim();
+        const parsedLine = Number(locMatch[2]);
+        if (rawFile.length > 0 && rawFile !== '??' && !rawFile.startsWith('?')) {
+          file = rawFile;
+        }
+        if (Number.isFinite(parsedLine) && parsedLine > 0) {
+          lineNum = Math.trunc(parsedLine);
+        }
+      }
+      const instruction = pendingFunction ?? lastFunction;
+      if (file !== undefined && lineNum !== undefined) {
+        frames.push({
+          ...(instruction !== undefined ? { instruction } : {}),
+          file,
+          line: lineNum,
+        });
+      }
+      pendingFunction = undefined;
+      continue;
+    }
+    if (line === '??' || line.startsWith('?') && line.length <= 2) {
+      pendingFunction = undefined;
+      continue;
+    }
+    pendingFunction = line;
+    lastFunction = line;
+  }
+  return frames;
+}
+
+function sanitizeSourceBasename(file: string): string | undefined {
+  const normalized = file.replace(/\\/g, '/');
+  const base = normalized.split('/').filter((part) => part.length > 0).pop();
+  if (base === undefined || base.length === 0 || base === '??' || base === '?') {
+    return undefined;
+  }
+  return base;
+}
+
+/**
+ * Pure parser for opt-in `Source` PC-sampling hotspots. Consumes `dump/fdata`
+ * basic-block counts plus `llvm-symbolizer` output, filters to the profiled
+ * kernel, sanitizes source locations to `basename:line`, and returns strict
+ * Top-N compact entries (no absolute paths or reference source paths).
+ */
+export function parseMsprofOpSourceHotspots(
+  input: SourceHotspotParseInput,
+): NonNullable<HardwareDiagnosticDetails['deviceSourceHotspots']> | undefined {
+  const fdata = input.fdata ?? '';
+  const symbolizer = input.symbolizer ?? '';
+  if (fdata.trim().length === 0 || symbolizer.trim().length === 0) {
+    return undefined;
+  }
+  const opName = (input.opName ?? '').trim();
+  interface RawSample {
+    func: string;
+    offset: number;
+    count: number;
+  }
+  const rawSamples: RawSample[] = [];
+  for (const rawLine of fdata.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    const tokens = line.split(/\s+/);
+    if (tokens.length < 4) continue;
+    const func = tokens.slice(1, -2).join(' ');
+    const offsetToken = tokens[tokens.length - 2] ?? '';
+    const countToken = tokens[tokens.length - 1] ?? '';
+    if (!/^(?:0[xX])?[0-9a-fA-F]+$/.test(offsetToken)) continue;
+    if (!/^\d+$/.test(countToken)) continue;
+    const offset = Number.parseInt(offsetToken, 16);
+    const count = Number.parseInt(countToken, 10);
+    if (!Number.isFinite(offset) || !Number.isFinite(count) || count <= 0) continue;
+    if (func.length === 0 || /^no_lbr$/i.test(func)) continue;
+    rawSamples.push({ func, offset, count });
+  }
+  let targetSamples = rawSamples;
+  if (opName.length > 0) {
+    const exact = rawSamples.filter((sample) => sample.func === opName);
+    if (exact.length > 0) {
+      targetSamples = exact;
+    } else {
+      const fuzzy = rawSamples.filter(
+        (sample) => sample.func.includes(opName) || opName.includes(sample.func),
+      );
+      if (fuzzy.length > 0) targetSamples = fuzzy;
+    }
+  }
+  if (targetSamples.length === 0) return undefined;
+
+  const countsByOffset = new Map<number, number>();
+  for (const sample of targetSamples) {
+    countsByOffset.set(sample.offset, (countsByOffset.get(sample.offset) ?? 0) + sample.count);
+  }
+
+  const offsetKey = (value: number): string => `0x${Math.max(0, Math.trunc(value)).toString(16)}`;
+  const blocks = new Map<number, string>();
+  const markerRegex = /^@@OFFSET\s+(?:0[xX])?([0-9a-fA-F]+)\s*$/gm;
+  const markers: Array<{ offset: number; start: number; headerEnd: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = markerRegex.exec(symbolizer)) !== null) {
+    markers.push({
+      offset: Number.parseInt(match[1] ?? '0', 16),
+      start: match.index,
+      headerEnd: match.index + match[0].length,
+    });
+  }
+  if (markers.length > 0) {
+    for (let i = 0; i < markers.length; i += 1) {
+      const current = markers[i]!;
+      const nextStart = i + 1 < markers.length ? markers[i + 1]!.start : symbolizer.length;
+      blocks.set(current.offset, symbolizer.slice(current.headerEnd, nextStart));
+    }
+  } else {
+    // Fallback: accept plain blank-line-separated symbolizer blocks in sorted offset order.
+    const chunks = symbolizer
+      .split(/\r?\n\s*\r?\n/)
+      .map((chunk) => chunk.trim())
+      .filter((chunk) => chunk.length > 0);
+    const sortedOffsets = [...countsByOffset.keys()].sort((a, b) => a - b);
+    if (chunks.length === sortedOffsets.length) {
+      sortedOffsets.forEach((offset, idx) => blocks.set(offset, chunks[idx] ?? ''));
+    } else {
+      let cursor = 0;
+      for (const rawLine of symbolizer.split(/\r?\n/)) {
+        const addrMatch = /^(?:addr\s*)?(?:0[xX])?([0-9a-fA-F]+)\s*$/i.exec(rawLine.trim());
+        if (addrMatch !== null && rawLine.trim().startsWith('0x')) {
+          cursor = Number.parseInt(addrMatch[1] ?? '0', 16);
+          continue;
+        }
+        if (cursor !== 0 || cursor === 0) {
+          const existing = blocks.get(cursor) ?? '';
+          blocks.set(cursor, `${existing}${rawLine}\n`);
+        }
+      }
+    }
+  }
+
+  interface HotspotAgg {
+    location: string;
+    instruction?: string;
+    count: number;
+  }
+  const agg = new Map<string, HotspotAgg>();
+  let totalCount = 0;
+  for (const [offset, count] of countsByOffset.entries()) {
+    const block = blocks.get(offset);
+    if (block === undefined || block.trim().length === 0) continue;
+    const frames = parseSymbolizerFrames(block);
+    if (frames.length === 0) continue;
+    const preferred =
+      frames.find((frame) => frame.file !== undefined && /(?:^|[\\/])op_kernel[\\/]/i.test(frame.file)) ??
+      frames.find((frame) => frame.file !== undefined) ??
+      frames[0];
+    if (preferred === undefined || preferred.file === undefined || preferred.line === undefined) {
+      continue;
+    }
+    const base = sanitizeSourceBasename(preferred.file);
+    if (base === undefined) continue;
+    const location = `${base}:${preferred.line}`;
+    const instruction =
+      preferred.instruction !== undefined && preferred.instruction.length > 0
+        ? preferred.instruction.slice(0, 160)
+        : undefined;
+    const key = `${location}\u0000${instruction ?? ''}`;
+    const entry = agg.get(key) ?? {
+      location,
+      ...(instruction !== undefined ? { instruction } : {}),
+      count: 0,
+    };
+    entry.count += count;
+    totalCount += count;
+    agg.set(key, entry);
+  }
+  if (agg.size === 0 || totalCount <= 0) return undefined;
+  const limit = Math.max(1, Math.min(8, Math.trunc(input.limit ?? 8)));
+  const sorted = [...agg.values()]
+    .sort((a, b) => b.count - a.count || a.location.localeCompare(b.location))
+    .slice(0, limit);
+  return sorted.map((entry) => ({
+    location: entry.location,
+    cycles: roundTo(entry.count, 2),
+    sharePct: roundTo((entry.count / totalCount) * 100, 2),
+    ...(entry.instruction !== undefined ? { instruction: entry.instruction } : {}),
+  }));
 }
 
 /**
@@ -679,6 +916,26 @@ export function parseMsprofOpDeviceDiagnostics(
   }
   if (reports.performanceAdvice.length > 0) {
     out.performanceAdvice = reports.performanceAdvice;
+  }
+  if (input.replayMode !== undefined) {
+    out.replayMode = input.replayMode;
+  }
+  if (
+    typeof input.sourceFdata === 'string' &&
+    input.sourceFdata.length > 0 &&
+    typeof input.sourceSymbolizer === 'string' &&
+    input.sourceSymbolizer.length > 0
+  ) {
+    const hotspots = parseMsprofOpSourceHotspots({
+      fdata: input.sourceFdata,
+      symbolizer: input.sourceSymbolizer,
+      ...((input.sourceOpName ?? out.opName) !== undefined
+        ? { opName: input.sourceOpName ?? out.opName }
+        : {}),
+    });
+    if (hotspots !== undefined && hotspots.length > 0) {
+      out.deviceSourceHotspots = hotspots;
+    }
   }
   return out;
 }
@@ -1094,6 +1351,13 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
     events = (traceData as { traceEvents: unknown[] }).traceEvents;
   }
   if (events.length > 0) {
+    const overheadAcc = {
+      cacheTimeTotalUs: 0,
+      ccuTimeTotalUs: 0,
+      cacheTimeEvents: 0,
+      ccuTimeEvents: 0,
+      instructionDurationUs: 0,
+    };
     const pidToPipe = new Map<string, string>();
     for (const rawEvent of events) {
       if (rawEvent === null || typeof rawEvent !== 'object') continue;
@@ -1118,6 +1382,18 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
       const ts = parseFiniteNumber(ev.ts);
       const dur = parseFiniteNumber(ev.dur);
       if (ts === undefined || dur === undefined || dur <= 0) continue;
+      const eventName = normKey(typeof ev.name === 'string' ? ev.name : '');
+      if (eventName === 'cache_time' || eventName === 'ccu_time') {
+        if (eventName === 'cache_time') {
+          overheadAcc.cacheTimeTotalUs += dur;
+          overheadAcc.cacheTimeEvents += 1;
+        } else {
+          overheadAcc.ccuTimeTotalUs += dur;
+          overheadAcc.ccuTimeEvents += 1;
+        }
+        continue;
+      }
+      overheadAcc.instructionDurationUs += dur;
       const cat = typeof ev.cat === 'string' && ev.cat.length > 0 ? ev.cat : 'OTHER';
       const pipe = pidToPipe.get(String(ev.pid)) ?? cat.toUpperCase();
       const end = ts + dur;
@@ -1128,6 +1404,25 @@ export function parseSimulatorOutputs(input: SimulatorOutputsInput): SimulatorPr
       allIntervals.push([ts, end]);
       if (ts < minTs) minTs = ts;
       if (end > maxEnd) maxEnd = end;
+    }
+    if (overheadAcc.cacheTimeEvents > 0 || overheadAcc.ccuTimeEvents > 0) {
+      const overheadSum = overheadAcc.cacheTimeTotalUs + overheadAcc.ccuTimeTotalUs;
+      const denominator = overheadAcc.instructionDurationUs + overheadSum;
+      out.overheadSummary = {
+        cacheTimeTotalUs: roundTo(overheadAcc.cacheTimeTotalUs, 2),
+        ccuTimeTotalUs: roundTo(overheadAcc.ccuTimeTotalUs, 2),
+        cacheTimeEvents: overheadAcc.cacheTimeEvents,
+        ccuTimeEvents: overheadAcc.ccuTimeEvents,
+        ...(denominator > 0
+          ? {
+              cacheTimeSharePct: roundTo(
+                (overheadAcc.cacheTimeTotalUs / denominator) * 100,
+                2,
+              ),
+              ccuTimeSharePct: roundTo((overheadAcc.ccuTimeTotalUs / denominator) * 100, 2),
+            }
+          : {}),
+      };
     }
     if (allIntervals.length > 0 && maxEnd > minTs) {
       const wall = maxEnd - minTs;

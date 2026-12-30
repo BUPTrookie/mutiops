@@ -318,7 +318,7 @@ const HARDWARE_CSVS = {
 describe('remote_runner.py script', () => {
   it('is valid Python syntax when an interpreter is available and covers all five ops', async () => {
     const script = buildRemoteRunnerScript();
-    expect(REMOTE_RUNNER_VERSION).toBe('1');
+    expect(REMOTE_RUNNER_VERSION).toBe('10');
     for (const op of [
       'fast_profile',
       'full_profile',
@@ -332,6 +332,10 @@ describe('remote_runner.py script', () => {
     expect(script).toContain('__MULTIOPS_JSON_END__');
     expect(script).toContain('compute_vendor_baseline');
     expect(script).toContain('DEFAULT_SIM_TRACE_MAX_BYTES = 8 * 1024 * 1024');
+    expect(script).toContain('--timeout=');
+    expect(script).toContain('PMSampling,Overhead');
+    expect(script).toContain('collectSource');
+    expect(script).toContain('coldCache');
 
     let pythonBin: string | undefined;
     for (const candidate of ['python', 'python3']) {
@@ -583,6 +587,118 @@ describe('SshRemoteCannToolchainRunner remote_runner operations', () => {
     });
   });
 
+  it('full_profile forwards coldCache/collectSource and attaches sanitized Source hotspots', async () => {
+    const fixture = await createFixture({
+      onRemoteRunner: (request) => {
+        if (request.op !== 'full_profile') {
+          return { ok: false, op: request.op, reason: 'unsupported operation' };
+        }
+        const soPath = String(request.soPath ?? '');
+        const benchJson = {
+          warmupRuns: 1,
+          repeatRuns: 1,
+          samplesUs: [6.5],
+          medianLatencyUs: 6.5,
+          timing: {
+            protocolVersion: '2',
+            method: 'npu_event',
+            primaryCaseId: 'c0',
+            samplesUs: [6.5],
+            warmupRuns: 1,
+            repeatRuns: 1,
+          },
+          executedCaseIds: ['c0', 'c1'],
+          perCaseLatenciesUs: { c0: 6.5, c1: 6.4 },
+          abiVersion: 2,
+          device: 'npu:0',
+          soSha256: ELF_SHA,
+          manifestSha256: MANIFEST_SHA,
+        };
+        const msprofCases = ['c0', 'c1'].map((caseId) => ({
+          caseId,
+          exitCode: 0,
+          stdout: `multiops_bench ok (1 cases: ${caseId}) abi=2 artifact=${soPath}`,
+          stderr: '',
+          summaryCsv: [
+            'Op Name,Task Type,Task Duration(us),aicore_time(us),aiv_time(us),aiv_vec_ratio,aiv_scalar_ratio',
+            'vector_add_kernel,AI_VECTOR_CORE,6.309,0.0,5.54,0.175,0.228',
+          ].join('\n'),
+        }));
+        return {
+          ok: true,
+          op: 'full_profile',
+          preSoSha256: ELF_SHA,
+          postSoSha256: ELF_SHA,
+          bench: {
+            exitCode: 0,
+            stdout: `${MULTIOPS_JSON_BEGIN_MARKER}\n${JSON.stringify(benchJson)}\n${MULTIOPS_JSON_END_MARKER}`,
+            stderr: '',
+            json: benchJson,
+          },
+          msprofCases,
+          hardwareDetail: {
+            exitCode: 0,
+            stdout: [
+              `multiops_bench ok (1 cases: c0) abi=2 artifact=${soPath}`,
+              'Occupancy Summary Report:',
+              '1) vector0 of core[1] takes more time than other vector cores.',
+              '[INFO] done',
+            ].join('\n'),
+            stderr: '',
+            ...HARDWARE_CSVS,
+          },
+          sourceDetail: {
+            sourceFdata: '1 vector_add_kernel 304 4096\n',
+            sourceSymbolizer: [
+              '@@OFFSET 0x304',
+              'KernelVectorAdd<half>::Process() (.vector)',
+              '/workspace/op_kernel/vector_add_kernel.cpp:60:19',
+            ].join('\n'),
+            sourceOpName: 'vector_add_kernel',
+            sourceExitCode: 0,
+            sourceError: '',
+            sourceTruncated: false,
+          },
+        };
+      },
+    });
+    const result = await fixture.runner.benchmarkAndProfile({
+      workDir: fixture.workDir,
+      contract: fixture.contract,
+      frozenDirPath: fixture.frozenDir,
+      coldCache: true,
+      collectSource: true,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.hardwareDetails?.replayMode).toBe('application_cold');
+    expect(result.hardwareDetails?.performanceAdvice).toContain(
+      '[Occupancy] vector0 of core[1] takes more time than other vector cores.',
+    );
+    expect(result.hardwareDetails?.deviceSourceHotspots).toEqual([
+      {
+        location: 'vector_add_kernel.cpp:60',
+        cycles: 4096,
+        sharePct: 100,
+        instruction: 'KernelVectorAdd<half>::Process() (.vector)',
+      },
+    ]);
+    expect(result.rawLog).toContain('[ssh-msprof-source NPU=0 exit=0 ok]');
+    expect(fixture.runnerRequests).toHaveLength(1);
+    expect(fixture.runnerRequests[0]).toMatchObject({
+      op: 'full_profile',
+      coldCache: true,
+      collectSource: true,
+      sourceDebugReady: true,
+    });
+    expect(String(fixture.runnerRequests[0]?.sourceSoRel ?? '')).toContain(
+      'build_source_g/libmultiops_op.so',
+    );
+    expect(fixture.sshCommands.some((cmd) => cmd.includes('CMAKE_BUILD_TYPE=RelWithDebInfo'))).toBe(
+      true,
+    );
+    expect(fixture.sshCommands.some((cmd) => cmd.includes('build_source_g'))).toBe(true);
+  });
+
   it('sanitizer_suite parses four tools from one JSON response and validates postSoSha256', async () => {
     let postSanSha = ELF_SHA;
     const fixture = await createFixture({
@@ -732,6 +848,68 @@ describe('SshRemoteCannToolchainRunner remote_runner operations', () => {
     expect(truncated.warning).toBe(
       'trace.json 超过 8 MB，已跳过时间线解析，仅保留指令/源码宽表统计。',
     );
+  });
+
+  it('sim_profile forwards cross-chip socVersion, derived timeout, and collectOverhead', async () => {
+    const fixture = await createFixture({
+      onRemoteRunner: (request) => {
+        if (request.op !== 'sim_profile') {
+          return { ok: false, op: request.op, reason: 'unsupported operation' };
+        }
+        const trace = JSON.stringify({
+          traceEvents: [
+            { ph: 'M', name: 'process_name', pid: 1, args: { name: 'VECTOR' } },
+            { ph: 'X', pid: 1, ts: 0, dur: 8, name: 'VMUL' },
+            { ph: 'X', pid: 9, ts: 1, dur: 2, name: 'cache_time' },
+            { ph: 'X', pid: 9, ts: 4, dur: 1, name: 'ccu_time' },
+          ],
+        });
+        return {
+          ok: true,
+          op: 'sim_profile',
+          exitCode: 0,
+          socVersion: request.socVersion,
+          stdout: 'core0.0 duration_time(us) 10 running_time(us) 8\nTotal tick: 18000',
+          stderr: '',
+          instrExeCsv: [
+            'instr,pipe,call_count,cycles,running_time(us),detail',
+            'VMUL,VECTOR,1,14400,8,vector compute',
+          ].join('\n'),
+          codeExeCsv: '',
+          traceJson: trace,
+          traceTruncated: false,
+        };
+      },
+    });
+    const result = await fixture.runner.simulateProfile({
+      workDir: fixture.workDir,
+      contract: fixture.contract,
+      frozenDirPath: fixture.frozenDir,
+      withDebugSymbols: false,
+      maxOuterRows: 6,
+      socVersion: 'Ascend910B4',
+      timeoutMs: 55_000,
+      collectOverhead: true,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.socVersion).toBe('Ascend910B4');
+    expect(result.overheadSummary).toEqual({
+      cacheTimeTotalUs: 2,
+      ccuTimeTotalUs: 1,
+      cacheTimeEvents: 1,
+      ccuTimeEvents: 1,
+      cacheTimeSharePct: 18.18,
+      ccuTimeSharePct: 9.09,
+    });
+    expect(result.pipes).toEqual([
+      expect.objectContaining({ pipe: 'VECTOR', instrCount: 1 }),
+    ]);
+    expect(fixture.runnerRequests[0]).toMatchObject({
+      op: 'sim_profile',
+      socVersion: 'Ascend910B4',
+      simTimeoutSec: 45,
+      collectOverhead: true,
+    });
   });
 
   it('sim_profile uploads remote_runner.py and request JSON via stdin without inflating SSH command lines', async () => {

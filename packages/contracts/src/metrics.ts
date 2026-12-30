@@ -624,6 +624,21 @@ export const HardwareDiagnosticDetailsSchema = z.object({
     .optional(),
   rooflineSummary: z.string().optional(),
   performanceAdvice: z.array(z.string()).optional(),
+  /** `msprof op` replay mode used for this measurement. */
+  replayMode: z.enum(['kernel_warm', 'application_cold']).optional(),
+  /** Opt-in `Source` PC-sampling hotspots (strict Top 8, sanitized locations). */
+  deviceSourceHotspots: z
+    .array(
+      z.object({
+        location: z.string(),
+        cycles: z.number().nonnegative().optional(),
+        sharePct: z.number().nonnegative().optional(),
+        stallCycles: z.number().nonnegative().optional(),
+        instruction: z.string().optional(),
+      }),
+    )
+    .max(8)
+    .optional(),
 });
 
 export type HardwareDiagnosticDetails = z.infer<typeof HardwareDiagnosticDetailsSchema>;
@@ -711,6 +726,17 @@ export const SimulatorProfileResultSchema = z.object({
     )
     .optional(),
   asciiTimeline: z.string().optional(),
+  /** Opt-in `PMSampling,Overhead` simulator aggregates (cache/ccu time events). */
+  overheadSummary: z
+    .object({
+      cacheTimeTotalUs: z.number().nonnegative(),
+      ccuTimeTotalUs: z.number().nonnegative(),
+      cacheTimeEvents: z.number().int().nonnegative(),
+      ccuTimeEvents: z.number().int().nonnegative(),
+      cacheTimeSharePct: z.number().nonnegative().optional(),
+      ccuTimeSharePct: z.number().nonnegative().optional(),
+    })
+    .optional(),
   warning: z.string().optional(),
   reason: z.string().optional(),
 });

@@ -498,6 +498,16 @@ describe('operator gates: standard-operator authoritative loop', () => {
       'rag_record',
       'hw_kb_submit',
     ]);
+    const ascendSchema = mesh
+      .getTeamToolset('executor')
+      .tools.find((entry) => entry.name === 'ascend_run')?.inputSchema as
+      | { properties?: Record<string, { type?: string; description?: string }> }
+      | undefined;
+    expect(ascendSchema?.properties?.coldCache).toMatchObject({ type: 'boolean' });
+    expect(ascendSchema?.properties?.collectSource).toMatchObject({ type: 'boolean' });
+    expect(ascendSchema?.properties?.collectOverhead).toMatchObject({ type: 'boolean' });
+    expect(ascendSchema?.properties?.timeoutMs).toMatchObject({ type: 'number' });
+    expect(ascendSchema?.properties?.socVersion?.description).toContain('Ascend910B4');
 
     await expect(
       mesh.invokeTool('executor', 'ascend_run', { action: 'seal_baseline' }),
@@ -1704,6 +1714,12 @@ describe('operator gates: freeze validation, profile baseline and managed harnes
     expect(leaderPlaybook).toContain('vecWaitRatio > 0.1');
     expect(leaderPlaybook).toContain('scalarWaitUs');
     expect(leaderPlaybook).toContain('asciiTimeline');
+    expect(leaderPlaybook).toContain('Occupancy');
+    expect(leaderPlaybook).toContain('PMU');
+    expect(leaderPlaybook).toContain('collectSource: true');
+    expect(leaderPlaybook).toContain('coldCache: true');
+    expect(leaderPlaybook).toContain('socVersion');
+    expect(leaderPlaybook).toContain('Ascend910B4');
 
     const profilerPlaybook = buildStrategyPlaybook({
       templateId: 'standard-operator',
@@ -1906,6 +1922,75 @@ describe('operator gates: freeze validation, profile baseline and managed harnes
     );
     expect(toolchain.simulateRequests[0]?.frozenDirPath).toBe(layout.frozenDir);
     expect(toolchain.simulateRequests[0]?.maxOuterRows).toBe(4);
+  });
+
+  it('sanitizes deviceSourceHotspots paths for isolated members in forgekernel-blackbox', async () => {
+    class HardwareHotspotSpyToolchain extends MockAscendToolchainRunner {
+      override async benchmarkAndProfile(req: ProfileRequest): Promise<ProfileResult> {
+        const base = await super.benchmarkAndProfile(req);
+        if (!base.ok) return base;
+        return {
+          ...base,
+          hardwareDetails: {
+            ...(base.hardwareDetails ?? {}),
+            replayMode: 'application_cold',
+            deviceSourceHotspots: [
+              {
+                location: '/sandbox/isolated-worktree/op_kernel/vector_add.cpp:42',
+                cycles: 120,
+                sharePct: 60,
+                instruction: 'Process',
+              },
+              {
+                location: 'Z:\\sandbox\\isolated-worktree\\op_kernel\\tile.cpp:17',
+                cycles: 80,
+                sharePct: 40,
+              },
+            ],
+          },
+        };
+      }
+    }
+
+    const toolchain = new HardwareHotspotSpyToolchain();
+    const fixture = await createFixture({
+      projectId: 'ops-blackbox-profile-hotspots',
+      templateId: 'forgekernel-blackbox',
+      referenceMode: 'blackbox',
+      toolchain,
+    });
+    const { mesh, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'init' });
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'build' });
+    const verify = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'verify',
+    })) as Record<string, unknown>;
+    expect(verify.ok).toBe(true);
+    const result = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'profile',
+      coldCache: true,
+      collectSource: true,
+    })) as Record<string, unknown>;
+    expect(result.ok).toBe(true);
+    const hardwareDetails = result.hardwareDetails as {
+      replayMode?: string;
+      deviceSourceHotspots?: Array<Record<string, unknown>>;
+    };
+    expect(hardwareDetails.replayMode).toBe('application_cold');
+    expect(hardwareDetails.deviceSourceHotspots).toEqual([
+      {
+        location: 'vector_add.cpp:42',
+        cycles: 120,
+        sharePct: 60,
+        instruction: 'Process',
+      },
+      { location: 'tile.cpp:17', cycles: 80, sharePct: 40 },
+    ]);
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain('isolated-worktree');
+    expect(serialized).not.toContain('/sandbox/');
+    expect(serialized).not.toContain('Z:');
   });
 });
 
@@ -2409,6 +2494,90 @@ describe('operator gates: multi-fidelity fast screening and vendor baseline', ()
     }) as unknown as AscendToolchainPort;
     return { toolchain, verifyRequests, profileRequests };
   }
+
+  it('forwards optional profiling switches and simulator cross-chip options', async () => {
+    const profileRequests: ProfileRequest[] = [];
+    const simRequests: SimulateProfileRequest[] = [];
+    class SwitchSpyToolchain extends MockAscendToolchainRunner {
+      override async benchmarkAndProfile(req: ProfileRequest) {
+        profileRequests.push(req);
+        return super.benchmarkAndProfile(req);
+      }
+      override async simulateProfile(req: SimulateProfileRequest) {
+        simRequests.push(req);
+        return super.simulateProfile(req);
+      }
+    }
+    const fixture = await createFixture({
+      projectId: 'ops-profile-switches',
+      toolchain: new SwitchSpyToolchain(),
+    });
+    const { mesh, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'init' });
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'build' });
+    const verify = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'verify',
+    })) as Record<string, unknown>;
+    expect(verify.ok).toBe(true);
+
+    const profile = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'profile',
+      coldCache: true,
+      collectSource: true,
+    })) as Record<string, unknown>;
+    expect(profile.ok).toBe(true);
+    expect(profileRequests.at(-1)).toMatchObject({
+      coldCache: true,
+      collectSource: true,
+    });
+
+    const sim = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'sim_profile',
+      socVersion: 'Ascend910B4',
+      timeoutMs: 55_000,
+      collectOverhead: true,
+    })) as Record<string, unknown>;
+    expect(sim.ok).toBe(true);
+    expect(simRequests.at(-1)).toMatchObject({
+      socVersion: 'Ascend910B4',
+      timeoutMs: 55_000,
+      collectOverhead: true,
+    });
+
+    const dual = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'dual_profile',
+      coldCache: true,
+      collectSource: true,
+      socVersion: 'Ascend910B4',
+      timeoutMs: 45_000,
+      collectOverhead: true,
+    })) as Record<string, unknown>;
+    expect(dual.ok).toBe(true);
+    expect(profileRequests.at(-1)).toMatchObject({
+      coldCache: true,
+      collectSource: true,
+      timeoutMs: 45_000,
+    });
+    expect(simRequests.at(-1)).toMatchObject({
+      socVersion: 'Ascend910B4',
+      timeoutMs: 45_000,
+      collectOverhead: true,
+    });
+
+    const defaultProfile = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'profile',
+    })) as Record<string, unknown>;
+    expect(defaultProfile.ok).toBe(true);
+    expect(profileRequests.at(-1)?.coldCache).toBeUndefined();
+    expect(profileRequests.at(-1)?.collectSource).toBeUndefined();
+    const defaultSim = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'sim_profile',
+    })) as Record<string, unknown>;
+    expect(defaultSim.ok).toBe(true);
+    expect(simRequests.at(-1)?.socVersion).toBeUndefined();
+    expect(simRequests.at(-1)?.collectOverhead).toBeUndefined();
+  });
 
   it('forwards verify fidelity flags, computes verifyOk per tier, and rejects op_deliver until r2_full', async () => {
     const capture = createCaptureToolchain();

@@ -179,6 +179,10 @@ export interface ProfileRequest {
   collectDetailedHardware?: boolean;
   /** Best-effort compare candidate latency against an official vendor baseline (default true for r2_full). */
   compareVendorBaseline?: boolean;
+  /** Opt-in cold-cache device profile (`--warm-up=0 --replay-mode=application`). */
+  coldCache?: boolean;
+  /** Opt-in `Source` PC hotspot sampling using an isolated debug build. */
+  collectSource?: boolean;
   signal?: AbortSignal;
 }
 
@@ -222,6 +226,10 @@ export interface SimulateProfileRequest {
   socVersion?: string;
   withDebugSymbols?: boolean;
   timeoutMs?: number;
+  /** Simulator wall-clock timeout in seconds (CANN CLI unit is minutes, rounded up). */
+  simTimeoutSec?: number;
+  /** Opt-in simulator `PMSampling,Overhead` collection. */
+  collectOverhead?: boolean;
   languageOptions?: Readonly<Record<string, unknown>>;
   signal?: AbortSignal;
 }
