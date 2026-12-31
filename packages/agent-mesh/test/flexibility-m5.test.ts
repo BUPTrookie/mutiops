@@ -22,6 +22,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   ProjectAgentMesh,
   ROLE_PROFILE_DEFAULTS,
+  allocateDefaultMeshWorktree,
   buildMeshLiveStatusSection,
   buildMeshPerTurnPrompt,
   buildStrategyPlaybook,
@@ -218,6 +219,7 @@ interface M5FixtureOptions {
   templateId?: 'standard-operator' | 'forgekernel-blackbox';
   referenceMode?: 'source' | 'blackbox';
   withOperator?: boolean;
+  extraIsolatedMembers?: string[];
 }
 
 interface M5Fixture {
@@ -273,6 +275,21 @@ async function createFixture(options: M5FixtureOptions): Promise<M5Fixture> {
     await fs.mkdir(member.worktreePath, { recursive: true });
     store.upsertMember(member);
   }
+  const executorTemplate = members.find((member) => member.agentId === 'executor');
+  for (const extraAgentId of options.extraIsolatedMembers ?? []) {
+    const worktreePath = path.join(projectDir, 'worktrees', extraAgentId);
+    await fs.mkdir(worktreePath, { recursive: true });
+    store.upsertMember({
+      ...executorTemplate!,
+      agentId: extraAgentId,
+      displayName: extraAgentId,
+      roleSummary: `${extraAgentId} isolated generation`,
+      worktreePath,
+      branchId: `mesh/${projectId}/${extraAgentId}`,
+      state: 'waiting',
+      statusLine: '待命',
+    });
+  }
 
   const harness = new M5MockHarness();
   const toolchain = new MockAscendToolchainRunner();
@@ -294,8 +311,11 @@ async function createFixture(options: M5FixtureOptions): Promise<M5Fixture> {
     ...(operator ? { operator } : {}),
     defaultWorktreeRoot: layout.taskDir,
     defaultHarnessPresetId: 'claude-code',
-    allocateWorktree: async ({ agentId, branchId }) => {
+    allocateWorktree: async ({ agentId, branchId, fresh }) => {
       const worktreePath = path.join(projectDir, 'worktrees', agentId);
+      if (fresh) {
+        await fs.rm(worktreePath, { recursive: true, force: true });
+      }
       await fs.mkdir(worktreePath, { recursive: true });
       return { worktreePath, branchId: branchId ?? `mesh/${projectId}/${agentId}` };
     },
@@ -776,7 +796,7 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     expect(Number(skippedExplicit.skippedCount)).toBeGreaterThanOrEqual(1);
   });
 
-  it('enforces anti-cheat and isolation boundaries for op_branch_promote in blackbox mode', async () => {
+  it('blocks cross-member source promote and enforces isolation boundaries in blackbox mode', async () => {
     const { mesh, store, projectId } = await createFixture({
       projectId: 'm5-promote-bb',
       templateId: 'forgekernel-blackbox',
@@ -825,47 +845,136 @@ describe('M5 flexibility: role profiles, isolation and permission modes', () => 
     );
     await writeFile(coder1.worktreePath, 'op_kernel/vector_add.cpp', '// blackbox clean impl\n');
 
+    // Any isolated blackbox member is forbidden from pulling source from another member,
+    // whether addressed by sourceCandidateId or sourceAgentId.
+    await expect(
+      mesh.invokeTool('coder-2', 'op_branch_promote', {
+        sourceCandidateId: 'cand-clean',
+        reason: '黑盒跨成员白名单迁移',
+      }),
+    ).rejects.toThrow(
+      /FORBIDDEN: op_branch_promote rejected: isolated member "@coder-2" cannot pull source from another member "@executor" under forgekernel-blackbox/,
+    );
+    await expect(
+      mesh.invokeTool('coder-2', 'op_branch_promote', {
+        sourceAgentId: 'executor',
+        files: ['op_kernel/vector_add.cpp'],
+      }),
+    ).rejects.toThrow(
+      /FORBIDDEN: op_branch_promote rejected: isolated member "@coder-2" cannot pull source from another member "@executor" under forgekernel-blackbox/,
+    );
     await expect(
       mesh.invokeTool('coder-2', 'op_branch_promote', {
         sourceCandidateId: 'cand-dirty',
       }),
     ).rejects.toThrow(
-      /FORBIDDEN: op_branch_promote rejected: source candidate "cand-dirty" did not pass anti-cheat scan/,
+      /FORBIDDEN: op_branch_promote rejected: isolated member "@coder-2" cannot pull source from another member "@executor" under forgekernel-blackbox/,
     );
     await expect(
       mesh.invokeTool('coder-2', 'op_branch_promote', {
-        sourceCandidateId: 'cand-clean',
-        files: ['frozen/golden_reference.py'],
+        sourceGenId: 'gen0',
       }),
-    ).rejects.toThrow(/FORBIDDEN: op_branch_promote rejected: path ".*" hits an isolation boundary/);
-    await expect(
-      mesh.invokeTool('coder-2', 'op_branch_promote', {
-        sourceCandidateId: 'cand-clean',
-        files: ['../escape.cpp'],
-      }),
-    ).rejects.toThrow(/FORBIDDEN: op_branch_promote rejected: .*escapes/);
+    ).rejects.toThrow(
+      /FORBIDDEN: op_branch_promote rejected: isolated member "@coder-2" cannot pull sealed source from generation "gen0" under forgekernel-blackbox/,
+    );
     await expect(
       fs.stat(path.join(coder2.worktreePath, 'op_kernel', 'vector_add.cpp')),
     ).rejects.toThrow();
-
-    const promoted = (await mesh.invokeTool('coder-2', 'op_branch_promote', {
-      sourceCandidateId: 'cand-clean',
-      reason: '黑盒白名单迁移',
-    })) as Record<string, unknown>;
-    expect(promoted).toMatchObject({
-      ok: true,
-      sourceAgentId: 'executor',
-      targetAgentId: 'coder-2',
-      copiedFiles: ['op_kernel/vector_add.cpp'],
-    });
-    expect(
-      await fs.readFile(path.join(coder2.worktreePath, 'op_kernel', 'vector_add.cpp'), 'utf8'),
-    ).toBe('// blackbox clean impl\n');
     expect(
       store
         .listMessages({ channel: 'board', limit: 200 })
         .some((message) => message.subject === '分支迁移完成'),
-    ).toBe(true);
+    ).toBe(false);
+  });
+
+  it('isolates blackbox isolated worktrees bidirectionally and spawns generations into clean directories', async () => {
+    const { mesh, store, projectDir } = await createFixture({
+      projectId: 'm5-blackbox-worktree-isolation',
+      templateId: 'forgekernel-blackbox',
+      referenceMode: 'blackbox',
+      extraIsolatedMembers: ['executor-gen0'],
+    });
+    const executor = store.getMember('executor')!;
+    const gen0 = store.getMember('executor-gen0')!;
+    const executorRoot = path.resolve(executor.worktreePath);
+    const gen0Root = path.resolve(gen0.worktreePath);
+
+    // Constructor sync applies mutual worktree denials to pre-existing isolated members.
+    expect(executor.permissions.deniedReadPaths).toEqual(
+      expect.arrayContaining([gen0Root]),
+    );
+    expect(gen0.permissions.deniedReadPaths).toEqual(
+      expect.arrayContaining([executorRoot]),
+    );
+
+    // Seed stale/source files in the next generation directory and in the previous worktree.
+    await writeFile(projectDir, 'worktrees/executor-gen1/op_kernel/stale.cpp', '// stale gen copy\n');
+    await writeFile(executor.worktreePath, 'op_kernel/vector_add.cpp', '// gen0 impl\n');
+
+    const spawned = await mesh.spawnMember({
+      agentId: 'executor-gen1',
+      roleProfile: 'coder',
+      roleSummary: '黑盒新一代执行者',
+      brief: `白页重构，请勿读取 ${executor.worktreePath} 或 ${gen0.worktreePath} 的源码`,
+      actorAgentId: 'user',
+    });
+    await mesh.waitForIdle(15_000);
+    const gen1 = store.getMember('executor-gen1')!;
+    const gen1Root = path.resolve(gen1.worktreePath);
+
+    expect(gen1).toMatchObject({
+      roleProfile: 'coder',
+      workspaceMode: 'isolated',
+      statusLine: '黑盒新一代执行者（零源码隔离），等待启动',
+    });
+    expect(gen1Root).not.toBe(executorRoot);
+    expect(gen1Root).not.toBe(gen0Root);
+    // New generation gets a clean directory with no copied predecessors' source.
+    expect(await fs.readdir(gen1.worktreePath)).toEqual([]);
+    await expect(
+      fs.stat(path.join(gen1.worktreePath, 'op_kernel', 'stale.cpp')),
+    ).rejects.toThrow();
+    await expect(
+      fs.stat(path.join(gen1.worktreePath, 'op_kernel', 'vector_add.cpp')),
+    ).rejects.toThrow();
+
+    // New member denies both older worktrees; older members now deny the new worktree (bidirectional).
+    expect(gen1.permissions.deniedReadPaths).toEqual(
+      expect.arrayContaining([executorRoot, gen0Root]),
+    );
+    const executorAfter = store.getMember('executor')!;
+    const gen0After = store.getMember('executor-gen0')!;
+    expect(executorAfter.permissions.deniedReadPaths).toEqual(
+      expect.arrayContaining([gen0Root, gen1Root]),
+    );
+    expect(gen0After.permissions.deniedReadPaths).toEqual(
+      expect.arrayContaining([executorRoot, gen1Root]),
+    );
+    // Denials are deduped.
+    expect(new Set(gen1.permissions.deniedReadPaths).size).toBe(
+      gen1.permissions.deniedReadPaths!.length,
+    );
+
+    // Brief is sanitized: no previous-generation worktree paths leak to the fresh executor.
+    expect(spawned.message.body).toContain('[隔离工作区]');
+    expect(spawned.message.body).not.toContain(executor.worktreePath);
+    expect(spawned.message.body).not.toContain(gen0.worktreePath);
+
+    // Default allocator under `fresh` removes any pre-existing source snapshot.
+    const allocRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'multiops-fresh-alloc-'));
+    tempDirs.push(allocRoot);
+    const staleFresh = path.join(allocRoot, '.multiops-mesh', 'worktrees', 'executor-gen2');
+    await fs.mkdir(path.join(staleFresh, 'op_kernel'), { recursive: true });
+    await fs.writeFile(path.join(staleFresh, 'op_kernel', 'old.cpp'), '// old\n', 'utf8');
+    const allocated = await allocateDefaultMeshWorktree({
+      projectRoot: allocRoot,
+      agentId: 'executor-gen2',
+      branchId: 'mesh/fresh/executor-gen2',
+      fresh: true,
+    });
+    expect(allocated.worktreePath).toBe(staleFresh);
+    expect(allocated.branchId).toBe('mesh/fresh/executor-gen2');
+    expect(await fs.readdir(allocated.worktreePath)).toEqual([]);
   });
 });
 

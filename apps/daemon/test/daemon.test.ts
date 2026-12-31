@@ -23,8 +23,12 @@ import {
   createToolchainPortFromConfig,
   getDefaultDaemonConfig,
   loadDaemonConfig,
+  TEAM_HTTP_MIN_TIMEOUT_MS,
+  postJsonWithNodeHttp,
   resolveContainedTaskPath,
+  resolveTeamHttpTimeoutMs,
   runCli,
+  runTeamCommand,
   saveDaemonConfig,
   startDaemonServer,
   type DaemonNotification,
@@ -1101,5 +1105,93 @@ describe('daemon isolation configuration passthrough', () => {
       '--',
     ]);
     expect((port as unknown as { legacyAbiV1: boolean }).legacyAbiV1).toBe(true);
+  });
+});
+
+
+describe('cli long-running team HTTP transport', () => {
+  it('resolves a >=660s timeout independent of undici 300s headersTimeout', () => {
+    expect(TEAM_HTTP_MIN_TIMEOUT_MS).toBeGreaterThanOrEqual(660_000);
+    expect(TEAM_HTTP_MIN_TIMEOUT_MS).toBeGreaterThan(300_000);
+    expect(resolveTeamHttpTimeoutMs({})).toBe(660_000);
+    expect(resolveTeamHttpTimeoutMs({ args: { timeoutMs: 600_000 } })).toBe(660_000);
+    expect(resolveTeamHttpTimeoutMs({ args: { timeoutMs: 720_000 } })).toBe(780_000);
+    expect(resolveTeamHttpTimeoutMs({ timeout_ms: '900000' })).toBe(960_000);
+    expect(resolveTeamHttpTimeoutMs({ args: { timeoutMs: 'invalid' } })).toBe(660_000);
+  });
+
+  it('posts JSON through node:http and enforces the configured long timeout', async () => {
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        setTimeout(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, echoed: body.action, args: body.args }));
+        }, 25);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('no address');
+      const url = `http://127.0.0.1:${address.port}/team-api/demo`;
+      const result = await postJsonWithNodeHttp(
+        url,
+        { 'Content-Type': 'application/json' },
+        JSON.stringify({ action: 'ascend_run', args: { timeoutMs: 720_000 } }),
+        660_000,
+      );
+      expect(result).toEqual({
+        ok: true,
+        status: 200,
+        data: { ok: true, echoed: 'ascend_run', args: { timeoutMs: 720_000 } },
+      });
+
+      let out = '';
+      const cliResult = await runTeamCommand(['roster', '--json'], {
+        env: {
+          MULTIOPS_DAEMON_URL: `http://127.0.0.1:${address.port}`,
+          MULTIOPS_PROJECT_ID: 'demo',
+          MULTIOPS_AGENT_ID: 'coordinator',
+          MULTIOPS_AGENT_TOKEN: 'token',
+        },
+        stdout: {
+          write(chunk: string): boolean {
+            out += chunk;
+            return true;
+          },
+        },
+      });
+      expect(cliResult).toMatchObject({ action: 'roster', status: 200, ok: true });
+      expect(out).toContain('"ok": true');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('aborts a hung daemon request when the explicit timeout elapses', async () => {
+    const server = http.createServer(() => {
+      // Intentionally never responds.
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('no address');
+      await expect(
+        postJsonWithNodeHttp(
+          `http://127.0.0.1:${address.port}/team-api/hang`,
+          { 'Content-Type': 'application/json' },
+          '{}',
+          120,
+        ),
+      ).rejects.toThrow(/timed out after 120ms/);
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
+    }
   });
 });

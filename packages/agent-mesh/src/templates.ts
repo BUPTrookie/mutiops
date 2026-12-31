@@ -43,13 +43,14 @@ const STANDARD_BRIEF_SECTION = [
 ].join('\n');
 
 const FORGEKERNEL_BRIEF_SECTION = [
-  '## ForgeKernel 黑盒协作（M0 架构优先）',
-  '- 严禁读取 `frozen/` 黄金源码、`sealed/` 封存基线与 `ref_bin/`（隔离成员的 deniedReadPaths/deniedGlobs 已启用）；通过 `op_context(action="spec")` / `op_context(action="rag_query")` 获取规格摘要与经验。',
+  '## ForgeKernel 黑盒协作（M0 架构优先 + 真黑盒跨代）',
+  '- 严禁读取 `frozen/` 黄金源码、`sealed/` 封存基线与 `ref_bin/`（隔离成员的 deniedReadPaths/deniedGlobs 已启用，且相互禁止读取其他隔离成员的 worktree）；通过 `op_context(action="spec")` / `op_context(action="rag_query")` 获取规格摘要与经验。',
   '- 先做 M0 架构设计与切分（Cube/Vector/MTE 流水、tiling、同步），再编码并依次用 `ascend_run(action="build")` / `ascend_run(action="verify")` / `ascend_run(action="profile")` 获取权威证据。',
-  '- 禁止任何形式的源码转发或引用标记（golden_reference、sealed、ref_bin、closed_ref 等），反作弊扫描命中将直接拒判并播报。',
-  '- 跨代基线：coordinator/spec 用 `ascend_run(action="seal_baseline")` 封存已验证候选（输出黑盒 SealedRef 与去源码指令画像），后续候选通过 `ascend_run(action="profile", compareSealed=true)` 的 ratioVsSealedRef 对比。',
+  '- 禁止任何形式的源码转发或引用标记（golden_reference、sealed、ref_bin、closed_ref 等），反作弊扫描命中将直接拒判并播报；隔离成员严禁通过 `op_branch_promote` 拉取其他成员或封存代际源码。',
+  '- 跨代封存：coordinator/spec 用 `ascend_run(action="seal_baseline")` 封存已验证候选（输出黑盒 SealedRef、去源码指令画像与 `blackboxNextGenGuide`），后续候选通过 `ascend_run(action="profile", compareSealed=true)` 的 ratioVsSealedRef 对比。',
+  '- 真黑盒跨代闭环（停旧启新）：Gen 0 封存为 `gen0` 后，`@leader` 按 `blackboxNextGenGuide` 先 `team_manage(action="stop", agentId="<旧执行者>")` 停掉旧执行者并切断上下文锚定，再 `team_manage(action="spawn", agentId="<新一代执行者>", roleProfile="coder", workspaceMode="isolated", ...)` 启动全新一代执行者；新执行者在独立空 worktree 中零上一代源码与历史记忆白页重构，只依据规格摘要、去源码指令画像、硬件瓶颈与要超越的目标，再通过 `compareSealed=true` 向旧代际发起挑战。白盒可同一执行者增量演进或 `promote(sourceGenId)` 热启动，黑盒必须“停旧启新”破锚定。',
   '- 最终交付前请确认候选属于最新冻结 Spec 版本、`fidelityTier=r2_full` 并通过权威验证，再由具备 canDeliver 的成员调用 `op_deliver`。',
-  '- 黑盒策略闭环：`op_context(action="leaderboard")` 读取停滞诊断，`op_context(action="annotate")` 标注 lineage 与 dead_end（仅高信息量实测根因会过质量门禁自动沉淀 anti_pattern），`op_context(action="diff")` 仅返回指标与无源码反汇编画像，严禁向隔离成员暴露任何源码；`ragHints` 提供对症反模式/静态规范/重构经验。',
+  '- 黑盒策略闭环：`op_context(action="leaderboard")` 优先按真机 `deviceLatencyUs` 读取排行与停滞诊断，`op_context(action="annotate")` 标注 lineage 与 dead_end（仅高信息量实测根因会过质量门禁自动沉淀 anti_pattern），`op_context(action="diff")` 仅返回指标与无源码反汇编画像（同时展示 deviceLatencyUs 与 host-event medianLatencyUs），严禁向隔离成员暴露任何源码；`ragHints` 提供对症反模式/静态规范/重构经验。',
 ].join('\n');
 
 export const FORGEKERNEL_WHITEBOX_BRIEF_SECTION = [

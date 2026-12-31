@@ -710,6 +710,88 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
     expect(snapshot.recentRagEvents.map((event) => event.reason)).toEqual(['delivery']);
   });
 
+  it('prefers explicit op_deliver refactorSummary for RAG refactor_experiences delivery records', async () => {
+    const rag = await createSeededRagEngine();
+    const fixture = await createFixture({
+      projectId: 'm4-deliver-explicit-summary',
+      ragEngine: rag.engine,
+    });
+    const { mesh, projectId } = fixture;
+    const vagueHypothesis = 'confirm device ~24us';
+    const explicitSummary =
+      'TQue 双缓冲 + DataCopy 分块流水掩盖 MTE2 搬运并消除尾块流水空泡';
+    await freezeSpec(mesh, projectId);
+    await initBuildVerify(fixture, 'executor', { hypothesis: vagueHypothesis });
+    const baseSource = await readKernel(fixture);
+    const baseline = await meshInvoke(fixture, 'executor', 'ascend_profile', {
+      candidateId: 'cand-executor-v1',
+    });
+    expect(baseline.ok).toBe(true);
+    await writeKernel(fixture, `${baseSource}\n// OPT: DOUBLE_BUFFER\n`);
+    await meshInvoke(fixture, 'executor', 'ascend_verify', {
+      candidateId: 'cand-executor-v1',
+    });
+    const profiled = await meshInvoke(fixture, 'executor', 'ascend_profile', {
+      candidateId: 'cand-executor-v1',
+    });
+    expect(profiled.ok).toBe(true);
+    const delivered = await meshInvoke(fixture, 'spec', 'op_deliver', {
+      candidateId: 'cand-executor-v1',
+      refactorSummary: explicitSummary,
+    });
+    expect(delivered).toMatchObject({ ok: true, delivered: true });
+    const deliverRecord = obj(delivered.ragRecorded);
+    expect(deliverRecord).toMatchObject({
+      collection: 'refactor_experiences',
+      operationId: `mesh|refactor|${projectId}|cand-executor-v1|deliver`,
+    });
+    const docs = rag.engine
+      .getCollectionDocuments('refactor_experiences')
+      .filter((doc) => doc.operationId === deliverRecord.operationId);
+    expect(docs).toHaveLength(1);
+    const doc = docs[0]!;
+    expect(doc.metadata?.refactorAction).toBe(explicitSummary);
+    expect(String(doc.metadata?.architectureSummary)).toContain(explicitSummary);
+    expect(doc.content).toContain(`重构动作: ${explicitSummary}`);
+    expect(doc.content).not.toContain(`重构动作: ${vagueHypothesis}`);
+  });
+
+  it('falls back to candidate hypothesis plus hardware summary when refactorSummary is omitted', async () => {
+    const rag = await createSeededRagEngine();
+    const fixture = await createFixture({
+      projectId: 'm4-deliver-fallback-summary',
+      ragEngine: rag.engine,
+    });
+    const { mesh, projectId } = fixture;
+    const hypothesis = '双缓冲流水掩盖 MTE2 搬运延迟并减少流水空泡';
+    await freezeSpec(mesh, projectId);
+    await initBuildVerify(fixture, 'executor', { hypothesis });
+    const baseSource = await readKernel(fixture);
+    const baseline = await meshInvoke(fixture, 'executor', 'ascend_profile', {
+      candidateId: 'cand-executor-v1',
+    });
+    expect(baseline.ok).toBe(true);
+    await writeKernel(fixture, `${baseSource}\n// OPT: DOUBLE_BUFFER\n`);
+    await meshInvoke(fixture, 'executor', 'ascend_verify', {
+      candidateId: 'cand-executor-v1',
+    });
+    await meshInvoke(fixture, 'executor', 'ascend_profile', {
+      candidateId: 'cand-executor-v1',
+    });
+    const delivered = await meshInvoke(fixture, 'spec', 'op_deliver', {
+      candidateId: 'cand-executor-v1',
+    });
+    expect(delivered).toMatchObject({ ok: true, delivered: true });
+    const deliverRecord = obj(delivered.ragRecorded);
+    const docs = rag.engine
+      .getCollectionDocuments('refactor_experiences')
+      .filter((doc) => doc.operationId === deliverRecord.operationId);
+    expect(docs).toHaveLength(1);
+    const action = String(docs[0]!.metadata?.refactorAction);
+    expect(action).toContain(hypothesis);
+    expect(action).toContain('deviceTask=');
+  });
+
   it('skips low-value delivery RAG writes with ragSkipped while delivery still succeeds', async () => {
     const rag = await createSeededRagEngine();
     const fixture = await createFixture({
@@ -733,7 +815,7 @@ describe('M4 self-iteration: RAG diagnosis and auto write-back flywheel', () => 
       candidateId: 'cand-executor-v1',
     });
     expect(delivered.ragRecorded).toBeUndefined();
-    expect(delivered.ragSkipped).toMatchObject({ code: 'low_information' });
+    expect(delivered.ragSkipped).toMatchObject({ code: 'insufficient_impact' });
     expect(
       rag.engine
         .getCollectionDocuments('refactor_experiences')
@@ -1020,22 +1102,31 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     expect(midBoard.stagnation).toMatchObject({
       totalVerified: 4,
       bestCandidateId: 'cand-c2',
-      bestLatencyUs: 1100,
+      bestLatencyUs: 902,
+      latencyBasis: 'device',
       roundsWithoutGain: 2,
       stagnated: false,
       recommendedAction: 'continue_tune',
     });
+    expect(midBoard.latencyBasis).toBe('device');
     expect(
       (midBoard.leaderboard as Json[]).map((row) => row.candidateId),
     ).toEqual(['cand-c2', 'cand-c3', 'cand-c4', 'cand-c1']);
-    expect(obj((midBoard.leaderboard as Json[])[0]).isBest).toBe(true);
+    expect(obj((midBoard.leaderboard as Json[])[0])).toMatchObject({
+      isBest: true,
+      deviceLatencyUs: 902,
+      medianLatencyUs: 1100,
+      hostEventMedianUs: 1100,
+      latencyMetricLabel: 'device_task_duration_us',
+    });
 
     await verifyAndProfile('cand-c5', 1170, 'aggressive unroll');
     const board = await meshInvoke(fixture, 'coordinator', 'op_leaderboard', {});
     expect(board.stagnation).toMatchObject({
       totalVerified: 5,
       bestCandidateId: 'cand-c2',
-      bestLatencyUs: 1100,
+      bestLatencyUs: 902,
+      latencyBasis: 'device',
       roundsWithoutGain: 3,
       stagnationWindowW: 3,
       stagnated: true,
@@ -1330,6 +1421,11 @@ describe('M4 strategy toolbox, multi-fidelity, progress resets, and playbook', (
     expect(summaryB).not.toHaveProperty('fidelityTier');
     expect(summaryB).not.toHaveProperty('statusTag');
     expect(Number(obj(isolatedDiff.metrics).speedupRatio)).toBeGreaterThan(1);
+    expect(obj(isolatedDiff.metrics).latencyBasis).toBe('device');
+    expect(obj(summaryB).hostEventMedianUs).toBe(summaryB.medianLatencyUs);
+    expect(typeof summaryB.deviceLatencyUs).toBe('number');
+    expect(typeof obj(obj(isolatedDiff.metrics).deviceLatencyUs).a).toBe('number');
+    expect(typeof obj(obj(isolatedDiff.metrics).deviceLatencyUs).b).toBe('number');
     const serialized = JSON.stringify(isolatedDiff);
     expect(serialized).not.toContain('ISOLATED_SECRET_TOKEN_XYZ');
     expect(serialized).not.toContain('blackbox secret hypothesis');

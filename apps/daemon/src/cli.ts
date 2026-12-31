@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
@@ -768,6 +770,100 @@ function renderTeamResponse(action: string, result: unknown): string {
   return JSON.stringify(result, null, 2);
 }
 
+/** Minimum timeout for team CLI HTTP calls so >5 minute r2_full/op_deliver never hit undici 300s limits. */
+export const TEAM_HTTP_MIN_TIMEOUT_MS = 660_000;
+
+/**
+ * Resolve the long-running HTTP timeout for a team request payload. `ascend_run`/`op_deliver`
+ * put `timeoutMs` either at top level or under `args`; always reserve at least 60s beyond the
+ * toolchain timeout and never drop below 660s (Node's global fetch/undici defaults to 300s
+ * headersTimeout, which falsely reports "fetch failed" on slow shared hosts).
+ */
+export function resolveTeamHttpTimeoutMs(payload: unknown): number {
+  let requestedTimeoutMs = 0;
+  const visit = (value: unknown): void => {
+    if (value === null || value === undefined) return;
+    if (typeof value === 'number' && Number.isFinite(value) && value > requestedTimeoutMs) {
+      requestedTimeoutMs = value;
+      return;
+    }
+    if (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim())) {
+      const parsed = Number(value);
+      if (Number.isFinite(parsed) && parsed > requestedTimeoutMs) requestedTimeoutMs = parsed;
+    }
+  };
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    const record = payload as Record<string, unknown>;
+    visit(record.timeoutMs);
+    visit(record.timeout_ms);
+    const nested = record.args;
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const args = nested as Record<string, unknown>;
+      visit(args.timeoutMs);
+      visit(args.timeout_ms);
+    }
+  }
+  return Math.max(TEAM_HTTP_MIN_TIMEOUT_MS, requestedTimeoutMs + 60_000);
+}
+
+export interface NodeHttpJsonResult {
+  ok: boolean;
+  status: number;
+  data: unknown;
+}
+
+/**
+ * POST JSON via `node:http`/`node:https` with an explicit long socket timeout. Bypasses the
+ * undici 300s headersTimeout used by global fetch for slow r2_full profiling / op_deliver calls.
+ */
+export function postJsonWithNodeHttp(
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+  timeoutMs: number,
+): Promise<NodeHttpJsonResult> {
+  const target = new URL(url);
+  const transport = target.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    const request = transport.request(
+      {
+        protocol: target.protocol,
+        hostname: target.hostname,
+        port: target.port || (target.protocol === 'https:' ? 443 : 80),
+        path: `${target.pathname}${target.search}`,
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Length': Buffer.byteLength(body),
+        },
+        timeout: timeoutMs,
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+        response.on('error', reject);
+        response.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          let data: unknown;
+          try {
+            data = raw.length > 0 ? (JSON.parse(raw) as unknown) : undefined;
+          } catch {
+            data = undefined;
+          }
+          const status = response.statusCode ?? 0;
+          resolve({ ok: status >= 200 && status < 300, status, data });
+        });
+      },
+    );
+    request.on('timeout', () => {
+      request.destroy(new Error(`request timed out after ${timeoutMs}ms waiting for daemon response`));
+    });
+    request.on('error', reject);
+    request.write(body);
+    request.end();
+  });
+}
+
 /**
  * `multiops team <action>` CLI fallback backed by `POST /team-api/:projectId`.
  * Reads daemon URL, project id and per-agent bearer token from `MULTIOPS_*` env vars.
@@ -812,13 +908,24 @@ export async function runTeamCommand(
     headers['X-MultiOps-Agent-Id'] = agentId;
   }
   const url = `${daemonUrl}/team-api/${encodeURIComponent(projectId)}`;
-  let response: Response;
+  const requestBody = JSON.stringify({ action: normalizedAction, ...payload });
+  const timeoutMs = resolveTeamHttpTimeoutMs(payload);
+  let response: { ok: boolean; status: number; json(): Promise<unknown> };
   try {
-    response = await fetchImpl(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ action: normalizedAction, ...payload }),
-    });
+    if (ctx.fetchImpl) {
+      response = await fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: requestBody,
+      });
+    } else {
+      const nodeResult = await postJsonWithNodeHttp(url, headers, requestBody, timeoutMs);
+      response = {
+        ok: nodeResult.ok,
+        status: nodeResult.status,
+        json: async () => nodeResult.data,
+      };
+    }
   } catch (err) {
     throw new Error(
       `Failed to reach MultiOps daemon at ${daemonUrl}: ${err instanceof Error ? err.message : String(err)}`,

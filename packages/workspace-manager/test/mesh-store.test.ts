@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import type { MeshEvent, ProjectMemberInput } from '@multiops/contracts';
@@ -8,6 +9,7 @@ import {
   MeshStore,
   MeshValidationError,
   TaskWorkspaceManager,
+  effectiveCandidateLatencyUs,
   extractMentions,
   isMeshSqliteAvailable,
   type MeshStoreOptions,
@@ -593,5 +595,201 @@ describe('mesh store: router state, persistence and restart recovery', () => {
 
     reopened.close();
     expect(() => reopened.getRouterState()).toThrow(MeshValidationError);
+  });
+});
+
+
+describe('mesh store: device latency basis and additive migration', () => {
+  it('persists deviceLatencyUs, ranks device-fastest candidates, and avoids host-noise stagnation', async () => {
+    const layout = await createLayout('device-latency-basis');
+    const store = openStore(layout);
+    const base = {
+      agentId: 'executor',
+      branchId: 'mesh/device-latency-basis/executor',
+      specVersion: 1,
+      kernelLanguage: 'ascendc',
+      buildOk: true,
+      verifyOk: true,
+      antiCheatClean: true,
+    };
+    store.recordCandidate(
+      {
+        ...base,
+        candidateId: 'cand-legacy-host-only',
+        medianLatencyUs: 50,
+        createdAt: '2026-12-31T00:00:00.000Z',
+      },
+      { emitEvent: false },
+    );
+    store.recordCandidate(
+      {
+        ...base,
+        candidateId: 'cand-dev1',
+        medianLatencyUs: 120,
+        deviceLatencyUs: 100,
+        createdAt: '2026-12-31T00:01:00.000Z',
+      },
+      { emitEvent: false },
+    );
+    store.recordCandidate(
+      {
+        ...base,
+        candidateId: 'cand-dev2',
+        medianLatencyUs: 140,
+        deviceLatencyUs: 90,
+        createdAt: '2026-12-31T00:02:00.000Z',
+      },
+      { emitEvent: false },
+    );
+    store.recordCandidate(
+      {
+        ...base,
+        candidateId: 'cand-dev3',
+        medianLatencyUs: 150,
+        deviceLatencyUs: 80,
+        createdAt: '2026-12-31T00:03:00.000Z',
+      },
+      { emitEvent: false },
+    );
+    store.recordCandidate(
+      {
+        ...base,
+        candidateId: 'cand-dev4-best',
+        medianLatencyUs: 160,
+        deviceLatencyUs: 70,
+        createdAt: '2026-12-31T00:04:00.000Z',
+      },
+      { emitEvent: false },
+    );
+    // Host-event timing says this is fastest, but device timing regressed sharply.
+    store.recordCandidate(
+      {
+        ...base,
+        candidateId: 'cand-host-fast-device-slow',
+        medianLatencyUs: 10,
+        deviceLatencyUs: 200,
+        createdAt: '2026-12-31T00:05:00.000Z',
+      },
+      { emitEvent: false },
+    );
+
+    expect(effectiveCandidateLatencyUs({ deviceLatencyUs: 70, medianLatencyUs: 160 })).toBe(70);
+    expect(effectiveCandidateLatencyUs({ medianLatencyUs: 50 })).toBe(50);
+    expect(store.getCandidate('cand-dev4-best')).toMatchObject({
+      medianLatencyUs: 160,
+      deviceLatencyUs: 70,
+    });
+
+    // updateCandidate persists deviceLatencyUs patches as well.
+    const patched = store.updateCandidate(
+      'cand-dev3',
+      { deviceLatencyUs: 85 },
+      { emitEvent: false },
+    );
+    expect(patched.deviceLatencyUs).toBe(85);
+
+    // Device-measured candidates outrank host-only/host-fast candidates.
+    expect(store.getBestCandidate(1)?.candidateId).toBe('cand-dev4-best');
+    const stagnation = store.getStagnationSummary({ specVersion: 1, windowW: 3 });
+    expect(stagnation).toMatchObject({
+      latencyBasis: 'device',
+      bestCandidateId: 'cand-dev4-best',
+      bestLatencyUs: 70,
+      totalVerified: 6,
+      stagnated: false,
+      recommendedAction: 'continue_tune',
+    });
+    // Sequence on device basis: 100 -> 90 -> 85 -> 70 (gains) -> 200 (one no-gain round).
+    expect(stagnation.roundsWithoutGain).toBe(1);
+
+    // Reopen to confirm the column is durable.
+    store.close();
+    const reopened = openStore(layout);
+    expect(reopened.getCandidate('cand-host-fast-device-slow')?.deviceLatencyUs).toBe(200);
+    expect(reopened.getBestCandidate(1)?.candidateId).toBe('cand-dev4-best');
+  });
+
+  it('migrates legacy databases missing device_latency_us and keeps host-only ranking compatible', async () => {
+    const layout = await createLayout('legacy-device-column');
+    await fs.mkdir(path.dirname(layout.meshDbFile), { recursive: true });
+    const require = createRequire(import.meta.url);
+    const { DatabaseSync } = require('node:sqlite') as {
+      DatabaseSync: new (
+        file: string,
+      ) => { exec(sql: string): void; close(): void };
+    };
+    const legacyDb = new DatabaseSync(layout.meshDbFile);
+    legacyDb.exec(`
+      CREATE TABLE mesh_candidates (
+        candidate_id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        branch_id TEXT NOT NULL,
+        spec_version INTEGER NOT NULL,
+        kernel_language TEXT NOT NULL,
+        build_ok INTEGER NOT NULL,
+        verify_ok INTEGER NOT NULL,
+        anti_cheat_clean INTEGER NOT NULL,
+        median_latency_us REAL,
+        speedup_vs_base REAL,
+        ratio_vs_sealed_ref REAL,
+        sealed_gen_id TEXT,
+        disasm_verdict TEXT,
+        verification_evidence_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO mesh_candidates (
+        candidate_id, agent_id, branch_id, spec_version, kernel_language,
+        build_ok, verify_ok, anti_cheat_clean, median_latency_us, created_at, updated_at
+      ) VALUES (
+        'legacy-cand', 'executor', 'mesh/legacy/executor', 1, 'ascendc',
+        1, 1, 1, 777, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'
+      );
+    `);
+    legacyDb.close();
+
+    const store = openStore(layout);
+    const legacy = store.getCandidate('legacy-cand');
+    expect(legacy).toMatchObject({ candidateId: 'legacy-cand', medianLatencyUs: 777 });
+    expect(legacy?.deviceLatencyUs).toBeUndefined();
+    expect(effectiveCandidateLatencyUs(legacy!)).toBe(777);
+
+    // Host-only legacy pool still ranks by host median and reports host basis.
+    expect(store.getBestCandidate(1)?.candidateId).toBe('legacy-cand');
+    expect(store.getStagnationSummary({ specVersion: 1 })).toMatchObject({
+      latencyBasis: 'host',
+      bestCandidateId: 'legacy-cand',
+      bestLatencyUs: 777,
+    });
+
+    // Writing device latency on the migrated table succeeds.
+    const updated = store.updateCandidate(
+      'legacy-cand',
+      { deviceLatencyUs: 321.5 },
+      { emitEvent: false },
+    );
+    expect(updated.deviceLatencyUs).toBe(321.5);
+    store.recordCandidate(
+      {
+        candidateId: 'post-migration-cand',
+        agentId: 'executor',
+        branchId: 'mesh/legacy/executor',
+        specVersion: 1,
+        kernelLanguage: 'ascendc',
+        buildOk: true,
+        verifyOk: true,
+        antiCheatClean: true,
+        medianLatencyUs: 999,
+        deviceLatencyUs: 500,
+        createdAt: '2026-12-31T00:00:00.000Z',
+      },
+      { emitEvent: false },
+    );
+    store.close();
+    const reopened = openStore(layout);
+    expect(reopened.getCandidate('legacy-cand')?.deviceLatencyUs).toBe(321.5);
+    // Once any device measurement exists, legacy host median 777 no longer beats device 321.5.
+    expect(reopened.getBestCandidate(1)?.candidateId).toBe('legacy-cand');
+    expect(reopened.getStagnationSummary({ specVersion: 1 }).latencyBasis).toBe('device');
   });
 });

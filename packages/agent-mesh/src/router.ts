@@ -119,18 +119,40 @@ export function buildMeshLiveStatusSection(store: MeshStore): string[] {
   const formatCandidateLine = (candidate: ReturnType<MeshStore['getBestCandidate']>) => {
     if (!candidate) return '无';
     const latency =
-      candidate.medianLatencyUs !== undefined ? `${candidate.medianLatencyUs}us` : '-';
+      candidate.deviceLatencyUs !== undefined
+        ? `${candidate.deviceLatencyUs}us(device)·hostEventMedian=${candidate.medianLatencyUs ?? '-'}us`
+        : candidate.medianLatencyUs !== undefined
+          ? `${candidate.medianLatencyUs}us`
+          : '-';
     const speedup =
       candidate.speedupVsBase !== undefined ? `${candidate.speedupVsBase.toFixed(2)}x` : '-';
     const bottleneck = candidate.bottleneckType ?? '-';
     const sealed = candidate.sealedGenId ?? '-';
-    return `${candidate.candidateId} / @${candidate.agentId} / 延迟 ${latency} / 加速比 ${speedup} / 瓶颈 ${bottleneck} / sealedGenId=${sealed}`;
+    const hostLabel =
+      candidate.medianLatencyUs !== undefined
+        ? ` / hostEventMedianUs=${candidate.medianLatencyUs}us`
+        : '';
+    return `${candidate.candidateId} / @${candidate.agentId} / 延迟 ${latency} / 加速比 ${speedup} / 瓶颈 ${bottleneck} / sealedGenId=${sealed}${hostLabel}`;
   };
   lines.push(`- 最佳候选：${formatCandidateLine(best)}`);
-  const leaderboard = store
-    .listCandidates(specVersion !== undefined ? { specVersion } : {})
+  const specCandidates = store.listCandidates(specVersion !== undefined ? { specVersion } : {});
+  const hasDeviceLatency = specCandidates.some(
+    (candidate) => candidate.deviceLatencyUs !== undefined,
+  );
+  const leaderboard = specCandidates
     .slice()
     .sort((a, b) => {
+      if (hasDeviceLatency) {
+        if (a.deviceLatencyUs !== undefined && b.deviceLatencyUs !== undefined) {
+          if (a.deviceLatencyUs !== b.deviceLatencyUs) {
+            return a.deviceLatencyUs - b.deviceLatencyUs;
+          }
+        } else if (a.deviceLatencyUs !== undefined) {
+          return -1;
+        } else if (b.deviceLatencyUs !== undefined) {
+          return 1;
+        }
+      }
       if (a.medianLatencyUs !== undefined && b.medianLatencyUs !== undefined) {
         if (a.medianLatencyUs !== b.medianLatencyUs) return a.medianLatencyUs - b.medianLatencyUs;
       } else if (a.medianLatencyUs !== undefined) {
@@ -152,7 +174,7 @@ export function buildMeshLiveStatusSection(store: MeshStore): string[] {
     specVersion !== undefined ? { specVersion } : {},
   );
   lines.push(
-    `- 停滞诊断：roundsWithoutGain=${stagnation.roundsWithoutGain}/${stagnation.stagnationWindowW} recommendedAction=${stagnation.recommendedAction}${stagnation.stagnated ? ' ⚠️ 已停滞：请切换外层循环重构或封存收敛' : ''}`,
+    `- 停滞诊断：roundsWithoutGain=${stagnation.roundsWithoutGain}/${stagnation.stagnationWindowW} recommendedAction=${stagnation.recommendedAction}${stagnation.stagnated ? ' ⚠️ 已停滞：请切换外层循环重构或封存收敛' : ''} [latencyBasis=${stagnation.latencyBasis ?? (hasDeviceLatency ? 'device' : 'host')}]`,
   );
   const deadEnds = store
     .listCandidates()

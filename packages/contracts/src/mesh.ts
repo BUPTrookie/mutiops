@@ -44,6 +44,8 @@ export const MeshCandidateRecordSchema = z.object({
   verifyOk: z.boolean(),
   antiCheatClean: z.boolean(),
   medianLatencyUs: z.number().positive().optional(),
+  /** Device-side task duration (msprof `deviceTaskDurationUs`) when available; preferred over host-event median. */
+  deviceLatencyUs: z.number().positive().optional(),
   speedupVsBase: z.number().positive().optional(),
   ratioVsSealedRef: z.number().positive().optional(),
   sealedGenId: z.string().min(1).optional(),
@@ -75,6 +77,8 @@ export const MeshStagnationSummarySchema = z.object({
   totalVerified: z.number().int().nonnegative(),
   bestCandidateId: z.string().min(1).optional(),
   bestLatencyUs: z.number().positive().optional(),
+  /** Latency metric used for best/rounds calculation: device-side when any candidate has deviceLatencyUs. */
+  latencyBasis: z.enum(['device', 'host']).optional(),
   roundsWithoutGain: z.number().int().nonnegative(),
   stagnationWindowW: z.number().int().positive(),
   minGainThreshold: z.number().nonnegative(),

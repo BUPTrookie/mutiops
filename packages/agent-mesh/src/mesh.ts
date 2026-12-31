@@ -32,7 +32,11 @@ import {
 import type { AgentHarnessInstance } from '@multiops/contracts';
 import { ReactiveAgentRouter } from './router.js';
 import { TeamMcpToolset } from './tools.js';
-import { resolveMeshTemplate, type ResolvedMeshTemplate } from './templates.js';
+import {
+  isIsolatedWorkerAgent,
+  resolveMeshTemplate,
+  type ResolvedMeshTemplate,
+} from './templates.js';
 import {
   buildMemberPermissions,
   inferRoleProfileFromAgentId,
@@ -66,6 +70,8 @@ export interface ProjectAgentMeshOptions {
     projectId: string;
     agentId: string;
     branchId?: string;
+    /** True for freshly spawned blackbox workers; allocators must return an empty directory. */
+    fresh?: boolean;
   }) =>
     | Promise<{ worktreePath: string; branchId?: string }>
     | { worktreePath: string; branchId?: string };
@@ -108,10 +114,17 @@ export async function allocateDefaultMeshWorktree(input: {
   projectRoot: string;
   agentId: string;
   branchId: string;
+  /** True for fresh blackbox generations: allocate an empty directory, never copy or checkout source. */
+  fresh?: boolean;
 }): Promise<{ worktreePath: string; branchId: string }> {
   const safeAgentId = input.agentId.replace(/[^A-Za-z0-9._-]/g, '_');
   const worktreePath = path.join(input.projectRoot, '.multiops-mesh', 'worktrees', safeAgentId);
   await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+  if (input.fresh) {
+    await fs.rm(worktreePath, { recursive: true, force: true });
+    await fs.mkdir(worktreePath, { recursive: true });
+    return { worktreePath, branchId: input.branchId };
+  }
   let created = false;
   try {
     const { stdout } = (await execFileAsync(
@@ -146,6 +159,33 @@ export async function allocateDefaultMeshWorktree(input: {
     await fs.mkdir(worktreePath, { recursive: true });
   }
   return { worktreePath, branchId: input.branchId };
+}
+
+function normalizeDenyPath(input: string): string {
+  return path.resolve(input);
+}
+
+function denyPathKey(input: string): string {
+  const normalized = path.resolve(input).replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function mergeDeniedReadPaths(
+  existing: readonly string[] | undefined,
+  additions: readonly string[],
+): { deniedReadPaths: string[]; changed: boolean } {
+  const deniedReadPaths = [...(existing ?? [])];
+  const seen = new Set(deniedReadPaths.map(denyPathKey));
+  let changed = false;
+  for (const addition of additions) {
+    const normalized = normalizeDenyPath(addition);
+    const key = denyPathKey(normalized);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deniedReadPaths.push(normalized);
+    changed = true;
+  }
+  return { deniedReadPaths, changed };
 }
 
 /**
@@ -212,6 +252,49 @@ export class ProjectAgentMesh implements TeamMeshApi {
         ? { onAgentStreamEvent: options.onAgentStreamEvent }
         : {}),
     });
+    this.syncBlackboxWorktreeIsolation();
+  }
+
+  private isolatedMembers(members: readonly ProjectMember[]): ProjectMember[] {
+    return members.filter((member) => member.workspaceMode === 'isolated');
+  }
+
+  /**
+   * Under forgekernel-blackbox, every isolated worker is denied read access to every other
+   * isolated member's worktree so generations cannot snoop on sibling/previous source.
+   */
+  private syncBlackboxWorktreeIsolation(): void {
+    if (this.template.id !== 'forgekernel-blackbox') return;
+    const members = this.store.listMembers();
+    const isolated = this.isolatedMembers(members);
+    for (const member of isolated) {
+      if (!isIsolatedWorkerAgent(member)) continue;
+      const otherPaths = isolated
+        .filter((other) => other.agentId !== member.agentId)
+        .map((other) => other.worktreePath);
+      if (otherPaths.length === 0) continue;
+      const merged = mergeDeniedReadPaths(member.permissions.deniedReadPaths, otherPaths);
+      if (!merged.changed) continue;
+      this.store.updateMemberConfig(member.agentId, {
+        permissions: { deniedReadPaths: merged.deniedReadPaths },
+      });
+    }
+  }
+
+  private mergeBlackboxWorktreeDenialsForMember(
+    member: ProjectMember,
+    permissions: ProjectMember['permissions'],
+  ): ProjectMember['permissions'] {
+    if (this.template.id !== 'forgekernel-blackbox') return permissions;
+    if (member.workspaceMode !== 'isolated' || !isIsolatedWorkerAgent({ ...member, permissions })) {
+      return permissions;
+    }
+    const otherPaths = this.isolatedMembers(this.store.listMembers())
+      .filter((other) => other.agentId !== member.agentId)
+      .map((other) => other.worktreePath);
+    if (otherPaths.length === 0) return permissions;
+    const merged = mergeDeniedReadPaths(permissions.deniedReadPaths, otherPaths);
+    return merged.changed ? { ...permissions, deniedReadPaths: merged.deniedReadPaths } : permissions;
   }
 
   // -------------------------------------------------------------------------
@@ -362,12 +445,31 @@ export class ProjectAgentMesh implements TeamMeshApi {
     const roleProfile: MeshRoleProfile = input.roleProfile ?? inferRoleProfileFromAgentId(agentId);
     const workspaceMode: MeshWorkspaceMode =
       input.workspaceMode ?? resolveWorkspaceModeForProfile(roleProfile);
-    const { permissions } = buildMemberPermissions({
+    let { permissions } = buildMemberPermissions({
       agentId,
       roleProfile,
       ...(input.permissions ? { permissions: input.permissions } : {}),
       template: this.template,
     });
+    const existingMembers = this.store.listMembers();
+    const blackboxIsolated =
+      this.template.id === 'forgekernel-blackbox' &&
+      workspaceMode === 'isolated' &&
+      isIsolatedWorkerAgent({ agentId, roleProfile, permissions });
+    const otherIsolatedMembers = blackboxIsolated
+      ? existingMembers.filter(
+          (entry) => entry.agentId !== agentId && entry.workspaceMode === 'isolated',
+        )
+      : [];
+    if (blackboxIsolated && otherIsolatedMembers.length > 0) {
+      const mergedDenied = mergeDeniedReadPaths(
+        permissions.deniedReadPaths,
+        otherIsolatedMembers.map((entry) => entry.worktreePath),
+      );
+      if (mergedDenied.changed) {
+        permissions = { ...permissions, deniedReadPaths: mergedDenied.deniedReadPaths };
+      }
+    }
     const parent = input.parentAgentId ? this.store.getMember(input.parentAgentId) : undefined;
     const projectRoot = this.options.defaultWorktreeRoot ?? parent?.worktreePath ?? process.cwd();
     let worktreePath: string;
@@ -375,8 +477,18 @@ export class ProjectAgentMesh implements TeamMeshApi {
     if (workspaceMode === 'isolated') {
       const desiredBranch = input.branchId ?? `mesh/${this.projectId}/${agentId}`;
       const allocated = this.options.allocateWorktree
-        ? await this.options.allocateWorktree({ projectId: this.projectId, agentId, branchId: desiredBranch })
-        : await allocateDefaultMeshWorktree({ projectRoot, agentId, branchId: desiredBranch });
+        ? await this.options.allocateWorktree({
+            projectId: this.projectId,
+            agentId,
+            branchId: desiredBranch,
+            ...(blackboxIsolated ? { fresh: true } : {}),
+          })
+        : await allocateDefaultMeshWorktree({
+            projectRoot,
+            agentId,
+            branchId: desiredBranch,
+            ...(blackboxIsolated ? { fresh: true } : {}),
+          });
       worktreePath = allocated.worktreePath;
       branchId = allocated.branchId ?? desiredBranch;
     } else {
@@ -399,11 +511,45 @@ export class ProjectAgentMesh implements TeamMeshApi {
       worktreePath,
       ...(branchId ? { branchId } : {}),
       state: 'waiting',
-      statusLine: '新加入，等待任务简报',
+      statusLine: blackboxIsolated
+        ? '黑盒新一代执行者（零源码隔离），等待启动'
+        : '新加入，等待任务简报',
       permissions,
       ...(input.parentAgentId ? { parentAgentId: input.parentAgentId } : {}),
     };
     const member = this.store.upsertMember(memberInput);
+
+    if (blackboxIsolated) {
+      const newWorktreePath = normalizeDenyPath(worktreePath);
+      for (const other of otherIsolatedMembers) {
+        if (other.state === 'stopped') continue;
+        const latest = this.store.getMember(other.agentId);
+        if (!latest) continue;
+        const merged = mergeDeniedReadPaths(latest.permissions.deniedReadPaths, [
+          newWorktreePath,
+        ]);
+        if (!merged.changed) continue;
+        this.store.updateMemberConfig(other.agentId, {
+          permissions: { deniedReadPaths: merged.deniedReadPaths },
+        });
+      }
+    }
+
+    let briefBody = input.brief;
+    if (blackboxIsolated) {
+      for (const other of otherIsolatedMembers) {
+        const raw = other.worktreePath;
+        if (!raw) continue;
+        const variants = Array.from(
+          new Set([raw, raw.replace(/\\/g, '/'), raw.replace(/\//g, '\\')]),
+        ).sort((a, b) => b.length - a.length);
+        for (const variant of variants) {
+          if (variant.length > 0) {
+            briefBody = briefBody.split(variant).join('[隔离工作区]');
+          }
+        }
+      }
+    }
 
     const sender = input.actorAgentId ?? input.parentAgentId ?? 'user';
     const briefResult = this.postMessage({
@@ -411,7 +557,7 @@ export class ProjectAgentMesh implements TeamMeshApi {
       channel: 'direct',
       to: [agentId],
       subject: '任务简报',
-      body: input.brief,
+      body: briefBody,
     });
     return { member, message: briefResult.message };
   }
@@ -526,6 +672,28 @@ export class ProjectAgentMesh implements TeamMeshApi {
         });
         storePatch.permissions = permissions;
       }
+    }
+    if (
+      this.template.id === 'forgekernel-blackbox' &&
+      (patch.roleProfile !== undefined ||
+        patch.workspaceMode !== undefined ||
+        patch.permissions !== undefined) &&
+      storePatch.permissions !== undefined
+    ) {
+      const effectiveMember: ProjectMember = {
+        ...target,
+        ...(storePatch.roleProfile !== undefined
+          ? { roleProfile: storePatch.roleProfile }
+          : {}),
+        ...(storePatch.workspaceMode !== undefined
+          ? { workspaceMode: storePatch.workspaceMode }
+          : {}),
+        permissions: storePatch.permissions as ProjectMember['permissions'],
+      };
+      storePatch.permissions = this.mergeBlackboxWorktreeDenialsForMember(
+        effectiveMember,
+        storePatch.permissions as ProjectMember['permissions'],
+      );
     }
     return this.store.updateMemberConfig(agentId, storePatch);
   }

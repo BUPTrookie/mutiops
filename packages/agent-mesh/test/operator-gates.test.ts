@@ -956,6 +956,32 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
     });
     expect(String(sealed.summary)).toContain('黑盒基线已封存');
     expect(String(sealed.summary)).toContain('指令数=');
+    expect(String(sealed.summary)).toContain('deviceLatencyUs=');
+    expect(typeof sealed.deviceLatencyUs).toBe('number');
+    expect(Number(sealed.deviceLatencyUs)).toBeGreaterThan(0);
+    const nextGen = sealed.blackboxNextGenGuide as Record<string, unknown>;
+    expect(nextGen).toMatchObject({
+      sealedGenId: 'gen-cand-executor-v1-r2',
+      previousExecutorAgentId: 'executor',
+      suggestedNextAgentId: 'executor-gen1',
+    });
+    const archProfile = nextGen.strippedArchProfile as Record<string, unknown>;
+    expect(typeof archProfile.totalInstructions).toBe('number');
+    for (const key of ['cube', 'vector', 'scalar', 'memory', 'sync']) {
+      expect(typeof archProfile[key]).toBe('number');
+    }
+    expect(archProfile.sourceLeakFree).toBe(true);
+    const targetMetrics = nextGen.targetMetrics as Record<string, unknown>;
+    expect(Number(targetMetrics.deviceLatencyUs)).toBeGreaterThan(0);
+    expect(typeof targetMetrics.medianLatencyUs).toBe('number');
+    expect(typeof targetMetrics.bottleneckType).toBe('string');
+    const handoff = String(nextGen.handoffInstructions);
+    expect(handoff).toContain('team_manage(action="stop", agentId="executor")');
+    expect(handoff).toContain('team_manage(action="spawn", agentId="executor-gen1"');
+    expect(handoff).toContain('workspaceMode="isolated"');
+    expect(handoff).toContain('compareSealed=true');
+    expect(handoff).toContain('strippedArchProfile');
+    expect(handoff).toContain('targetMetrics');
     const sealedRef = sealed.sealedRef as Record<string, unknown>;
     expect(sealedRef).toMatchObject({
       genId: 'gen-cand-executor-v1-r2',
@@ -1000,6 +1026,62 @@ describe('operator gates: forgekernel-blackbox isolation and sealing', () => {
       delivered: true,
       candidateId: 'cand-executor-v1-r2',
     });
+  });
+
+  it('advances suggestedNextAgentId on collision and exposes stop-old-spawn-new guidance', async () => {
+    const fixture = await createFixture({
+      projectId: 'ops-blackbox-nextgen-guide',
+      templateId: 'forgekernel-blackbox',
+      referenceMode: 'blackbox',
+    });
+    const { mesh, store, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    await mesh.invokeTool('executor', 'op_init_workspace', {});
+    await mesh.invokeTool('executor', 'ascend_build', {});
+    expect(
+      await mesh.invokeTool('executor', 'ascend_verify', { candidateId: 'cand-executor-v1' }),
+    ).toMatchObject({ ok: true, verifyOk: true });
+    expect(
+      (await mesh.invokeTool('executor', 'ascend_profile', { candidateId: 'cand-executor-v1' })).ok,
+    ).toBe(true);
+
+    // Simulate an already used generation id colliding with the auto-suggested name.
+    await mesh.spawnMember({
+      agentId: 'executor-gen1',
+      roleProfile: 'coder',
+      roleSummary: '已存在的第一代执行者',
+      brief: '占位历史成员',
+      actorAgentId: 'user',
+    });
+    await mesh.waitForIdle(15_000);
+
+    const sealed = (await mesh.invokeTool('spec', 'ascend_run', {
+      action: 'seal_baseline',
+      candidateId: 'cand-executor-v1',
+    })) as Record<string, unknown>;
+    expect(sealed).toMatchObject({
+      ok: true,
+      genId: 'gen-cand-executor-v1',
+    });
+    const guide = sealed.blackboxNextGenGuide as Record<string, unknown>;
+    expect(guide).toMatchObject({
+      sealedGenId: 'gen-cand-executor-v1',
+      previousExecutorAgentId: 'executor',
+      suggestedNextAgentId: 'executor-gen2',
+    });
+    expect(String(guide.handoffInstructions)).toContain(
+      'team_manage(action="stop", agentId="executor")',
+    );
+    expect(String(guide.handoffInstructions)).toContain(
+      'team_manage(action="spawn", agentId="executor-gen2"',
+    );
+    expect(Number((guide.targetMetrics as Record<string, unknown>).deviceLatencyUs)).toBeGreaterThan(0);
+    expect((guide.strippedArchProfile as Record<string, unknown>).sourceLeakFree).toBe(true);
+    expect(
+      store
+        .listMessages({ channel: 'board', limit: 200 })
+        .some((message) => message.subject === '黑盒基线已封存'),
+    ).toBe(true);
   });
 });
 
@@ -2765,8 +2847,10 @@ describe('operator gates: multi-fidelity fast screening and vendor baseline', ()
     expect(fast).toMatchObject({
       ok: true,
       achievedRung: 'rung1_smoke',
-      candidate: { fidelityTier: 'r1_fast' },
+      candidate: { fidelityTier: 'r2_full' },
     });
+    expect(fast.fidelityHint).toBeUndefined();
+    expect(fast.verifyRequiredForDelivery).toBeUndefined();
     const fastHardware = fast.hardwareDetails as Record<string, unknown> | undefined;
     expect(fastHardware).toBeDefined();
     expect(typeof fastHardware?.deviceTaskDurationUs).toBe('number');
@@ -2829,6 +2913,67 @@ describe('operator gates: multi-fidelity fast screening and vendor baseline', ()
       available: true,
       label: 'torch_npu.npu_vector_add',
     });
+  });
+
+
+  it('profile r2_full on an r1_fast verified candidate keeps r1_fast tier and requires full verify for delivery', async () => {
+    const capture = createCaptureToolchain();
+    const fixture = await createFixture({
+      projectId: 'ops-profile-full-on-fast-tier',
+      toolchain: capture.toolchain,
+    });
+    const { mesh, store, projectId } = fixture;
+    await freezeSpec(mesh, projectId);
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'init' });
+    await mesh.invokeTool('executor', 'ascend_run', { action: 'build', clean: true });
+    const verified = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'verify',
+      fidelityTier: 'r1_fast',
+    })) as Record<string, unknown>;
+    expect(verified).toMatchObject({
+      ok: true,
+      verifyOk: true,
+      candidate: { fidelityTier: 'r1_fast' },
+    });
+    expect(store.getCandidate('cand-executor-v1')?.fidelityTier).toBe('r1_fast');
+
+    const profiled = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'profile',
+      fidelityTier: 'r2_full',
+    })) as Record<string, unknown>;
+    expect(capture.profileRequests.at(-1)).toMatchObject({
+      collectDetailedHardware: true,
+      compareVendorBaseline: true,
+    });
+    expect(capture.profileRequests.at(-1)?.smokeOnly).toBeUndefined();
+    expect(profiled).toMatchObject({
+      ok: true,
+      candidateId: 'cand-executor-v1',
+      candidate: { fidelityTier: 'r1_fast' },
+      requestedProfileFidelityTier: 'r2_full',
+      verifyRequiredForDelivery: true,
+    });
+    expect(typeof profiled.deviceLatencyUs).toBe('number');
+    expect(String(profiled.fidelityHint)).toContain('verify');
+    expect(String(profiled.fidelityHint)).toContain('r2_full');
+    expect(store.getCandidate('cand-executor-v1')?.fidelityTier).toBe('r1_fast');
+
+    await expect(
+      mesh.invokeTool('spec', 'op_deliver', {}),
+    ).rejects.toThrow(/fidelityTier=r1_fast and is not deliverable/);
+
+    const reverified = (await mesh.invokeTool('executor', 'ascend_run', {
+      action: 'verify',
+      fidelityTier: 'r2_full',
+    })) as Record<string, unknown>;
+    const reverifiedId = String(reverified.candidateId);
+    expect(reverified).toMatchObject({
+      ok: true,
+      verifyOk: true,
+      candidate: { candidateId: reverifiedId, fidelityTier: 'r2_full' },
+    });
+    expect(store.getCandidate(reverifiedId)?.fidelityTier).toBe('r2_full');
+    expect(store.getCandidate('cand-executor-v1')?.fidelityTier).toBe('r1_fast');
   });
 
   it('omits vendorBaseline from r2_full profile response when golden_reference.py has no vendor implementation', async () => {

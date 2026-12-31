@@ -325,6 +325,7 @@ export type MeshCandidatePatch = Partial<
     | 'verifyOk'
     | 'antiCheatClean'
     | 'medianLatencyUs'
+    | 'deviceLatencyUs'
     | 'speedupVsBase'
     | 'ratioVsSealedRef'
     | 'sealedGenId'
@@ -345,6 +346,18 @@ export interface StagnationSummaryOptions {
 
 export interface ListRecentRagEventsOptions {
   limit?: number;
+}
+
+/**
+ * Preferred latency metric for comparing candidates: device-side measured latency when
+ * available, otherwise the host-event median. Callers comparing multiple candidates should
+ * restrict to candidates sharing the chosen basis (device if any candidate has it) to avoid
+ * mixing host-only legacy candidates with device-measured ones.
+ */
+export function effectiveCandidateLatencyUs(
+  candidate: Pick<MeshCandidateRecord, 'deviceLatencyUs' | 'medianLatencyUs'>,
+): number | undefined {
+  return candidate.deviceLatencyUs ?? candidate.medianLatencyUs;
 }
 
 // ---------------------------------------------------------------------------
@@ -496,6 +509,7 @@ export class MeshStore {
         verify_ok INTEGER NOT NULL CHECK(verify_ok IN (0, 1)),
         anti_cheat_clean INTEGER NOT NULL CHECK(anti_cheat_clean IN (0, 1)),
         median_latency_us REAL,
+        device_latency_us REAL,
         speedup_vs_base REAL,
         ratio_vs_sealed_ref REAL,
         sealed_gen_id TEXT,
@@ -519,6 +533,7 @@ export class MeshStore {
       ['bottleneck_type', 'TEXT'],
       ['status_tag', 'TEXT'],
       ['notes', 'TEXT'],
+      ['device_latency_us', 'REAL'],
     ];
     for (const [column, definition] of additions) {
       if (!candidateColumns.has(column)) {
@@ -726,6 +741,7 @@ export class MeshStore {
       verificationEvidence = parsed as Record<string, unknown>;
     }
     const medianLatencyUs = rowOptNum(row, 'median_latency_us');
+    const deviceLatencyUs = rowOptNum(row, 'device_latency_us');
     const speedupVsBase = rowOptNum(row, 'speedup_vs_base');
     const ratioVsSealedRef = rowOptNum(row, 'ratio_vs_sealed_ref');
     return parseStored<MeshCandidateRecord>(
@@ -740,6 +756,7 @@ export class MeshStore {
         verifyOk: rowBool(row, 'verify_ok'),
         antiCheatClean: rowBool(row, 'anti_cheat_clean'),
         ...(medianLatencyUs !== undefined ? { medianLatencyUs } : {}),
+        ...(deviceLatencyUs !== undefined ? { deviceLatencyUs } : {}),
         ...(speedupVsBase !== undefined ? { speedupVsBase } : {}),
         ...(ratioVsSealedRef !== undefined ? { ratioVsSealedRef } : {}),
         ...(rowOptStr(row, 'sealed_gen_id') !== undefined
@@ -911,11 +928,11 @@ export class MeshStore {
       this.run(
         `INSERT INTO mesh_candidates (
           candidate_id, agent_id, branch_id, spec_version, kernel_language, build_ok,
-          verify_ok, anti_cheat_clean, median_latency_us, speedup_vs_base, ratio_vs_sealed_ref,
+          verify_ok, anti_cheat_clean, median_latency_us, device_latency_us, speedup_vs_base, ratio_vs_sealed_ref,
           sealed_gen_id, disasm_verdict, verification_evidence_json, parent_candidate_id,
           hypothesis, iteration_layer, fidelity_tier, bottleneck_type, status_tag, notes,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(candidate_id) DO UPDATE SET
           agent_id = excluded.agent_id,
           branch_id = excluded.branch_id,
@@ -925,6 +942,7 @@ export class MeshStore {
           verify_ok = excluded.verify_ok,
           anti_cheat_clean = excluded.anti_cheat_clean,
           median_latency_us = excluded.median_latency_us,
+          device_latency_us = excluded.device_latency_us,
           speedup_vs_base = excluded.speedup_vs_base,
           ratio_vs_sealed_ref = excluded.ratio_vs_sealed_ref,
           sealed_gen_id = excluded.sealed_gen_id,
@@ -948,6 +966,7 @@ export class MeshStore {
           candidate.verifyOk ? 1 : 0,
           candidate.antiCheatClean ? 1 : 0,
           candidate.medianLatencyUs ?? null,
+          candidate.deviceLatencyUs ?? null,
           candidate.speedupVsBase ?? null,
           candidate.ratioVsSealedRef ?? null,
           candidate.sealedGenId ?? null,
@@ -1001,9 +1020,14 @@ export class MeshStore {
       specVersion !== undefined ? { specVersion } : {},
     ).filter((candidate) => candidate.verifyOk && candidate.antiCheatClean);
     if (verified.length === 0) return undefined;
-    const sorted = [...verified].sort((a, b) => {
-      const aLatency = a.medianLatencyUs;
-      const bLatency = b.medianLatencyUs;
+    const deviceMeasured = verified.filter((candidate) => candidate.deviceLatencyUs !== undefined);
+    const useDevice = deviceMeasured.length > 0;
+    const pool = useDevice ? deviceMeasured : verified;
+    const latencyOf = (candidate: MeshCandidateRecord): number | undefined =>
+      useDevice ? candidate.deviceLatencyUs : candidate.medianLatencyUs;
+    const sorted = [...pool].sort((a, b) => {
+      const aLatency = latencyOf(a);
+      const bLatency = latencyOf(b);
       if (aLatency !== undefined && bLatency !== undefined) {
         if (aLatency !== bLatency) return aLatency - bLatency;
       } else if (aLatency !== undefined) {
@@ -1077,6 +1101,7 @@ export class MeshStore {
         'verifyOk',
         'antiCheatClean',
         'medianLatencyUs',
+        'deviceLatencyUs',
         'speedupVsBase',
         'ratioVsSealedRef',
         'sealedGenId',
@@ -1104,7 +1129,7 @@ export class MeshStore {
       this.run(
         `UPDATE mesh_candidates SET
           build_ok = ?, verify_ok = ?, anti_cheat_clean = ?, median_latency_us = ?,
-          speedup_vs_base = ?, ratio_vs_sealed_ref = ?, sealed_gen_id = ?, disasm_verdict = ?,
+          device_latency_us = ?, speedup_vs_base = ?, ratio_vs_sealed_ref = ?, sealed_gen_id = ?, disasm_verdict = ?,
           verification_evidence_json = ?, parent_candidate_id = ?, hypothesis = ?,
           iteration_layer = ?, fidelity_tier = ?, bottleneck_type = ?, status_tag = ?, notes = ?,
           updated_at = ?
@@ -1114,6 +1139,7 @@ export class MeshStore {
           next.verifyOk ? 1 : 0,
           next.antiCheatClean ? 1 : 0,
           next.medianLatencyUs ?? null,
+          next.deviceLatencyUs ?? null,
           next.speedupVsBase ?? null,
           next.ratioVsSealedRef ?? null,
           next.sealedGenId ?? null,
@@ -1173,12 +1199,19 @@ export class MeshStore {
       };
     }
 
-    let best = verified[0]!;
+    const deviceMeasured = verified.filter((candidate) => candidate.deviceLatencyUs !== undefined);
+    const useDevice = deviceMeasured.length > 0;
+    const latencyBasis: 'device' | 'host' = useDevice ? 'device' : 'host';
+    const sequence = useDevice ? deviceMeasured : verified;
+    const latencyOf = (candidate: MeshCandidateRecord): number | undefined =>
+      useDevice ? candidate.deviceLatencyUs : candidate.medianLatencyUs;
+
+    let best = sequence[0]!;
     let roundsWithoutGain = 0;
-    for (let i = 1; i < verified.length; i += 1) {
-      const candidate = verified[i]!;
-      const prevLatency = best.medianLatencyUs;
-      const latency = candidate.medianLatencyUs;
+    for (let i = 1; i < sequence.length; i += 1) {
+      const candidate = sequence[i]!;
+      const prevLatency = latencyOf(best);
+      const latency = latencyOf(candidate);
       let gained = false;
       if (latency !== undefined) {
         if (prevLatency === undefined) {
@@ -1206,12 +1239,14 @@ export class MeshStore {
       : bestSealedOrDelivered
         ? 'seal_and_promote'
         : 'outer_loop_refactor';
+    const bestLatencyUs = latencyOf(best);
 
     return {
       ...(specVersion !== undefined ? { specVersion } : {}),
       totalVerified: verified.length,
       bestCandidateId: best.candidateId,
-      ...(best.medianLatencyUs !== undefined ? { bestLatencyUs: best.medianLatencyUs } : {}),
+      ...(bestLatencyUs !== undefined ? { bestLatencyUs } : {}),
+      latencyBasis,
       roundsWithoutGain,
       stagnationWindowW: windowW,
       minGainThreshold,

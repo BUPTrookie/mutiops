@@ -30,6 +30,7 @@ import {
   MeshUnavailableError,
   MeshValidationError,
   SealedArtifactStore,
+  effectiveCandidateLatencyUs,
   SPEC_CONTRACT_FILENAME,
   MANIFEST_FILENAME,
   freezeSpecDirectory,
@@ -708,7 +709,14 @@ const OP_DELIVER_DESCRIPTOR: MeshToolDescriptor = {
   inputSchema: {
     type: 'object',
     additionalProperties: true,
-    properties: { candidateId: { type: 'string' } },
+    properties: {
+      candidateId: { type: 'string' },
+      refactorSummary: {
+        type: 'string',
+        description:
+          '可选：本次交付候选的核心优化技术结构化摘要（由 leader/executor 总结），优先写入 RAG refactor_experiences 的 refactorAction。',
+      },
+    },
   },
 };
 
@@ -2439,19 +2447,21 @@ export class OperatorToolService implements OperatorToolProvider {
       'ascend_profile',
       candidate.fidelityTier ?? 'r2_full',
     );
-    const bestLatencyBefore = this.store
+    const verifiedBefore = this.store
       .listCandidates({ specVersion })
-      .filter(
-        (entry) =>
-          entry.verifyOk && entry.antiCheatClean && entry.medianLatencyUs !== undefined,
-      )
-      .reduce<number | undefined>(
-        (best, entry) =>
-          best === undefined || entry.medianLatencyUs! < best
-            ? entry.medianLatencyUs!
-            : best,
-        undefined,
-      );
+      .filter((entry) => entry.verifyOk && entry.antiCheatClean);
+    const deviceMeasuredBefore = verifiedBefore.filter(
+      (entry) => entry.deviceLatencyUs !== undefined,
+    );
+    const bestLatencyBefore = (deviceMeasuredBefore.length > 0
+      ? deviceMeasuredBefore
+      : verifiedBefore
+    ).reduce<number | undefined>((best, entry) => {
+      const latency =
+        deviceMeasuredBefore.length > 0 ? entry.deviceLatencyUs : entry.medianLatencyUs;
+      if (latency === undefined) return best;
+      return best === undefined || latency < best ? latency : best;
+    }, undefined);
 
     const ownerMember = this.store.getMember(candidate.agentId);
     const workDir = ownerMember?.worktreePath ?? member.worktreePath;
@@ -2544,19 +2554,6 @@ export class OperatorToolService implements OperatorToolProvider {
     const speedupVsBase = profileResult.roofline.speedup;
     const ratioVsSealedRef = profileResult.paired?.ratio;
     const primaryBottleneck = profileResult.profiling.primaryBottleneck;
-    const updated = this.store.recordCandidate(
-      {
-        ...candidate,
-        ...lineage,
-        fidelityTier,
-        bottleneckType: primaryBottleneck,
-        medianLatencyUs,
-        speedupVsBase,
-        ...(ratioVsSealedRef !== undefined ? { ratioVsSealedRef } : {}),
-      },
-      { emitEvent: false },
-    );
-
     const deviceTaskDurationUs = positiveNumber(
       profileResult.hardwareDetails?.deviceTaskDurationUs,
     );
@@ -2581,6 +2578,22 @@ export class OperatorToolService implements OperatorToolProvider {
     } else {
       deviceEtaHw = profileResult.roofline.etaHw;
     }
+    const updated = this.store.recordCandidate(
+      {
+        ...candidate,
+        ...lineage,
+        // Only ascend_verify may set/upgrade fidelityTier; profiling never promotes a tier.
+        fidelityTier: candidate.fidelityTier,
+        bottleneckType: primaryBottleneck,
+        medianLatencyUs,
+        ...(deviceTaskDurationUs !== undefined
+          ? { deviceLatencyUs: deviceTaskDurationUs }
+          : {}),
+        speedupVsBase,
+        ...(ratioVsSealedRef !== undefined ? { ratioVsSealedRef } : {}),
+      },
+      { emitEvent: false },
+    );
     const speedupVsVendor =
       profileResult.vendorBaseline?.available === true
         ? positiveNumber(profileResult.vendorBaseline.speedupVsVendor)
@@ -2623,13 +2636,17 @@ export class OperatorToolService implements OperatorToolProvider {
         : {}),
     });
 
+    const latencyForBest =
+      deviceMeasuredBefore.length > 0
+        ? deviceTaskDurationUs ?? medianLatencyUs
+        : deviceTaskDurationUs ?? effectiveCandidateLatencyUs(updated) ?? medianLatencyUs;
     const gainOverBestBefore =
       bestLatencyBefore !== undefined && bestLatencyBefore > 0
-        ? (bestLatencyBefore - medianLatencyUs) / bestLatencyBefore
+        ? (bestLatencyBefore - latencyForBest) / bestLatencyBefore
         : undefined;
     if (
       bestLatencyBefore === undefined ||
-      (medianLatencyUs < bestLatencyBefore &&
+      (latencyForBest < bestLatencyBefore &&
         gainOverBestBefore !== undefined &&
         gainOverBestBefore + 1e-12 >= 0.03)
     ) {
@@ -2650,6 +2667,9 @@ export class OperatorToolService implements OperatorToolProvider {
       bestCandidate: this.store.getBestCandidate(specVersion) ?? updated,
       updatedAt: this.nowIso(),
     });
+    const verifiedFidelityTier = updated.fidelityTier ?? 'r2_full';
+    const requestedTierUnverified =
+      fidelityTier === 'r2_full' && verifiedFidelityTier !== 'r2_full';
     return {
       ok: true,
       candidateId: updated.candidateId,
@@ -2657,12 +2677,22 @@ export class OperatorToolService implements OperatorToolProvider {
         candidateId: updated.candidateId,
         agentId: updated.agentId,
         specVersion: updated.specVersion,
-        fidelityTier: updated.fidelityTier ?? 'r2_full',
+        fidelityTier: verifiedFidelityTier,
         ...(updated.statusTag ? { statusTag: updated.statusTag } : {}),
         ...(updated.iterationLayer ? { iterationLayer: updated.iterationLayer } : {}),
         ...(updated.parentCandidateId ? { parentCandidateId: updated.parentCandidateId } : {}),
       },
       medianLatencyUs,
+      ...(deviceTaskDurationUs !== undefined
+        ? { deviceLatencyUs: deviceTaskDurationUs }
+        : {}),
+      ...(requestedTierUnverified
+        ? {
+            requestedProfileFidelityTier: fidelityTier,
+            verifyRequiredForDelivery: true,
+            fidelityHint: `候选验证层级仍为 ${verifiedFidelityTier}；本次仅按 r2_full 采集了完整 profiling 指标，未升级验证层级。交付前请调用 ascend_run(action="verify", fidelityTier="r2_full") 完成权威验证。`,
+          }
+        : {}),
       speedupVsBase,
       bottleneckType: primaryBottleneck,
       ...(ratioVsSealedRef !== undefined ? { ratioVsSealedRef } : {}),
@@ -2964,18 +2994,71 @@ export class OperatorToolService implements OperatorToolProvider {
       ...(disasmVerdict ? { disasmVerdict } : {}),
     });
     const isa = inspection?.isaCategoryCounts;
+    const deviceLatencyUs =
+      positiveNumber(updated.deviceLatencyUs) ??
+      positiveNumber(this.candidateDeviceMetrics.get(updated.candidateId)?.deviceTaskDurationUs);
     const summaryText =
       `黑盒基线已封存 ${sealedRef.genId}（候选 ${candidate.candidateId}，verdict=${disasmVerdict}，` +
       `指令数=${inspection?.totalInstructions ?? 0}，cube=${isa?.cube ?? 0}，vector=${isa?.vector ?? 0}，` +
       `mte=${isa?.mte ?? 0}，scalar=${isa?.scalar ?? 0}，sync=${isa?.sync ?? 0}，` +
+      (deviceLatencyUs !== undefined ? `deviceLatencyUs=${deviceLatencyUs}，` : '') +
       `sourceLeakFree=${inspection?.sourceLeakFree ?? true}）。`;
     this.postSystemBoard(summaryText, '黑盒基线已封存');
     this.noteProgress(`seal_baseline:${sealedRef.genId}`, member.agentId);
+    let blackboxNextGenGuide: Record<string, unknown> | undefined;
+    if (this.template.id === 'forgekernel-blackbox') {
+      const previousExecutorAgentId = candidate.agentId;
+      const existingAgentIds = new Set(this.store.listMembers().map((entry) => entry.agentId));
+      const baseAgentId = previousExecutorAgentId.replace(/-gen\d+$/, '') || 'executor';
+      let genCounter = 1;
+      let suggestedNextAgentId = `${baseAgentId}-gen${genCounter}`;
+      while (
+        existingAgentIds.has(suggestedNextAgentId) ||
+        suggestedNextAgentId === previousExecutorAgentId
+      ) {
+        genCounter += 1;
+        suggestedNextAgentId = `${baseAgentId}-gen${genCounter}`;
+      }
+      const strippedArchProfile = {
+        totalInstructions: inspection?.totalInstructions ?? 0,
+        cube: isa?.cube ?? 0,
+        vector: isa?.vector ?? 0,
+        scalar: isa?.scalar ?? 0,
+        memory: isa?.memory ?? 0,
+        sync: isa?.sync ?? 0,
+        mte: isa?.mte ?? 0,
+        other: isa?.other ?? 0,
+        sourceLeakFree: inspection?.sourceLeakFree ?? true,
+      };
+      const targetMetrics = {
+        ...(deviceLatencyUs !== undefined ? { deviceLatencyUs } : {}),
+        ...(updated.medianLatencyUs !== undefined
+          ? { medianLatencyUs: updated.medianLatencyUs }
+          : {}),
+        ...(updated.bottleneckType !== undefined
+          ? { bottleneckType: updated.bottleneckType }
+          : {}),
+      };
+      blackboxNextGenGuide = {
+        sealedGenId: sealedRef.genId,
+        previousExecutorAgentId,
+        suggestedNextAgentId,
+        strippedArchProfile,
+        targetMetrics,
+        handoffInstructions:
+          `真黑盒跨代闭环：@leader 先调用 team_manage(action="stop", agentId="${previousExecutorAgentId}") 停止旧执行者并切断其上下文锚定；` +
+          `再调用 team_manage(action="spawn", agentId="${suggestedNextAgentId}", roleProfile="coder", workspaceMode="isolated", ...) 启动全新一代黑盒执行者（独立空 worktree，零上一代源码与记忆）。` +
+          `派发 brief 严禁包含上一代源码或实现细节，只提供：规格摘要、去源码指令画像（strippedArchProfile）、硬件瓶颈与要超越的目标（targetMetrics）；` +
+          `新一代通过 ascend_run(action="profile", compareSealed=true) 对 ${sealedRef.genId} 发起挑战。`,
+      };
+    }
     return {
       ok: true,
       genId: sealedRef.genId,
       sealedRef,
       candidate: updated,
+      ...(deviceLatencyUs !== undefined ? { deviceLatencyUs } : {}),
+      ...(blackboxNextGenGuide ? { blackboxNextGenGuide } : {}),
       sourceFiles: Object.keys(sourceFiles).sort(),
       disasmVerdict,
       sourceLeakFree: inspection?.sourceLeakFree ?? true,
@@ -3542,7 +3625,18 @@ export class OperatorToolService implements OperatorToolProvider {
     const list = this.store.listCandidates(
       specVersion !== undefined ? { specVersion } : {},
     );
+    const hasDeviceLatency = list.some((candidate) => candidate.deviceLatencyUs !== undefined);
     const sorted = [...list].sort((a, b) => {
+      if (hasDeviceLatency) {
+        const aDevice = a.deviceLatencyUs;
+        const bDevice = b.deviceLatencyUs;
+        if (aDevice !== undefined && bDevice !== undefined) {
+          if (aDevice !== bDevice) return aDevice - bDevice;
+          return a.candidateId.localeCompare(b.candidateId);
+        }
+        if (aDevice !== undefined) return -1;
+        if (bDevice !== undefined) return 1;
+      }
       if (a.medianLatencyUs !== undefined && b.medianLatencyUs !== undefined) {
         if (a.medianLatencyUs !== b.medianLatencyUs) {
           return a.medianLatencyUs - b.medianLatencyUs;
@@ -3555,6 +3649,11 @@ export class OperatorToolService implements OperatorToolProvider {
     });
     const withLineage = (candidate: MeshCandidateRecord) => ({
       ...candidate,
+      hostEventMedianUs: candidate.medianLatencyUs,
+      latencyMetricLabel:
+        candidate.deviceLatencyUs !== undefined
+          ? 'device_task_duration_us'
+          : 'host_event_median_us',
       lineage: {
         ...(candidate.parentCandidateId ? { parentCandidateId: candidate.parentCandidateId } : {}),
         ...(candidate.hypothesis ? { hypothesis: candidate.hypothesis } : {}),
@@ -3563,7 +3662,11 @@ export class OperatorToolService implements OperatorToolProvider {
     });
     const leaderboard = sorted.map((candidate, index) => ({
       rank: index + 1,
-      isBest: index === 0 && candidate.medianLatencyUs !== undefined,
+      isBest:
+        index === 0 &&
+        (hasDeviceLatency
+          ? candidate.deviceLatencyUs !== undefined
+          : candidate.medianLatencyUs !== undefined),
       ...withLineage(candidate),
     }));
     const deadEnds = list.filter((candidate) => candidate.statusTag === 'dead_end').map(withLineage);
@@ -3588,6 +3691,7 @@ export class OperatorToolService implements OperatorToolProvider {
     return {
       ok: true,
       ...(specVersion !== undefined ? { specVersion } : {}),
+      latencyBasis: hasDeviceLatency ? 'device' : 'host',
       leaderboard,
       candidates: leaderboard,
       falsified: deadEnds,
@@ -3760,8 +3864,15 @@ export class OperatorToolService implements OperatorToolProvider {
       verifyOk: candidate.verifyOk,
       antiCheatClean: candidate.antiCheatClean,
       ...(candidate.medianLatencyUs !== undefined
-        ? { medianLatencyUs: candidate.medianLatencyUs }
+        ? { medianLatencyUs: candidate.medianLatencyUs, hostEventMedianUs: candidate.medianLatencyUs }
         : {}),
+      ...(candidate.deviceLatencyUs !== undefined
+        ? { deviceLatencyUs: candidate.deviceLatencyUs }
+        : {}),
+      latencyMetricLabel:
+        candidate.deviceLatencyUs !== undefined
+          ? 'device_task_duration_us'
+          : 'host_event_median_us',
       ...(candidate.speedupVsBase !== undefined ? { speedupVsBase: candidate.speedupVsBase } : {}),
       ...(candidate.ratioVsSealedRef !== undefined
         ? { ratioVsSealedRef: candidate.ratioVsSealedRef }
@@ -3911,15 +4022,26 @@ export class OperatorToolService implements OperatorToolProvider {
         'op_candidate_diff rejected: candidateB omitted but no other candidate is available as current best',
       );
     }
+    const useDeviceDelta =
+      candidateA.deviceLatencyUs !== undefined && candidateB.deviceLatencyUs !== undefined;
+    const latencyBasis: 'device' | 'host' | undefined = useDeviceDelta
+      ? 'device'
+      : candidateA.medianLatencyUs !== undefined && candidateB.medianLatencyUs !== undefined
+        ? 'host'
+        : undefined;
+    const deltaLatencyA = useDeviceDelta
+      ? candidateA.deviceLatencyUs
+      : candidateA.medianLatencyUs;
+    const deltaLatencyB = useDeviceDelta
+      ? candidateB.deviceLatencyUs
+      : candidateB.medianLatencyUs;
     const latencyDeltaUs =
-      candidateA.medianLatencyUs !== undefined && candidateB.medianLatencyUs !== undefined
-        ? candidateB.medianLatencyUs - candidateA.medianLatencyUs
+      deltaLatencyA !== undefined && deltaLatencyB !== undefined
+        ? deltaLatencyB - deltaLatencyA
         : undefined;
     const speedupRatio =
-      candidateA.medianLatencyUs !== undefined &&
-      candidateB.medianLatencyUs !== undefined &&
-      candidateB.medianLatencyUs > 0
-        ? candidateA.medianLatencyUs / candidateB.medianLatencyUs
+      deltaLatencyA !== undefined && deltaLatencyB !== undefined && deltaLatencyB > 0
+        ? deltaLatencyA / deltaLatencyB
         : undefined;
     const bottleneck = {
       a: candidateA.bottleneckType,
@@ -3946,9 +4068,14 @@ export class OperatorToolService implements OperatorToolProvider {
       speedupRatio,
       bottleneck,
       disasmVerdict,
+      latencyBasis,
       medianLatencyUs: {
         a: candidateA.medianLatencyUs,
         b: candidateB.medianLatencyUs,
+      },
+      deviceLatencyUs: {
+        a: candidateA.deviceLatencyUs,
+        b: candidateB.deviceLatencyUs,
       },
       speedupVsBase: {
         a: candidateA.speedupVsBase,
@@ -3963,6 +4090,7 @@ export class OperatorToolService implements OperatorToolProvider {
       b: summaryB,
       latencyDeltaUs,
       speedupRatio,
+      ...(latencyBasis ? { latencyBasis } : {}),
       bottleneck,
       disasmVerdict,
       metrics,
@@ -4011,6 +4139,12 @@ export class OperatorToolService implements OperatorToolProvider {
       }
     }
     const sourceAgentId = sourceCandidate?.agentId ?? sourceAgentInput!;
+    if (blackbox && callerIsolated && sourceAgentId !== member.agentId) {
+      throw new MeshStoreError(
+        'FORBIDDEN',
+        `FORBIDDEN: op_branch_promote rejected: isolated member "@${member.agentId}" cannot pull source from another member "@${sourceAgentId}" under forgekernel-blackbox`,
+      );
+    }
     const sourceMember = this.store.getMember(sourceAgentId);
     if (!sourceMember) {
       throw new MeshNotFoundError(
@@ -4674,9 +4808,13 @@ export class OperatorToolService implements OperatorToolProvider {
       deliveryDir: layout.deliveryDir,
       ...(exportedDir ? { exportedDir } : {}),
     });
-    const latencyText = candidate.medianLatencyUs
-      ? `，medianLatencyUs=${candidate.medianLatencyUs}`
-      : '';
+    const latencyText =
+      (candidate.deviceLatencyUs !== undefined
+        ? `，deviceLatencyUs=${candidate.deviceLatencyUs}`
+        : '') +
+      (candidate.medianLatencyUs !== undefined
+        ? `，medianLatencyUs(host-event)=${candidate.medianLatencyUs}`
+        : '');
     const speedupText = candidate.speedupVsBase
       ? `，speedupVsBase=${candidate.speedupVsBase}`
       : '';
@@ -4706,6 +4844,9 @@ export class OperatorToolService implements OperatorToolProvider {
     let ragSkipped: { code: string; reason: string } | undefined;
     if (this.ragAvailable()) {
       const deviceMetrics = this.candidateDeviceMetrics.get(finalCandidate.candidateId);
+      const finalDeviceDurationUs =
+        positiveNumber(deviceMetrics?.deviceTaskDurationUs) ??
+        positiveNumber(finalCandidate.deviceLatencyUs);
       const specCandidates = [...this.store.listCandidates({ specVersion: latestVersion.version })].sort(
         (a, b) =>
           a.createdAt.localeCompare(b.createdAt) ||
@@ -4714,30 +4855,42 @@ export class OperatorToolService implements OperatorToolProvider {
       let baselineDeviceDurationUs: number | undefined;
       for (const entry of specCandidates) {
         const entryMetrics = this.candidateDeviceMetrics.get(entry.candidateId);
-        if (
-          entryMetrics?.deviceTaskDurationUs !== undefined &&
-          entryMetrics.deviceTaskDurationUs > 0
-        ) {
-          baselineDeviceDurationUs = entryMetrics.deviceTaskDurationUs;
+        const entryDeviceDuration =
+          positiveNumber(entryMetrics?.deviceTaskDurationUs) ??
+          positiveNumber(entry.deviceLatencyUs);
+        if (entryDeviceDuration !== undefined && entryDeviceDuration > 0) {
+          baselineDeviceDurationUs = entryDeviceDuration;
           break;
         }
       }
       const deviceSpeedupVsBase =
         baselineDeviceDurationUs !== undefined &&
-        deviceMetrics?.deviceTaskDurationUs !== undefined &&
-        deviceMetrics.deviceTaskDurationUs > 0
-          ? baselineDeviceDurationUs / deviceMetrics.deviceTaskDurationUs
+        finalDeviceDurationUs !== undefined &&
+        finalDeviceDurationUs > 0
+          ? baselineDeviceDurationUs / finalDeviceDurationUs
           : finalCandidate.speedupVsBase;
-      const refactorAction =
-        nonEmptyString(finalCandidate.hypothesis) ??
-        nonEmptyString(finalCandidate.notes) ??
+      const hardwareSummaryText =
+        nonEmptyString(deviceMetrics?.hardwareSummary) ??
+        (finalDeviceDurationUs !== undefined
+          ? `deviceTask=${finalDeviceDurationUs.toFixed(2)}us`
+          : undefined);
+      const explicitRefactorSummary = nonEmptyString(args.refactorSummary);
+      const hypothesisText = nonEmptyString(finalCandidate.hypothesis);
+      const notesText = nonEmptyString(finalCandidate.notes);
+      const fallbackRefactorAction =
+        [hypothesisText, hardwareSummaryText]
+          .filter((part): part is string => typeof part === 'string' && part.length > 0)
+          .join('；') ||
+        notesText ||
         '';
+      const refactorAction = explicitRefactorSummary ?? fallbackRefactorAction;
       const architectureSummary = Array.from(
         new Set(
           [
-            nonEmptyString(finalCandidate.notes),
-            nonEmptyString(finalCandidate.hypothesis),
-            deviceMetrics?.hardwareSummary,
+            notesText,
+            explicitRefactorSummary,
+            hypothesisText,
+            hardwareSummaryText,
           ].filter((part): part is string => typeof part === 'string' && part.length > 0),
         ),
       ).join('；');

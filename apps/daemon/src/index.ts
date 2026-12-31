@@ -6,4 +6,10 @@ export * from './session-tracking-harness.js';
 export * from './mesh-service.js';
 export * from './server.js';
 export * from './native-folder-picker.js';
-export { runCli, runTeamCommand } from './cli.js';
+export {
+  TEAM_HTTP_MIN_TIMEOUT_MS,
+  postJsonWithNodeHttp,
+  resolveTeamHttpTimeoutMs,
+  runCli,
+  runTeamCommand,
+} from './cli.js';

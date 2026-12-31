@@ -47,6 +47,7 @@ export {
   MeshStoreError,
   MeshUnavailableError,
   MeshValidationError,
+  effectiveCandidateLatencyUs,
   extractMentions,
   isMeshSqliteAvailable,
   type MeshCandidatePatch,
